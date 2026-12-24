@@ -1,0 +1,346 @@
+/// What operators do with values.
+namespace laravel.view
+
+/// The longest text an operator or a filter makes, in bytes.
+const MAX_TEXT_BYTES: u64 = 16777216
+
+/// The longest list an operator or a filter makes.
+const MAX_LIST_ITEMS: u64 = 1000000
+
+/// The error of using a value the view wasn't given.
+priv fn undefined_value() -> TemplateError { TemplateError.new(.Undefined, "") }
+
+priv fn need_defined(v: Value) fails { TemplateError } {
+    if v is .Undefined { fail undefined_value() }
+}
+
+/// The value of an operator with a value on both sides.
+priv fn apply_operator(op: Op, a: Value, b: Value) -> Value fails { TemplateError } {
+    match op {
+        .Add | .Subtract | .Multiply | .Divide | .FloorDivide | .Remainder | .Power => calculate(op, a, b)?
+        .Concat => {
+            need_defined(a)?
+            need_defined(b)?
+            let text: str = "$a$b"
+            need_room(text.len())?
+            .Str(move text)
+        }
+        .In | .NotIn => {
+            need_defined(b)?
+            need_defined(a)?
+            .Bool(contains_value(b, a)? == (op == .In))
+        }
+        _ => {
+            need_defined(a)?
+            need_defined(b)?
+            .Bool(match op {
+                .Equal => values_equal(a, b)
+                .NotEqual => !values_equal(a, b)
+                .Less => compare_values(a, b) == .Less
+                .LessEqual => compare_values(a, b) != .Greater
+                .Greater => compare_values(a, b) == .Greater
+                _ => compare_values(a, b) != .Less
+            })
+        }
+    }
+}
+
+/// Fails for text that's too long to make.
+priv fn need_room(bytes: u64) fails { TemplateError } {
+    if bytes > MAX_TEXT_BYTES { fail TemplateError.new(.Exhausted, "text of $bytes bytes is too long") }
+}
+
+/// The sign of an arithmetic operator, as errors name it.
+priv fn sign_of(op: Op) -> str {
+    match op {
+        .Add => "+"
+        .Subtract => "-"
+        .Multiply => "*"
+        .Divide => "/"
+        .FloorDivide => "//"
+        .Remainder => "%"
+        _ => "**"
+    }
+}
+
+priv fn calculate(op: Op, a: Value, b: Value) -> Value fails { TemplateError } {
+    if op == .Add {
+        match (a, b) {
+            (.List(first), .List(second)) => {
+                if first.len() + second.len() > MAX_LIST_ITEMS { fail TemplateError.new(.Exhausted, "the list is too long") }
+                let all: Vec<Value> = first.clone()
+                for item in second { all.push(item.clone()) }
+                return .List(move all)
+            }
+            _ => ()
+        }
+        if a.as_text() is .Some(first) && b.as_text() is .Some(second) {
+            need_room(first.len() + second.len())?
+            return .Str("$first$second")
+        }
+    }
+    if op == .Multiply {
+        if a.kind() == .Str { return repeat_text("$a", b)? }
+        if b.kind() == .Str { return repeat_text("$b", a)? }
+        if a is .List(items) { return repeat_list(items, b)? }
+        if b is .List(items) { return repeat_list(items, a)? }
+    }
+    if op != .Divide && whole(a) is .Some(x) && whole(b) is .Some(y) {
+        let result: Option<i64> = try { .Some(calculate_whole(op, x, y)?) } catch { std.Overflow => .None }
+        let .Some(n) = result else {
+            fail TemplateError.invalid("unable to calculate $a ${sign_of(op)} $b")
+        }
+        return .Int(n)
+    }
+    if a.as_float() is .Some(x) && b.as_float() is .Some(y) {
+        if op != .Divide && !(a is .Float(_)) && !(b is .Float(_)) {
+            fail TemplateError.invalid("unable to calculate $a ${sign_of(op)} $b")
+        }
+        return .Float(match op {
+            .Add => x + y
+            .Subtract => x - y
+            .Multiply => x * y
+            .Divide => x / y
+            .FloorDivide => floor_divide(x, y)
+            .Remainder => remainder(x, y)
+            _ => std.f64.pow(x, y)
+        })
+    }
+    fail TemplateError.invalid(
+        "tried to use ${sign_of(op)} operator on unsupported types ${a.kind()} and ${b.kind()}"
+    )
+}
+
+/// Whole numbers, whose remainder is never negative.
+priv fn calculate_whole(op: Op, x: i64, y: i64) -> i64 fails { std.Overflow } {
+    match op {
+        .Add => x.checked_add(y)?
+        .Subtract => x.checked_sub(y)?
+        .Multiply => x.checked_mul(y)?
+        .FloorDivide | .Remainder => {
+            if y == 0 || (y == -1 && op == .FloorDivide && x == -9223372036854775807 - 1) { fail std.Overflow {} }
+            if y == -1 { return if op == .FloorDivide { -x } else { 0 } }
+            let rest: i64 = x % y
+            let quotient: i64 = x / y
+            if rest < 0 {
+                // Dividing rounds toward zero, so go one further away from it...
+                rest = if y > 0 { rest + y } else { rest - y }
+                quotient = if y > 0 { quotient - 1 } else { quotient + 1 }
+            }
+            if op == .FloorDivide { quotient } else { rest }
+        }
+        _ => {
+            if y < 0 || y > 4294967295 { fail std.Overflow {} }
+            let result: i64 = 1
+            let base: i64 = x
+            let left: i64 = y
+            while left > 0 {
+                if left % 2 == 1 { result = result.checked_mul(base)? }
+                left = left / 2
+                if left > 0 { base = base.checked_mul(base)? }
+            }
+            result
+        }
+    }
+}
+
+priv fn remainder(x: f64, y: f64) -> f64 {
+    let rest: f64 = x - y * std.f64.trunc(x / y)
+    if rest < 0.0 { rest + y.abs() } else { rest }
+}
+
+priv fn floor_divide(x: f64, y: f64) -> f64 {
+    let quotient: f64 = std.f64.trunc(x / y)
+    if x - y * quotient < 0.0 { return if y > 0.0 { quotient - 1.0 } else { quotient + 1.0 } }
+    quotient
+}
+
+/// A count that isn't negative.
+priv fn count_of(v: Value) -> Option<u64> {
+    if v.as_int() is .Some(n) && n >= 0 { .Some(n.to_u64()) } else { .None }
+}
+
+priv fn repeat_text(text: str, times: Value) -> Value fails { TemplateError } {
+    let .Some(n) = count_of(times) else { fail TemplateError.invalid("strings can only be multiplied with integers") }
+    if text.len() == 0 || n == 0 { return .Str("") }
+    if n > MAX_TEXT_BYTES / text.len() { fail TemplateError.invalid("repeated string is too large") }
+    .Str(std.text.repeat(text, n))
+}
+
+priv fn repeat_list(items: Vec<Value>, times: Value) -> Value fails { TemplateError } {
+    let .Some(n) = count_of(times) else {
+        fail TemplateError.invalid("sequences and iterables can only be multiplied with integers")
+    }
+    let all: Vec<Value> = []
+    if items.len() == 0 { return .List(move all) }
+    if n > MAX_LIST_ITEMS / items.len() { fail TemplateError.new(.Exhausted, "the list is too long") }
+    for _ in 0..n {
+        for item in items { all.push(item.clone()) }
+    }
+    .List(move all)
+}
+
+/// The value of `-v`.
+priv fn negated(v: Value) -> Value fails { TemplateError } {
+    match v {
+        .Int(n) => {
+            if n == -9223372036854775807 - 1 { fail TemplateError.invalid("overflow") }
+            .Int(-n)
+        }
+        .Float(x) => .Float(-x)
+        .Exact(digits) => .Exact(if digits.starts_with("-") { digits[1..].clone() } else { "-$digits" })
+        _ => fail TemplateError.invalid("")
+    }
+}
+
+/// Whether a list, a map or text has a value.
+priv fn contains_value(container: Value, v: Value) -> bool fails { TemplateError } {
+    match container {
+        .Undefined | .Silent => false
+        .Str(text) | .Safe(text) => {
+            if v.as_text() is .Some(part) { return text.contains(part) }
+            text.contains("$v")
+        }
+        .List(items) => {
+            for item in items {
+                if values_equal(item, v) { return true }
+            }
+            false
+        }
+        .Map(map) => map.get(v) is .Some(_)
+        .Attributes(_) => false
+        .Object(object) => if object is .Module { exports, .. } { exports.get(v) is .Some(_) } else { false }
+        _ => fail TemplateError.invalid("cannot perform a containment check on this value")
+    }
+}
+
+/// How many bytes the character that starts with this byte takes.
+priv fn char_width(first: u8) -> u64 {
+    if first < 0x80 { return 1 }
+    if first < 0xE0 { return 2 }
+    if first < 0xF0 { 3 } else { 4 }
+}
+
+/// The characters of some text.
+priv fn characters(text: str) -> Vec<str> {
+    let all: Vec<str> = []
+    let at: u64 = 0
+    while at < text.len() {
+        let end: u64 = std.num.min(at + char_width(text.byte(at)), text.len())
+        all.push(text[at..end].clone())
+        at = end
+    }
+    all
+}
+
+/// What `for` goes over: a list's items, a map's keys or the characters of text.
+priv fn items_of(v: Value) -> Vec<Value> fails { TemplateError } {
+    match v {
+        .Undefined => fail undefined_value()
+        .Silent => []
+        .List(items) => items.clone()
+        .Map(map) => dict_keys(map)
+        .Str(text) | .Safe(text) => {
+            let all: Vec<Value> = []
+            for c in characters(text) { all.push(.Str(c.clone())) }
+            all
+        }
+        .Object(object) => {
+            if object is .Module { exports, .. } { return dict_keys(exports) }
+            fail TemplateError.invalid("${v.kind()} is not iterable")
+        }
+        _ => fail TemplateError.invalid("${v.kind()} is not iterable")
+    }
+}
+
+priv fn dict_keys(map: Dict) -> Vec<Value> {
+    let keys: Vec<Value> = Vec.with_capacity(map.len())
+    for entry in map.entries { keys.push(entry.key.clone()) }
+    keys
+}
+
+/// The value of `v[key]`, which is undefined when there's no such item. A `loop`, a namespace and
+/// the like only have what the engine finds in them, so this says nothing for them.
+priv fn item_of(v: Value, key: Value) -> Value fails { TemplateError } {
+    match v {
+        .Undefined | .Silent => fail undefined_value()
+        .Map(map) => map.item(key)
+        .Object(object) => {
+            if object is .Module { exports, .. } { return exports.item(key) }
+            .Undefined
+        }
+        .List(items) => {
+            if key is .Str(_) | .Safe(_) { return .Undefined }
+            let .Some(at) = position(key, items.len()) else { return .Undefined }
+            items[at].clone()
+        }
+        .Str(text) | .Safe(text) => {
+            if key is .Str(_) | .Safe(_) { return .Undefined }
+            let .Some(at) = position(key, count_chars(text)) else { return .Undefined }
+            let start: u64 = 0
+            for _ in 0..at { start += char_width(text.byte(start)) }
+            .Str(text[start..start + char_width(text.byte(start))].clone())
+        }
+        _ => .Undefined
+    }
+}
+
+/// The position a key names in something this long. `-1` is the last one.
+priv fn position(key: Value, length: u64) -> Option<u64> {
+    let .Some(at) = key.as_int() else { return .None }
+    let from_start: i64 = if at < 0 { length.to_i64() + at } else { at }
+    if from_start < 0 || from_start >= length.to_i64() { return .None }
+    .Some(from_start.to_u64())
+}
+
+/// A bound of a slice, where `none` is no bound.
+priv fn bound(v: Value) -> Option<i64> fails { TemplateError } {
+    if v is .Null { return .None }
+    if v.as_int() is .Some(n) { return .Some(n) }
+    fail TemplateError.invalid("cannot convert ${v.kind()} to i64")
+}
+
+/// The value of `v[start:stop:step]`.
+priv fn slice_of(v: Value, start: Value, stop: Value, step: Value) -> Value fails { TemplateError } {
+    let from: Option<i64> = bound(start)?
+    let to: Option<i64> = bound(stop)?
+    let by: i64 = bound(step)? ?? 1
+    if by == 0 { fail TemplateError.invalid("cannot slice by step size of 0") }
+    match v {
+        .Undefined | .Silent | .Null => .List([])
+        .List(items) => {
+            let picked: Vec<Value> = []
+            for i in sliced(items.len(), from, to, by) { picked.push(items[i].clone()) }
+            .List(move picked)
+        }
+        .Str(text) | .Safe(text) => {
+            let all: Vec<str> = characters(text)
+            let picked: str = ""
+            for i in sliced(all.len(), from, to, by) { picked.push(all[i]) }
+            .Str(move picked)
+        }
+        _ => fail TemplateError.invalid("value of type ${v.kind()} cannot be sliced")
+    }
+}
+
+/// The positions a slice picks from something this long.
+priv fn sliced(length: u64, from: Option<i64>, to: Option<i64>, by: i64) -> Vec<u64> {
+    let picked: Vec<u64> = []
+    let size: i64 = length.to_i64()
+    let clamp_low: i64 = if by > 0 { 0 } else { -1 }
+    let clamp_high: i64 = if by > 0 { size } else { size - 1 }
+    let at: i64 = if from is .Some(n) { slice_bound(n, size, clamp_low, clamp_high) } else if by > 0 { 0 } else { size - 1 }
+    let end: i64 = if to is .Some(n) { slice_bound(n, size, clamp_low, clamp_high) } else if by > 0 { size } else { -1 }
+    while (by > 0 && at < end) || (by < 0 && at > end) {
+        picked.push(at.to_u64())
+        // A step past the end can't wrap around...
+        if by > size || by < -size { break }
+        at += by
+    }
+    picked
+}
+
+priv fn slice_bound(n: i64, size: i64, low: i64, high: i64) -> i64 {
+    let at: i64 = if n < 0 { std.num.max(n, -size - 1) + size } else { n }
+    std.num.min(std.num.max(at, low), high)
+}
