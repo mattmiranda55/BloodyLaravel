@@ -1,0 +1,302 @@
+/// Input types: `@derive(laravel.validation.Input)`, nested types, and the rules of their fields.
+namespace laravel.validation
+
+@derive(Input)
+@Input(anyone: true)
+priv struct NewUser {
+    @Input(required: true, max_length: 5)
+    name: str
+    @Input(required: true)
+    email: str
+    nickname: Option<str>
+    age: Option<u8>
+}
+
+test "a valid input becomes a value of its type" {
+    provide { std.sys.Host, CustomRules.None, Validator.WithoutDatabase } {
+        let user = receive<NewUser>(Value.from_json(r#"{"name": "Ada", "email": "a@b.co", "age": "36", "more": 1}"#)?)?
+        assert user.name == "Ada"
+        assert user.nickname == .None
+        assert user.age == .Some(36)
+        assert valid<NewUser>(r#"{"name": "éàüöß", "email": "x", "nickname": null}"#)?.name == "éàüöß"
+        assert valid<NewUser>("name=Ada&email=x&age=7")?.age == .Some(7)
+    }
+}
+
+test "every error of an input is reported at once" {
+    provide { std.sys.Host, CustomRules.None, Validator.WithoutDatabase } {
+        assert fails_with<NewUser>(r#"{"name": "longer", "email": "", "age": "old"}"#, r#"{
+            "name": ["The name field must not be greater than 5 characters."],
+            "email": ["The email field is required."],
+            "age": ["The age field must be an integer."]
+        }"#)?
+        assert fails_with<NewUser>(r#"{"name": 5, "email": [], "age": 256, "nickname": false}"#, r#"{
+            "name": ["The name field must be a string."],
+            "email": ["The email field must be a string."],
+            "age": ["The age field must be between 0 and 255."],
+            "nickname": ["The nickname field must be a string."]
+        }"#)?
+        assert fails_with<NewUser>("[]", r#"{
+            "name": ["The name field is required."], "email": ["The email field is required."]
+        }"#)?
+    }
+}
+
+test "the errors carry the type's form" {
+    provide { std.sys.Host, CustomRules.None, Validator.WithoutDatabase } {
+        let form = try {
+            let _ = validate<LoginForm>(Value.object())?
+            "none"
+        } catch {
+            Invalid { form, .. } => form ?? "unnamed"
+            _ => ?
+        }
+        assert form == "login"
+    }
+}
+
+@derive(Input)
+@Input(anyone: true, form: "login")
+priv struct LoginForm { email: str }
+
+@derive(Input)
+priv struct PostalAddress {
+    @Input(required: true, max_length: 5)
+    city: str
+    @Input(alias: "nation")
+    country: Option<str>
+    @Input(required_if: "country,US", max_length: 5)
+    postal_code: Option<str>
+}
+
+@derive(Input)
+priv struct Shipment {
+    delivery: str
+    quantity: u32 = 0
+    @Input(alias: "destination", required_if: "delivery,ship")
+    address: Option<PostalAddress>
+    @Input(prohibited_if: "delivery,pickup")
+    instructions: Option<str>
+}
+
+@derive(Input)
+priv struct Checkout {
+    @Input(min_items: 1, max_items: 2)
+    shipments: Vec<Shipment>
+    @Input(max_items: 3, distinct: true, each: "required")
+    tags: Vec<str>
+    phone: Option<str>
+    contact_name: Option<str>
+    @Input(required_with: "phone,contact_name", max_length: 5)
+    contact_code: Option<str>
+    @Input(confirmed: true)
+    password: Option<str>
+}
+
+test "nested objects and lists follow conditions of their own" {
+    provide { std.sys.Host, CustomRules.None, Validator.WithoutDatabase } {
+        assert fails_with<Checkout>(r#"{
+            "shipments": [
+                {"delivery": "ship", "destination": {"city": "longer", "nation": "US"}},
+                {"delivery": "pickup", "instructions": "do this"}
+            ],
+            "tags": ["rust", "rust"], "phone": "123", "password": "secret", "password_confirmation": "different"
+        }"#, r#"{
+            "shipments.0.destination.city": ["The shipments.0.destination.city field must not be greater than 5 characters."],
+            "shipments.0.destination.postal_code": ["The shipments.0.destination.postal_code field is required when shipments.0.destination.country is US."],
+            "shipments.1.instructions": ["The shipments.1.instructions field is prohibited when shipments.1.delivery is pickup."],
+            "tags": ["The tags field has a duplicate value."],
+            "contact_code": ["The contact code field is required when phone / contact name is present."],
+            "password": ["The password field confirmation does not match."]
+        }"#)?
+    }
+}
+
+test "a form's lists may have gaps, and their items come in the order of the indexes" {
+    provide { std.sys.Host, CustomRules.None, Validator.WithoutDatabase } {
+        let checkout = valid<Checkout>("shipments[7][delivery]=ship&shipments[7][destination][city]=Paris&shipments[7][destination][country]=FR&shipments[2][delivery]=pickup&tags[4]=rust&password=secret&password_confirmation=secret")?
+        assert checkout.shipments.len() == 2
+        assert checkout.shipments[0].delivery == "pickup"
+        let .Some(address) = checkout.shipments[1].address else { fail NotFound {} }
+        assert address.city == "Paris"
+        assert address.country == .Some("FR")
+        assert checkout.tags == ["rust"]
+        assert fails_with<Checkout>("shipments[7][delivery]=ship&shipments[2][delivery]=pickup&tags[4]=rust", r#"{
+            "shipments.7.address": ["The shipments.7.address field is required when shipments.7.delivery is ship."]
+        }"#)?
+    }
+}
+
+test "lists have limits, and an empty one is there" {
+    provide { std.sys.Host, CustomRules.None, Validator.WithoutDatabase } {
+        assert fails_with<Checkout>(r#"{"shipments": [], "tags": []}"#,
+            r#"{"shipments": ["The shipments field must have at least 1 items."]}"#)?
+        assert fails_with<Checkout>(r#"{
+            "shipments": [{"delivery": "pickup"}, {"delivery": "pickup"}, {"delivery": "pickup", "quantity": "many"}],
+            "tags": ["a", "b", "c", "d"]
+        }"#, r#"{
+            "shipments": ["The shipments field must not have more than 2 items."],
+            "tags": ["The tags field must not have more than 3 items."],
+            "shipments.2.quantity": ["The shipments.2.quantity field must be an integer."]
+        }"#)?
+        assert valid<Checkout>(r#"{"shipments": [{"delivery": "pickup"}], "tags": []}"#)?.shipments[0].quantity == 0
+    }
+}
+
+@derive(Input)
+priv struct Holder { value: PostalAddress }
+
+test "a value that isn't an object fails as one, and says nothing about its fields" {
+    provide { std.sys.Host, CustomRules.None, Validator.WithoutDatabase } {
+        for value in ["42", "[]", "\"bad\""] {
+            assert fails_with<Holder>("{\"value\": $value}", r#"{"value": ["The value field must be an array."]}"#)?
+        }
+        assert fails_with<Holder>("{}", r#"{"value": ["The value field is required."]}"#)?
+        assert fails_with<Holder>(r#"{"value": {}}"#, r#"{"value.city": ["The value.city field is required."]}"#)?
+    }
+}
+
+@derive(Input)
+priv struct Profile {
+    delivery: str
+    @Input(alias: "location", required_if: "delivery,ship")
+    address: Option<PostalAddress>
+    @Input(alias: "places", max_items: 2)
+    previous_addresses: Option<Vec<Option<PostalAddress>>>
+}
+
+test "a field's own rules come with those of its type" {
+    provide { std.sys.Host, CustomRules.None, Validator.WithoutDatabase } {
+        assert valid<Profile>(r#"{"delivery": "pickup", "address": null, "previous_addresses": null}"#)?.address is .None
+        let profile = valid<Profile>(r#"{"delivery": "ship", "location": {"city": "Paris", "nation": "FR"}, "places": [null, {"city": "Paris"}]}"#)?
+        let .Some(places) = profile.previous_addresses else { fail NotFound {} }
+        assert places.len() == 2 && places[0] is .None && places[1] is .Some(_)
+        assert fails_with<Profile>(r#"{
+            "delivery": "ship", "location": {}, "places": {"7": {"city": "longer", "nation": "US"}, "2": null}
+        }"#, r#"{
+            "location": ["The location field is required when delivery is ship."],
+            "places.7.city": ["The places.7.city field must not be greater than 5 characters."],
+            "places.7.postal_code": ["The places.7.postal_code field is required when places.7.country is US."]
+        }"#)?
+        assert fails_with<Profile>(r#"{"delivery": "pickup", "places": [{"city": "Paris"}, {"city": "Paris"}, {"city": "Paris"}]}"#,
+            r#"{"places": ["The places field must not have more than 2 items."]}"#)?
+    }
+}
+
+@derive(Input)
+priv struct RequiredAddress {
+    @Input(required: true)
+    address: Option<PostalAddress>
+}
+
+test "an object that is required and empty stops there" {
+    provide { std.sys.Host, CustomRules.None, Validator.WithoutDatabase } {
+        for input in ["{}", r#"{"address": null}"#, r#"{"address": {}}"#] {
+            assert fails_with<RequiredAddress>(input, r#"{"address": ["The address field is required."]}"#)?
+        }
+    }
+}
+
+@derive(Input)
+priv struct Scalars {
+    enabled: bool
+    count: u32
+    @Input(required_if: "enabled,false")
+    fallback: Option<str>
+    @Input(required_if: "enabled,true")
+    label: Option<str>
+    @Input(required_if: "count,2")
+    explanation: Option<str>
+}
+
+test "conditions compare a field as its type reads it" {
+    provide { std.sys.Host, CustomRules.None, Validator.WithoutDatabase } {
+        assert fails_with<Scalars>("enabled=on&count=02", r#"{
+            "label": ["The label field is required when enabled is on."],
+            "explanation": ["The explanation field is required when count is 02."]
+        }"#)?
+        assert !valid<Scalars>("enabled=off&count=1&fallback=because")?.enabled
+        assert valid<Scalars>(r#"{"enabled": true, "count": 2, "label": "x", "explanation": "x"}"#)?.count == 2
+        assert fails_with<Scalars>("enabled=broken&count=broken", r#"{
+            "enabled": ["The enabled field must be true or false."],
+            "count": ["The count field must be an integer."]
+        }"#)?
+    }
+}
+
+@derive(Input)
+priv struct Billing {
+    same_as_shipping: bool = false
+    @Input(required_if: "same_as_shipping,false")
+    billing_address: Option<str>
+    @Input(prohibited_if: "same_as_shipping,false")
+    billing_note: Option<str>
+    @Input(required_if_declined: "same_as_shipping")
+    billing_zip: Option<str>
+}
+
+test "conditions read a checkbox that wasn't sent as its default" {
+    provide { std.sys.Host, CustomRules.None, Validator.WithoutDatabase } {
+        let (_, errors) = run_rules(rules_of<Billing>()?, Value.from_form("billing_note=x"), [])?
+        assert errors.has("billing_address") && errors.has("billing_note") && errors.has("billing_zip")
+        assert valid<Billing>("billing_address=1+Main+St&billing_zip=12345")?.billing_zip == .Some("12345")
+        assert valid<Billing>("same_as_shipping=on")?.same_as_shipping
+    }
+}
+
+@derive(Input)
+priv struct EditProfile {
+    @Input(required: true, max_length: 5)
+    name: Sometimes<str>
+    @Input(max_length: 5)
+    bio: Sometimes<Option<str>>
+    age: Sometimes<u8>
+}
+
+test "a field that may be left out is checked only when it's there" {
+    provide { std.sys.Host, CustomRules.None, Validator.WithoutDatabase } {
+        let empty = valid<EditProfile>("{}")?
+        assert empty.name.is_missing() && empty.bio.is_missing() && empty.age.is_missing()
+        let edit = valid<EditProfile>(r#"{"name": "Ada", "bio": null, "age": "7"}"#)?
+        assert edit.name == .Present("Ada")
+        assert edit.bio.is_null()
+        assert edit.age == .Present(7)
+        assert fails_with<EditProfile>(r#"{"name": null, "bio": "too long", "age": null}"#, r#"{
+            "name": ["The name field is required."],
+            "bio": ["The bio field must not be greater than 5 characters."],
+            "age": ["The age field is required."]
+        }"#)?
+        assert fails_with<EditProfile>(r#"{"name": ""}"#, r#"{"name": ["The name field is required."]}"#)?
+    }
+}
+
+@derive(Eq, Input)
+priv enum Status {
+    Draft
+    InReview
+    @Input(rename: "live")
+    Published
+}
+
+@derive(Input)
+@Input(rename_all: "camelCase")
+priv struct Article {
+    @Input(required: true)
+    current_status: Status
+    @Input(required_if: "currentStatus,live")
+    published_on: Option<laravel.time.Date>
+    older: Vec<Status> = []
+}
+
+test "an enum is one of its names" {
+    provide { std.sys.Host, CustomRules.None, Validator.WithoutDatabase } {
+        let article = valid<Article>(r#"{"currentStatus": "in_review", "older": ["draft", "live"]}"#)?
+        assert article.current_status == .InReview
+        assert article.older == [.Draft, .Published]
+        assert fails_with<Article>(r#"{"currentStatus": "live", "older": ["draft", "Draft"]}"#, r#"{
+            "publishedOn": ["The published on field is required when current status is live."],
+            "older.1": ["The selected older.1 is invalid."]
+        }"#)?
+        assert fails_with<Article>(r#"{"currentStatus": {"draft": 1}}"#, r#"{"currentStatus": ["The current status field is invalid."]}"#)?
+    }
+}

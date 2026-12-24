@@ -13,7 +13,7 @@ pub fn validate<T: Input>(input: Value) -> T needs { Validator } fails { Invalid
 /// Like [[validate]], with more rules from the handler, such as one that depends on the route.
 pub fn validate_with<T: Input>(input: Value, more: Rules) -> T needs { Validator } fails { Invalid, laravel.Error } {
     let form = T.form()
-    let rules = rules_of<T>()?
+    let rules = all_rules<T>(input)?
     rules.merge(more.clone())
     let (read, found) = run_rules(rules, input, [])?
     if !found.is_empty() { fail (move found).for_form(form) }
@@ -55,7 +55,7 @@ pub fn precheck<T: Input>(input: Value, only: str) needs { Validator } fails { I
     for path in only.split(",") {
         if !path.trim().is_empty() { paths.push(path.trim()) }
     }
-    let (_, found) = run_rules(rules_of<T>()?, input, paths)?
+    let (_, found) = run_rules(all_rules<T>(input)?, input, paths)?
     if !found.is_empty() { fail (move found).for_form(T.form()) }
 }
 
@@ -70,6 +70,13 @@ pub fn Rules.validate(r: Rules, input: Value) -> Value needs { Validator } fails
         }
     }
     out
+}
+
+priv fn all_rules<T: Input>(input: Value) -> Rules needs { Validator } fails { laravel.Error } {
+    let rules = rules_of<T>()?
+    let name = T.request_rules()
+    if !name.is_empty() { rules.merge(Validator.request_rules(name, input)?) }
+    rules
 }
 
 /// The rules of a struct's fields.

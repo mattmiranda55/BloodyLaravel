@@ -32,7 +32,10 @@ pub struct Scope {
 
 /// Another field that a rule names.
 pub struct Other {
+    /// The names the rules use, which messages show.
     path: str
+    /// The names it was sent under.
+    sent: str
     raw: Option<view Value>
     read: Option<view Value>
     typed: bool
@@ -108,7 +111,7 @@ pub fn Scope.label_of(s: Scope, other: Other) -> str from {} {
 /// of a sparse list, as forms send them, is item 0 whatever its index.
 pub fn Scope.find(s: Scope, name: str) -> Other from { s } {
     let path = fill_stars(name, s.stars)
-    let found = Other { path: path.clone(), raw: .Some(s.raw), read: .Some(s.read), typed: false, label: .None, nothing: s.nothing }
+    let found = Other { path: path.clone(), sent: "", raw: .Some(s.raw), read: .Some(s.read), typed: false, label: .None, nothing: s.nothing }
     let shape: Option<view Shape> = .None
     let rules: Option<view Rules> = .Some(s.rules)
     let at: u64 = 0
@@ -134,6 +137,7 @@ pub fn Scope.find(s: Scope, name: str) -> Other from { s } {
             shape = .Some(field.shape)
             rules = field.shape.object()
         }
+        found.sent = join_path(found.sent, segment)
         found.raw = child_of(found.raw, segment)
         found.read = child_of(found.read, segment)
     }

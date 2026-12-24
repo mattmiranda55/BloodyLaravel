@@ -150,7 +150,7 @@ priv fn find_duplicates(f: Field, name: str, failures: Failures) -> Vec<str> {
         if item_shape is .Some(shape) && shape.shape is .Object(rules) && raw_item is .Some(object) && read is .Some(values) {
             let scope = Scope { raw: object, read: values, rules, path: item, nothing: f.scope.nothing, stars: "" }
             let found = scope.find(name)
-            submitted = found.path.clone()
+            submitted = found.sent.clone()
             typed = found.typed
         }
         if failures.has_within(item, path) { continue }

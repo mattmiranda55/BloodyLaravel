@@ -35,7 +35,6 @@ priv struct Target {
 
 /// Checks an input. Returns it as its types read it, with what's wrong with it.
 priv fn run_rules(rules: Rules, input: Value, only: Vec<str>) -> (Value, Invalid) needs { Validator } fails { laravel.Error } {
-    if rules.mistake is .Some(why) { fail laravel.Error.msg(why) }
     let failures = Failures.new()
     let root = if input is .Object(_) { input.clone() } else { Value.object() }
     let nothing = Object.new()
@@ -59,6 +58,7 @@ priv fn Run.has_failed(run: Run, path: str) -> bool { run.errors.has(path) || co
 priv fn Run.check_object(
     mut run: Run, rules: Rules, raw: Value, read: Value, path: str, parent_failed: bool, nothing: Value,
 ) needs { Validator } fails { laravel.Error } {
+    if rules.mistake is .Some(why) { fail laravel.Error.msg(why) }
     let limits = run.oversized.len()
     for field in rules.fields {
         // A dotted limit can follow the list whose items it's about.
@@ -66,7 +66,7 @@ priv fn Run.check_object(
         let scope = Scope { raw, read, rules, path, nothing, stars: "" }
         let .Some(max) = field.item_limit() else { continue }
         let found = scope.find(field.name)
-        if found.raw is .Some(list) && (list.item_count() ?? 0) > max { run.oversized.push(join_path(path, found.path)) }
+        if found.raw is .Some(list) && (list.item_count() ?? 0) > max { run.oversized.push(join_path(path, found.sent)) }
     }
     for field in rules.fields {
         if bag_is_full(run.errors) { break }
@@ -74,9 +74,9 @@ priv fn Run.check_object(
             let stars = matched_stars(field.name, name)
             let scope = Scope { raw, read, rules, path, nothing, stars }
             let found = scope.find(name)
-            let full = join_path(path, found.path)
+            let full = join_path(path, found.sent)
             let failed = parent_failed || (name.contains(".") && run.has_failed_above(full))
-            let key = if name.contains(".") { last_segment(found.path) } else { found.path.clone() }
+            let key = if name.contains(".") { last_segment(found.sent) } else { found.sent.clone() }
             run.check(Target { field, path: full, key, raw: found.raw, read: found.read }, scope, failed)?
         }
     }

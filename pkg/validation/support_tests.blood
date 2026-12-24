@@ -1,0 +1,32 @@
+/// Helpers of the tests that validate input types.
+namespace laravel.validation
+
+/// JSON input, or form input when it doesn't start like an object.
+priv fn input_from(text: str) -> Value fails { std.json.Bad } {
+    if text.starts_with("{") { Value.from_json(text)? } else { Value.from_form(text) }
+}
+
+/// The value of a valid input. Its errors go to the test's output.
+priv fn valid<T: Input>(text: str) -> T needs { std.sys.Stdio, Validator } fails { Invalid, laravel.Error, std.json.Bad } {
+    let (_, found) = run_rules(all_rules<T>(input_from(text)?)?, input_from(text)?, [])?
+    if !found.is_empty() { std.sys.Stdio.eprintln("$text: ${found.to_json()}") }
+    validate<T>(input_from(text)?)?
+}
+
+/// Whether the input fails with exactly these errors, given as JSON.
+priv fn fails_with<T: Input>(text: str, expected: str) -> bool needs { std.sys.Stdio, Validator } fails { laravel.Error, std.json.Bad } {
+    let (_, found) = run_rules(all_rules<T>(input_from(text)?)?, input_from(text)?, [])?
+    matches_errors(text, found, expected)?
+}
+
+/// The same for rules without a type.
+priv fn rules_give(rules: Rules, text: str, expected: str) -> bool needs { std.sys.Stdio, Validator } fails { laravel.Error, std.json.Bad } {
+    let (_, found) = run_rules(rules, input_from(text)?, [])?
+    matches_errors(text, found, expected)?
+}
+
+priv fn matches_errors(text: str, found: Invalid, expected: str) -> bool needs { std.sys.Stdio } fails { std.json.Bad } {
+    if is_bag(found, Value.from_json(expected)?) { return true }
+    std.sys.Stdio.eprintln("$text gave ${found.to_json()}, not $expected")
+    false
+}

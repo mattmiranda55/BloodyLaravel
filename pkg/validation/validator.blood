@@ -19,6 +19,8 @@ pub service Validator {
     fn is_current_password(password: str) -> bool fails { laravel.Error }
     /// What the `password` rule asks for when it has no options.
     fn password_rule() -> PasswordRule
+    /// The rules an input type gets for this request only.
+    fn request_rules(name: str, input: Value) -> Rules fails { laravel.Error }
     /// A value of the request that a rule names as `{name}`.
     fn context(name: str) -> Option<str> fails { laravel.Error }
 }
@@ -50,6 +52,10 @@ pub service CustomRules {
     }
     /// The application's password requirements.
     fn password_rule() -> PasswordRule { PasswordRule {} }
+    /// More rules for an input marked `rules: "name"`, which depend on the request.
+    fn rules(name: str, _input: Value) -> Rules fails { laravel.Error } {
+        fail laravel.Error.msg("no `CustomRules` layer has the rules `$name`")
+    }
     /// A value of the request, such as the logged-in user's ID for `unique: "users,email,{user}"`.
     /// `.None` when there isn't one, and the rule then skips no row.
     fn context(_name: str) -> Option<str> fails { laravel.Error } { .None }
@@ -71,6 +77,7 @@ pub layer Validator.Live: Validator needs { sql.Db, std.sys.Clock, std.sys.Fs, C
     fn is_logged_in() -> bool fails { laravel.Error } { CustomRules.is_logged_in()? }
     fn is_current_password(password: str) -> bool fails { laravel.Error } { CustomRules.is_current_password(password)? }
     fn password_rule() -> PasswordRule { CustomRules.password_rule() }
+    fn request_rules(name: str, input: Value) -> Rules fails { laravel.Error } { CustomRules.rules(name, input)? }
     fn context(name: str) -> Option<str> fails { laravel.Error } { CustomRules.context(name)? }
 }
 
@@ -86,6 +93,7 @@ pub layer Validator.WithoutDatabase: Validator needs { std.sys.Clock, std.sys.Fs
     fn is_logged_in() -> bool fails { laravel.Error } { CustomRules.is_logged_in()? }
     fn is_current_password(password: str) -> bool fails { laravel.Error } { CustomRules.is_current_password(password)? }
     fn password_rule() -> PasswordRule { CustomRules.password_rule() }
+    fn request_rules(name: str, input: Value) -> Rules fails { laravel.Error } { CustomRules.rules(name, input)? }
     fn context(name: str) -> Option<str> fails { laravel.Error } { CustomRules.context(name)? }
 }
 

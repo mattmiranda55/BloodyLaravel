@@ -1,0 +1,268 @@
+/// Writes `@derive(laravel.validation.Input)`.
+namespace laravel.validation
+
+priv fn refuse(field: str, reason: str) -> std.meta.Refused { std.meta.Refused { field: field.clone(), reason: reason.clone() } }
+
+/// The attributes that say something about a whole type.
+priv fn is_type_attribute(key: str) -> bool {
+    match key {
+        "anyone" | "authenticated" | "authorize" | "form" | "rename_all" | "rules" | "after" => true
+        _ => false
+    }
+}
+
+/// An attribute's value as [[internal.configure]] takes it.
+priv fn attribute_text(field: str, arg: std.meta.AttrArg) -> Option<str> fails { std.meta.Refused } {
+    match arg.value {
+        .Bool { value } => if value { .Some("") } else { .None }
+        .Int { value } => .Some("$value")
+        .Str { value } => .Some(value.clone())
+        _ => fail refuse(field, "`${arg.key}` takes text")
+    }
+}
+
+/// The name a field or a variant is sent under.
+priv fn wire_name(attrs: Vec<std.meta.AttrArg>, name: str, style: str) -> str fails { std.meta.Refused } {
+    let own = std.meta.attr_str(attrs, "rename", "")?
+    if !own.is_empty() { return own }
+    match style {
+        "" => name.clone()
+        "kebab-case" => name.replace("_", "-")
+        "camelCase" => {
+            let out = ""
+            let capital = false
+            for c in name.chars() {
+                if c == '_' {
+                    capital = true
+                    continue
+                }
+                let letter = std.text.from_scalar(c)
+                out.push(if capital { letter.upper() } else { letter })
+                capital = false
+            }
+            out
+        }
+        _ => fail refuse("", "`rename_all` takes `camelCase` or `kebab-case`")
+    }
+}
+
+/// `CamelCase` as `snake_case`, which is how the input names a variant.
+priv fn variant_name(name: str) -> str {
+    let out = ""
+    let previous_is_small = false
+    for c in name.chars() {
+        let big = c >= 'A' && c <= 'Z'
+        if big && previous_is_small { out.push("_") }
+        out.push(std.text.from_scalar(c).lower())
+        previous_is_small = !big
+    }
+    out
+}
+
+priv struct Writer {
+    b: std.meta.Builder
+    steps: Vec<std.meta.Step>
+}
+
+priv fn Writer.text(mut w: Writer, value: str) -> std.meta.CallArg { std.meta.read_arg(std.meta.str_lit(mut w.b, value)) }
+
+priv fn Writer.own(mut w: Writer, name: str) -> std.meta.CallArg { std.meta.inout_arg(std.meta.local(mut w.b, name)) }
+
+priv fn Writer.call(mut w: Writer, s: std.meta.Schema, name: str, move types: Vec<std.meta.Ty>, move args: Vec<std.meta.CallArg>) -> std.meta.Expr fails { std.meta.Refused } {
+    let callee = std.meta.declared_use(s, "laravel.validation.internal.$name")?
+    std.meta.push_expr(mut w.b, std.meta.ExprNode.Call { callee, type_args: types, has_member: false, member: "", args })
+}
+
+/// The type of a helper, by its full path.
+priv fn Writer.ty(mut w: Writer, s: std.meta.Schema, path: str) -> std.meta.Ty fails { std.meta.Refused } {
+    std.meta.named_ty(mut w.b, std.meta.declared_use(s, path)?)
+}
+
+/// The body made of the steps so far and `tail`.
+priv fn Writer.finish(mut w: Writer, tail: std.meta.Expr) -> std.meta.Expr {
+    let steps: Vec<std.meta.Step> = []
+    std.mem.swap(mut steps, mut w.steps)
+    std.meta.seq(mut w.b, steps, tail)
+}
+
+/// `definition()`: each field's type, then its attributes, in the order of the fields.
+priv fn write_definition(mut w: Writer, s: std.meta.Schema, fields: Vec<std.meta.Field>, style: str) -> std.meta.Expr fails { std.meta.Refused } {
+    let rules_ty = w.ty(s, "laravel.validation.Rules")?
+    let field_ty = w.ty(s, "laravel.validation.FieldRules")?
+    let start = w.call(s, "no_rules", [], [])?
+    w.steps.push(.Let { name: "rules", ty: rules_ty, value: start })
+    for i in 0..fields.len() {
+        let f = fields[i]
+        let local = std.meta.numbered("field_", i)
+        let name = wire_name(f.attrs, f.name, style)?
+        // The attributes run here too, so a mistake in one is an error of the compiler.
+        // Whether the field has items is only known once its own type is.
+        let trial = FieldRules { shape: .List(Box.new(FieldRules.new(""))), ..FieldRules.new(name) }
+        let has_default = !(f.default is std.meta.Default.Required)
+        let name_arg = w.text(name)
+        let default_arg = std.meta.read_arg(std.meta.bool_lit(mut w.b, has_default))
+        let begun = w.call(s, "field_of", [f.ty], [name_arg, default_arg])?
+        w.steps.push(.Let { name: local.clone(), ty: field_ty, value: begun })
+        if default_text(f.default) is .Some((kind, text)) {
+            let args: Vec<std.meta.CallArg> = [w.own(local), w.text(kind), w.text(text)]
+            let call = w.call(s, "set_default", [], args)?
+            w.steps.push(.Do { expr: call })
+        }
+        // Messages name rules that have to be there already.
+        for wants_messages in [false, true] {
+            for arg in f.attrs {
+                if (arg.key == "messages") != wants_messages || arg.key == "rename" { continue }
+                if is_type_attribute(arg.key) && arg.key != "rules" { fail refuse(f.name, "`${arg.key}` goes on the struct") }
+                let .Some(text) = attribute_text(f.name, arg)? else { continue }
+                try { internal.configure(mut trial, arg.key, text)? } catch {
+                    BadRule { rule, reason } => fail refuse(f.name, "`$rule` $reason")
+                }
+                let args: Vec<std.meta.CallArg> = [w.own(local), w.text(arg.key), w.text(text)]
+                let call = w.call(s, "set", [], args)?
+                w.steps.push(.Do { expr: call })
+            }
+        }
+        let added = w.call(s, "add_field", [], [w.own("rules"), w.own(local)])?
+        w.steps.push(.Do { expr: added })
+    }
+    let tail = w.call(s, "object", [], [w.own("rules")])?
+    w.finish(tail)
+}
+
+/// A field's default as input would have it, so that rules about other fields see it.
+priv fn default_text(default: std.meta.Default) -> Option<(str, str)> {
+    let .Literal { value } = default else { return .None }
+    match value {
+        .Bool { value: b } => .Some(("bool", "$b"))
+        .Str { value: text } => .Some(("text", text.clone()))
+        .U8 { value: n } => .Some(("number", "$n"))
+        .U16 { value: n } => .Some(("number", "$n"))
+        .U32 { value: n } => .Some(("number", "$n"))
+        .U64 { value: n } => .Some(("number", "$n"))
+        .I8 { value: n } => .Some(("number", "$n"))
+        .I16 { value: n } => .Some(("number", "$n"))
+        .I32 { value: n } => .Some(("number", "$n"))
+        .I64 { value: n } => .Some(("number", "$n"))
+        .Int { high: 0, low } => .Some(("number", "$low"))
+        .Int { high: -1, low } => .Some(("number", "-${0u64.wrapping_sub(low)}"))
+        _ => .None
+    }
+}
+
+/// `from_input(v)`: the fields without a default, and then the others where the input has them.
+priv fn write_reader(mut w: Writer, s: std.meta.Schema, fields: Vec<std.meta.Field>, style: str) -> std.meta.Expr fails { std.meta.Refused } {
+    let inits: Vec<std.meta.FieldInit> = []
+    for i in 0..fields.len() {
+        let f = fields[i]
+        if !(f.default is std.meta.Default.Required) { continue }
+        let local = std.meta.numbered("field_", i)
+        let args: Vec<std.meta.CallArg> = [std.meta.read_arg(std.meta.param(mut w.b, 0)), w.names_of(f, style)?]
+        let read = w.call(s, "read", [f.ty], args)?
+        let value = std.meta.push_expr(mut w.b, std.meta.ExprNode.Propagate { value: read })
+        w.steps.push(.Let { name: local.clone(), ty: f.ty, value })
+        inits.push(std.meta.FieldInit { name: f.name.clone(), value: std.meta.local(mut w.b, local) })
+    }
+    let built = std.meta.quote_record(mut w.b, s.target, inits)
+    let self_ty = std.meta.push_ty(mut w.b, std.meta.TyNode.SelfType)
+    w.steps.push(.Let { name: "out", ty: self_ty, value: built })
+    for f in fields {
+        if f.default is std.meta.Default.Required { continue }
+        let out = std.meta.local(mut w.b, "out")
+        let slot = std.meta.inout_arg(std.meta.field_expr(mut w.b, out, f.name))
+        let args: Vec<std.meta.CallArg> = [slot, std.meta.read_arg(std.meta.param(mut w.b, 0)), w.names_of(f, style)?]
+        let read = w.call(s, "read_over", [f.ty], args)?
+        w.steps.push(.Do { expr: std.meta.push_expr(mut w.b, std.meta.ExprNode.Propagate { value: read }) })
+    }
+    let tail = std.meta.local(mut w.b, "out")
+    w.finish(tail)
+}
+
+/// The names of a field in the input: its own, then its aliases.
+priv fn Writer.names_of(mut w: Writer, f: std.meta.Field, style: str) -> std.meta.CallArg fails { std.meta.Refused } {
+    let names = wire_name(f.attrs, f.name, style)?
+    let aliases = std.meta.attr_str(f.attrs, "alias", "")?
+    if !aliases.is_empty() { names = "$names,$aliases" }
+    w.text(names)
+}
+
+/// Who may send the type, from its own attributes.
+priv fn write_gate(mut w: Writer, s: std.meta.Schema, attrs: Vec<std.meta.AttrArg>) -> std.meta.Expr fails { std.meta.Refused } {
+    let ability = std.meta.attr_str(attrs, "authorize", "")?
+    let anyone = std.meta.attr_bool(attrs, "anyone")?
+    let authenticated = std.meta.attr_bool(attrs, "authenticated")?
+    if (anyone && authenticated) || (!ability.is_empty() && (anyone || authenticated)) {
+        fail refuse("", "a type takes one of `anyone`, `authenticated` and `authorize`")
+    }
+    let kind = if anyone { "anyone" } else if authenticated { "authenticated" } else if ability.is_empty() { "" } else { "ability" }
+    let args: Vec<std.meta.CallArg> = [w.text(kind), w.text(ability)]
+    w.call(s, "gate", [], args)?
+}
+
+priv fn derive_struct(s: std.meta.Schema, fields: Vec<std.meta.Field>) -> std.meta.DerivePlan fails { std.meta.Refused } {
+    if !fields.is_empty() && std.meta.is_positional(fields) { fail refuse("", "`Input` needs named fields") }
+    let attrs = std.meta.def_attrs(s, s.target)
+    for arg in attrs {
+        if !is_type_attribute(arg.key) { fail refuse("", "`${arg.key}` goes on a field") }
+    }
+    let style = std.meta.attr_str(attrs, "rename_all", "")?
+    let w = Writer { b: std.meta.builder(s), steps: [] }
+    let definition = write_definition(mut w, s, fields, style)?
+    let reader = write_reader(mut w, s, fields, style)?
+    let gate = write_gate(mut w, s, attrs)?
+    let form = std.meta.str_lit(mut w.b, std.meta.attr_str(attrs, "form", "default")?)
+    let request = std.meta.str_lit(mut w.b, std.meta.attr_str(attrs, "rules", "")?)
+    let fns: Vec<std.meta.ImplFn> = [
+        std.meta.ImplFn { name: "definition", overflow: .Default, body: definition }
+        std.meta.ImplFn { name: "from_input", overflow: .Default, body: reader }
+        std.meta.ImplFn { name: "gate", overflow: .Default, body: gate }
+        std.meta.ImplFn { name: "form", overflow: .Default, body: form }
+        std.meta.ImplFn { name: "request_rules", overflow: .Default, body: request }
+    ]
+    if std.meta.attr_fn(attrs, "after")? is .Some(hook) {
+        let args: Vec<std.meta.CallArg> = [std.meta.read_arg(std.meta.param(mut w.b, 0)), std.meta.inout_arg(std.meta.param(mut w.b, 1))]
+        fns.push(std.meta.ImplFn { name: "after", overflow: .Default, body: std.meta.fn_call(mut w.b, hook, args) })
+    }
+    std.meta.emit(w.b, fns)
+}
+
+/// An enum without data is one of its variants' names.
+priv fn derive_choice(s: std.meta.Schema, variants: Vec<std.meta.Variant>) -> std.meta.DerivePlan fails { std.meta.Refused } {
+    let w = Writer { b: std.meta.builder(s), steps: [] }
+    let names = ""
+    let arms: Vec<std.meta.MatchArm> = []
+    for v in variants {
+        if !v.fields.is_empty() { fail refuse(v.name, "`Input` needs an enum whose variants have no data") }
+        let name = wire_name(v.attrs, variant_name(v.name), "")?
+        let pattern = std.meta.str_pat(mut w.b, name)
+        let unit = std.meta.enum_unit(mut w.b, s.target, v.name)
+        arms.push(std.meta.arm(mut w.b, pattern, unit))
+        if !names.is_empty() { names.push("\n") }
+        names.push(name)
+    }
+    if variants.is_empty() { fail refuse("", "`Input` needs a variant") }
+    // `chosen` fails for any other text, so the last arm is never reached with one.
+    let last = std.meta.enum_unit(mut w.b, s.target, variants[0].name)
+    let rest = std.meta.wild_pat(mut w.b)
+    arms.push(std.meta.arm(mut w.b, rest, last))
+    let definition = w.call(s, "choice", [], [w.text(names)])?
+    let args: Vec<std.meta.CallArg> = [std.meta.read_arg(std.meta.param(mut w.b, 0)), w.text(names)]
+    let chosen = w.call(s, "chosen", [], args)?
+    let text = std.meta.push_expr(mut w.b, std.meta.ExprNode.Propagate { value: chosen })
+    let reader = std.meta.match_expr(mut w.b, text, arms)
+    std.meta.emit(w.b, [
+        std.meta.ImplFn { name: "definition", overflow: .Default, body: definition }
+        std.meta.ImplFn { name: "from_input", overflow: .Default, body: reader }
+    ])
+}
+
+/// The deriver behind [[Input]].
+@budget(max_steps: 16000000)
+pub fn derive_input(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Refused } {
+    let info = std.meta.def_info(s, s.target)
+    if info.type_args.len() > 0 { fail refuse("", "`Input` needs a type without generic parameters") }
+    match info.shape {
+        std.meta.DefShape.Struct { linear: false, fields } => derive_struct(s, fields)?
+        std.meta.DefShape.Enum { linear: false, variants } => derive_choice(s, variants)?
+        _ => fail refuse("", "`Input` can only be derived for a struct or an enum")
+    }
+}

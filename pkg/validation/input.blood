@@ -32,6 +32,25 @@ pub struct Misfit {
 /// ```
 ///
 /// On an enum without data, the input is the name of a variant.
+@deriver(
+    laravel.validation.derive_input
+    attrs: laravel.validation.InputAttrs
+    uses: [
+        laravel.validation.FieldRules
+        laravel.validation.Rules
+        laravel.validation.internal.add_field
+        laravel.validation.internal.choice
+        laravel.validation.internal.chosen
+        laravel.validation.internal.field_of
+        laravel.validation.internal.gate
+        laravel.validation.internal.no_rules
+        laravel.validation.internal.object
+        laravel.validation.internal.read
+        laravel.validation.internal.read_over
+        laravel.validation.internal.set
+        laravel.validation.internal.set_default
+    ]
+)
 pub trait Input {
     /// What the type accepts: its shape, and rules every field of this type gets.
     fn definition() -> FieldRules
@@ -42,6 +61,8 @@ pub trait Input {
     fn gate() -> Gate { .Unstated }
     /// The form that errors belong to on a page with several.
     fn form() -> str { "default" }
+    /// The rules that [[CustomRules.rules]] adds for each request.
+    fn request_rules() -> str { "" }
     /// Checks of the whole value once every rule passed.
     fn after(_x: Self, mut _errors: Invalid) {}
 }

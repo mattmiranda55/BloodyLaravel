@@ -1,0 +1,117 @@
+/// What the code that `@derive(laravel.validation.Input)` writes calls. Not for programs.
+namespace laravel.validation.internal
+
+pub fn no_rules() -> laravel.validation.Rules { laravel.validation.Rules.new() }
+
+/// A field of the type `T`. One with a default needn't be sent.
+pub fn field_of<T: laravel.validation.Input>(name: str, has_default: bool) -> laravel.validation.FieldRules {
+    let field = T.definition()
+    field.name = name.clone()
+    if has_default { field.needs_value = false }
+    field
+}
+
+pub fn set_default(mut field: laravel.validation.FieldRules, kind: str, text: str) {
+    field.default_value = .Some(match kind {
+        "bool" => .Bool(text == "true")
+        "number" => .Number(text.clone())
+        _ => .Text(text.clone())
+    })
+}
+
+/// Applies an attribute.
+pub fn set(mut field: laravel.validation.FieldRules, key: str, value: str) {
+    try { configure(mut field, key, value)? } catch {
+        laravel.validation.BadRule { rule, reason } => {
+            field.mistake = .Some("the attribute `$rule` of the field `${field.name}`: $reason")
+        }
+    }
+}
+
+/// Applies an attribute, or says what's wrong with it. The compiler runs this too.
+pub fn configure(mut field: laravel.validation.FieldRules, key: str, value: str) fails { laravel.validation.BadRule } {
+    match key {
+        "rules" => field.rules.append_move(laravel.validation.Rule.parse_all(value)?)
+        "messages" => {
+            for (kind, text) in laravel.validation.parse_messages(value)? {
+                let found = false
+                for i in 0..field.rules.len() {
+                    if field.rules[i].kind != kind { continue }
+                    field.rules[i].message = .Some(text.clone())
+                    found = true
+                }
+                if !found { fail laravel.validation.BadRule { rule: kind.name(), reason: "has a message, but the field doesn't have the rule" } }
+            }
+        }
+        "label" => field.shown.label = .Some(value.clone())
+        "invalid" => field.shown.invalid = .Some(value.clone())
+        "alias" => {
+            for alias in value.split(",") { field.aliases.push(alias.trim()) }
+        }
+        "transform" => field.transform = match value {
+            "lowercase" => .Lowercase
+            "uppercase" => .Uppercase
+            _ => fail laravel.validation.BadRule { rule: "transform", reason: "takes `lowercase` or `uppercase`" }
+        }
+        "each" | "each_label" | "each_invalid" => {
+            let item = field.shape.item_rules() ?? fail laravel.validation.BadRule { rule: key.clone(), reason: "needs a list or a map" }
+            let part = match key {
+                "each" => "rules"
+                "each_label" => "label"
+                _ => "invalid"
+            }
+            configure(mut item, part, value)?
+            field.shape.set_item(move item)
+        }
+        _ => field.rules.push(laravel.validation.Rule.parse(key, value)?)
+    }
+}
+
+pub fn add_field(mut rules: laravel.validation.Rules, mut field: laravel.validation.FieldRules) { rules.push(field.clone()) }
+
+pub fn object(mut rules: laravel.validation.Rules) -> laravel.validation.FieldRules {
+    laravel.validation.FieldRules { needs_value: true, shape: .Object(rules.clone()), ..laravel.validation.FieldRules.new("") }
+}
+
+/// The value of a field that may be sent under several names, separated by commas.
+pub fn read<T: laravel.validation.Input>(v: laravel.validation.Value, names: str) -> T fails { laravel.validation.Misfit } {
+    laravel.validation.read_child<T>(v, sent_name(v, names))?
+}
+
+/// Replaces a field's default with the value that was sent, if there is one.
+pub fn read_over<T: laravel.validation.Input>(mut slot: T, v: laravel.validation.Value, names: str) fails { laravel.validation.Misfit } {
+    let name = sent_name(v, names)
+    if v.child(name) is .Some(_) { slot = laravel.validation.read_child<T>(v, name)? }
+}
+
+priv fn sent_name(v: laravel.validation.Value, names: str) -> str {
+    let all = names.split(",")
+    for name in all {
+        if v.child(name.trim()) is .Some(_) { return name.trim() }
+    }
+    all[0].clone()
+}
+
+pub fn gate(kind: str, ability: str) -> laravel.validation.Gate {
+    match kind {
+        "anyone" => .Anyone
+        "authenticated" => .Authenticated
+        "ability" => .Ability(ability.clone())
+        _ => .Unstated
+    }
+}
+
+/// An enum, whose names are on a line each.
+pub fn choice(names: str) -> laravel.validation.FieldRules {
+    laravel.validation.FieldRules { needs_value: true, shape: .Choice(names.split("\n")), ..laravel.validation.FieldRules.new("") }
+}
+
+/// The name in the input, which is one of `names`.
+pub fn chosen(v: laravel.validation.Value, names: str) -> str fails { laravel.validation.Misfit } {
+    if v is .Text(text) {
+        for name in names.split("\n") {
+            if name == text { return name.clone() }
+        }
+    }
+    fail laravel.validation.misfit("selected")
+}

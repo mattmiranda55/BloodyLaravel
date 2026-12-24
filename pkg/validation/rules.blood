@@ -34,13 +34,15 @@ pub struct FieldRules {
     pub transform: Transform
     pub shown: Presentation
     pub shape: Shape
+    /// What's wrong with one of its attributes.
+    pub mistake: Option<str>
 }
 
 /// A field that takes any value.
 pub fn FieldRules.new(name: str) -> FieldRules {
     FieldRules {
         name: name.clone(), aliases: [], rules: [], nullable: false, sometimes: false, needs_value: false, default_value: .None
-        transform: .None, shown: Presentation { label: .None, invalid: .None }, shape: .Any
+        transform: .None, shown: Presentation { label: .None, invalid: .None }, shape: .Any, mistake: .None
     }
 }
 
@@ -167,6 +169,7 @@ pub fn Rules.keyed(move r: Rules, name: str, move item: FieldRules) -> Rules {
 
 /// Adds a complete field, or replaces the one with the same name.
 pub fn Rules.push(mut r: Rules, move field: FieldRules) {
+    if field.mistake is .Some(why) && r.mistake is .None { r.mistake = .Some(why.clone()) }
     let at = r.position(field.name) ?? {
         r.fields.push(move field)
         return
@@ -176,6 +179,7 @@ pub fn Rules.push(mut r: Rules, move field: FieldRules) {
 
 /// Adds other rules after these. A field that both have gets the rules of both.
 pub fn Rules.merge(mut r: Rules, move more: Rules) {
+    if more.mistake is .Some(why) && r.mistake is .None { r.mistake = .Some(why.clone()) }
     for field in move more.fields {
         let at = r.position(field.name) ?? {
             r.fields.push(move field)
@@ -204,4 +208,15 @@ priv fn Rules.entry(mut r: Rules, name: str) -> u64 {
     if r.position(name) is .Some(at) { return at }
     r.fields.push(FieldRules.new(name))
     r.fields.len() - 1
+}
+
+/// A copy of the definition of the items in a list or a map. [[Shape.set_item]] puts a changed one in.
+pub fn Shape.item_rules(s: Shape) -> Option<FieldRules> {
+    if s.item() is .Some(item) { .Some(item.view().to_owned()) } else { .None }
+}
+
+pub fn Shape.set_item(mut s: Shape, move item: FieldRules) {
+    let is_map = s is .Map(_)
+    let boxed = Box.new(move item)
+    s = if is_map { .Map(move boxed) } else { .List(move boxed) }
 }

@@ -1,0 +1,148 @@
+/// The attributes of `@derive(laravel.validation.Input)`.
+namespace laravel.validation
+
+/// What `@laravel.validation.Input(..)` takes. Each rule of [[Kind]] is an attribute, with its arguments as
+/// [[Rule.parse]] reads them; a rule without arguments is `required: true`. `rules` takes several rules in
+/// pipe syntax, for a rule with its own message, a rule given twice, and optional arguments.
+pub struct InputAttrs {
+    /// On a field, more rules: `required => Tell us your name.|max_length:255`. On the type, the name of
+    /// the rules that [[CustomRules.rules]] adds for each request.
+    pub rules: str = ""
+    /// Rules for each item of a list or value of a map, in pipe syntax.
+    pub each: str = ""
+    /// Messages for rules given elsewhere: `required => Tell us your name.|email => Is that right?`.
+    pub messages: str = ""
+    /// The field's name in messages.
+    pub label: str = ""
+    /// The label of each item.
+    pub each_label: str = ""
+    /// The message for a value that doesn't fit the field's type.
+    pub invalid: str = ""
+    /// The same for each item.
+    pub each_invalid: str = ""
+    /// The name the field or variant is sent under.
+    pub rename: str = ""
+    /// On the type, how the names of its fields are sent: `camelCase` or `kebab-case`.
+    pub rename_all: str = ""
+    /// Other names the field may be sent under, separated by commas.
+    pub alias: str = ""
+    /// Changes text to `lowercase` or `uppercase` before the rules run.
+    pub transform: str = ""
+    /// On the type: any client may send it.
+    pub anyone: bool = false
+    /// On the type: a logged-in user may send it.
+    pub authenticated: bool = false
+    /// On the type: the ability that [[CustomRules.allows]] checks.
+    pub authorize: str = ""
+    /// On the type: the form its errors belong to.
+    pub form: str = ""
+    pub bail: bool = false
+    pub required: bool = false
+    pub filled: bool = false
+    pub present: bool = false
+    pub missing: bool = false
+    pub accepted: bool = false
+    pub declined: bool = false
+    pub accepted_if: str = ""
+    pub declined_if: str = ""
+    pub required_if: str = ""
+    pub required_unless: str = ""
+    pub required_if_accepted: str = ""
+    pub required_if_declined: str = ""
+    pub required_with: str = ""
+    pub required_with_all: str = ""
+    pub required_without: str = ""
+    pub required_without_all: str = ""
+    pub present_if: str = ""
+    pub present_unless: str = ""
+    pub present_with: str = ""
+    pub present_with_all: str = ""
+    pub missing_if: str = ""
+    pub missing_unless: str = ""
+    pub missing_with: str = ""
+    pub missing_with_all: str = ""
+    pub prohibited: bool = false
+    pub prohibited_if: str = ""
+    pub prohibited_unless: str = ""
+    pub prohibited_if_accepted: str = ""
+    pub prohibited_if_declined: str = ""
+    pub prohibits: str = ""
+    pub string: bool = false
+    pub min_length: i64 = 0
+    pub max_length: i64 = 0
+    pub alpha: bool = false
+    pub alpha_num: bool = false
+    pub alpha_dash: bool = false
+    pub ascii: bool = false
+    pub lowercase: bool = false
+    pub uppercase: bool = false
+    pub starts_with: str = ""
+    pub ends_with: str = ""
+    pub doesnt_start_with: str = ""
+    pub doesnt_end_with: str = ""
+    pub digits: i64 = 0
+    pub digits_between: str = ""
+    pub min_digits: i64 = 0
+    pub max_digits: i64 = 0
+    pub one_of: str = ""
+    pub not_one_of: str = ""
+    pub same: str = ""
+    pub different: str = ""
+    pub confirmed: bool = false
+    pub email: bool = false
+    pub url: bool = false
+    pub hex_color: bool = false
+    pub ip: bool = false
+    pub ipv4: bool = false
+    pub ipv6: bool = false
+    pub mac_address: bool = false
+    pub json: bool = false
+    pub uuid: bool = false
+    pub ulid: bool = false
+    pub base64: bool = false
+    pub regex: str = ""
+    pub not_regex: str = ""
+    pub min_value: i64 = 0
+    pub max_value: i64 = 0
+    pub between: str = ""
+    pub decimal: str = ""
+    pub multiple_of: i64 = 0
+    pub gt: str = ""
+    pub gte: str = ""
+    pub lt: str = ""
+    pub lte: str = ""
+    pub date: bool = false
+    pub datetime: bool = false
+    pub date_format: str = ""
+    pub timezone: bool = false
+    pub after: str = ""
+    pub after_or_equal: str = ""
+    pub before: str = ""
+    pub before_or_equal: str = ""
+    pub date_equals: str = ""
+    pub after_today: bool = false
+    pub today_or_after: bool = false
+    pub before_today: bool = false
+    pub today_or_before: bool = false
+    pub min_items: i64 = 0
+    pub max_items: i64 = 0
+    pub list: bool = false
+    pub allowed_keys: str = ""
+    pub required_keys: str = ""
+    pub contains: str = ""
+    pub doesnt_contain: str = ""
+    pub distinct: bool = false
+    pub distinct_by: str = ""
+    pub password: bool = false
+    pub current_password: bool = false
+    pub file: bool = false
+    pub image: bool = false
+    pub mimes: str = ""
+    pub extensions: str = ""
+    pub min_kilobytes: i64 = 0
+    pub max_kilobytes: i64 = 0
+    pub exists: str = ""
+    pub unique: str = ""
+    pub custom: str = ""
+    pub custom_implicit: str = ""
+}
