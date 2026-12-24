@@ -1,2 +1,0 @@
-/// Connections, query builder, schema builder, migrations and seeders.
-namespace laravel.database

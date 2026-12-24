@@ -1,0 +1,154 @@
+/// The values a query binds to its placeholders, whatever the database.
+namespace laravel.db
+
+/// A value bound to a placeholder. Every integer that fits an `i64` is an `Integer`, and `NULL` has
+/// no type.
+@derive(Eq, Show)
+pub enum Value {
+    Null
+    Boolean(bool)
+    Integer(i64)
+    /// An integer past `i64`'s range, which only MySQL and MariaDB hold.
+    Unsigned(u64)
+    Double(f64)
+    Text(str)
+    Binary(Vec<u8>)
+    Date(std.time.Date)
+    Time(std.time.TimeOfDay)
+    DateTime(std.time.DateTime)
+    Timestamp(std.time.Timestamp)
+    Decimal(decimal.Decimal)
+    /// An encoded JSON document.
+    Json(str)
+    Uuid(std.Uuid)
+    Vector(Vec<f32>)
+}
+
+/// A date column's type on PostgreSQL, and the types that follow it.
+priv const PG_DATE: u32 = 1082
+priv const PG_TIME: u32 = 1083
+priv const PG_TIMESTAMP: u32 = 1114
+priv const PG_TIMESTAMPTZ: u32 = 1184
+priv const PG_NUMERIC: u32 = 1700
+priv const PG_UUID: u32 = 2950
+
+/// `x` as a JSON value: a JSON column's document, or a value to look for in one.
+pub fn json<T: std.Json>(x: T) -> Value { .Json(std.json.encode(x)) }
+
+/// The list as a JSON array: `json_list(["en", "de"])`.
+pub fn json_list<T: std.Json>(items: [T]) -> Value {
+    let out = "["
+    for i in 0..items.len {
+        if i > 0 { out.push(",") }
+        out.push(std.json.encode(items[i]))
+    }
+    out.push("]")
+    .Json(out)
+}
+
+/// The bytes as a binary value.
+pub fn binary(bytes: [u8]) -> Value {
+    let out: Vec<u8> = []
+    out.push_bytes(bytes)
+    .Binary(out)
+}
+
+/// The value as `driver` receives it.
+pub fn Value.to_val(v: Value, driver: Driver) -> sql.Val fails { laravel.Error } {
+    match v {
+        .Null => .Null
+        .Boolean(b) => .Bool(b)
+        .Integer(n) => .Int(n)
+        .Unsigned(n) => if n <= std.i64.MAX.to_u64() { .Int(n.to_i64()) } else { fail laravel.Error.msg("unsigned integer $n exceeds i64::MAX") }
+        .Double(n) => .Real(n)
+        .Text(s) => .Text(s.clone())
+        .Binary(b) => .Bytes(b.clone())
+        .Date(d) => typed(driver, PG_DATE, std.time.format_date(d))
+        .Time(t) => typed(driver, PG_TIME, time_text(t))
+        .DateTime(d) => typed(driver, PG_TIMESTAMP, datetime_text(d))
+        .Timestamp(t) => if driver.is_mysql_family() { .Text(datetime_text(std.time.utc(t))) } else { typed(driver, PG_TIMESTAMPTZ, timestamp_text(t)) }
+        .Decimal(d) => typed(driver, PG_NUMERIC, d.to_str())
+        .Json(s) => .Text(s.clone())
+        .Uuid(u) => typed(driver, PG_UUID, u.text())
+        .Vector(x) => if driver is .Sqlite { fail laravel.Error.msg("SQLite doesn't support vector bindings") } else { .Text(vector_text(x)) }
+    }
+}
+
+/// Text that PostgreSQL is told the type of, so it can compare it with an expression.
+priv fn typed(driver: Driver, oid: u32, move text: str) -> sql.Val {
+    if !(driver is .Postgres) { return .Text(text) }
+    let bytes: Vec<u8> = []
+    bytes.push_bytes(text)
+    .Ext { dialect: .Postgres, tag: oid, binary: false, bytes }
+}
+
+/// The value as JSON text.
+pub fn Value.to_json(v: Value) -> str {
+    match v {
+        .Null => "null"
+        .Boolean(b) => if b { "true" } else { "false" }
+        .Integer(n) => std.text.show(n)
+        .Unsigned(n) => std.text.show(n)
+        .Double(n) => std.json.encode(n)
+        .Text(s) => std.json.encode(s)
+        .Binary(b) => std.json.encode(b)
+        .Date(d) => std.json.encode(std.time.format_date(d))
+        .Time(t) => std.json.encode(time_text(t))
+        .DateTime(d) => std.json.encode(std.text.replace(datetime_text(d), " ", "T"))
+        .Timestamp(t) => std.json.encode(std.time.format_rfc3339(t))
+        .Decimal(d) => d.to_str()
+        .Json(s) => s.clone()
+        .Uuid(u) => std.json.encode(u.text())
+        .Vector(x) => vector_text(x)
+    }
+}
+
+/// An embedding as pgvector and MariaDB read it, such as `[0.5,-1,0.25]`.
+pub fn vector_text(embedding: [f32]) -> str {
+    let out = "["
+    for i in 0..embedding.len {
+        if i > 0 { out.push(",") }
+        let n = std.text.show(embedding[i])
+        out.push(std.text.strip_suffix(n, ".0") ?? n)
+    }
+    out.push("]")
+    out
+}
+
+/// `v` written as a literal, for SQL that takes no parameters, such as a column's default.
+pub fn escape(driver: Driver, v: Value) -> str fails { laravel.Error } {
+    let mysql = driver.is_mysql_family()
+    match v {
+        .Null => "NULL"
+        .Boolean(b) => if driver is .Postgres { if b { "TRUE" } else { "FALSE" } } else if b { "1" } else { "0" }
+        // Parentheses keep a negative number after a minus, as in `10-(-5)`, from starting a comment.
+        .Integer(n) => if n < 0 { "($n)" } else { "$n" }
+        .Unsigned(n) => "$n"
+        .Double(n) => {
+            if !n.is_finite() { fail laravel.Error.msg("can't escape a non-finite database literal") }
+            let text = std.text.show(n)
+            let text = std.text.strip_suffix(text, ".0") ?? text
+            if text.starts_with("-") { "($text)" } else { text }
+        }
+        .Decimal(d) => {
+            let text = d.to_str()
+            if text.starts_with("-") { "($text)" } else { text }
+        }
+        .Binary(b) => {
+            let hex = std.enc.hex_str(b)
+            if driver is .Postgres { r"E'\\x".concat(hex).concat("'::pg_catalog.bytea") } else { "X'$hex'" }
+        }
+        _ => {
+            let text = match v.to_val(driver)? {
+                .Text(s) => s
+                .Ext { bytes, .. } => std.text.from_utf8_lossy(bytes)
+                _ => ""
+            }
+            if text.contains("\0") { fail laravel.Error.msg("can't escape NUL-containing text; bind or escape binary bytes") }
+            // An introducer, unlike `CONVERT`, takes the collation of the column it's compared with.
+            if mysql { return "_utf8mb4 X'${std.enc.hex_str(text)}'" }
+            let quoted = text.replace("'", "''")
+            if driver is .Postgres { "E'${quoted.replace("\\", "\\\\")}'" } else { "'$quoted'" }
+        }
+    }
+}

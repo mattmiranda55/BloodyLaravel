@@ -1,0 +1,43 @@
+/// Tests of dates and times as SQL text.
+namespace laravel.db
+
+priv fn at(text: str) -> std.time.Timestamp fails { std.Malformed } { std.time.parse_rfc3339(text)? }
+
+test "instants round trip through SQLite's text" {
+    let t = at("2026-10-01T09:30:05.25Z")?
+    assert timestamp_text(t) == "2026-10-01T09:30:05.250+00:00"
+    assert read_timestamp("2026-10-01T09:30:05.250+00:00") == .Some(t)
+    assert timestamp_text(at("1969-12-31T23:59:59Z")?) == "1969-12-31T23:59:59+00:00"
+    assert read_timestamp("1969-12-31T23:59:59+00:00") == .Some(at("1969-12-31T23:59:59Z")?)
+}
+
+test "instants are read with and without an offset" {
+    let t = at("2026-10-01T09:30:00Z")?
+    assert read_timestamp("2026-10-01 09:30:00") == .Some(t)
+    assert read_timestamp("2026-10-01 09:30") == .Some(t)
+    assert read_timestamp("2026-10-01 11:30:00+02") == .Some(t)
+    assert read_timestamp("2026-10-01T04:00:00-05:30") == .Some(t)
+    assert read_timestamp("2026-10-01T09:30:00z") == .Some(t)
+    assert read_timestamp("2026-10-01") is .None
+    assert read_timestamp("2026-02-30 09:30:00") is .None
+    assert read_timestamp("2026-10-01 09:30:00 later") is .None
+    assert read_timestamp("99999-01-01 00:00:00") is .None
+}
+
+test "dates and times are read whole" {
+    let day = std.time.date(2026, std.time.Month(10), std.time.Day(31))?
+    assert read_date("2026-10-31") == .Some(day)
+    assert read_date("2026-10-31 ") is .None
+    assert read_date("2026-13-01") is .None
+    let .Some(time) = read_time("09:05:00.000001") else { assert false; return }
+    assert time.nano == 1000
+    assert time_text(time) == "09:05:00.000001"
+    assert read_time("24:00:00") is .None
+    assert datetime_text(std.time.DateTime { date: day, time }) == "2026-10-31 09:05:00.000001"
+}
+
+test "a Julian day is an instant" {
+    assert read_julian(2440587.5) == .Some(at("1970-01-01T00:00:00Z")?)
+    assert read_julian(2461315.0) == .Some(at("2026-10-01T12:00:00Z")?)
+    assert read_julian(1e300) is .None
+}

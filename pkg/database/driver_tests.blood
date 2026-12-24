@@ -1,0 +1,36 @@
+/// Tests of drivers and quoted names.
+namespace laravel.db
+
+test "identifiers are quoted a part at a time, doubling the quote" {
+    assert quote(.Postgres, "app.users") == "\"app\".\"users\""
+    assert quote(.Sqlite, "users") == "`users`"
+    assert quote(.MySql, "we`ird") == "`we``ird`"
+    assert quote(.Postgres, "we\"ird") == "\"we\"\"ird\""
+}
+
+test "table names keep their schema" {
+    let users = TableName.parse("app.users")
+    assert users == TableName { schema: .Some("app"), name: "users" }
+    assert users.quoted(.Postgres) == "\"app\".\"users\""
+    assert users.in_schema(.Postgres, "users_id_seq") == "\"app\".\"users_id_seq\""
+    assert users.path() == "app.users"
+    assert TableName.parse("users").quoted(.MariaDb) == "`users`"
+}
+
+test "tables are identifiers optionally qualified by a schema" {
+    assert is_identifier_path("cache")
+    assert is_identifier_path("_cache_2")
+    assert is_identifier_path("app.cache")
+    assert !is_identifier_path("")
+    assert !is_identifier_path("2cache")
+    assert !is_identifier_path("cache entries")
+    assert !is_identifier_path("a.b.c")
+    assert !is_identifier_path("cache\"; DROP TABLE users; --")
+    assert !is_identifier_path("app.")
+}
+
+test "drivers come from the connection's dialect" {
+    assert Driver.of(.Mysql)? is .MySql
+    assert Driver.Postgres.name() == "pgsql"
+    provide { sql.Recorder(.Sqlite) } { assert driver()? is .Sqlite }
+}

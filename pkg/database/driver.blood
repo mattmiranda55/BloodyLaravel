@@ -1,0 +1,139 @@
+/// The databases Laravel writes SQL for, and how each one quotes the names in it.
+namespace laravel.db
+
+/// A database the query builder and the schema builder write SQL for.
+@derive(Copy, Eq, Show)
+pub enum Driver {
+    Sqlite
+    Postgres
+    MySql
+    MariaDb
+}
+
+/// The driver whose SQL a connection with `dialect` runs. `sql.Dialect` doesn't tell MariaDB from
+/// MySQL.
+pub fn Driver.of(dialect: sql.Dialect) -> Driver fails { laravel.Error } {
+    match dialect {
+        .Sqlite => .Sqlite
+        .Postgres => .Postgres
+        .Mysql => .MySql
+        .Duckdb => fail laravel.Error.msg("Laravel doesn't write SQL for DuckDB")
+    }
+}
+
+/// The driver of the connection in scope.
+pub fn driver() -> Driver needs { sql.Db } fails { laravel.Error } { Driver.of(sql.Db.dialect())? }
+
+/// The name configuration files use, such as `sqlite` or `pgsql`.
+pub fn Driver.name(d: Driver) -> str {
+    match d {
+        .Sqlite => "sqlite"
+        .Postgres => "pgsql"
+        .MySql => "mysql"
+        .MariaDb => "mariadb"
+    }
+}
+
+/// The name people know the database by, such as `SQLite` or `PostgreSQL`.
+pub fn Driver.label(d: Driver) -> str {
+    match d {
+        .Sqlite => "SQLite"
+        .Postgres => "PostgreSQL"
+        .MySql => "MySQL"
+        .MariaDb => "MariaDB"
+    }
+}
+
+/// Whether the driver is MySQL or MariaDB, which share most of their SQL.
+pub fn Driver.is_mysql_family(d: Driver) -> bool { d is .MySql | .MariaDb }
+
+/// Whether an insert may return the row it wrote.
+pub fn Driver.returns_inserted_rows(d: Driver) -> bool { !(d is .MySql) }
+
+/// `identifier` quoted for `driver`, one dot-separated part at a time.
+pub fn quote(driver: Driver, identifier: str) -> str {
+    let out = ""
+    let from: u64 = 0
+    loop {
+        let dot = std.text.find_from(identifier, ".", from) ?? identifier.len
+        push_quoted(mut out, driver, identifier[from..dot])
+        if dot == identifier.len { break }
+        out.push(".")
+        from = dot + 1
+    }
+    out
+}
+
+/// Adds `name` to `out` as one quoted identifier, dots included.
+///
+/// SQLite reads a double-quoted name it can't resolve as a string, so a misspelled column would
+/// match nothing instead of failing. It never reads a backtick-quoted name that way.
+pub fn push_quoted(mut out: str, driver: Driver, name: str) {
+    let mark = if driver is .Postgres { "\"" } else { "`" }
+    out.push(mark)
+    if std.text.contains(name, mark) {
+        out.push(std.text.replace(name, mark, mark.concat(mark)))
+    } else {
+        out.push(name)
+    }
+    out.push(mark)
+}
+
+/// A table's name, with the schema or database that holds it.
+@derive(Eq, Show)
+pub struct TableName {
+    pub schema: Option<str> = .None
+    pub name: str
+}
+
+/// Reads `app.users` as the table `users` in the schema `app`.
+pub fn TableName.parse(table: str) -> TableName {
+    try {
+        let dot = std.text.rfind(table, ".")?
+        TableName { schema: .Some(table[0..dot].clone()), name: table[dot + 1..table.len].clone() }
+    } catch {
+        std.NotFound => TableName { name: table.clone() }
+    }
+}
+
+/// The table's name quoted for `driver`.
+pub fn TableName.quoted(t: TableName, driver: Driver) -> str { t.in_schema(driver, t.name) }
+
+/// `name` quoted for `driver`, in the same schema as this table.
+pub fn TableName.in_schema(t: TableName, driver: Driver, name: str) -> str {
+    let out = ""
+    if t.schema is .Some(schema) {
+        out.push(quote(driver, schema))
+        out.push(".")
+    }
+    push_quoted(mut out, driver, name)
+    out
+}
+
+/// The name as it was written, such as `app.users`.
+pub fn TableName.path(t: TableName) -> str {
+    match t.schema {
+        .Some(schema) => "$schema.${t.name}"
+        .None => t.name.clone()
+    }
+}
+
+/// Whether `table` is a plain identifier, optionally in a schema, that needs no quoting.
+pub fn is_identifier_path(table: str) -> bool {
+    let parts: u64 = 0
+    let start = true
+    for i in 0..table.len {
+        let b = std.text.byte(table, i)
+        if b == '.' {
+            if start { return false }
+            parts = parts + 1
+            start = true
+        } else if start {
+            if !(std.text.is_ascii_alnum(b) && !(b >= '0' && b <= '9') || b == '_') { return false }
+            start = false
+        } else if !(std.text.is_ascii_alnum(b) || b == '_') {
+            return false
+        }
+    }
+    !start && parts < 2
+}

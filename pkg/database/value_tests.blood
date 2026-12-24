@@ -1,0 +1,53 @@
+/// Tests of bound values and SQL literals.
+namespace laravel.db
+
+/// The message of a failure, or nothing.
+priv fn message_of<T>(result: Result<T, laravel.Error>) -> str {
+    match result {
+        .Ok(_) => ""
+        .Err(e) => e.describe()
+    }
+}
+
+test "values convert to what each driver receives" {
+    assert Value.Boolean(true).to_val(.Sqlite)? == .Bool(true)
+    assert Value.Integer(-3).to_val(.Postgres)? == .Int(-3)
+    assert json_list(["a", "b"]).to_val(.Sqlite)? == .Text(r#"["a","b"]"#)
+    let day = std.time.date(2026, std.time.Month(10), std.time.Day(31))?
+    assert Value.Date(day).to_val(.Sqlite)? == .Text("2026-10-31")
+    assert Value.Date(day).to_val(.Postgres)? is .Ext { tag: 1082, binary: false, .. }
+    let at = std.time.parse_rfc3339("2026-10-31T09:30:00Z")?
+    assert Value.Timestamp(at).to_val(.Sqlite)? == .Text("2026-10-31T09:30:00+00:00")
+    assert Value.Timestamp(at).to_val(.MySql)? == .Text("2026-10-31 09:30:00")
+    assert Value.Decimal(decimal.Decimal.parse("1.50")?).to_val(.Sqlite)? == .Text("1.50")
+    let past = message_of(try Value.Unsigned(18446744073709551615).to_val(.Sqlite))
+    assert past == "unsigned integer 18446744073709551615 exceeds i64::MAX"
+}
+
+test "values encode as JSON" {
+    assert Value.Text("a\"b").to_json() == r#""a\"b""#
+    assert Value.Decimal(decimal.Decimal.parse("1.50")?).to_json() == "1.50"
+    assert Value.Null.to_json() == "null"
+    assert binary([1u8, 2, 3]).to_json() == "[1,2,3]"
+    assert Value.Timestamp(std.time.parse_rfc3339("2026-12-14T10:00:00Z")?).to_json() == "\"2026-12-14T10:00:00Z\""
+}
+
+test "vectors print the shortest components" {
+    assert vector_text([0.5f32, -1.0, 0.25]) == "[0.5,-1,0.25]"
+}
+
+test "literals are escaped for each database" {
+    assert escape(.Sqlite, .Text("it's"))? == "'it''s'"
+    assert escape(.Postgres, .Text(r"it's \d"))? == r"E'it''s \\d'"
+    assert escape(.MySql, .Text("it's"))? == "_utf8mb4 X'69742773'"
+    assert escape(.Sqlite, .Null)? == "NULL"
+    assert escape(.Postgres, .Boolean(true))? == "TRUE"
+    assert escape(.MySql, .Boolean(false))? == "0"
+    assert escape(.Sqlite, .Integer(-5))? == "(-5)"
+    assert escape(.Sqlite, .Double(-1.5))? == "(-1.5)"
+    assert escape(.Sqlite, .Double(2.0))? == "2"
+    assert escape(.Sqlite, binary([222u8, 173]))? == "X'dead'"
+    assert escape(.Postgres, binary([222u8, 173]))? == r"E'\\xdead'::pg_catalog.bytea"
+    let nul = message_of(try escape(.Sqlite, .Text("a\0b")))
+    assert nul == "can't escape NUL-containing text; bind or escape binary bytes"
+}
