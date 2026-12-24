@@ -1,0 +1,94 @@
+/// Work that a handler starts and doesn't wait for.
+namespace laravel.task
+
+/// A piece of background work: its name and input, since Blood can't store a closure, and the
+/// values of the context that started it.
+@derive(Eq, Show)
+pub struct Job {
+    pub name: str
+    /// The input as JSON. Read it with [[Job.input]].
+    pub payload: str
+    pub values: laravel.context.Values
+}
+
+/// The job's input.
+pub fn Job.input<T: std.Json>(job: Job) -> T fails { laravel.Error } {
+    try { std.json.decode<T>(job.payload)? } catch { e => fail laravel.Error.msg("the input of the background task `${job.name}` can't be read: $e") }
+}
+
+/// The background work that waits for a worker of [[with_background]].
+pub shareable service Background {
+    /// Adds a job. Answers false once the application is shutting down.
+    fn push(job: Job) -> bool
+    /// Waits for the next job. There's none once the queue is closed and empty.
+    fn next() -> Option<Job> from {}
+    fn close()
+}
+
+/// Keeps the jobs in memory. Provide it around the whole application.
+pub layer Background.Live: Background {
+    let jobs: std.sync.Channel<Job> = no_jobs()
+    defer drop_jobs(move jobs)
+
+    fn push(job: Job) -> bool { std.sync.Channel.try_send(jobs, job.clone()) is .Ok(_) }
+    fn next() -> Option<Job> { (try std.sync.Channel.recv(jobs)).ok() }
+    fn close() { std.sync.Channel.close(jobs) }
+}
+
+/// Starts the work `name` with `input`, and doesn't wait for it.
+///
+/// A worker of [[with_background]] runs it, with a copy of this context's values, and reports its
+/// failure. It isn't durable: nothing tries it again, and it's lost if the process dies. For work
+/// that must happen, dispatch a queued job.
+///
+/// Fails with status 503 once the application is shutting down.
+pub fn background<T: std.Json>(name: str, input: T) needs { Background, laravel.context.Context } fails { laravel.Error } {
+    if !Background.push(Job { name: name.clone(), payload: std.json.encode(input), values: laravel.context.values() }) {
+        fail laravel.abort_with(503, "background tasks can't start while the application is shutting down")
+    }
+}
+
+/// What the application's background work does. Its layer matches on the job's name, and gives the
+/// job a context: `provide { laravel.context.Context.Scoped(job.values) } { .. }`.
+pub shareable service BackgroundWork {
+    fn run(job: Job) fails { laravel.Error }
+}
+
+/// Runs `body`, such as a server or a console command, with `workers` tasks beside it that run
+/// background jobs through [[BackgroundWork]]. There may be 1 to 64 workers.
+///
+/// Once `body` ends, no more jobs are taken, and it waits for those started or queued for at most
+/// `shutdown_timeout`. After that it cancels them, which ends each at the next point where it
+/// waits; a queued job is then lost.
+pub fn with_background<T>(workers: u64, shutdown_timeout: laravel.time.ExactDuration, body: || -> T) -> T
+    needs { Background, BackgroundWork, laravel.errors.Reporter, std.tasks.Tasks }
+    requires workers > 0 && workers <= 64
+{
+    let finished = std.sync.WaitFlag.new()
+    scope {
+        let running = fork { work_off(workers, finished) }
+        let answer = body()
+        Background.close()
+        end_within(shutdown_timeout, finished, move running)
+        answer
+    }
+}
+
+/// Runs the queued jobs until the queue is closed and empty.
+priv fn work_off(workers: u64, finished: std.sync.WaitFlag) needs { Background, BackgroundWork, laravel.errors.Reporter, std.tasks.Tasks } {
+    std.tasks.for_n_unordered(workers, workers) { _ =>
+        while !std.tasks.scope_cancelled() && Background.next() is .Some(job) { let _ = laravel.errors.report_error(try BackgroundWork.run(job)) }
+    }
+    finished.notify_all()
+}
+
+/// Waits for `running` to set `finished`, and cancels it at the time limit.
+priv fn end_within(limit: laravel.time.ExactDuration, finished: std.sync.WaitFlag, move running: std.tasks.Task<(), std.tasks.NoError>)
+    needs { std.tasks.Tasks }
+{
+    if finished.wait_timeout(limit.to_std().ns.to_u64()) { running.join_ok() } else { running.cancel() }
+}
+
+priv fn no_jobs() -> std.sync.Channel<Job> { std.sync.Channel.unbounded<Job>() }
+
+priv fn drop_jobs(move jobs: std.sync.Channel<Job>) { std.sync.Channel.release(move jobs) }

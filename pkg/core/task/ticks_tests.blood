@@ -1,0 +1,139 @@
+namespace laravel.task
+
+priv const DEADLINE: laravel.time.ExactDuration = laravel.time.ExactDuration.from_seconds(20)
+
+/// What ran, in order.
+priv shareable service Journal {
+    fn add(entry: str)
+    fn entries() -> Vec<str> from {}
+    /// Waits until `count` entries are there, at most 20 seconds.
+    fn wait_for(count: u64) -> bool
+}
+
+priv layer Journal.Memory: Journal {
+    let state: std.sync.Shared<std.sync.Mutex<Vec<str>>> = no_entries()
+    fn add(entry: str) { std.sync.Shared.with_mutex(state) { mut all => all.push(entry.clone()) } }
+    fn entries() -> Vec<str> { std.sync.Shared.with_mutex(state) { mut all => all.clone() } }
+    fn wait_for(count: u64) -> bool {
+        let never = std.sync.WaitFlag.new()
+        for _ in 0..4000 {
+            if std.sync.Shared.with_mutex(state, { mut all => all.len() }) >= count { return true }
+            let _ = never.wait_timeout(5000000)
+        }
+        false
+    }
+}
+
+priv fn no_entries() -> std.sync.Shared<std.sync.Mutex<Vec<str>>> { std.sync.Shared.new_mutex<Vec<str>>([]) }
+
+priv layer Work.Ticks: TickWork needs { Journal } {
+    fn run(name: str) fails { laravel.Error } {
+        match name {
+            "count" | "flush" => Journal.add(name)
+            "fail" => {
+                Journal.add(name)
+                fail laravel.abort_with(500, "tick error")
+            }
+            _ => fail no_tick(name)
+        }
+    }
+}
+
+priv layer Work.Jobs: BackgroundWork needs { Journal, std.tasks.Tasks } {
+    fn run(job: Job) fails { laravel.Error } {
+        provide { laravel.context.Context.Scoped(job.values.clone()) } {
+            match job.name {
+                "welcome" => {
+                    let user = job.input<u64>()?
+                    let tenant = laravel.context.get<str>("tenant") ?? ""
+                    Journal.add("welcome $user $tenant")
+                }
+                "stuck" => {
+                    Journal.add("stuck")
+                    if (try std.tasks.sleep(std.time.seconds(300))) is .Err(_) { Journal.add("cancelled") }
+                }
+                _ => fail laravel.Error.msg("no background task is named `${job.name}`")
+            }
+        }
+    }
+}
+
+test "ticks repeat, report their errors and run a last time on shutdown" {
+    provide { std.tasks.PoolTasks, std.sys.Random.Live, Journal.Memory, laravel.errors.Reporter.Fake, Work.Ticks } {
+        let ticks: Vec<Tick> = [
+            Tick.every("fail", laravel.time.milliseconds(2)).immediately().jitter(laravel.time.milliseconds(1)),
+            Tick.every("flush", laravel.time.minutes(5)).run_on_shutdown(),
+            Tick.every("count", laravel.time.minutes(5)),
+        ]
+        let answer = with_ticks<bool>(ticks, DEADLINE) { Journal.wait_for(3) }?
+        assert answer
+        let entries = Journal.entries()
+        // A failed tick ran again, and only the tick that asks for it ran at the end.
+        assert entries[..3] == ["fail", "fail", "fail"]
+        assert entries.contains("flush") && !entries.contains("count")
+        assert laravel.errors.reported()[0].message == "tick error"
+    }
+}
+
+test "tests run a named tick and get its errors" {
+    provide { Journal.Memory, Work.Ticks } {
+        TickWork.run("count")?
+        TickWork.run("count")?
+        assert Journal.entries().len() == 2
+        assert (try TickWork.run("fail")).err() == .Some(laravel.abort_with(500, "tick error"))
+        assert (try TickWork.run("missing")).err() == .Some(laravel.Error.msg("no tick is named `missing`"))
+    }
+}
+
+priv fn refusal(ticks: Vec<Tick>) -> str {
+    if (try validate(ticks)) is .Err(e) { e.message.clone() } else { "" }
+}
+
+test "invalid ticks are refused" {
+    assert refusal([Tick.every("a", laravel.time.seconds(0))]).contains("interval must be longer than zero")
+    assert refusal([Tick.every("a", laravel.time.seconds(90)).jitter(laravel.time.seconds(90))]).contains("jitter of 1m 30s must be shorter than its interval of 1m 30s")
+    assert refusal([Tick.every("", laravel.time.seconds(10))]).contains("name must not be empty")
+    assert refusal([Tick.every("flush", laravel.time.seconds(10)), Tick.every("flush", laravel.time.seconds(20))]).contains("two ticks are named `flush`")
+    assert refusal([Tick.every("flush", laravel.time.seconds(10)).jitter(laravel.time.seconds(9))]) == ""
+}
+
+test "waits stay within the jitter" {
+    let random = std.rand.seeded(7)
+    let tick = Tick.every("a", laravel.time.seconds(10)).jitter(laravel.time.seconds(2))
+    for _ in 0..200 {
+        let wait = next_wait(tick, mut random)
+        assert wait >= 8000000000 && wait <= 12000000000
+    }
+    assert next_wait(Tick.every("a", laravel.time.seconds(10)), mut random) == 10000000000
+}
+
+test "background work runs beside the body with a copy of its context, and reports failures" {
+    provide { std.tasks.PoolTasks, Journal.Memory, laravel.errors.Reporter.Fake, Background.Live, Work.Jobs, laravel.context.Context.Scoped(laravel.context.Values {}) } {
+        let started = with_background<Result<(), laravel.Error>>(2, DEADLINE) {
+            laravel.context.add("tenant", "acme")
+            try {
+                background("welcome", 7u64)?
+                background("welcome", "not a number")?
+                background("lost", 1u64)?
+            }
+        }
+        assert started is .Ok(_)
+        // Leaving waited for the queue.
+        assert Journal.entries() == ["welcome 7 acme"]
+        assert laravel.errors.reported().len() == 2
+
+        let late = try background("welcome", 8u64)
+        assert late.err() == .Some(laravel.abort_with(503, "background tasks can't start while the application is shutting down"))
+    }
+}
+
+test "background work still running at the time limit is cancelled" {
+    provide { std.tasks.PoolTasks, Journal.Memory, laravel.errors.Reporter.Fake, Background.Live, Work.Jobs, laravel.context.Context.Scoped(laravel.context.Values {}) } {
+        let started = with_background<bool>(1, laravel.time.ExactDuration.from_millis(10)) {
+            let queued = (try background("stuck", 0u64)) is .Ok(_) && (try background("welcome", 1u64)) is .Ok(_)
+            queued && Journal.wait_for(1)
+        }
+        assert started
+        assert Journal.entries() == ["stuck", "cancelled"]
+    }
+}

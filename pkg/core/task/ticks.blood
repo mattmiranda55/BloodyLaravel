@@ -1,0 +1,126 @@
+/// Callbacks that repeat in each long-running process, such as flushing counters kept in memory.
+namespace laravel.task
+
+/// A callback that repeats: `Tick.every("flush-view-counts", laravel.time.seconds(10)).run_on_shutdown()`.
+///
+/// Every server and queue worker runs its own ticks. For work that runs once across all of them,
+/// use the scheduler.
+@derive(Eq, Show)
+pub struct Tick {
+    /// Names it in log lines, and to [[TickWork]]. A package starts its ticks' names with its own,
+    /// as in `flags:refresh`.
+    pub name: str
+    pub interval: laravel.time.ExactDuration
+    pub jitter: laravel.time.ExactDuration = laravel.time.ExactDuration.from_micros(0)
+    pub at_start: bool = false
+    pub at_shutdown: bool = false
+}
+
+/// A tick that runs every `interval`, counted from when the previous one finishes, so one tick never
+/// overlaps itself.
+pub fn Tick.every(name: str, interval: laravel.time.Span) -> Tick { Tick { name: name.clone(), interval: exact(interval) } }
+
+/// Runs the first tick as soon as the process starts, rather than one interval later.
+pub fn Tick.immediately(move tick: Tick) -> Tick {
+    tick.at_start = true
+    tick
+}
+
+/// Varies each wait by a random amount up to `jitter`, longer or shorter, so that processes started
+/// together don't all tick at once.
+pub fn Tick.jitter(move tick: Tick, jitter: laravel.time.Span) -> Tick {
+    tick.jitter = exact(jitter)
+    tick
+}
+
+/// Runs the tick once more when the process stops, so that nothing it buffered is lost.
+pub fn Tick.run_on_shutdown(move tick: Tick) -> Tick {
+    tick.at_shutdown = true
+    tick
+}
+
+/// A tick's interval doesn't depend on the date, so a month is 31 days.
+priv fn exact(span: laravel.time.Span) -> laravel.time.ExactDuration { span.exact_from(laravel.time.UNIX_EPOCH) }
+
+/// Fails when a tick has no name, an interval of zero or a jitter as long as its interval, when two
+/// share a name, or when there are more than 64. [[with_ticks]] checks this too.
+pub fn validate(ticks: Vec<Tick>) fails { laravel.Error } {
+    if ticks.len() > 64 { fail laravel.Error.msg("there are ${ticks.len()} ticks, and a process can run at most 64") }
+    for i in 0..ticks.len() {
+        let tick = ticks[i]
+        if tick.name.is_empty() { fail laravel.Error.msg("tick `${tick.name}`: its name must not be empty") }
+        if tick.interval.as_micros() == 0 { fail laravel.Error.msg("tick `${tick.name}`: its interval must be longer than zero") }
+        if tick.jitter.as_micros() >= tick.interval.as_micros() {
+            fail laravel.Error.msg("tick `${tick.name}`: its jitter of ${tick.jitter} must be shorter than its interval of ${tick.interval}")
+        }
+        for other in ticks[..i] {
+            if other.name == tick.name { fail laravel.Error.msg("two ticks are named `${tick.name}`: give each a name of its own") }
+        }
+    }
+}
+
+/// What the application's ticks do. Its layer matches on the tick's name, answers [[no_tick]] for one
+/// it doesn't know, and gives each run a context: `provide { laravel.context.Context.Scoped(Values {}) }`.
+///
+/// A test runs one tick with `laravel.task.TickWork.run("flush-view-counts")`.
+pub shareable service TickWork {
+    fn run(name: str) fails { laravel.Error }
+}
+
+/// The error for a name that no tick has.
+pub fn no_tick(name: str) -> laravel.Error { laravel.Error.msg("no tick is named `$name`") }
+
+/// Runs `body`, such as a server or a queue worker, while `ticks` repeat beside it through
+/// [[TickWork]]. Leave out the ticks that this process doesn't need.
+///
+/// A tick that fails is reported, and runs again after its interval. Once `body` ends, the ticks in
+/// progress finish, and those with [[Tick.run_on_shutdown]] run a last time. After
+/// `shutdown_timeout`, those still running are cancelled at the next point where they wait.
+pub fn with_ticks<T>(ticks: Vec<Tick>, shutdown_timeout: laravel.time.ExactDuration, body: || -> T) -> T
+    needs { TickWork, laravel.errors.Reporter, std.sys.Random, std.tasks.Tasks }
+    fails { laravel.Error }
+{
+    validate(ticks)?
+    if ticks.is_empty() { return body() }
+    let seed = random_seed()
+    let stopping = std.sync.WaitFlag.new()
+    let finished = std.sync.WaitFlag.new()
+    scope {
+        let running = fork { repeat_all(ticks, seed, stopping, finished) }
+        let answer = body()
+        stopping.notify_all()
+        end_within(shutdown_timeout, finished, move running)
+        answer
+    }
+}
+
+/// Repeats every tick until `stopping`, each at its own pace.
+priv fn repeat_all(ticks: Vec<Tick>, seed: u64, stopping: std.sync.WaitFlag, finished: std.sync.WaitFlag)
+    needs { TickWork, laravel.errors.Reporter, std.tasks.Tasks }
+{
+    std.tasks.for_n_unordered(ticks.len(), ticks.len()) { i =>
+        let tick = ticks[i]
+        let random = std.rand.seeded(seed.wrapping_add(i))
+        let wait = if tick.at_start { 0 } else { next_wait(tick, mut random) }
+        while !stopping.wait_timeout(wait) && !std.tasks.scope_cancelled() {
+            let _ = laravel.errors.report_error(try TickWork.run(tick.name))
+            wait = next_wait(tick, mut random)
+        }
+        if tick.at_shutdown && !std.tasks.scope_cancelled() { let _ = laravel.errors.report_error(try TickWork.run(tick.name)) }
+    }
+    finished.notify_all()
+}
+
+/// Where the jitter starts, or a fixed place when the system has no randomness to give.
+priv fn random_seed() -> u64 needs { std.sys.Random } {
+    let bytes = std.sys.Random.bytes(8) ?? []
+    if bytes.len() == 8 { std.bytes.load_u64_be(bytes, 0) } else { 0 }
+}
+
+/// The nanoseconds until the next run: the interval, longer or shorter by up to the jitter.
+priv fn next_wait(tick: Tick, mut random: std.rand.Rng) -> u64 {
+    let micros = tick.interval.as_micros()
+    let jitter = tick.jitter.as_micros()
+    if jitter > 0 { micros = micros - jitter + random.below(2 * jitter + 1) }
+    laravel.time.ExactDuration.from_micros(micros.to_i64()).to_std().ns.to_u64()
+}

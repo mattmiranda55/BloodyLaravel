@@ -1,0 +1,100 @@
+/// Running work at once, with a time limit, or after a pause.
+///
+/// Blood's own `scope`, `fork`, `all` and `race` do the rest: tasks forked in a request share its
+/// context without any help.
+namespace laravel.task
+
+/// Runs `operation` for the indexes below `count`, at most `limit` at once and never more than 64, and
+/// answers the results in order:
+/// `laravel.task.map<Page, laravel.Error>(urls.len(), 5) { i => .Ok(fetch(urls[i])) }`.
+///
+/// When one answers `.Err`, no more start, those running are cancelled at the next point where they
+/// wait, and `map` answers that error. Traps when `limit` is 0.
+pub fn map<T: std.Portable, E: std.Portable>(count: u64, limit: u64, operation: |u64| -> Result<T, E> from {}) -> Result<Vec<T>, E>
+    needs { std.tasks.Tasks }
+    requires limit > 0
+{
+    std.tasks.all_n<T, E>(count, limit, operation)
+}
+
+/// Runs `work` with a time limit, such as `laravel.time.seconds(3)`.
+///
+/// Work that doesn't finish in time is cancelled at the next point where it waits, and `timeout`
+/// fails with a `504 Gateway Timeout` whose kind is `TimedOut`. Work that never waits, such as a
+/// long computation, runs to its end first.
+pub fn timeout<T: std.Portable>(limit: laravel.time.Span, work: || -> Result<T, laravel.Error> from {}) -> T
+    needs { std.sys.Clock, std.tasks.Tasks }
+    fails { laravel.Error }
+{
+    let limited = limit.exact()
+    let done = std.sync.WaitFlag.new()
+    let finished: Option<Result<T, laravel.Error>> = scope {
+        let running = fork {
+            let result = work()
+            done.notify_all()
+            result
+        }
+        if done.wait_timeout(limited.to_std().ns.to_u64()) {
+            .Some(running.join_ok())
+        } else {
+            running.cancel()
+            .None
+        }
+    }
+    if finished is .Some(result) { return result? }
+    fail laravel.Error.new(504, "the operation didn't finish within $limited").with_kind("TimedOut")
+}
+
+/// Waits for `span`, such as `laravel.time.milliseconds(500)`, while other tasks run.
+///
+/// In a test, [[Sleeper.Fake]] skips the wait and records it. Fails when the task is cancelled, so
+/// that a [[timeout]] ends the work.
+pub fn sleep(span: laravel.time.Span) needs { Sleeper, std.sys.Clock } fails { laravel.Error } { Sleeper.sleep(span.exact())? }
+
+/// Pauses a task for [[sleep]].
+pub shareable service Sleeper {
+    fn sleep(duration: laravel.time.ExactDuration) fails { laravel.Error }
+}
+
+/// Really waits.
+pub layer Sleeper.Live: Sleeper needs { std.tasks.Tasks } {
+    fn sleep(duration: laravel.time.ExactDuration) fails { laravel.Error } {
+        try { std.tasks.sleep(duration.to_std())? } catch {
+            std.tasks.Cancelled {} => fail laravel.Error.msg("the task was cancelled while it slept").with_kind("Cancelled")
+        }
+    }
+}
+
+/// The pauses that a fake recorded.
+pub shareable service Sleeps {
+    fn all() -> Vec<laravel.time.ExactDuration> from {}
+}
+
+/// Returns at once from every pause, and records it for [[slept]].
+pub layer Sleeper.Fake: Sleeper, Sleeps {
+    let state: std.sync.Shared<std.sync.Mutex<Vec<laravel.time.ExactDuration>>> = no_sleeps()
+    fn sleep(duration: laravel.time.ExactDuration) { recorded(state, duration) }
+    fn all() -> Vec<laravel.time.ExactDuration> { std.sync.Shared.with_mutex(state) { mut slept => slept.clone() } }
+}
+
+/// As [[Sleeper.Fake]], and moves the clock forward by each pause, for work that sleeps until some
+/// time passes. The clock then stands still until `laravel.time.travel_back`.
+pub layer Sleeper.FakeTravel: Sleeper, Sleeps needs { laravel.time.Travel, std.sys.Clock } {
+    let state: std.sync.Shared<std.sync.Mutex<Vec<laravel.time.ExactDuration>>> = no_sleeps()
+    fn sleep(duration: laravel.time.ExactDuration) {
+        recorded(state, duration)
+        laravel.time.travel(duration.span())
+    }
+    fn all() -> Vec<laravel.time.ExactDuration> { std.sync.Shared.with_mutex(state) { mut slept => slept.clone() } }
+}
+
+/// The pauses that ran while the fake was active, in order.
+pub fn slept() -> Vec<laravel.time.ExactDuration> needs { Sleeps } { Sleeps.all() }
+
+priv fn no_sleeps() -> std.sync.Shared<std.sync.Mutex<Vec<laravel.time.ExactDuration>>> {
+    std.sync.Shared.new_mutex<Vec<laravel.time.ExactDuration>>([])
+}
+
+priv fn recorded(state: std.sync.Shared<std.sync.Mutex<Vec<laravel.time.ExactDuration>>>, duration: laravel.time.ExactDuration) {
+    std.sync.Shared.with_mutex(state) { mut slept => slept.push(duration) }
+}

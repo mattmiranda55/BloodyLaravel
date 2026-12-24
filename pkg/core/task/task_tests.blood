@@ -1,0 +1,105 @@
+namespace laravel.task
+
+test "map limits concurrency, preserves order and avoids head of line blocking" {
+    provide { std.tasks.PoolTasks } {
+        let running = std.sync.Atomic.new(0u64)
+        let peak = std.sync.Atomic.new(0u64)
+        let done = std.sync.Atomic.new(0u64)
+        let gate = std.sync.WaitFlag.new()
+        // Page 1 waits until pages 2 to 7 have all finished through the other 2 places.
+        let results = map<str, str>(7, 3) { i =>
+            let now = running.fetch_add(1, std.sync.Ordering.SeqCst) + 1
+            loop {
+                let seen = peak.load(std.sync.Ordering.SeqCst)
+                if now <= seen { break }
+                let (_, swapped) = peak.compare_exchange(seen, now, std.sync.Ordering.SeqCst, std.sync.Ordering.SeqCst)
+                if swapped { break }
+            }
+            if i == 0 { let _ = gate.wait_timeout(20000000000) } else if done.fetch_add(1, std.sync.Ordering.SeqCst) + 1 == 6 { gate.notify_all() }
+            let _ = running.fetch_sub(1, std.sync.Ordering.SeqCst)
+            .Ok("page ${i + 1}")
+        }
+        assert results == .Ok(["page 1", "page 2", "page 3", "page 4", "page 5", "page 6", "page 7"])
+        assert peak.load(std.sync.Ordering.SeqCst) <= 3 && peak.load(std.sync.Ordering.SeqCst) >= 2
+        assert running.load(std.sync.Ordering.SeqCst) == 0
+    }
+}
+
+test "map cancels work in flight and starts no more items after an error" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Test, Sleeper.Live } {
+        let started_later = std.sync.Atomic.new(0u64)
+        let cancelled = std.sync.Atomic.new(0u64)
+        let first = std.sync.WaitFlag.new()
+        let result = map<u64, str>(6, 2) { i =>
+            if i > 1 { let _ = started_later.fetch_add(1, std.sync.Ordering.SeqCst) }
+            if i == 1 {
+                let _ = first.wait_timeout(20000000000)
+                return .Err("rate limited")
+            }
+            first.notify_all()
+            if (try sleep(laravel.time.minutes(5))) is .Err(_) { let _ = cancelled.fetch_add(1, std.sync.Ordering.SeqCst) }
+            .Ok(i)
+        }
+        assert result == .Err("rate limited")
+        assert started_later.load(std.sync.Ordering.SeqCst) == 0
+        assert cancelled.load(std.sync.Ordering.SeqCst) == 1
+    }
+}
+
+test "map handles an empty input" {
+    provide { std.tasks.PoolTasks } {
+        assert map<u64, str>(0, 3) { i => .Err("called with $i") } == .Ok([])
+    }
+}
+
+test "map works with borrowed values and the context" {
+    provide { std.tasks.PoolTasks, laravel.context.Context.Scoped(laravel.context.Values {}) } {
+        laravel.context.add("tenant", "acme")
+        let prefix = "org:"
+        let orgs = ["laravel", "rust-lang", "tokio-rs"]
+        let labeled = map<str, laravel.Error>(orgs.len(), 2) { i =>
+            let tenant = laravel.context.get<str>("tenant") ?? ""
+            .Ok("$tenant:$prefix${orgs[i]}")
+        }
+        assert labeled == .Ok(["acme:org:laravel", "acme:org:rust-lang", "acme:org:tokio-rs"])
+    }
+}
+
+test "timeout answers the result in time and a 504 after the limit" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Test, Sleeper.Live } {
+        let finished = timeout<str>(laravel.time.seconds(20)) {
+            let _ = try sleep(laravel.time.milliseconds(5))
+            .Ok("rates")
+        }?
+        assert finished == "rates"
+
+        let late = try timeout<()>(laravel.time.milliseconds(20)) { try sleep(laravel.time.minutes(3)) }
+        assert late.err() == .Some(laravel.Error.new(504, "the operation didn't finish within 20ms").with_kind("TimedOut"))
+
+        let failed = try timeout<()>(laravel.time.seconds(20)) { .Err(laravel.abort_with(402, "no funds")) }
+        assert failed.err() == .Some(laravel.abort_with(402, "no funds"))
+    }
+}
+
+test "faked sleeps return at once and record their durations" {
+    provide { std.sys.Clock.Test, Sleeper.Fake } {
+        sleep(laravel.time.hours(1))?
+        sleep(laravel.time.milliseconds(500))?
+        assert slept() == [laravel.time.ExactDuration.from_seconds(3600), laravel.time.ExactDuration.from_millis(500)]
+    }
+}
+
+test "faked sleeps move the clock only when asked" {
+    provide { std.sys.Clock.Fixed, laravel.time.Travel.Clock } {
+        let started = laravel.now()
+        provide { Sleeper.Fake } { sleep(laravel.time.hours(1))? }
+        assert laravel.now() == started
+
+        provide { Sleeper.FakeTravel } {
+            sleep(laravel.time.hours(1))?
+            sleep(laravel.time.minutes(5))?
+            assert slept().len() == 2
+        }
+        assert laravel.now() == started.plus(laravel.time.minutes(65))
+    }
+}
