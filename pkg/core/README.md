@@ -42,8 +42,7 @@ These folders have a README of their own: [config](config/README.md), [context](
 - `random`, `password`, `uuid`, `uuid7` and `ulid` fail with an error when the machine has no random bytes, and `Decimal.div` fails when dividing by zero. The Rust framework panics.
 - `str.ascii` knows Latin, Greek and Cyrillic letters and common signs. Any other character, such as a Chinese one, becomes `[?]`.
 - Values for placeholders are pairs: `get("Hi, :name", [("name", "Taylor")])`.
-- Plural rules and parent languages are tables in this package. They give the same answers as ICU4X 2.4, which the Rust framework uses, and the tests take their samples from CLDR 49.
-- As in the Rust framework, some languages that CLDR has a plural rule for get only `other`, because ICU4X leaves them out. There are 71, including the older codes `tl`, `mo` and `sh`, and languages such as Yiddish (`yi`), Swiss German (`gsw`), Malagasy (`mg`) and Cornish (`kw`). So do most languages in a script that isn't their usual one, such as `sr_Latn` and `pa_PK`.
+- Plural rules cover 25 common languages, tested against samples from CLDR 49: Arabic, Chinese, Czech, Danish, Dutch, English, Finnish, French, German, Greek, Hebrew, Hindi, Hungarian, Italian, Japanese, Korean, Norwegian, Polish, Portuguese, Russian, Slovak, Spanish, Swedish, Turkish and Ukrainian. Any other language has only the `other` form. The rest are left out of the proof of concept.
 
 ## Not ported
 

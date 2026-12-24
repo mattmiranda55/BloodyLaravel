@@ -18,6 +18,7 @@ The framework lives in `pkg/<name>`, namespace `laravel.<name>` (`pkg/core` is p
 
 ## Rules
 
+- This is a proof of concept. Port what a typical application uses and leave out the long tail, but what ships must work and be tested.
 - Keep Laravel's names, defaults, messages, table schemas and wire formats. Behavior comes from the Rust source and its tests.
 - Port the matching Rust tests next to the code as `*_tests.blood`. A test must be able to fail for a real reason.
 - Never fake a feature. If Blood can't do something, leave it out and list it under "Not ported" in the package's `README.md` with the reason.

@@ -52,110 +52,19 @@ priv fn broader(locale: str) -> Vec<str> {
     found
 }
 
-/// The parent that Unicode gives a normalized locale. See
-/// https://www.unicode.org/reports/tr35/#Parent_Locales.
+/// The next broader locale: without its last part, except where that would change how people read
+/// it. Portuguese outside Brazil follows Portugal's, and Traditional Chinese isn't a kind of `zh`.
 priv fn broader_step(locale: str) -> Option<str> {
-    let .Some(tag) = parse_tag(locale) else {
-        return if (try locale.find("_")).ok() is .Some(at) { .Some(locale[0..at].clone()) } else { .None }
+    match locale {
+        "zh_tw" | "zh_hk" | "zh_mo" => return .Some("zh_hant")
+        "zh_hant" => return .None
+        "nb" | "nn" => return .Some("no")
+        "pt_br" | "pt_pt" => return .Some("pt")
+        _ => ()
     }
-    let language = tag.language
-    let written = if tag.script.is_empty() { language.clone() } else { "${language}_${tag.script}" }
-    if !tag.script.is_empty() && !tag.country.is_empty() { return .Some(written) }
-    // `es_mx_x_beach` drops what follows the region first.
-    let short = if tag.country.is_empty() { written } else { "${language}_${tag.country}" }
-    if locale != short { return .Some(short) }
-    if explicit_parent(tag) is .Some(parent) { return .Some(parent) }
-    if tag.country.is_empty() {
-        return if !tag.script.is_empty() && tag.script == usual_script(language) { .Some(language.clone()) } else { .None }
-    }
-    // `und` is Unicode's name for no language in particular.
-    if language == "und" { return .None }
-    let script = script_in(language, tag.country)
-    .Some(if script == usual_script(language) { language.clone() } else { "${language}_$script" })
-}
-
-/// The parents that dropping a part doesn't find, such as Latin America's Spanish for Mexico's.
-priv fn explicit_parent(tag: Tag) -> Option<str> {
-    match tag.language {
-        "es" if is_among(tag.country, LATIN_AMERICA) => .Some("es_419")
-        "pt" if is_among(tag.country, PORTUGUESE_AS_IN_PORTUGAL) => .Some("pt_pt")
-        "nb" | "nn" if tag.country.is_empty() && tag.script.is_empty() => .Some("no")
-        "hi" if tag.country.is_empty() && tag.script == "latn" => .Some("en_in")
-        "en" if tag.country == "150" || is_among(tag.country, WORLD_ENGLISH) => .Some("en_001")
-        "en" if is_among(tag.country, EUROPEAN_ENGLISH) => .Some("en_150")
-        _ => .None
-    }
-}
-
-/// The countries whose Spanish follows Latin America's. Unicode counts Japan too.
-priv const LATIN_AMERICA: str = "ar bo br bz cl co cr cu do ec gt hn jp mx ni pa pe pr py sv us uy ve"
-priv const PORTUGUESE_AS_IN_PORTUGAL: str = "ao ch cv fr gq gw lu mo mz st tl"
-priv const EUROPEAN_ENGLISH: str = "at be ch cz de dk ee es fi fr ge hu it lt lv nl no pl pt ro se si sk ua"
-priv const WORLD_ENGLISH: str =
-    "ag ai au bb bm bs bw bz cc ck cm cx cy dg dm er fj fk fm gb gd gg gh gi gm gs gy hk id ie il im in io je jm ke ki kn ky lc lr ls mg mo ms mt mu mv mw my na nf ng nr nu nz pg pk pn pw rw sb sc sd sg sh sl ss sx sz tc tk to tt tv tz ug vc vg vu ws za zm zw"
-
-priv fn is_among(name: str, names: str) -> bool { " $names ".contains(" $name ") }
-
-/// The script that a language is written in unless its locale says otherwise, or nothing for a
-/// language that ICU4X has no script for.
-priv fn usual_script(language: str) -> str {
-    match language {
-        "ady" | "ba" | "be" | "bg" | "bua" | "cv" | "kbd" | "kk" | "ky" | "mk" | "mn" | "ru" | "sah" | "sr" => "cyrl"
-        "tg" | "tt" | "tyv" | "uk" => "cyrl"
-        "af" | "ak" | "ast" | "az" | "blo" | "br" | "bs" | "ca" | "ceb" | "cs" | "cy" | "da" | "de" | "dsb" => "latn"
-        "ee" | "en" | "eo" | "es" | "et" | "eu" | "ff" | "fi" | "fil" | "fo" | "fr" | "fy" | "ga" | "gaa" => "latn"
-        "gd" | "gl" | "ha" | "hr" | "hsb" | "hu" | "ia" | "id" | "ie" | "ig" | "is" | "it" | "jv" | "kea" => "latn"
-        "kek" | "kgp" | "ki" | "ksh" | "ku" | "kxv" | "lb" | "lij" | "lld" | "lmo" | "lt" | "lv" | "mi" | "ms" => "latn"
-        "mt" | "nds" | "nl" | "nn" | "no" | "nso" | "oc" | "om" | "pcm" | "pl" | "pms" | "prg" | "pt" | "qu" => "latn"
-        "quc" | "rm" | "ro" | "rw" | "sc" | "scn" | "sk" | "sl" | "so" | "sq" | "st" | "su" | "sv" | "sw" => "latn"
-        "szl" | "tk" | "tn" | "to" | "tr" | "uz" | "vec" | "vi" | "vmw" | "wo" | "xh" | "yo" | "yrl" | "za" => "latn"
-        "zu" => "latn"
-        "am" | "ti" => "ethi"
-        "ar" | "bal" | "ckb" | "fa" | "ks" | "ps" | "sd" | "ug" | "ur" => "arab"
-        "as" | "bn" | "mni" => "beng"
-        "bgc" | "bho" | "brx" | "doi" | "hi" | "kok" | "mai" | "mr" | "ne" | "raj" | "sa" | "suz" | "xnr" => "deva"
-        "chr" => "cher"
-        "cop" => "copt"
-        "csw" => "cans"
-        "el" => "grek"
-        "gu" => "gujr"
-        "he" => "hebr"
-        "hy" => "armn"
-        "ii" => "yiii"
-        "ja" => "jpan"
-        "ka" => "geor"
-        "km" => "khmr"
-        "kn" => "knda"
-        "ko" => "kore"
-        "lo" => "laoo"
-        "ml" => "mlym"
-        "my" | "shn" => "mymr"
-        "nqo" => "nkoo"
-        "or" => "orya"
-        "pa" => "guru"
-        "sat" => "olck"
-        "si" => "sinh"
-        "syr" => "syrc"
-        "ta" => "taml"
-        "te" => "telu"
-        "th" => "thai"
-        "yue" => "hant"
-        "zh" => "hans"
-        _ => ""
-    }
-}
-
-/// The script that a language is written in where `country` is.
-priv fn script_in(language: str, country: str) -> str {
-    match (language, country) {
-        ("az", "iq" | "ir") | ("ha", "cm" | "sd") | ("kk", "af" | "cn" | "ir" | "mn") | ("ku", "iq" | "ir" | "lb") => "arab"
-        ("ky", "cn") | ("ms", "cc") | ("pa", "pk") | ("tg", "pk") | ("uz", "af") => "arab"
-        ("az", "ru") | ("ku", "am" | "az" | "ge" | "tm") | ("ug", "kz" | "mn") | ("uz", "cn") => "cyrl"
-        ("ky", "tr") | ("sr", "me" | "ro" | "tr") => "latn"
-        ("mn", "cn") => "mong"
-        ("sd", "in") => "deva"
-        ("yue", "cn") => "hans"
-        ("zh", "au" | "bn" | "gb" | "gf" | "hk" | "id" | "mo" | "pa" | "pf" | "ph" | "sr" | "th" | "tw" | "us" | "vn") => "hant"
-        _ => usual_script(language)
-    }
+    if parse_tag(locale) is .Some(tag) && locale == "pt_${tag.country}" { return .Some("pt_pt") }
+    let parts = locale.split("_")
+    if parts.len() < 2 { return .None }
+    parts.truncate(parts.len() - 1)
+    .Some(std.text.join(parts, "_"))
 }

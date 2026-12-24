@@ -1,7 +1,7 @@
 /// Which plural form a number takes in each language, by Unicode's cardinal rules.
 ///
-/// The rules are the ones in CLDR 49 (https://cldr.unicode.org/index/cldr-spec/plural-rules), for the
-/// languages that ICU4X, which the Rust framework uses, has them for.
+/// The rules are the ones in CLDR 49 (https://cldr.unicode.org/index/cldr-spec/plural-rules), for
+/// common languages. To add one, add it to [[rule_of]] and its samples to the tests.
 namespace laravel.lang
 
 /// The names of the plural forms, in order.
@@ -83,46 +83,23 @@ priv fn last_digits(digits: str) -> u64 {
 priv enum PluralRule {
     Japanese
     Hindi
-    Armenian
     English
-    Sinhala
-    Punjabi
     Turkish
     Danish
-    Icelandic
-    Macedonian
-    Tagalog
-    Latvian
-    Colognian
     Hebrew
-    Santali
-    Romanian
-    Serbian
     French
     Italian
     Spanish
-    Gaelic
-    Slovenian
-    Sorbian
     Czech
     Polish
-    Belarusian
-    Lithuanian
     Russian
-    Breton
-    Maltese
-    Irish
     Arabic
-    Welsh
 }
 
 /// The rule of the first locale that has one, from `tag` to its broader locales. So `pt_AO` follows
-/// Portugal, `hi_Latn` follows English, and `sr_Latn` has only `other`, like a language without a rule.
+/// Portugal. A language without a rule has only `other`.
 priv fn plural_rule(tag: Tag) -> PluralRule {
-    let name = tag.language.clone()
-    if !tag.script.is_empty() && tag.script != script_in(tag.language, tag.country) { name = "${name}_${tag.script}" }
-    if !tag.country.is_empty() { name = "${name}_${tag.country}" }
-    for locale in broader(name) {
+    for locale in broader(if tag.country.is_empty() { tag.language.clone() } else { "${tag.language}_${tag.country}" }) {
         if rule_of(locale) is .Some(rule) { return rule }
     }
     .Japanese
@@ -130,40 +107,18 @@ priv fn plural_rule(tag: Tag) -> PluralRule {
 
 priv fn rule_of(locale: str) -> Option<PluralRule> {
     match locale {
-        "am" | "as" | "bn" | "doi" | "fa" | "gu" | "hi" | "kn" | "kok" | "kok_latn" | "pcm" | "tg" | "vi" | "zu" => .Some(.Hindi)
-        "hy" => .Some(.Armenian)
-        "ast" | "de" | "en" | "et" | "fi" | "fy" | "ia" | "ie" | "lij" | "nl" | "sc" | "sv" | "sw" | "ur" => .Some(.English)
-        "si" => .Some(.Sinhala)
-        "ak" | "bho" | "csw" | "nso" | "pa" | "ti" => .Some(.Punjabi)
-        "af" | "az" | "bg" | "brx" | "chr" | "ckb" | "ee" | "el" | "eo" | "eu" | "fo" | "ha" | "hu" | "ka" | "kk" | "ks" => .Some(.Turkish)
-        "ku" | "ky" | "lb" | "ml" | "mn" | "mr" | "nb" | "ne" | "nn" | "no" | "om" | "or" | "ps" | "rm" | "sd" | "so" => .Some(.Turkish)
-        "sq" | "st" | "syr" | "ta" | "te" | "tk" | "tn" | "tr" | "ug" | "uz" | "xh" => .Some(.Turkish)
+        "hi" => .Some(.Hindi)
+        "de" | "en" | "fi" | "nl" | "sv" => .Some(.English)
+        "el" | "hu" | "no" | "tr" => .Some(.Turkish)
         "da" => .Some(.Danish)
-        "is" => .Some(.Icelandic)
-        "mk" => .Some(.Macedonian)
-        "ceb" | "fil" => .Some(.Tagalog)
-        "lv" | "prg" => .Some(.Latvian)
-        "blo" | "cv" | "ksh" => .Some(.Colognian)
         "he" => .Some(.Hebrew)
-        "sat" => .Some(.Santali)
-        "ro" => .Some(.Romanian)
-        "bs" | "hr" | "sr" => .Some(.Serbian)
         "fr" | "pt" => .Some(.French)
-        "ca" | "gl" | "it" | "lld" | "scn" | "vec" | "pt_pt" => .Some(.Italian)
+        "it" | "pt_pt" => .Some(.Italian)
         "es" => .Some(.Spanish)
-        "gd" => .Some(.Gaelic)
-        "sl" => .Some(.Slovenian)
-        "dsb" | "hsb" => .Some(.Sorbian)
         "cs" | "sk" => .Some(.Czech)
         "pl" => .Some(.Polish)
-        "be" => .Some(.Belarusian)
-        "lt" => .Some(.Lithuanian)
         "ru" | "uk" => .Some(.Russian)
-        "br" => .Some(.Breton)
-        "mt" => .Some(.Maltese)
-        "ga" => .Some(.Irish)
         "ar" => .Some(.Arabic)
-        "cy" => .Some(.Welsh)
         _ => .None
     }
 }
@@ -172,17 +127,11 @@ priv fn rule_of(locale: str) -> Option<PluralRule> {
 priv fn uses(rule: PluralRule, form: str) -> bool {
     let forms = match rule {
         .Japanese => "other"
-        .Hindi | .Armenian | .English | .Sinhala | .Punjabi | .Turkish | .Danish | .Icelandic | .Macedonian | .Tagalog => {
-            "one other"
-        }
-        .Latvian | .Colognian => "zero one other"
-        .Hebrew | .Santali => "one two other"
-        .Romanian | .Serbian => "one few other"
+        .Hindi | .English | .Turkish | .Danish => "one other"
+        .Hebrew => "one two other"
         .French | .Italian | .Spanish => "one many other"
-        .Gaelic | .Slovenian | .Sorbian => "one two few other"
-        .Czech | .Polish | .Belarusian | .Lithuanian | .Russian => "one few many other"
-        .Breton | .Maltese | .Irish => "one two few many other"
-        .Arabic | .Welsh => "zero one two few many other"
+        .Czech | .Polish | .Russian => "one few many other"
+        .Arabic => "zero one two few many other"
     }
     " $forms ".contains(" $form ")
 }
@@ -192,58 +141,18 @@ priv fn form_of(rule: PluralRule, x: Operands) -> str {
     let whole = x.v == 0
     // `n` in the rules is the number itself, so its comparisons fail for one with a fraction.
     let exact = x.t == 0
-    let i10 = i % 10
     let i100 = i % 100
     let million = whole && i != 0 && i % 1_000_000 == 0
     match rule {
         .Japanese => "other"
         .Hindi => pick_one(i == 0 || exact && i == 1)
-        .Armenian => pick_one(i <= 1)
         .English => pick_one(i == 1 && whole)
-        .Sinhala => pick_one(exact && i <= 1 || i == 0 && x.f == 1)
-        .Punjabi => pick_one(exact && i <= 1)
         .Turkish => pick_one(exact && i == 1)
         .Danish => pick_one(exact && i == 1 || !exact && i <= 1)
-        .Icelandic => pick_one(exact && ends_in_one(i) || ends_in_one(x.t))
-        .Macedonian => pick_one(whole && ends_in_one(i) || ends_in_one(x.f))
-        .Tagalog => pick_one(!is_four_six_nine(if whole { i } else { x.f }))
-        .Latvian => {
-            if exact && (i10 == 0 || is_teen(i)) || x.v == 2 && is_teen(x.f) {
-                "zero"
-            } else {
-                pick_one(exact && ends_in_one(i) || x.v == 2 && ends_in_one(x.f) || x.v != 2 && x.f % 10 == 1)
-            }
-        }
-        .Colognian => if exact && i == 0 { "zero" } else { pick_one(exact && i == 1) }
         .Hebrew => if whole && i == 2 { "two" } else { pick_one(whole && i == 1 || !whole && i == 0) }
-        .Santali => if exact && i == 2 { "two" } else { pick_one(exact && i == 1) }
-        .Romanian => {
-            if whole && i == 1 { "one" } else if !whole || i == 0 || i100 >= 1 && i100 <= 19 { "few" } else { "other" }
-        }
-        .Serbian => {
-            if whole && ends_in_one(i) || ends_in_one(x.f) {
-                "one"
-            } else if whole && ends_in_two_to_four(i) || ends_in_two_to_four(x.f) {
-                "few"
-            } else {
-                "other"
-            }
-        }
         .French => if i <= 1 { "one" } else if million { "many" } else { "other" }
         .Italian => if whole && i == 1 { "one" } else if million { "many" } else { "other" }
         .Spanish => if exact && i == 1 { "one" } else if million { "many" } else { "other" }
-        .Gaelic => {
-            if !exact { return "other" }
-            if i == 1 || i == 11 { "one" } else if i == 2 || i == 12 { "two" } else if i >= 3 && i <= 19 { "few" } else { "other" }
-        }
-        .Slovenian => {
-            if !whole { return "few" }
-            if i100 == 1 { "one" } else if i100 == 2 { "two" } else if i100 == 3 || i100 == 4 { "few" } else { "other" }
-        }
-        .Sorbian => {
-            let last = if whole { i100 } else { x.f % 100 }
-            if last == 1 { "one" } else if last == 2 { "two" } else if last == 3 || last == 4 { "few" } else { "other" }
-        }
         .Czech => {
             if !whole { return "many" }
             if i == 1 { "one" } else if i >= 2 && i <= 4 { "few" } else { "other" }
@@ -252,68 +161,14 @@ priv fn form_of(rule: PluralRule, x: Operands) -> str {
             if !whole { return "other" }
             if i == 1 { "one" } else if ends_in_two_to_four(i) { "few" } else { "many" }
         }
-        .Belarusian => {
-            if !exact { return "other" }
-            if ends_in_one(i) { "one" } else if ends_in_two_to_four(i) { "few" } else { "many" }
-        }
-        .Lithuanian => {
-            if x.f != 0 { return "many" }
-            if i10 == 1 && !is_teen(i) { "one" } else if i10 >= 2 && !is_teen(i) { "few" } else { "other" }
-        }
         .Russian => {
             if !whole { return "other" }
             if ends_in_one(i) { "one" } else if ends_in_two_to_four(i) { "few" } else { "many" }
-        }
-        .Breton => breton(exact, i)
-        .Maltese => {
-            if !exact { return "other" }
-            if i == 1 {
-                "one"
-            } else if i == 2 {
-                "two"
-            } else if i == 0 || i100 >= 3 && i100 <= 10 {
-                "few"
-            } else if is_teen(i) {
-                "many"
-            } else {
-                "other"
-            }
-        }
-        .Irish => {
-            if !exact { return "other" }
-            match i {
-                1 => "one"
-                2 => "two"
-                3 | 4 | 5 | 6 => "few"
-                7 | 8 | 9 | 10 => "many"
-                _ => "other"
-            }
         }
         .Arabic => {
             if !exact { return "other" }
             if i <= 2 { small_number(i) } else if i100 >= 3 && i100 <= 10 { "few" } else if i100 >= 11 { "many" } else { "other" }
         }
-        .Welsh => {
-            if !exact { return "other" }
-            match i {
-                0 | 1 | 2 => small_number(i)
-                3 => "few"
-                6 => "many"
-                _ => "other"
-            }
-        }
-    }
-}
-
-priv fn breton(exact: bool, i: u64) -> str {
-    if !exact { return "other" }
-    let ten = i % 100 / 10
-    let irregular = ten == 1 || ten == 7 || ten == 9
-    match i % 10 {
-        1 if !irregular => "one"
-        2 if !irregular => "two"
-        3 | 4 | 9 if !irregular => "few"
-        _ => if i != 0 && i % 1_000_000 == 0 { "many" } else { "other" }
     }
 }
 
@@ -329,12 +184,4 @@ priv fn ends_in_one(number: u64) -> bool { number % 10 == 1 && number % 100 != 1
 priv fn ends_in_two_to_four(number: u64) -> bool {
     let last = number % 10
     last >= 2 && last <= 4 && number % 100 / 10 != 1
-}
-
-/// Ends in 11 to 19.
-priv fn is_teen(number: u64) -> bool { number % 100 >= 11 && number % 100 <= 19 }
-
-priv fn is_four_six_nine(number: u64) -> bool {
-    let last = number % 10
-    last == 4 || last == 6 || last == 9
 }
