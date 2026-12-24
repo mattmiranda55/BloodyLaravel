@@ -1,0 +1,81 @@
+/// Where a [[laravel.Lottery]]'s results come from.
+///
+/// A test provides [[Draws.Decided]] to choose them:
+///
+/// ```
+/// provide { laravel.lottery.Draws.Decided } {
+///     laravel.lottery.always_win()
+///     assert laravel.Lottery.odds(1, 1000).draw()
+/// }
+/// ```
+namespace laravel.lottery
+
+/// Draws for [[laravel.Lottery]]. Call [[laravel.Lottery.draw]] rather than its operation.
+pub shareable service Draws default Draws.Random {
+    fn draw(odds: laravel.Lottery) -> bool
+}
+
+/// Draws at random. A draw loses when the machine has no randomness to give.
+pub layer Draws.Random: Draws needs { std.sys.Random } {
+    fn draw(odds: laravel.Lottery) -> bool { random_draw(odds) }
+}
+
+/// Decides the results in a test. Call [[always_win]], [[always_lose]], [[fix]] and
+/// [[determine_results_normally]] rather than its operations.
+pub shareable service Decisions {
+    fn decide(results: Results)
+}
+
+/// How draws are decided.
+pub enum Results {
+    /// At random, by their odds.
+    Random
+    /// Every draw wins, or every draw loses.
+    Always(bool)
+    /// These results in order, then at random.
+    Fixed(Vec<bool>)
+}
+
+/// Draws at random until a test decides the results.
+pub layer Draws.Decided: Draws, Decisions needs { std.sys.Random } {
+    let results: Shared<Mutex<Results>> = Shared.new_mutex<Results>(.Random)
+
+    fn draw(odds: laravel.Lottery) -> bool { next_result(results) ?? random_draw(odds) }
+    fn decide(chosen: Results) { results.with_mutex { mut held => held = chosen.clone() } }
+}
+
+/// The next decided result, or `.None` when the draw is random.
+priv fn next_result(results: Shared<Mutex<Results>>) -> Option<bool> {
+    results.with_mutex { mut held =>
+        match held {
+            .Random => .None
+            .Always(wins) => .Some(wins)
+            .Fixed(left) => {
+                if left.is_empty() {
+                    .None
+                } else {
+                    let first = left[0]
+                    held = .Fixed(left[1..].to_vec())
+                    .Some(first)
+                }
+            }
+        }
+    }
+}
+
+priv fn random_draw(odds: laravel.Lottery) -> bool needs { std.sys.Random } {
+    if odds.out_of == 0 { return false }
+    (std.rand.below(std.rand.Bound(odds.out_of.to_u64())) ?? std.u64.MAX) < odds.wins.to_u64()
+}
+
+/// Makes every draw win, whatever its odds, until [[determine_results_normally]].
+pub fn always_win() needs { Decisions } { Decisions.decide(.Always(true)) }
+
+/// Makes every draw lose, whatever its odds, until [[determine_results_normally]].
+pub fn always_lose() needs { Decisions } { Decisions.decide(.Always(false)) }
+
+/// Decides the next draws, in order. Once they run out, draws are random again.
+pub fn fix(results: [bool]) needs { Decisions } { Decisions.decide(.Fixed(results.to_vec())) }
+
+/// Makes draws random again.
+pub fn determine_results_normally() needs { Decisions } { Decisions.decide(.Random) }

@@ -14,8 +14,6 @@ pub struct Lottery {
 /// Odds of `wins` in `out_of`.
 pub fn Lottery.odds(wins: u32, out_of: u32) -> Lottery { Lottery { wins, out_of } }
 
-/// Whether this draw wins. A draw loses when the machine has no randomness to give.
-pub fn Lottery.draw(odds: Lottery) -> bool needs { std.sys.Random } {
-    if odds.out_of == 0 { return false }
-    (std.rand.below(std.rand.Bound(odds.out_of.to_u64())) ?? std.u64.MAX) < odds.wins.to_u64()
-}
+/// Whether this draw wins. It's random, with these odds, unless a test decided the result with
+/// [[laravel.lottery.always_win]], [[laravel.lottery.always_lose]] or [[laravel.lottery.fix]].
+pub fn Lottery.draw(odds: Lottery) -> bool needs { laravel.lottery.Draws } { laravel.lottery.Draws.draw(odds) }

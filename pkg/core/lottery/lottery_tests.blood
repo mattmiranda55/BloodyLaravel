@@ -1,0 +1,49 @@
+namespace laravel.lottery
+
+priv fn draws(odds: laravel.Lottery, count: u64) -> Vec<bool> needs { Draws } {
+    let results: Vec<bool> = []
+    for _ in 0..count { results.push(odds.draw()) }
+    results
+}
+
+priv fn never() -> laravel.Lottery { laravel.Lottery.odds(0, 1) }
+priv fn always() -> laravel.Lottery { laravel.Lottery.odds(1, 1) }
+
+test "draws follow the odds" {
+    provide { std.sys.Random.Live, Draws.Random } {
+        for _ in 0..100 {
+            assert always().draw()
+            assert !never().draw()
+            assert !laravel.Lottery.odds(1, 0).draw()
+        }
+        let wins: u64 = 0
+        for _ in 0..4000 {
+            if laravel.Lottery.odds(1, 4).draw() { wins += 1 }
+        }
+        assert wins > 800 && wins < 1200
+    }
+}
+
+test "always_win wins every draw until results are determined normally" {
+    provide { std.sys.Random.Live, Draws.Decided } {
+        always_win()
+        assert draws(never(), 3) == [true, true, true]
+        assert laravel.Lottery.odds(1, 0).draw()
+
+        determine_results_normally()
+        assert draws(never(), 3) == [false, false, false]
+
+        always_lose()
+        assert draws(always(), 3) == [false, false, false]
+    }
+}
+
+test "fixed results come in order, then draws follow the odds" {
+    provide { std.sys.Random.Live, Draws.Decided } {
+        fix([true, false, true])
+        assert draws(never(), 2) == [true, false]
+        assert draws(always(), 1) == [true]
+        assert draws(never(), 2) == [false, false]
+        assert draws(always(), 2) == [true, true]
+    }
+}
