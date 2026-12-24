@@ -1,0 +1,203 @@
+/// What the application remembers between one visitor's requests.
+///
+/// ```blood
+/// request.session.put("theme", "dark")
+/// let theme = request.session.get<str>("theme") ?? "light"
+/// ```
+namespace laravel.session
+
+const ID_LENGTH: u64 = 40
+const FLASH_NEW: str = "_flash.new"
+const FLASH_OLD: str = "_flash.old"
+
+/// Where the session keeps the signed-in user's key, which the `database` driver copies to its
+/// `user_id` column.
+pub const USER_ID_KEY: str = "_auth.web.id"
+
+/// A visitor's session, in [[laravel.http.Request]]'s `session`. Keys may be dotted, such as
+/// `cart.items.0`.
+///
+/// Only routes of the `web` group have one, started by [[StartSession]]. Elsewhere it's empty, and
+/// nothing put in it is kept.
+pub struct Session {
+    priv id: str = ""
+    priv attributes: std.json.Value = laravel.http.json_empty()
+    priv started: bool = false
+    // Whether the store may add the session, rather than only change one it still has.
+    priv fresh: bool = true
+    // The stored session that this one took the place of.
+    priv replaced: Option<str> = .None
+    priv others_of: Option<std.json.Value> = .None
+}
+
+/// The session of a request that has none: it's empty and isn't kept.
+pub fn Session.none() -> Session { Session {} }
+
+/// Starts a session from what was stored, giving it a CSRF token when it has none.
+pub fn Session.start(move id: str, move attributes: std.json.Value, fresh: bool) -> Session needs { std.sys.Random } fails { laravel.Error } {
+    if !(attributes is .Object { .. }) { attributes = laravel.http.json_empty() }
+    let session = Session { id, attributes, started: true, fresh }
+    if !session.has("_token") { session.regenerate_token()? }
+    session
+}
+
+/// A session with a new ID and nothing in it but its CSRF token.
+pub fn Session.fresh() -> Session needs { std.sys.Random } fails { laravel.Error } {
+    Session.start(laravel.str.random(ID_LENGTH)?, laravel.http.json_empty(), true)?
+}
+
+/// Whether [[StartSession]] started the session.
+pub fn Session.is_started(session: Session) -> bool { session.started }
+
+/// Whether something was put in a session that nothing will save.
+pub fn Session.is_lost(session: Session) -> bool { !session.started && session.attributes.len() > 0 }
+
+/// The error for using a session where there's none.
+pub fn missing_session() -> laravel.Error {
+    laravel.Error.msg("there's no session: only routes in the `web` group have one, started by StartSession")
+}
+
+/// The session's ID, which is as good as a password: don't show or log it.
+pub fn Session.id(session: Session) -> str { session.id.clone() }
+
+/// Reads a value. `None` when it's missing or doesn't fit `T`.
+pub fn Session.get<T: std.Json>(session: Session, key: str) -> Option<T> {
+    match session.value(key) {
+        .Some(value) => laravel.http.json_as<T>(value)
+        .None => .None
+    }
+}
+
+/// The JSON value of a key.
+pub fn Session.value(session: Session, key: str) -> Option<view std.json.Value> { laravel.http.input_at(session.attributes, key) }
+
+/// The input that the last request flashed, for filling in a form again.
+pub fn Session.old<T: std.Json>(session: Session, path: str) -> Option<T> { session.get<T>("_old_input.$path") }
+
+/// Whether the session has a value that isn't null.
+pub fn Session.has(session: Session, key: str) -> bool {
+    match session.value(key) {
+        .Some(value) => !value.is_null()
+        .None => false
+    }
+}
+
+/// Whether the session has a value, even null.
+pub fn Session.exists(session: Session, key: str) -> bool { session.value(key) is .Some(_) }
+
+/// Keeps a value.
+pub fn Session.put<T: std.Json>(mut session: Session, key: str, value: T) {
+    session.put_value(key, std.json.Value.parse(std.json.encode(value)) ?? .Null)
+}
+
+/// Keeps a JSON value.
+pub fn Session.put_value(mut session: Session, key: str, move value: std.json.Value) {
+    session.attributes = laravel.http.json_put(session.attributes.clone(), key, move value)
+}
+
+/// Reads a value and forgets it. A value that doesn't fit `T` stays.
+pub fn Session.pull<T: std.Json>(mut session: Session, key: str) -> Option<T> {
+    let value = session.get<T>(key)
+    if value is .Some(_) { session.forget(key) }
+    value
+}
+
+/// Forgets a value. An item of a list becomes null, so that the items after it keep their places.
+pub fn Session.forget(mut session: Session, key: str) { session.attributes = laravel.http.json_forget(session.attributes, key) }
+
+/// Forgets everything but the CSRF token.
+pub fn Session.flush(mut session: Session) {
+    let token = session.token()
+    session.attributes = laravel.http.json_empty()
+    session.put("_token", token)
+}
+
+/// Everything in the session.
+pub fn Session.all(session: Session) -> std.json.Value { session.attributes.clone() }
+
+/// Keeps a value for this request and the next one only.
+pub fn Session.flash<T: std.Json>(mut session: Session, key: str, value: T) {
+    session.flash_value(key, std.json.Value.parse(std.json.encode(value)) ?? .Null)
+}
+
+/// Keeps a JSON value for this request and the next one only.
+pub fn Session.flash_value(mut session: Session, key: str, move value: std.json.Value) {
+    session.put_value(key, move value)
+    session.keep([key.clone()])
+}
+
+/// Keeps a value for this request only.
+pub fn Session.now<T: std.Json>(mut session: Session, key: str, value: T) {
+    session.put(key, value)
+    session.set_flash_keys(FLASH_OLD, with_key(session.flash_keys(FLASH_OLD), key))
+}
+
+/// Keeps all of the last request's flash data for another request.
+pub fn Session.reflash(mut session: Session) { session.keep(session.flash_keys(FLASH_OLD)) }
+
+/// Keeps some of the last request's flash data for another request.
+pub fn Session.keep(mut session: Session, keys: Vec<str>) {
+    let new = session.flash_keys(FLASH_NEW)
+    for key in keys { new = with_key(move new, key) }
+    let old = session.flash_keys(FLASH_OLD)
+    old.retain { key => !keys.contains(key) }
+    session.set_flash_keys(FLASH_NEW, new)
+    session.set_flash_keys(FLASH_OLD, old)
+}
+
+/// The token that forms send back, so that other sites can't submit them.
+pub fn Session.token(session: Session) -> str { session.get<str>("_token") ?? "" }
+
+/// Replaces the CSRF token.
+pub fn Session.regenerate_token(mut session: Session) needs { std.sys.Random } fails { laravel.Error } {
+    session.put("_token", laravel.str.random(ID_LENGTH)?)
+}
+
+/// Gives the session a new ID and CSRF token and keeps its data. Do this when a visitor signs in, so
+/// that nobody who knew the old ID shares their session.
+pub fn Session.regenerate(mut session: Session) needs { std.sys.Random } fails { laravel.Error } {
+    let id = laravel.str.random(ID_LENGTH)?
+    if session.replaced is .None { session.replaced = .Some(session.id.clone()) }
+    session.id = move id
+    session.regenerate_token()?
+}
+
+/// Forgets everything and gives the session a new ID, such as when a visitor signs out.
+pub fn Session.invalidate(mut session: Session) needs { std.sys.Random } fails { laravel.Error } {
+    session.attributes = laravel.http.json_empty()
+    session.regenerate()?
+}
+
+/// Removes the other sessions of a user when this one is saved, in stores that can find them.
+pub fn Session.destroy_others(mut session: Session, move user_id: std.json.Value) { session.others_of = .Some(user_id) }
+
+/// The page the visitor was on before this one.
+pub fn Session.previous_url(session: Session) -> Option<str> { session.get<str>("_previous.url") }
+
+/// The hidden field that carries the CSRF token in a form.
+pub fn Session.csrf_field(session: Session) -> str {
+    "<input type=\"hidden\" name=\"_token\" value=\"${laravel.view.escape(session.token())}\" autocomplete=\"off\">"
+}
+
+/// Ends the request for flash data: drops what the last one flashed and ages what this one did.
+pub fn Session.age_flash_data(mut session: Session) {
+    for key in session.flash_keys(FLASH_OLD) { session.forget(key) }
+    session.set_flash_keys(FLASH_OLD, session.flash_keys(FLASH_NEW))
+    session.set_flash_keys(FLASH_NEW, [])
+}
+
+priv fn Session.flash_keys(session: Session, list: str) -> Vec<str> { session.get<Vec<str>>(list) ?? [] }
+
+priv fn Session.set_flash_keys(mut session: Session, list: str, keys: Vec<str>) { session.put(list, keys) }
+
+priv fn with_key(move keys: Vec<str>, key: str) -> Vec<str> {
+    if !keys.contains(key) { keys.push(key.clone()) }
+    keys
+}
+
+/// Whether an ID is one a session could have, so that a forged cookie can't name another file or key.
+pub fn is_session_id(id: str) -> bool {
+    if id.len() != ID_LENGTH { return false }
+    for i in 0..id.len() { if !std.text.is_ascii_alnum(id.byte(i)) { return false } }
+    true
+}

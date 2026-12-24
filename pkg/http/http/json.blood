@@ -1,0 +1,76 @@
+/// Changing values inside JSON.
+namespace laravel.http
+
+/// `input` with `value` at a dotted path. Objects on the way there are made when they're missing,
+/// and the index after a list's last item adds one.
+pub fn json_put(move input: std.json.Value, path: str, move value: std.json.Value) -> std.json.Value {
+    let dot = std.text.find_byte_in(path, 0, path.len(), '.')
+    let head = path[0..dot].clone()
+    let rest: Option<str> = if dot < path.len() { .Some(path[dot + 1..].clone()) } else { .None }
+    if input is .List { items } {
+        if list_index(head) is .Some(index) { if index <= items.len() {
+            let changed = std.buf.new<std.json.Value>()
+            for i in 0..items.len() {
+                changed.push(if i == index { put_inside(items.get(i), rest, value.clone()) } else { items.get(i).clone() })
+            }
+            if index == items.len() { changed.push(put_inside(.Null, rest, move value)) }
+            return .List { items: move changed }
+        } }
+    }
+    let changed = std.json.object()
+    let placed = false
+    if input is .Object { keys, values } {
+        for i in 0..keys.len() {
+            if keys.get(i) == head {
+                changed.push(head, put_inside(values.get(i), rest, value.clone()))
+                placed = true
+            } else { changed.push(keys.get(i), values.get(i)) }
+        }
+    }
+    if !placed { changed.push(head, put_inside(.Null, rest, move value)) }
+    changed.finish()
+}
+
+priv fn put_inside(current: std.json.Value, rest: Option<str>, move value: std.json.Value) -> std.json.Value {
+    match rest {
+        .Some(path) => json_put(current.clone(), path, move value)
+        .None => value
+    }
+}
+
+/// `input` without the value at a dotted path. A list's item becomes null, so that the items after it
+/// keep their places.
+pub fn json_forget(input: std.json.Value, path: str) -> std.json.Value {
+    let dot = std.text.find_byte_in(path, 0, path.len(), '.')
+    let head = path[0..dot].clone()
+    let is_last = dot == path.len()
+    let rest = if is_last { "" } else { path[dot + 1..].clone() }
+    match input {
+        .Object { keys, values } => {
+            let changed = std.json.object()
+            for i in 0..keys.len() {
+                if keys.get(i) != head { changed.push(keys.get(i), values.get(i)) }
+                else if !is_last { changed.push(keys.get(i), json_forget(values.get(i), rest)) }
+            }
+            changed.finish()
+        }
+        .List { items } => {
+            let changed = std.buf.new<std.json.Value>()
+            for i in 0..items.len() {
+                if list_index(head) != .Some(i) { changed.push(items.get(i).clone()) }
+                else { changed.push(if is_last { std.json.Value.Null } else { json_forget(items.get(i), rest) }) }
+            }
+            .List { items: move changed }
+        }
+        _ => input.clone()
+    }
+}
+
+/// A JSON object without fields.
+pub fn json_empty() -> std.json.Value { std.json.object().finish() }
+
+/// Reads a JSON value as a `T`. `None` when it doesn't fit.
+pub fn json_as<T: std.Json>(value: std.json.Value) -> Option<T> {
+    let decoded = std.json.decode<T>(value.encode()) ?? return .None
+    .Some(move decoded)
+}

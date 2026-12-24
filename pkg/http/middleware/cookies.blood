@@ -1,0 +1,45 @@
+/// Encrypts cookies, so that visitors can't read or change them.
+namespace laravel.http
+
+/// Encrypts the cookies that routes of the `web` group set, and decrypts them when they come back.
+/// Cookies that someone changed are dropped. `except` names cookies that stay as they are, for
+/// JavaScript to read.
+///
+/// List it after `StartSession` and `PreventRequestForgery`, so that it wraps them.
+pub layer EncryptCookies(move except: Vec<str>): Kernel needs { Kernel, laravel.crypt.Crypt, std.sys.Random } {
+    fn handle(mut request: Request) -> Response {
+        if request.route_middleware("cookies") is .None { return Kernel.handle(mut request) }
+        let encrypter = laravel.crypt.Crypt.encrypter()
+        let kept: Vec<(str, str)> = []
+        for (name, value) in request.cookies() {
+            if except.contains(name) { kept.push((name.clone(), value.clone())) }
+            else if decrypt_cookie(encrypter, name, value) is .Some(plain) { kept.push((name.clone(), plain)) }
+        }
+        request.decrypted = .Some(kept)
+        request.unencrypted = except.clone()
+
+        let response = Kernel.handle(mut request)
+        for cookie in mut response.cookies {
+            if except.contains(cookie.name) { continue }
+            cookie.value = encrypt_cookie(encrypter, cookie.name, cookie.value) catch { e => return Response.failed(e) }
+        }
+        response
+    }
+}
+
+/// Encrypts a cookie's value as Laravel does, tied to the cookie's name.
+pub fn encrypt_cookie(encrypter: laravel.crypt.Encrypter, name: str, value: str) -> str needs { std.sys.Random } fails { laravel.Error } {
+    encrypter.encrypt_string("${cookie_prefix(name, encrypter.key())}$value") catch { e => fail laravel.Error.from_show(e) }
+}
+
+/// Decrypts a cookie's value. `None` when it was changed, or encrypted for another cookie or key.
+pub fn decrypt_cookie(encrypter: laravel.crypt.Encrypter, name: str, value: str) -> Option<str> {
+    let plain = encrypter.decrypt_string(value) ?? return .None
+    for i in 0..encrypter.key_count() {
+        let prefix = cookie_prefix(name, encrypter.key_at(i))
+        if plain.starts_with(prefix) { return .Some(plain[prefix.len()..].clone()) }
+    }
+    .None
+}
+
+priv fn cookie_prefix(name: str, key: [u8]) -> str { "${std.enc.hex_str(std.crypto.hmac_sha1(key, std.bytes.of_str("${name}v2")))}|" }

@@ -1,0 +1,50 @@
+namespace laravel.session
+
+const LIFETIME: std.time.Duration = std.time.Duration { ns: 60_000_000_000 }
+
+fn belongs(user: str) -> Identity { Identity { user_id: .Some(laravel.http.json_text(user)) } }
+
+test "memory sessions expire and aren't brought back" {
+    provide { std.sys.Clock.Test, Store.Memory } {
+        Store.write("a", "one", LIFETIME, Identity {}, true)?
+        assert Store.read("a", LIFETIME)? == .Some("one")
+        Store.write("a", "two", LIFETIME, Identity {}, false)?
+        std.sys.Clock.Test.advance(std.time.seconds(60))
+        assert Store.read("a", LIFETIME)? == .Some("two")
+        std.sys.Clock.Test.advance(std.time.seconds(1))
+        assert Store.read("a", LIFETIME)? is .None
+        Store.collect_garbage(LIFETIME)?
+        Store.write("a", "three", LIFETIME, Identity {}, false)?
+        assert Store.read("a", LIFETIME)? is .None
+    }
+}
+
+test "a user's other sessions can be destroyed" {
+    provide { std.sys.Clock.Test, Store.Memory } {
+        for (id, user) in [("a", "1"), ("b", "1"), ("c", "2")] { Store.write(id, "x", LIFETIME, belongs(user), true)? }
+        Store.destroy_others(laravel.http.json_text("1"), "a")?
+        assert Store.read("a", LIFETIME)? is .Some(_)
+        assert Store.read("b", LIFETIME)? is .None
+        assert Store.read("c", LIFETIME)? is .Some(_)
+        Store.destroy("c")?
+        assert Store.read("c", LIFETIME)? is .None
+    }
+}
+
+test "file sessions are one file each" {
+    provide { std.sys.Clock.Test, std.sys.MemFs, Store.File("/sessions") } {
+        assert Store.read("a", LIFETIME)? is .None
+        Store.collect_garbage(LIFETIME)?
+        Store.write("a", "lost", LIFETIME, Identity {}, false)?
+        assert Store.read("a", LIFETIME)? is .None
+        Store.write("a", "one", LIFETIME, Identity {}, true)?
+        Store.write("a", "two", LIFETIME, Identity {}, false)?
+        assert Store.read("a", LIFETIME)? == .Some("two")
+        assert std.sys.Fs.read_text("/sessions/a")? == "two"
+        std.sys.Clock.Test.advance(std.time.seconds(61))
+        assert Store.read("a", LIFETIME)? is .None
+        Store.collect_garbage(LIFETIME)?
+        assert !std.sys.Fs.exists("/sessions/a")?
+        Store.destroy("a")?
+    }
+}

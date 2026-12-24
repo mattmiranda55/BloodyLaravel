@@ -44,7 +44,10 @@ pub layer Kernel.Dispatch: Kernel needs { Handlers, Views } {
     fn handle(mut request: Request) -> Response {
         let .Some(route) = request.matched.clone() else { return Response.failed(laravel.abort(404)) }
         match route.target {
-            .Handler => try { Handlers.call(route.action, mut request)? } catch { e => Response.failed(e) }
+            .Handler => {
+                let response = try { Handlers.call(route.action, mut request)? } catch { e => Response.failed(e) }
+                if request.session.is_lost() { Response.failed(laravel.session.missing_session()) } else { response }
+            }
             .Redirect { to, status } => Redirect.to(laravel.routing.fill_destination(to, request.params)).with_status(status)
             .View { name } => try { Response.html(Views.render(name, request)?) } catch { e => Response.failed(e) }
             .NotFound => Response.failed(laravel.abort(404))

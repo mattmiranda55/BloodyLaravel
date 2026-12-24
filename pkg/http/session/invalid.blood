@@ -1,0 +1,54 @@
+/// Sending visitors back to a form that they filled in wrong.
+namespace laravel.session
+
+/// Turns a 422 or 429 that names invalid fields into a redirect back to the form, with the errors
+/// and what was typed. Clients that expect JSON, and errors the application renders itself, keep
+/// their response.
+pub fn redirect_invalid(move response: laravel.http.Response, request: laravel.http.Request) -> laravel.http.Response needs { laravel.errors.Errors } {
+    let .Some(error) = response.error.clone() else { return response }
+    let is_invalid = error.errors.len() > 0 && error.status is 422 | 429
+    if !is_invalid || laravel.errors.wants_json(request) { return response }
+    if laravel.errors.Errors.render(error, request) is .Some(_) { return response }
+    laravel.http.Redirect.back().with_errors(error.errors).with_input(request, laravel.errors.Errors.dont_flash())
+}
+
+/// Flashes the submitted form, for the next page to fill in again. Passwords and the fields in
+/// `except` are left out, and so is what's over 256 KB.
+pub fn laravel.http.Response.with_input(move response: laravel.http.Response, request: laravel.http.Request, except: Vec<str> = []) -> laravel.http.Response {
+    let input = if request.body_input is .Object { .. } { request.body_input.clone() } else { laravel.http.json_empty() }
+    for name in laravel.http.PASSWORD_FIELDS { input = laravel.http.json_forget(input, name) }
+    for path in except { input = laravel.http.json_forget(input, path) }
+    let left = OLD_INPUT_LIMIT
+    response.with_value("_old_input", within_budget(input, mut left) ?? laravel.http.json_empty())
+}
+
+const OLD_INPUT_LIMIT: u64 = 262_144
+
+// The parts of a value that fit in what's left of the budget.
+priv fn within_budget(value: std.json.Value, mut left: u64) -> Option<std.json.Value> {
+    match value {
+        .Object { keys, values } => {
+            if !spend(mut left, 2) { return .None }
+            let kept = std.json.object()
+            for i in 0..keys.len() {
+                if !spend(mut left, keys.get(i).len() + 4) { continue }
+                if within_budget(values.get(i), mut left) is .Some(inner) { kept.push(keys.get(i), inner) }
+            }
+            .Some(kept.finish())
+        }
+        .List { items } => {
+            if !spend(mut left, 2) { return .None }
+            let kept = std.buf.new<std.json.Value>()
+            for i in 0..items.len() { if within_budget(items.get(i), mut left) is .Some(inner) { kept.push(inner) } }
+            .Some(.List { items: move kept })
+        }
+        .Str { value: text } => if spend(mut left, text.len() + 3) { .Some(value.clone()) } else { .None }
+        .Null | .Bool { .. } | .Number { .. } => if spend(mut left, 8) { .Some(value.clone()) } else { .None }
+    }
+}
+
+priv fn spend(mut left: u64, cost: u64) -> bool {
+    if cost > left { return false }
+    left -= cost
+    true
+}

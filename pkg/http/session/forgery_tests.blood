@@ -1,0 +1,53 @@
+namespace laravel.session
+
+fn cross_form(body: str) -> http.TestReq {
+    http.TestReq.post("/remember").header("content-type", "application/x-www-form-urlencoded").header("sec-fetch-site", "cross-site").body_text(body)
+}
+
+fn received(browser: Browser, name: str) -> str {
+    for (own, value) in browser.cookies { if own == name { return value.clone() } }
+    ""
+}
+
+fn other_sites_need_the_token() needs { http.App } fails { std.Malformed } {
+    let refused = http.call_req(cross_form(""))
+    assert refused.status == 403
+    assert (refused.header("x-csrf-error") ?? "") == "token-mismatch"
+    assert refused.body_text()?.contains("CSRF token mismatch.")
+    assert http.call_req(cross_form("").header("accept", "application/json")).body_text()? == "{\"message\":\"CSRF token mismatch.\"}"
+    assert http.call_req(http.TestReq.post("/remember")).status == 403
+    assert http.call_req(http.TestReq.post("/webhooks/stripe")).status == 200
+
+    let browser = Browser {}
+    let token = browser.see("/token")?
+    assert browser.send(cross_form("_token=$token").header("x-csrf-token", "stale")).status == 302
+    assert browser.send(cross_form("_token=").header("x-csrf-token", token)).status == 302
+    assert browser.send(cross_form("_token=forged").header("x-csrf-token", token)).status == 403
+    let in_url = http.TestReq.post("/remember?_token=$token").header("sec-fetch-site", "cross-site")
+    assert browser.send(in_url).status == 403
+    assert http.call_req(cross_form("_token=$token")).status == 403
+}
+
+fn only_the_xsrf_cookie_counts() needs { http.App } fails { std.Malformed } {
+    let browser = Browser {}
+    let _page = browser.see("/show")?
+    assert browser.send(cross_form("").header("x-xsrf-token", received(browser, "XSRF-TOKEN"))).status == 302
+    for forged in ["forged", received(browser, "laravel_session")] {
+        assert browser.send(cross_form("").header("x-xsrf-token", forged)).status == 403
+    }
+}
+
+test "origin-only protection ignores tokens and sets none" {
+    provide {
+        WebServices, Store.Memory, laravel.crypt.Crypt.Live(key()?), laravel.errors.Errors.Live(testing()), laravel.http.Kernel.Dispatch,
+        PreventRequestForgery(testing(), laravel.config.Session {}, Forgery { origin_only: true }), StartSession(testing(), laravel.config.Session {}),
+        laravel.http.EncryptCookies([]), laravel.http.Kernel.Routing
+    } {
+        let browser = Browser {}
+        let token = browser.see("/token")?
+        assert received(browser, "XSRF-TOKEN") == ""
+        let refused = browser.send(cross_form("_token=$token"))
+        assert refused.status == 403 && refused.body_text()?.contains("Origin mismatch.")
+        assert browser.send(form("/remember")).status == 302
+    }
+}

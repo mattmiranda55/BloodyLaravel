@@ -1,0 +1,122 @@
+namespace laravel.session
+
+fn new_session() -> Session needs { std.sys.Random } fails { laravel.Error } { Session.fresh()? }
+
+fn next_request(session: Session) -> Session needs { std.sys.Random } fails { laravel.Error } {
+    let ended = session.clone()
+    ended.age_flash_data()
+    Session.start(ended.id(), ended.all(), false)?
+}
+
+test "dotted keys nest values and reach list items" {
+    provide { std.sys.Random.Fixed } {
+        let session = new_session()?
+        session.put("user.name", "Taylor")
+        session.put<Vec<u64>>("cart.items", [1, 2])
+        assert session.get<str>("user.name") == .Some("Taylor")
+        assert (session.value("user") ?? std.json.Value.Null).encode() == "{\"name\":\"Taylor\"}"
+        assert session.get<u64>("cart.items.1") == .Some(2)
+        session.put("cart.items.1", 3u64)
+        session.put("cart.items.2", 4u64)
+        session.put("cart.items.0.sku", "a")
+        assert (session.value("cart.items") ?? std.json.Value.Null).encode() == "[{\"sku\":\"a\"},3,4]"
+    }
+}
+
+test "pulling an item of a list keeps the later indexes" {
+    provide { std.sys.Random.Fixed } {
+        let session = new_session()?
+        session.put<Vec<u64>>("items", [1, 2, 3])
+        assert session.pull<u64>("items.1") == .Some(2)
+        assert session.pull<u64>("items.1") is .None
+        assert (session.value("items") ?? std.json.Value.Null).encode() == "[1,null,3]"
+        session.put("count", "3")
+        assert session.pull<u64>("count") is .None
+        assert session.get<str>("count") == .Some("3")
+    }
+}
+
+test "null values exist but the session doesn't have them" {
+    provide { std.sys.Random.Fixed } {
+        let session = new_session()?
+        session.put_value("nothing", .Null)
+        assert session.exists("nothing") && !session.has("nothing") && !session.exists("missing")
+    }
+}
+
+test "forgetting and flushing remove values and keep the token" {
+    provide { std.sys.Random.Fixed } {
+        let session = new_session()?
+        session.put("a.b", 1u64)
+        session.put("a.c", 2u64)
+        session.forget("a.b")
+        assert !session.has("a.b") && session.has("a.c")
+        let token = session.token()
+        assert token.len() == 40
+        session.flush()
+        assert session.all().encode() == "{\"_token\":\"$token\"}"
+    }
+}
+
+test "flash data lasts one more request" {
+    provide { std.sys.Random.Fixed } {
+        let session = new_session()?
+        session.flash("status", "Saved!")
+        session.now("notice", "Hi")
+        assert session.has("notice")
+        let next = next_request(session)?
+        assert next.get<str>("status") == .Some("Saved!") && !next.has("notice")
+        assert !next_request(next)?.has("status")
+    }
+}
+
+test "flash data can be kept" {
+    provide { std.sys.Random.Fixed } {
+        let session = new_session()?
+        session.flash("status", "Saved")
+        session.flash("other", "Gone")
+        let next = next_request(session)?
+        let all = next.clone()
+        all.reflash()
+        assert next_request(all)?.has("other")
+        next.keep(["status"])
+        let after = next_request(next)?
+        assert after.has("status") && !after.has("other")
+    }
+}
+
+test "flashing again keeps the value, and putting it makes it stay" {
+    provide { std.sys.Random.Fixed } {
+        let session = new_session()?
+        session.flash("status", "First")
+        let next = next_request(session)?
+        next.flash("status", "Second")
+        let after = next_request(next)?
+        assert after.get<str>("status") == .Some("Second")
+        let expired = next_request(after)?
+        assert !expired.has("status")
+        expired.put("status", "Kept")
+        assert next_request(next_request(expired)?)?.has("status")
+    }
+}
+
+test "regenerating changes the ID and token and keeps the data" {
+    provide { std.sys.Random.Live } {
+        let session = new_session()?
+        session.put("user", 1u64)
+        let (id, token) = (session.id(), session.token())
+        session.regenerate()?
+        assert session.id() != id && session.token() != token
+        assert is_session_id(session.id()) && session.has("user")
+        session.invalidate()?
+        assert !session.has("user")
+        assert session.replaced == .Some(id)
+    }
+}
+
+test "only IDs a session could have are accepted" {
+    assert is_session_id("aZ9aZ9aZ9aZ9aZ9aZ9aZ9aZ9aZ9aZ9aZ9aZ9aZ9x")
+    for id in ["../../../../../../../../../../../etc/passwd", "", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"] {
+        assert !is_session_id(id)
+    }
+}

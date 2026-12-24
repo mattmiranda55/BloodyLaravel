@@ -1,0 +1,135 @@
+/// Where sessions are kept between requests.
+namespace laravel.session
+
+/// Who a stored session belongs to.
+@derive(Eq, Show)
+pub struct Identity {
+    pub ip_address: Option<str> = .None
+    pub user_agent: Option<str> = .None
+    /// The signed-in user's key, a JSON number or string.
+    pub user_id: Option<std.json.Value> = .None
+}
+
+/// Keeps sessions under their IDs. Provide one of the built-in layers, or your own.
+pub service Store {
+    /// The session's contents, unless it's been idle for longer than `lifetime`.
+    fn read(id: str, lifetime: std.time.Duration) -> Option<str> fails { laravel.Error }
+    /// Stores a session. Unless it's `fresh`, a store that no longer has it leaves it out, so that a
+    /// request still running when a visitor signs out can't bring the session back.
+    fn write(id: str, payload: str, lifetime: std.time.Duration, identity: Identity, fresh: bool) fails { laravel.Error }
+    fn destroy(id: str) fails { laravel.Error }
+    /// Removes a user's sessions other than `except`. Stores that don't know whose a session is do
+    /// nothing.
+    fn destroy_others(user_id: std.json.Value, except: str) fails { laravel.Error } { }
+    /// Removes sessions that have been idle for longer than `lifetime`.
+    fn collect_garbage(lifetime: std.time.Duration) fails { laravel.Error } { }
+    /// Whether the session travels in its cookie, so nothing is stored here.
+    fn in_cookie() -> bool { false }
+}
+
+/// Keeps the whole session in its encrypted cookie, up to the 4 KB that browsers allow.
+pub layer Store.Cookie: Store {
+    fn read(id: str, lifetime: std.time.Duration) -> Option<str> { .None }
+    fn write(id: str, payload: str, lifetime: std.time.Duration, identity: Identity, fresh: bool) { }
+    fn destroy(id: str) { }
+    fn in_cookie() -> bool { true }
+}
+
+priv struct Stored {
+    id: str
+    payload: str
+    written: i64
+    user_id: Option<std.json.Value>
+}
+
+/// Keeps sessions in the process, for tests and development.
+pub layer Store.Memory: Store needs { std.sys.Clock } {
+    let sessions: Shared<Mutex<Vec<Stored>>> = Shared.new_mutex<Vec<Stored>>([])
+
+    fn read(id: str, lifetime: std.time.Duration) -> Option<str> {
+        let since = idle_since(lifetime)
+        Shared.with_mutex(sessions) { mut kept =>
+            for stored in kept { if stored.id == id && stored.written >= since { return .Some(stored.payload.clone()) } }
+            .None
+        }
+    }
+
+    fn write(id: str, payload: str, lifetime: std.time.Duration, identity: Identity, fresh: bool) {
+        let written = std.time.wall_ns()
+        Shared.with_mutex(sessions) { mut kept =>
+            let count = kept.len()
+            kept.retain { stored => stored.id != id }
+            if fresh || kept.len() < count {
+                kept.push(Stored { id: id.clone(), payload: payload.clone(), written, user_id: identity.user_id.clone() })
+            }
+        }
+    }
+
+    fn destroy(id: str) { Shared.with_mutex(sessions) { mut kept => kept.retain { stored => stored.id != id } } }
+
+    fn destroy_others(user_id: std.json.Value, except: str) {
+        Shared.with_mutex(sessions) { mut kept => kept.retain { stored => stored.id == except || !belongs_to(stored, user_id) } }
+    }
+
+    fn collect_garbage(lifetime: std.time.Duration) {
+        let since = idle_since(lifetime)
+        Shared.with_mutex(sessions) { mut kept => kept.retain { stored => stored.written >= since } }
+    }
+}
+
+priv fn belongs_to(stored: Stored, user_id: std.json.Value) -> bool {
+    match stored.user_id {
+        .Some(owner) => owner == user_id
+        .None => false
+    }
+}
+
+// The nanosecond before which a session that was last written has expired.
+priv fn idle_since(lifetime: std.time.Duration) -> i64 needs { std.sys.Clock } { std.i64.saturating_sub(std.time.wall_ns(), lifetime.ns) }
+
+/// Keeps each session in a file of `directory`, usually `storage/framework/sessions`.
+pub layer Store.File(move directory: str): Store needs { std.sys.Fs, std.sys.Clock } {
+    fn read(id: str, lifetime: std.time.Duration) -> Option<str> {
+        let path = "$directory/$id"
+        let stat = std.sys.Fs.stat(path) ?? return .None
+        if stat.modified.ns < idle_since(lifetime) { return .None }
+        let text = std.sys.Fs.read_text(path) ?? return .None
+        .Some(text)
+    }
+
+    fn write(id: str, payload: str, lifetime: std.time.Duration, identity: Identity, fresh: bool) fails { laravel.Error } {
+        let path = "$directory/$id"
+        try {
+            if !fresh && !std.sys.Fs.exists(path)? { return }
+            std.sys.Fs.make_dir_all(directory)?
+            // Renamed into place, so that another request never reads half a session.
+            std.sys.Fs.write_atomic(path, std.bytes.of_str(payload))?
+        } catch { e => fail laravel.Error.from_show(e).context("the session couldn't be stored in a file") }
+    }
+
+    fn destroy(id: str) fails { laravel.Error } {
+        let _was_there = remove_file("$directory/$id")?
+    }
+
+    fn collect_garbage(lifetime: std.time.Duration) fails { laravel.Error } {
+        let since = idle_since(lifetime)
+        let entries = std.sys.Fs.list(directory) ?? return
+        for entry in entries {
+            if entry.name.starts_with(".") && !entry.name.ends_with(".tmp") { continue }
+            let path = "$directory/${entry.name}"
+            let stat = std.sys.Fs.stat(path) ?? continue
+            if stat.modified.ns < since { let _was_there = remove_file(path)? }
+        }
+    }
+}
+
+// Removes a file, and says whether it was still there: another request may have removed it first.
+priv fn remove_file(path: str) -> bool needs { std.sys.Fs } fails { laravel.Error } {
+    try {
+        std.sys.Fs.remove(path)?
+        true
+    } catch {
+        std.sys.IoError { kind: .NotFound, .. } => false
+        e => fail laravel.Error.from_show(e).context("the session's file couldn't be removed")
+    }
+}

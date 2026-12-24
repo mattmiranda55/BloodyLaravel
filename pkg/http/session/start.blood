@@ -1,0 +1,191 @@
+/// The middleware that gives requests their session.
+namespace laravel.session
+
+/// Loads the session of requests to routes with the `session` middleware, which the `web` group has,
+/// into `request.session`, and saves it after the handler.
+///
+/// It also does what needs a session: it flashes what responses ask it to, sends `Redirect.back()`
+/// to the page the visitor was on, and turns invalid input into a redirect back to the form with its
+/// errors and old input.
+pub layer StartSession(move app: laravel.config.App, move config: laravel.config.Session): laravel.http.Kernel needs {
+    laravel.http.Kernel, Store, laravel.crypt.Crypt, laravel.errors.Errors, laravel.errors.Reporter,
+    laravel.lottery.Draws, std.sys.Clock, std.sys.Random
+} {
+    fn handle(mut request: laravel.http.Request) -> laravel.http.Response {
+        if request.route_middleware("session") is .None { return laravel.http.Kernel.handle(mut request) }
+        with_session(app, config, mut request) catch { e => laravel.http.Response.failed(e) }
+    }
+}
+
+priv fn with_session(app: laravel.config.App, config: laravel.config.Session, mut request: laravel.http.Request) -> laravel.http.Response needs {
+    laravel.http.Kernel, Store, laravel.crypt.Crypt, laravel.errors.Errors, laravel.errors.Reporter,
+    laravel.lottery.Draws, std.sys.Clock, std.sys.Random
+} fails { laravel.Error } {
+    // What tests put in the session of a request they make.
+    let seeds = request.session.all()
+    request.session = open(config, request)?
+    if seeds is .Object { keys, values } { for i in 0..keys.len() { request.session.put_value(keys.get(i), values.get(i).clone()) } }
+    if request.is_precognitive() { return laravel.http.Kernel.handle(mut request) }
+
+    let current: Option<str> = if remembers(request) { .Some(request.full_url()) } else { .None }
+    let identity = Identity {
+        ip_address: match request.ip() {
+            .Some(address) => .Some(address.to_owned())
+            .None => .None
+        }
+        user_agent: match request.header("user-agent") {
+            .Some(agent) => .Some(laravel.str.limit(agent.to_owned(), 500, ""))
+            .None => .None
+        }
+    }
+
+    let response = redirect_invalid(laravel.http.Kernel.handle(mut request), request)
+    if response.location is .Back {
+        response.location = .Url { url: laravel.http.previous_url(request, request.session.previous_url()) }
+    }
+    if current is .Some(url) { request.session.put("_previous.url", url) }
+    for (key, value) in response.flash { request.session.flash_value(key, value.clone()) }
+    response.flash = []
+
+    request.session.age_flash_data()
+    if save(app, config, request, identity)? is .Some(value) {
+        response.set_cookie(session_cookie(app, config, config.cookie, value))
+    }
+    response
+}
+
+// Whether the page is one that `Redirect.back()` may go to.
+priv fn remembers(request: laravel.http.Request) -> bool {
+    let is_api = match request.current_route() {
+        .Some(route) => route.group == .Api
+        .None => false
+    }
+    request.method is .Get && !is_api && !request.ajax() && !request.prefetch()
+}
+
+priv struct CookieSession {
+    id: str = ""
+    data: std.json.Value
+    expires: u64
+}
+
+priv fn open(config: laravel.config.Session, request: laravel.http.Request) -> Session needs {
+    Store, laravel.crypt.Crypt, std.sys.Clock, std.sys.Random
+} fails { laravel.Error } {
+    let incoming = request.cookie(config.cookie) ?? ""
+    if Store.in_cookie() {
+        refuse_readable_cookie(config, request)?
+        let kept = read_cookie_session(incoming, now_seconds()) ?? return Session.fresh()?
+        let id = if is_session_id(kept.0) { kept.0.clone() } else { laravel.str.random(40)? }
+        return Session.start(move id, kept.1.clone(), true)?
+    }
+    if !is_session_id(incoming) { return Session.fresh()? }
+    let .Some(payload) = Store.read(incoming, config.lifetime.to_std())? else { return Session.fresh()? }
+    let text = if config.encrypt { laravel.crypt.decrypt_string(payload) ?? "{}" } else { payload }
+    Session.start(incoming, std.json.Value.parse(text) ?? laravel.http.json_empty(), false)?
+}
+
+// The ID and contents of a session kept in a cookie, unless it has expired.
+priv fn read_cookie_session(cookie: str, now: u64) -> Option<(str, std.json.Value)> {
+    let payload = std.json.Value.parse(cookie) ?? return .None
+    let expires = match laravel.http.input_at(payload, "expires") {
+        .Some(value) => laravel.http.json_as<u64>(value) ?? 0
+        .None => 0
+    }
+    if expires <= now { return .None }
+    let id = match laravel.http.input_at(payload, "id") {
+        .Some(value) => laravel.http.json_as<str>(value) ?? ""
+        .None => ""
+    }
+    match laravel.http.input_at(payload, "data") {
+        .Some(data) => .Some((id, data.to_owned()))
+        .None => .None
+    }
+}
+
+priv fn refuse_readable_cookie(config: laravel.config.Session, request: laravel.http.Request) fails { laravel.Error } {
+    if request.decrypted is .None { fail laravel.Error.msg("the `cookie` session driver requires the EncryptCookies middleware") }
+    if request.unencrypted.contains(config.cookie) {
+        fail laravel.Error.msg("the `cookie` session driver requires the `${config.cookie}` cookie to be encrypted: remove it from EncryptCookies")
+    }
+}
+
+// Stores the session and returns its cookie's value.
+priv fn save(app: laravel.config.App, config: laravel.config.Session, request: laravel.http.Request, move identity: Identity) -> Option<str> needs {
+    Store, laravel.crypt.Crypt, laravel.errors.Reporter, laravel.lottery.Draws, std.sys.Clock, std.sys.Random
+} fails { laravel.Error } {
+    let lifetime = config.lifetime.to_std()
+    let session = request.session.clone()
+    if Store.in_cookie() {
+        let payload = std.json.object()
+        payload.push("id", laravel.http.json_text(session.id))
+        payload.push("data", session.attributes)
+        payload.push("expires", std.json.Value.parse("${std.u64.saturating_add(now_seconds(), (lifetime.ns / 1_000_000_000).to_u64())}") ?? .Null)
+        return fit_in_cookie(app, config, payload.finish().encode())?
+    }
+    if session.replaced is .Some(old) { Store.destroy(old)? }
+    if session.value(USER_ID_KEY) is .Some(id) { if !id.is_null() { identity.user_id = .Some(id.to_owned()) } }
+    let json = session.attributes.encode()
+    let payload = if config.encrypt { laravel.crypt.encrypt_string(json)? } else { json }
+    Store.write(session.id, payload, lifetime, identity, session.fresh || session.replaced is .Some(_))?
+
+    // Neither of these is worth failing the visitor's request for.
+    if session.others_of is .Some(user) {
+        Store.destroy_others(user, session.id) catch { e => laravel.errors.Reporter.record(e.context("destroying the user's other sessions failed")) }
+    }
+    if config.lottery.draw() {
+        Store.collect_garbage(lifetime) catch { e => laravel.errors.Reporter.record(e.context("cleaning up expired sessions failed")) }
+    }
+    .Some(session.id.clone())
+}
+
+const BROWSER_COOKIE_LIMIT: u64 = 4_096
+
+// Browsers silently drop cookies that are too large, so developers hear of it before visitors do.
+priv fn fit_in_cookie(app: laravel.config.App, config: laravel.config.Session, value: str) -> Option<str> needs {
+    laravel.crypt.Crypt, laravel.errors.Reporter, std.sys.Random
+} fails { laravel.Error } {
+    let ignored = "browsers ignore cookies over $BROWSER_COOKIE_LIMIT bytes, so they won't keep this session: store less in it, or choose another session driver"
+    let strict = app.debug || app.env is .Testing
+    if value.len() > BROWSER_COOKIE_LIMIT {
+        let error = laravel.Error.msg("the session cookie payload is ${value.len()} bytes, and $ignored")
+        if strict { fail error }
+        laravel.errors.Reporter.record(error)
+        return .None
+    }
+    let sealed = laravel.http.encrypt_cookie(laravel.crypt.Crypt.encrypter(), config.cookie, value)?
+    let size = (laravel.cookie.Cookie.new(config.cookie, sealed).to_header() ?? sealed).len()
+    if size > BROWSER_COOKIE_LIMIT {
+        let error = laravel.Error.msg("the encrypted session cookie is $size bytes, and $ignored")
+        if strict { fail error }
+        laravel.errors.Reporter.record(error)
+    }
+    .Some(value.clone())
+}
+
+/// A cookie with the attributes that the session's configuration gives.
+pub fn session_cookie(app: laravel.config.App, config: laravel.config.Session, name: str, value: str) -> laravel.cookie.Cookie {
+    let cookie = laravel.cookie.Cookie.new(name, value).with_defaults(cookie_defaults(app, config)).http_only(config.http_only)
+    if !config.expire_on_close { cookie.max_age = .Some(config.lifetime.as_seconds()) }
+    cookie
+}
+
+/// The attributes for cookies that don't set their own. They're `Secure` when `APP_URL` is, unless
+/// `SESSION_SECURE_COOKIE` says otherwise.
+pub fn cookie_defaults(app: laravel.config.App, config: laravel.config.Session) -> laravel.cookie.Defaults {
+    laravel.cookie.Defaults {
+        path: config.path.clone()
+        domain: config.domain.clone()
+        secure: config.secure ?? app.url.starts_with("https://")
+        same_site: match config.same_site {
+            .Lax => .Lax
+            .Strict => .Strict
+            .None => .None
+        }
+    }
+}
+
+priv fn now_seconds() -> u64 needs { std.sys.Clock } {
+    let seconds = std.time.wall_ns() / 1_000_000_000
+    if seconds < 0 { 0 } else { seconds.to_u64() }
+}

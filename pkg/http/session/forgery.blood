@@ -1,0 +1,66 @@
+/// Protection against cross-site request forgery (CSRF).
+namespace laravel.session
+
+/// Refuses requests to routes with the `csrf` middleware, which the `web` group has, when another
+/// site could have sent them. Requests that only read, and those the browser says came from this
+/// site, pass. Others need the session's token in their `_token` field, or in an `X-CSRF-TOKEN` or
+/// `X-XSRF-TOKEN` header, and get 403 without it.
+pub layer PreventRequestForgery(move app: laravel.config.App, move config: laravel.config.Session, move forgery: Forgery): laravel.http.Kernel needs {
+    laravel.http.Kernel, laravel.crypt.Crypt
+} {
+    fn handle(mut request: laravel.http.Request) -> laravel.http.Response { guard_forgery(app, config, forgery, mut request) }
+}
+
+/// Which requests [[PreventRequestForgery]] trusts.
+@derive(Eq, Show)
+pub struct Forgery {
+    /// Paths to leave alone, in which `*` stands for any text, as in `webhooks/*`.
+    pub except: Vec<str> = []
+    /// Whether to trust only what browsers say about where a request came from, and not tokens.
+    pub origin_only: bool = false
+    /// Whether subdomains of the same site may send requests without a token.
+    pub allow_same_site: bool = false
+}
+
+priv fn guard_forgery(app: laravel.config.App, config: laravel.config.Session, forgery: Forgery, mut request: laravel.http.Request) -> laravel.http.Response needs {
+    laravel.http.Kernel, laravel.crypt.Crypt
+} {
+    if request.route_middleware("csrf") is .None { return laravel.http.Kernel.handle(mut request) }
+    if !request.session.is_started() {
+        return laravel.http.Response.failed(laravel.Error.msg("PreventRequestForgery needs a session: it must run after StartSession"))
+    }
+    if !is_allowed(forgery, request) {
+        if forgery.origin_only { return laravel.http.Response.failed(laravel.abort_with(403, "Origin mismatch.")) }
+        return laravel.http.Response.failed(laravel.abort_with(403, "CSRF token mismatch.").with_kind("TokenMismatch"))
+            .with_header("x-csrf-error", "token-mismatch")
+    }
+    let sends_token = !forgery.origin_only && !request.is_precognitive()
+    let response = laravel.http.Kernel.handle(mut request)
+    // JavaScript reads this cookie and sends the token back in X-XSRF-TOKEN.
+    if sends_token { response.set_cookie(session_cookie(app, config, XSRF_COOKIE, request.session.token()).http_only(false)) }
+    response
+}
+
+const XSRF_COOKIE: str = "XSRF-TOKEN"
+
+priv fn is_allowed(forgery: Forgery, request: laravel.http.Request) -> bool needs { laravel.crypt.Crypt } {
+    if request.method is .Get | .Head | .Options { return true }
+    for path in forgery.except { if request.resembles(path) { return true } }
+    let site = request.header("sec-fetch-site") ?? ""
+    if site == "same-origin" || (site == "same-site" && forgery.allow_same_site) { return true }
+    if forgery.origin_only { return false }
+    let token = sent_token(request) ?? return false
+    std.crypto.ct_eq(std.bytes.of_str(token), std.bytes.of_str(request.session.token()))
+}
+
+// The first token the request has, which is the only one that counts. One in the URL never does, since
+// URLs are logged and shared.
+priv fn sent_token(request: laravel.http.Request) -> Option<str> needs { laravel.crypt.Crypt } {
+    if request.post("_token") is .Some(.Str { value }) { if value.len() > 0 { return .Some(value.clone()) } }
+    let header = request.header("x-csrf-token") ?? ""
+    if header.len() > 0 { return .Some(header.to_owned()) }
+    let sealed = request.header("x-xsrf-token") ?? ""
+    if sealed.len() == 0 { return .None }
+    // Only the value of the XSRF-TOKEN cookie counts: the name is part of what's encrypted.
+    laravel.http.decrypt_cookie(laravel.crypt.Crypt.encrypter(), XSRF_COOKIE, laravel.url.decode(sealed) ?? sealed.to_owned())
+}

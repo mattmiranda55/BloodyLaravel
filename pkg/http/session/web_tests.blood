@@ -1,0 +1,255 @@
+namespace laravel.session
+
+const KEY: str = "base64:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
+
+layer WebRoutes: laravel.http.Routes {
+    fn map(mut route: laravel.routing.Router) {
+        route.web { route =>
+            route.post("/remember", "remember")
+            route.get("/show", "show")
+            route.get("/previous", "previous")
+            route.post("/go-back", "go-back")
+            route.get("/id", "id")
+            route.get("/token", "token")
+            route.post("/login", "login")
+            route.post("/logout", "logout")
+            route.post("/saved", "saved")
+            route.post("/signup", "signup")
+            route.get("/old", "old")
+            route.post("/notes", "notes")
+            route.post("/webhooks/stripe", "show")
+            route.get("/theme", "theme")
+        }
+        route.api { route =>
+            route.get("/started", "started")
+            route.get("/remember", "remember")
+            route.get("/saved", "saved")
+            route.post("/signup", "signup")
+        }
+    }
+}
+
+layer WebPages: laravel.http.Handlers needs { std.sys.Random } {
+    fn call(action: str, mut request: laravel.http.Request) -> laravel.http.Response fails { laravel.Error } {
+        match action {
+            "remember" => {
+                request.session.put("name", "Taylor; caf\u{e9}")
+                request.session.flash("status", "Saved!")
+                laravel.http.Redirect.to("/show")
+            }
+            "show" => laravel.http.Response.text("${request.session.get<str>("name") ?? "-"} ${request.session.get<str>("status") ?? "-"}")
+            "previous" => laravel.http.Response.text(request.session.previous_url() ?? "-")
+            "go-back" => laravel.http.Redirect.back()
+            "id" => laravel.http.Response.text(request.session.id())
+            "token" => laravel.http.Response.text(request.session.token())
+            "login" => {
+                request.session.regenerate()?
+                laravel.http.Response.text(request.session.id())
+            }
+            "logout" => {
+                request.session.regenerate()?
+                request.session.invalidate()?
+                laravel.http.Response.text("bye")
+            }
+            "saved" => laravel.http.Redirect.to("/show").with("status", "With the redirect")
+            "signup" => fail laravel.Error.invalid_field("email", "The email field must be a valid email address.")
+            "old" => laravel.http.Response.text(request.session.all().encode())
+            "notes" => {
+                request.session.put("body", std.text.repeat("x", (request.integer("length") ?? 0).to_u64()))
+                laravel.http.Response.text("saved")
+            }
+            "theme" => laravel.http.Response.text(request.cookie("theme") ?? "none").with_cookie(laravel.cookie.Cookie.new("theme", "dark"))
+            "started" => laravel.http.Response.text("${request.session.is_started()}")
+            _ => fail laravel.Error.msg("no handler for `$action`")
+        }
+    }
+}
+
+struct Browser { pub cookies: Vec<(str, str)> = [] }
+
+fn Browser.send(mut browser: Browser, move request: http.TestReq) -> http.TestRes needs { http.App } {
+    let sent: Vec<str> = ["$name=$value" for (name, value) in browser.cookies]
+    let response = http.call_req(request.header("cookie", std.text.join(sent, "; ")))
+    for line in response.headers_all("set-cookie") {
+        let pair = line[0..std.text.find_byte_in(line, 0, line.len(), ';')].clone()
+        let mark = std.text.find_byte_in(pair, 0, pair.len(), '=')
+        let name = pair[0..mark].clone()
+        let value = pair[mark + 1..].clone()
+        browser.cookies.retain { cookie => cookie.0 != name }
+        browser.cookies.push((name, value))
+    }
+    response
+}
+
+fn Browser.see(mut browser: Browser, path: str) -> str needs { http.App } fails { std.Malformed } {
+    browser.send(http.TestReq.get(path)).body_text()?
+}
+
+fn form(path: str, body: str = "") -> http.TestReq {
+    http.TestReq.post(path).header("content-type", "application/x-www-form-urlencoded").header("sec-fetch-site", "same-origin").body_text(body)
+}
+
+fn location(response: http.TestRes) -> str { (response.header("location") ?? "-").to_owned() }
+
+bundle WebServices = {
+    WebRoutes, WebPages, laravel.http.Views.None, laravel.http.Streams.None, laravel.routing.RouteTable.Live, std.sys.MemFs,
+    std.sys.Clock.Test, std.sys.Random.Live, laravel.errors.Reporter.Fake, laravel.lottery.Draws.Random, laravel.http.App,
+}
+
+fn key() -> laravel.crypt.Encrypter fails { laravel.crypt.KeyError } { laravel.crypt.Encrypter.new(KEY, .Aes256Cbc)? }
+
+fn testing() -> laravel.config.App { laravel.config.App { env: .Testing } }
+
+fn sessions_work() needs { http.App, std.sys.Clock.TestControl } fails { std.Malformed } {
+    let browser = Browser {}
+    assert location(browser.send(form("/remember"))) == "/show"
+    assert browser.see("/show")? == "Taylor; caf\u{e9} Saved!"
+    assert browser.see("/show")? == "Taylor; caf\u{e9} -"
+    let _saved = browser.send(form("/saved"))
+    assert browser.see("/show")? == "Taylor; caf\u{e9} With the redirect"
+
+    let id = browser.see("/id")?
+    assert browser.see("/id")? == id
+    let login = browser.send(form("/login")).body_text()?
+    assert login != id
+    assert browser.see("/id")? == login
+    assert browser.see("/show")?.starts_with("Taylor")
+
+    std.sys.Clock.Test.advance(std.time.seconds(121 * 60))
+    assert browser.see("/show")? == "- -"
+}
+
+fn back_goes_to_the_last_page() needs { http.App } fails { std.Malformed } {
+    let browser = Browser {}
+    let _shown = browser.see("/show?tab=1")?
+    for (name, value) in [("x-requested-with", "XMLHttpRequest"), ("purpose", "prefetch"), ("sec-purpose", "prefetch;prerender")] {
+        let _page = browser.send(http.TestReq.get("/theme").header(name, value))
+    }
+    let _missing = browser.see("/no-such-page")?
+    assert location(browser.send(form("/go-back"))) == "http://localhost/show?tab=1"
+    assert location(browser.send(form("/go-back").header("referer", "https://evil.example/phish"))) == "http://localhost/show?tab=1"
+    assert location(browser.send(form("/go-back").header("referer", "http://localhost/id"))) == "http://localhost/id"
+    assert browser.see("/previous")? == "http://localhost/show?tab=1"
+    assert location(http.call_req(form("/go-back"))) == "http://localhost/"
+}
+
+fn only_web_has_a_session() needs { http.App, laravel.errors.Reported, std.test.Asserts } fails { std.Malformed } {
+    assert http.call_req(http.TestReq.get("/api/started")).body_text()? == "false"
+    assert http.call_req(http.TestReq.get("/api/remember")).status == 500
+    laravel.errors.assert_reported("there's no session: only routes in the `web` group have one, started by StartSession")
+    assert location(http.call_req(http.TestReq.get("/api/saved"))) == "/show"
+}
+
+fn invalid_input_goes_back() needs { http.App } fails { std.Malformed } {
+    let browser = Browser {}
+    let _page = browser.see("/show")?
+    let sent = browser.send(form("/signup", "email=bad&password=secret&note=${std.text.repeat("n", 300_000)}"))
+    assert sent.status == 302
+    assert location(sent) == "http://localhost/show"
+    let kept = browser.see("/old")?
+    assert kept.contains("\"errors\":{\"default\":{\"email\":[\"The email field must be a valid email address.\"]}}")
+    assert kept.contains("\"_old_input\":{\"email\":\"bad\"}")
+    assert !kept.contains("secret")
+
+    let message = "{\"message\":\"The email field must be a valid email address.\",\"errors\":{\"email\":[\"The email field must be a valid email address.\"]}}"
+    let json = browser.send(form("/signup").header("accept", "application/json"))
+    assert json.status == 422
+    assert json.body_text()? == message
+    assert http.call_req(form("/api/signup")).body_text()? == message
+}
+
+fn signed_out_sessions_end() needs { http.App } fails { std.Malformed } {
+    let browser = Browser {}
+    let _remembered = browser.send(form("/remember"))
+    let stolen = Browser { cookies: browser.cookies.clone() }
+    let _bye = browser.send(form("/logout"))
+    assert browser.see("/show")? == "- -"
+    assert stolen.see("/show")? == "- -"
+}
+
+test "sessions persist, flash once, and invalid or forged requests are refused" {
+    provide {
+        WebServices, Store.Memory, laravel.crypt.Crypt.Live(key()?), laravel.errors.Errors.Live(testing()), laravel.http.Kernel.Dispatch,
+        PreventRequestForgery(testing(), laravel.config.Session {}, Forgery { except: ["webhooks/*"] }), StartSession(testing(), laravel.config.Session {}),
+        laravel.http.EncryptCookies([]), laravel.http.Kernel.Routing
+    } {
+        sessions_work()?
+        back_goes_to_the_last_page()?
+        only_web_has_a_session()?
+        invalid_input_goes_back()?
+        other_sites_need_the_token()?
+        only_the_xsrf_cookie_counts()?
+    }
+}
+
+test "sessions work the same in files, encrypted" {
+    let config = laravel.config.Session { encrypt: true, lottery: laravel.Lottery { wins: 0, out_of: 1 } }
+    provide {
+        WebServices, Store.File("/sessions"), laravel.crypt.Crypt.Live(key()?), laravel.errors.Errors.Live(testing()), laravel.http.Kernel.Dispatch,
+        PreventRequestForgery(testing(), config.clone(), Forgery {}), StartSession(testing(), config.clone()),
+        laravel.http.EncryptCookies([]), laravel.http.Kernel.Routing
+    } {
+        // The in-memory files are all as old as the test, so expiry comes last.
+        signed_out_sessions_end()?
+        sessions_work()?
+        let kept = std.sys.Fs.list("/sessions")?
+        assert kept.len() > 0
+        for file in kept { assert !std.sys.Fs.read_text("/sessions/${file.name}")?.contains("_token") }
+    }
+}
+
+test "sessions work the same in their cookie, up to what browsers keep" {
+    provide {
+        WebServices, Store.Cookie, laravel.crypt.Crypt.Live(key()?), laravel.errors.Errors.Live(testing()), laravel.http.Kernel.Dispatch,
+        PreventRequestForgery(testing(), laravel.config.Session {}, Forgery {}), StartSession(testing(), laravel.config.Session {}),
+        laravel.http.EncryptCookies([]), laravel.http.Kernel.Routing
+    } {
+        sessions_work()?
+        assert http.call_req(form("/notes", "length=1500")).status == 200
+        assert http.call_req(form("/notes", "length=2500")).status == 500
+        let told = false
+        for error in laravel.errors.reported() { if error.message.contains("browsers ignore cookies over 4096 bytes") { told = true } }
+        assert told
+    }
+}
+
+fn refuses_cookie(config: laravel.config.Session, request: laravel.http.Request) -> bool {
+    try {
+        refuse_readable_cookie(config, request)?
+        false
+    } catch { laravel.Error { .. } => true }
+}
+
+test "a session cookie left readable is refused" {
+    let config = laravel.config.Session {}
+    let request = laravel.http.Request.new(.Get, "/")
+    assert refuses_cookie(config, request)
+    request.decrypted = .Some([])
+    assert !refuses_cookie(config, request)
+    request.unencrypted = ["laravel_session"]
+    assert refuses_cookie(config, request)
+}
+
+test "the browser sees only encrypted cookies with the configured attributes" {
+    let app = laravel.config.App { url: "https://shop.test" }
+    let config = laravel.config.Session { domain: .Some("shop.test"), same_site: .Strict }
+    provide {
+        WebServices, Store.Memory, laravel.crypt.Crypt.Live(key()?), laravel.errors.Errors.Live(testing()), laravel.http.Kernel.Dispatch,
+        PreventRequestForgery(app.clone(), config.clone(), Forgery { allow_same_site: true }), StartSession(app, config), laravel.http.EncryptCookies([]),
+        laravel.http.Kernel.Routing
+    } {
+        let browser = Browser {}
+        let response = browser.send(http.TestReq.get("/theme"))
+        assert response.body_text()? == "none"
+        assert browser.see("/theme")? == "dark"
+        let lines = response.headers_all("set-cookie")
+        assert lines.len() == 3
+        for line in lines {
+            if line.starts_with("theme=") { assert !line.contains("dark"); continue }
+            assert line.contains("; Secure") && line.contains("SameSite=Strict") && line.contains("Domain=shop.test") && line.contains("Max-Age=7200")
+            assert line.contains("HttpOnly") == line.starts_with("laravel_session=")
+        }
+        assert http.call_req(http.TestReq.post("/remember").header("sec-fetch-site", "same-site")).status == 302
+        assert http.call_req(cross_form("")).status == 403
+    }
+}

@@ -1,0 +1,48 @@
+namespace laravel.http
+
+priv layer Theme: Kernel {
+    fn handle(mut request: Request) -> Response {
+        Response.text(request.cookie("theme") ?? "none")
+            .with_cookie(laravel.cookie.Cookie.new("theme", "caf\u{e9}; dark"))
+            .with_cookie(laravel.cookie.Cookie.new("open", "yes"))
+    }
+}
+
+const LARAVEL_COOKIE: str = "eyJpdiI6InFmNWt0T1ArMnBpRDdmQjZ4eVdzWFE9PSIsInZhbHVlIjoiQzJ1VkMwSmNQSFlvYldrdU1hd1RuVW9ZMTI2S1FGN2JEUlhKaXZxaXBMaEJkOUpnYWg5ZTUxd3VTcDFoS0lrYiIsIm1hYyI6IjQ1OWUzNmM2ZDBkMDFhYWU3YzM5ODAzMjZhYjc2MWY4OGFlODMyMWQyNTU5YTE5Y2Q2MmExZWEwZTQ4ZTQ4NzYiLCJ0YWciOiIifQ=="
+
+fn sevens() -> laravel.crypt.Encrypter fails { laravel.crypt.KeyError } {
+    laravel.crypt.Encrypter.new("base64:BwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwc=", .Aes256Cbc)?
+}
+
+fn web_request(cookie: str) -> Request {
+    let request = Request.new(.Get, "/").with_header("cookie", cookie)
+    request.matched = .Some(laravel.routing.Route.get("/", "x").with_middleware("cookies"))
+    request
+}
+
+test "Laravel's cookies can be read" {
+    assert decrypt_cookie(sevens()?, "theme", LARAVEL_COOKIE) == .Some("dark")
+    assert decrypt_cookie(sevens()?, "other", LARAVEL_COOKIE) is .None
+}
+
+test "cookies are encrypted on the way out and decrypted on the way in" {
+    let encrypter = sevens()?
+    provide { std.sys.Random.Live, laravel.crypt.Crypt.Live(encrypter.clone()), Theme, EncryptCookies(["open"]) } {
+        let response = Kernel.handle(mut web_request("theme=$LARAVEL_COOKIE"))
+        assert (response.body_text() ?? "") == "dark"
+        assert (response.cookie("open") ?? "") == "yes"
+        let sealed = (response.cookie("theme") ?? "").to_owned()
+        assert !sealed.contains("dark")
+        assert decrypt_cookie(encrypter, "theme", sealed) == .Some("caf\u{e9}; dark")
+        for forged in ["dark", "", "e30="] { assert (Kernel.handle(mut web_request("theme=$forged")).body_text() ?? "") == "none" }
+    }
+}
+
+test "routes outside the web group keep their cookies readable" {
+    provide { std.sys.Random.Live, laravel.crypt.Crypt.Live(sevens()?), Theme, EncryptCookies([]) } {
+        let request = Request.new(.Get, "/").with_header("cookie", "theme=light")
+        let response = Kernel.handle(mut request)
+        assert (response.body_text() ?? "") == "light"
+        assert (response.cookie("open") ?? "") == "yes"
+    }
+}
