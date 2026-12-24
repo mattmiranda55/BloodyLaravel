@@ -1,0 +1,94 @@
+/// How a variable's text becomes a typed setting.
+namespace laravel.config
+
+/// Why a variable's text isn't valid for the type it was read as.
+@derive(Eq, Show)
+pub struct Unreadable { pub reason: str }
+
+/// A type an environment variable can be read as.
+pub trait Value {
+    /// Reads `raw`, which has its quotes removed and is never blank.
+    fn from_env_text(raw: str) -> Self from {} fails { Unreadable }
+}
+
+/// The failure for a value that isn't one of the known options, such as a log format.
+pub fn unknown_value(value: str, expected: str) -> Unreadable {
+    Unreadable { reason: "`$value` isn't one of: $expected" }
+}
+
+impl Value for str {
+    fn from_env_text(raw: str) -> str fails { Unreadable } { raw.clone() }
+}
+
+/// `true`, `(true)`, `1`, `on` and `yes` read as `true`, and `false`, `(false)`, `0`, `off` and
+/// `no` as `false`, in any letter case.
+impl Value for bool {
+    fn from_env_text(raw: str) -> bool fails { Unreadable } {
+        match std.text.ascii_lower_str(raw) {
+            "true" | "1" | "on" | "yes" | "(true)" => true
+            "false" | "0" | "off" | "no" | "(false)" => false
+            _ => fail Unreadable { reason: "provided string was not `true` or `false`" }
+        }
+    }
+}
+
+impl Value for u8 {
+    fn from_env_text(raw: str) -> u8 fails { Unreadable } { unsigned(raw, 255)?.to_u8() }
+}
+
+impl Value for u16 {
+    fn from_env_text(raw: str) -> u16 fails { Unreadable } { unsigned(raw, 65535)?.to_u16() }
+}
+
+impl Value for u32 {
+    fn from_env_text(raw: str) -> u32 fails { Unreadable } { unsigned(raw, 4294967295)?.to_u32() }
+}
+
+impl Value for u64 {
+    fn from_env_text(raw: str) -> u64 fails { Unreadable } { unsigned(raw, std.u64.MAX)? }
+}
+
+impl Value for i64 {
+    fn from_env_text(raw: str) -> i64 fails { Unreadable } {
+        try { std.num.parse_i64(raw)? } catch {
+            std.Malformed { .. } => fail not_digits()
+            std.Overflow {} => fail Unreadable { reason: "number too large to fit in target type" }
+        }
+    }
+}
+
+impl Value for f64 {
+    fn from_env_text(raw: str) -> f64 fails { Unreadable } {
+        try { std.num.parse_f64(raw)? } catch {
+            std.Malformed { .. } => fail Unreadable { reason: "invalid float literal" }
+        }
+    }
+}
+
+priv fn not_digits() -> Unreadable { Unreadable { reason: "invalid digit found in string" } }
+
+priv fn unsigned(raw: str, max: u64) -> u64 fails { Unreadable } {
+    let n = try { std.num.parse_u64(raw)? } catch {
+        std.Malformed { .. } => fail not_digits()
+        std.Overflow {} => fail Unreadable { reason: "number too large to fit in target type" }
+    }
+    if n > max { fail Unreadable { reason: "number too large to fit in target type" } }
+    n
+}
+
+/// A whole number of `unit`s, each `seconds` long.
+priv fn whole(raw: str, unit: str, seconds: u64) -> std.time.Duration fails { Unreadable } {
+    let count = std.num.parse_u64(raw) ?? fail Unreadable { reason: "it isn't a whole number of $unit" }
+    if count > 9_223_372_036 / seconds { fail Unreadable { reason: "it's too many $unit" } }
+    std.time.seconds((count * seconds).to_i64())
+}
+
+/// Splits a list held in one variable. Each item is trimmed, and empty items are left out.
+pub fn split_list(list: str, separator: str) -> Vec<str> {
+    let items: Vec<str> = []
+    for item in list.split(separator) {
+        let trimmed = item.trim()
+        if !trimmed.is_empty() { items.push(trimmed) }
+    }
+    items
+}

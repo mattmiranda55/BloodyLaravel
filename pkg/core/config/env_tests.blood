@@ -1,0 +1,115 @@
+namespace laravel.config
+
+priv fn problems(env: Env) -> str {
+    try { env.validate()?; "" } catch { e => "$e" }
+}
+
+test "booleans accept common words in any case" {
+    for word in ["1", "on", "YES", "TRUE", "(true)"] {
+        let env = Env.from_pairs([("FLAG", word.clone())])
+        assert env.get_bool("FLAG") == .Some(true)
+        assert problems(env) == ""
+    }
+    for word in ["0", "off", "no", "False", "(false)"] {
+        let env = Env.from_pairs([("FLAG", word.clone())])
+        assert env.get_bool("FLAG") == .Some(false)
+    }
+}
+
+test "null and empty are no value" {
+    for blank in ["", "null", "(null)", "NULL", "empty", "(empty)", "\"null\"", "'(empty)'", "\"\""] {
+        assert Env.from_pairs([("SESSION_DOMAIN", blank.clone())]).get("SESSION_DOMAIN") is .None
+    }
+}
+
+test "matching quotes around values are removed" {
+    for case in [("\"My App\"", "My App"), ("'My App'", "My App"), ("My \"App\"", "My \"App\""), ("\"My App'", "\"My App'"), ("\"", "\"")] {
+        assert (Env.from_pairs([("APP_NAME", case.0.clone())]).get("APP_NAME") ?? "") == case.1
+    }
+}
+
+test "quoted values parse as their type" {
+    let env = Env.from_pairs([("APP_DEBUG", "\"true\""), ("SESSION_LIFETIME", "'60'"), ("COUNT", "1")])
+    assert env.get_bool("APP_DEBUG") == .Some(true)
+    assert env.get_u64("SESSION_LIFETIME") == .Some(60)
+    assert env.get_u64("COUNT") == .Some(1)
+    assert problems(env) == ""
+}
+
+test "validating lists every invalid variable once" {
+    let env = Env.from_pairs([("APP_DEBUG", "maybe"), ("SESSION_LIFETIME", "forever"), ("SERVER_PORT", "70000")])
+    let _ = env.get_bool("APP_DEBUG")
+    let _ = env.get_bool("APP_DEBUG")
+    assert env.require_as<u64>("SESSION_LIFETIME") == 0
+    assert env.get_u16("SERVER_PORT") is .None
+    assert env.require("STRIPE_KEY") == ""
+    assert problems(env) == "the environment is invalid:\n  - `APP_DEBUG` is set to `maybe`, which is invalid: provided string was not `true` or `false`\n  - `SESSION_LIFETIME` is set to `forever`, which is invalid: invalid digit found in string\n  - `SERVER_PORT` is set to `70000`, which is invalid: number too large to fit in target type\n  - `STRIPE_KEY` is required, but isn't set"
+}
+
+test "lengths of time name their unit" {
+    let env = Env.from_pairs([("A", "2h"), ("B", "30s"), ("C", "18446744073709551615"), ("D", "5")])
+    assert env.get_minutes("A") is .None
+    assert env.get_seconds("B") is .None
+    assert env.get_minutes("C") is .None
+    assert env.get_minutes("D") == .Some(std.time.seconds(300))
+    let text = problems(env)
+    assert text.contains("`A` is set to `2h`, which is invalid: it isn't a whole number of minutes")
+    assert text.contains("`B` is set to `30s`, which is invalid: it isn't a whole number of seconds")
+    assert text.contains("it's too many minutes")
+}
+
+test "lists are split, trimmed and left without empty items" {
+    let env = Env.from_pairs([("ROLES", "admin, editor,,")])
+    assert (env.get_list("ROLES", ",") ?? []) == ["admin", "editor"]
+    assert env.get_list("NONE", ",") is .None
+}
+
+test "showing an environment hides its values" {
+    let text = "${Env.from_pairs([("APP_KEY", "base64:secret")])}"
+    assert text.contains("APP_KEY")
+    assert !text.contains("secret")
+}
+
+test "dotenv is read after the process's variables" {
+    provide { std.sys.Env.Test, std.sys.MemFs } {
+        std.sys.Env.Test.set("PATH", "/bin")
+        std.sys.write_text(".env", "NAME=Laravel\nPATH=/from/dotenv\nHOME=$${PATH}\n")?
+        let env = Env.from_process()
+        assert (env.get("NAME") ?? "") == "Laravel"
+        assert (env.get("PATH") ?? "") == "/bin"
+        assert (env.get("HOME") ?? "") == "/bin"
+        assert env.take_dotenv().len() == 3
+        assert env.take_dotenv().is_empty()
+    }
+}
+
+test "a broken or missing dotenv is reported or ignored" {
+    provide { std.sys.Env.Test, std.sys.MemFs } {
+        assert problems(Env.from_process()) == ""
+        std.sys.write_text(".env", "KEY=hunter2 secret\n")?
+        assert problems(Env.from_process()) == "the environment is invalid:\n  - `.env`: line 1 (`KEY`) is invalid"
+    }
+}
+
+test "a testing directory prefers its own file over dotenv" {
+    provide { std.sys.Env.Test, std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/app")?
+        std.sys.write_text("/app/.env", "FROM_DOTENV=yes\nSHARED=dotenv\nBLANK=\n")?
+        let env = Env.from_testing_dir("/app")
+        env.set_fallbacks([("SHARED", "fallback"), ("BLANK", "filled")])
+        assert (env.get("FROM_DOTENV") ?? "") == "yes"
+        assert (env.get("SHARED") ?? "") == "dotenv"
+        assert (env.get("BLANK") ?? "") == "filled"
+        assert env.take_dotenv().is_empty()
+
+        std.sys.write_text("/app/.env.testing", "SHARED=testing\n")?
+        let testing = Env.from_testing_dir("/app")
+        assert (testing.get("SHARED") ?? "") == "testing"
+        assert testing.get("FROM_DOTENV") is .None
+
+        std.sys.write_text("/app/.env.testing", "BROKEN LINE WITHOUT EQUALS\n")?
+        let broken = Env.from_testing_dir("/app")
+        assert problems(broken).contains(".env.testing")
+        assert broken.get("FROM_DOTENV") is .None
+    }
+}

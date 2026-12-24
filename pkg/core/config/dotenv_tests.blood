@@ -1,0 +1,61 @@
+namespace laravel.config.dotenv
+
+priv fn mistake(contents: str) -> str {
+    try { let _ = parse(contents)?; "" } catch { Invalid { message } => message }
+}
+
+test "dotenv reads assignments however they're written" {
+    let vars = parse("\u{feff}APP_NAME=Laravel\nexport APP_KEY=one\n  APP_KEY = two\n# APP_KEY=three\n")?
+    assert (value(vars, "APP_NAME") ?? "") == "Laravel"
+    assert (value(vars, "APP_KEY") ?? "") == "one"
+    assert vars.len() == 3
+}
+
+test "dotenv lines assign variables" {
+    for line in ["APP_KEY=", "export APP_KEY=base64:x", "APP_KEY = \"x\"", "\u{feff}APP_KEY=x"] {
+        assert assigns(line, "APP_KEY")
+    }
+    for line in ["# APP_KEY=x", "APP_KEYS=x", "APP_NAME=APP_KEY", ""] {
+        assert !assigns(line, "APP_KEY")
+    }
+}
+
+test "dotenv mistakes name the line and variable without the values" {
+    assert mistake("APP_NAME=Laravel\nMAIL_PASSWORD=hunter2 secret\nAPP_KEY=base64:secret\n") == "line 2 (`MAIL_PASSWORD`) is invalid"
+    assert mistake("APP_NAME=Laravel\n\nexport APP_KEY=\"base64:secret\nDB_PASSWORD=secret\n") == "line 3 (`APP_KEY`) is invalid"
+    assert mistake("MAIL_PASSWORD sesame") == "line 1 is invalid"
+    assert mistake("MAIL_PASSWORD sesame=tail") == "line 1 is invalid"
+    assert mistake("A=\"two\nlines\"\nB=x y") == "line 3 (`B`) is invalid"
+}
+
+test "dotenv values keep quotes, comments and references apart" {
+    let vars = parse(r#"
+APP_NAME="My Application" # the name
+MAIL_FROM_NAME="${APP_NAME} Support"
+DATABASE_URL='postgres://app:s3cr$t@127.0.0.1/app'
+ESCAPED="a\n\"b\" \$x"
+HASH=a#b
+EMPTY=
+COMMENTED= # nothing
+MISSING=[${NOPE}]
+SHORT=$HASH-c
+"#)?
+    let read = [vars[0].1.clone(), vars[1].1.clone(), vars[2].1.clone(), vars[3].1.clone(), vars[4].1.clone(), vars[5].1.clone(), vars[6].1.clone(), vars[7].1.clone(), vars[8].1.clone()]
+    assert read[0] == "My Application"
+    assert read[1] == "My Application Support"
+    assert read[2] == "postgres://app:s3cr$$t@127.0.0.1/app"
+    assert read[3] == "a\n\"b\" $$x"
+    assert read[4] == "a#b"
+    assert read[5] == ""
+    assert read[6] == ""
+    assert read[7] == "[]"
+    assert read[8] == "a#b-c"
+}
+
+test "dotenv references prefer the process" {
+    let process: Map<str, str> = Map.new()
+    process.insert("HOST", "process")
+    let vars = parse_with("HOST=file\nURL=http://$${HOST}\r\nNEXT=1\r\n", process)?
+    assert (value(vars, "URL") ?? "") == "http://process"
+    assert (value(vars, "NEXT") ?? "") == "1"
+}

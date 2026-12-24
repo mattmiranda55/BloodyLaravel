@@ -1,0 +1,194 @@
+/// Parses `.env` files the way Laravel for Rust does: quotes, escapes, comments, `export`,
+/// multi-line quoted values, and `$NAME` or `${NAME}` references.
+namespace laravel.config.dotenv
+
+/// A syntax mistake. The message names the line and the variable, and never includes the line's
+/// text, which may hold secrets.
+@derive(Eq, Show)
+pub struct Invalid { pub message: str }
+
+@derive(Copy)
+priv struct Cursor {
+    at: u64 = 0
+    line: u64 = 1
+}
+
+priv struct Scope {
+    process: Map<str, str>
+    file: Map<str, str>
+}
+
+/// The assignments in `contents`, in order.
+pub fn parse(contents: str) -> Vec<(str, str)> fails { Invalid } {
+    parse_with(contents, Map.new())?
+}
+
+/// The assignments in `contents`. A reference such as `${NAME}` reads `process` first, then the
+/// lines above it.
+pub fn parse_with(contents: str, process: Map<str, str>) -> Vec<(str, str)> fails { Invalid } {
+    let scope = Scope { process: process.clone(), file: Map.new() }
+    let vars: Vec<(str, str)> = []
+    let c = Cursor {}
+    if contents.starts_with("\u{feff}") { c.at = 3 }
+    while c.at < contents.len() {
+        skip_blank(contents, mut c)
+        if c.at >= contents.len() { break }
+        if contents.byte(c.at) == '\n' {
+            c.at += 1
+            c.line += 1
+            continue
+        }
+        if contents.byte(c.at) == '#' {
+            skip_line(contents, mut c)
+            continue
+        }
+        let line = c.line
+        let .Some(name) = assigned(contents, mut c) else { fail Invalid { message: "line $line is invalid" } }
+        let .Some(value) = read_value(contents, mut c, scope) else {
+            fail Invalid { message: "line $line (`$name`) is invalid" }
+        }
+        scope.file.insert(name.clone(), value.clone())
+        vars.push((name, value))
+    }
+    vars
+}
+
+/// Whether `line` assigns `key`, however it's written.
+pub fn assigns(line: str, key: str) -> bool {
+    let vars = parse(line) ?? []
+    vars.len() == 1 && vars[0].0 == key
+}
+
+/// The first value `vars` has for `key`.
+pub fn value(vars: Vec<(str, str)>, key: str) -> Option<str> {
+    for v in vars {
+        if v.0 == key { return .Some(v.1.clone()) }
+    }
+    .None
+}
+
+priv fn is_blank(b: u8) -> bool { b == ' ' || b == '\t' || b == '\r' }
+
+priv fn skip_blank(text: str, mut c: Cursor) {
+    while c.at < text.len() && is_blank(text.byte(c.at)) { c.at += 1 }
+}
+
+priv fn skip_line(text: str, mut c: Cursor) {
+    while c.at < text.len() && text.byte(c.at) != '\n' { c.at += 1 }
+}
+
+priv fn is_letter(b: u8) -> bool { (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') }
+
+priv fn is_digit(b: u8) -> bool { b >= '0' && b <= '9' }
+
+priv fn key(text: str, mut c: Cursor) -> Option<str> {
+    let start = c.at
+    if start >= text.len() || !(is_letter(text.byte(start)) || text.byte(start) == '_') { return .None }
+    while c.at < text.len() {
+        let b = text.byte(c.at)
+        if !(is_letter(b) || is_digit(b) || b == '_' || b == '.') { break }
+        c.at += 1
+    }
+    .Some(text[start..c.at].clone())
+}
+
+priv fn eat_equals(text: str, mut c: Cursor) -> bool {
+    skip_blank(text, mut c)
+    let found = c.at < text.len() && text.byte(c.at) == '='
+    if found { c.at += 1 }
+    found
+}
+
+/// Reads `NAME =` or `export NAME =` and leaves the cursor after the equals sign.
+priv fn assigned(text: str, mut c: Cursor) -> Option<str> {
+    let .Some(first) = key(text, mut c) else { return .None }
+    if eat_equals(text, mut c) { return .Some(first) }
+    if first != "export" { return .None }
+    let .Some(name) = key(text, mut c) else { return .None }
+    if eat_equals(text, mut c) { .Some(name) } else { .None }
+}
+
+/// Reads a value up to and including its line's end, or `.None` for a mistake.
+priv fn read_value(text: str, mut c: Cursor, scope: Scope) -> Option<str> {
+    skip_blank(text, mut c)
+    let out = std.bytes.Bytes.new()
+    let n = text.len()
+    let quote: u8 = 0
+    let ended = false
+    let started = false
+    while c.at < n {
+        let b = text.byte(c.at)
+        if quote == 0 && (b == '\n' || (b == '\r' && c.at + 1 < n && text.byte(c.at + 1) == '\n')) { break }
+        if b == '\n' { c.line += 1 }
+        if ended || !started && b == '#' {
+            if b == '#' {
+                skip_line(text, mut c)
+                break
+            }
+            if !is_blank(b) { return .None }
+            c.at += 1
+            continue
+        }
+        started = true
+        if quote == '\'' {
+            if b == '\'' { quote = 0 } else { out.push_byte(b) }
+        } else if b == '\\' {
+            c.at += 1
+            if c.at >= n { return .None }
+            let escaped = text.byte(c.at)
+            if escaped == 'n' {
+                out.push_byte('\n')
+            } else if escaped == '\\' || escaped == '\'' || escaped == '"' || escaped == '$' || escaped == ' ' {
+                out.push_byte(escaped)
+            } else {
+                return .None
+            }
+        } else if b == '$' {
+            c.at += 1
+            if !substitute(text, mut c, scope, mut out) { return .None }
+            continue
+        } else if b == '"' {
+            quote = if quote == 0 { '"' } else { 0 }
+        } else if quote == '"' {
+            out.push_byte(b)
+        } else if b == '\'' {
+            quote = '\''
+        } else if is_blank(b) {
+            ended = true
+        } else {
+            out.push_byte(b)
+        }
+        c.at += 1
+    }
+    if quote != 0 { return .None }
+    skip_blank(text, mut c)
+    if c.at < n && text.byte(c.at) == '\n' {
+        c.at += 1
+        c.line += 1
+    }
+    .Some(out.to_str() ?? "")
+}
+
+/// Appends the variable after a `$`. An unbraced name is letters and digits.
+priv fn substitute(text: str, mut c: Cursor, scope: Scope, mut out: std.bytes.Bytes) -> bool {
+    let braced = c.at < text.len() && text.byte(c.at) == '{'
+    if braced { c.at += 1 }
+    let start = c.at
+    while c.at < text.len() {
+        let b = text.byte(c.at)
+        if braced && (b == '}' || b == '\n') { break }
+        if !braced && !(is_letter(b) || is_digit(b)) { break }
+        c.at += 1
+    }
+    let name = text[start..c.at].clone()
+    if braced {
+        if c.at >= text.len() || text.byte(c.at) != '}' { return false }
+        c.at += 1
+    }
+    if scope.process.get_view(name) is .Some(found) {
+        out.push_str(found)
+    } else if scope.file.get_view(name) is .Some(found) {
+        out.push_str(found)
+    }
+    true
+}
