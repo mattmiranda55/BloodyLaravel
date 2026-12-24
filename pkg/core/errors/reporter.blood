@@ -1,0 +1,78 @@
+/// Reporting failures: to the log, to an application's own tracker, or to a list in tests.
+///
+/// A failure is an error whose status is 500 or higher. Any other status is an expected outcome,
+/// which nothing reports.
+namespace laravel.errors
+
+/// Receives the failures that [[report]] lets through.
+///
+/// To send every failure to an error tracker as well, wrap a layer:
+/// `pub layer Reporter.Tracker: Reporter needs { Reporter, .. }`, and call `Reporter.record(error)`
+/// in its `record` to pass the failure on.
+pub shareable service Reporter {
+    fn record(error: laravel.Error)
+}
+
+/// Reports `error` and carries on, when it's a failure. Answers whether it was one.
+///
+/// Expected outcomes are skipped, so `report(laravel.abort(404))` does nothing.
+pub fn report(error: laravel.Error) -> bool needs { Reporter } {
+    if !is_failure(error) { return false }
+    Reporter.record(error)
+    true
+}
+
+/// Reports the error of a `Result` and answers its value, if it has one:
+/// `report_error(try recommendations()) ?? []`.
+pub fn report_error<T>(move result: Result<T, laravel.Error>) -> Option<T> needs { Reporter } {
+    match move result {
+        .Ok(value) => .Some(value)
+        .Err(e) => {
+            let _ = report(e)
+            .None
+        }
+    }
+}
+
+/// Whether `error` is a failure rather than an expected outcome: its status is 500 or higher.
+pub fn is_failure(error: laravel.Error) -> bool { error.status >= 500 }
+
+/// The message a client may see.
+///
+/// For a status below 500, it's the error's message without the context that was added for
+/// developers. A failure answers `Server Error`, unless `laravel.abort_with` raised it for the
+/// client, or `debug` shows everything.
+pub fn public_message(error: laravel.Error, debug: bool) -> str {
+    if is_failure(error) && debug { return error.describe() }
+    if is_failure(error) && !error.public { return "Server Error" }
+    laravel.Error { causes: [], ..error.clone() }.describe()
+}
+
+/// Logs each failure as an `error` line for the `laravel::errors` target. The line's message is the
+/// error's, and its fields are the `type` (the error's `kind`, when it has one) and the `causes` as
+/// a JSON list, when it has any.
+pub layer Reporter.Log: Reporter needs { std.Log } {
+    fn record(error: laravel.Error) {
+        let causes = std.json.encode(causes_of(error))
+        let fields: Vec<std.log.Field> = []
+        if !error.kind.is_empty() { fields.push(.Str("type", error.kind)) }
+        if !error.causes.is_empty() { fields.push(.Str("causes", causes)) }
+        std.Log.log(.Error, "laravel::errors", error.describe(), fields)
+    }
+}
+
+/// Leaves out the failures of these kinds, such as `["ConnectionFailed"]`, and passes the others to
+/// the reporter it wraps. They still render as errors.
+pub layer Reporter.Except(move kinds: Vec<str>): Reporter needs { Reporter } {
+    fn record(error: laravel.Error) {
+        if !kinds.contains(error.kind) { Reporter.record(error) }
+    }
+}
+
+/// What the first context led to: the later contexts, and the message.
+priv fn causes_of(error: laravel.Error) -> Vec<str> {
+    let causes: Vec<str> = []
+    for i in 1..error.causes.len() { causes.push(error.causes[i].clone()) }
+    causes.push(laravel.Error { causes: [], ..error.clone() }.describe())
+    causes
+}

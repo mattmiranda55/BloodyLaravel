@@ -1,0 +1,49 @@
+/// Checking what a test reported.
+namespace laravel.errors
+
+/// The failures that [[Reporter.Fake]] recorded.
+pub shareable service Reported {
+    fn all() -> Vec<laravel.Error> from {}
+}
+
+/// Records failures instead of logging them. It provides both services:
+/// `provide { laravel.errors.Reporter.Fake } { .. }`.
+pub layer Reporter.Fake: Reporter, Reported {
+    let state: std.sync.Shared<std.sync.Mutex<Vec<laravel.Error>>> = no_errors()
+
+    fn record(error: laravel.Error) {
+        std.sync.Shared.with_mutex(state) { mut errors => errors.push(error.clone()) }
+    }
+    fn all() -> Vec<laravel.Error> { std.sync.Shared.with_mutex(state) { mut errors => errors.clone() } }
+}
+
+priv fn no_errors() -> std.sync.Shared<std.sync.Mutex<Vec<laravel.Error>>> { std.sync.Shared.new_mutex<Vec<laravel.Error>>([]) }
+
+/// Every failure reported so far, in order.
+pub fn reported() -> Vec<laravel.Error> needs { Reported } { Reported.all() }
+
+/// Checks that a failure of this kind, or with this message, was reported.
+pub fn assert_reported(which: str) needs { Reported, std.test.Asserts } {
+    std.test.assert_msg(was_reported(which), "Expected a reported error `$which`.${listed()}")
+}
+
+/// Checks that no failure of this kind, or with this message, was reported.
+pub fn assert_not_reported(which: str) needs { Reported, std.test.Asserts } {
+    std.test.assert_msg(!was_reported(which), "Expected no reported error `$which`.${listed()}")
+}
+
+/// Checks that nothing was reported.
+pub fn assert_nothing_reported() needs { Reported, std.test.Asserts } {
+    std.test.assert_msg(Reported.all().is_empty(), "Expected no reported errors.${listed()}")
+}
+
+priv fn was_reported(which: str) -> bool needs { Reported } {
+    Reported.all().any { e => e.kind == which || e.message == which || e.describe() == which }
+}
+
+priv fn listed() -> str needs { Reported } {
+    let out = " Reported:"
+    for e in Reported.all() { out.push("\n  ${e.describe()}") }
+    if Reported.all().is_empty() { out.push(" nothing") }
+    out
+}

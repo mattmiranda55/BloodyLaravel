@@ -1,0 +1,77 @@
+namespace laravel.errors
+
+test "only failures are reported" {
+    provide { Reporter.Fake } {
+        assert !report(laravel.abort(404))
+        assert !report(laravel.Error.invalid_field("email", "Taken."))
+        assert_nothing_reported()
+        assert report(laravel.Error.msg("the cache is down"))
+        assert report(laravel.abort_with(503, "Back soon.").with_kind("Maintenance"))
+        assert_reported("the cache is down")
+        assert_reported("Maintenance")
+        assert_not_reported("Not Found")
+        assert reported().len() == 2
+    }
+}
+
+priv fn failing() -> u64 fails { laravel.Error } { fail laravel.Error.msg("no recommendations") }
+
+test "report_error carries on with the value or without it" {
+    provide { Reporter.Fake } {
+        assert report_error(try failing()) == .None
+        let fine: Result<u64, laravel.Error> = .Ok(4)
+        assert report_error(fine) == .Some(4)
+        assert_reported("no recommendations")
+        assert reported().len() == 1
+    }
+}
+
+test "ignored kinds aren't reported" {
+    provide { Reporter.Fake, Reporter.Except(["ConnectionFailed"]) } {
+        assert report(laravel.Error.msg("refused").with_kind("ConnectionFailed"))
+        assert_nothing_reported()
+        assert report(laravel.Error.msg("broken"))
+        assert_reported("broken")
+    }
+}
+
+test "public messages hide what a failure says" {
+    let context = laravel.abort(404).context("loading invoice 42")
+    assert public_message(context, false) == "Not Found"
+    assert public_message(context, true) == "Not Found"
+    let failure = laravel.Error.msg("the disk is full").context("saving the invoice")
+    assert public_message(failure, false) == "Server Error"
+    assert public_message(failure, true) == "saving the invoice: the disk is full"
+    let upgrade = laravel.abort_with(503, "We're upgrading.").context("deploying")
+    assert public_message(upgrade, false) == "We're upgrading."
+}
+
+/// Keeps the lines a test logs.
+priv service Lines { fn all() -> Vec<str> from {} }
+
+priv fn no_lines() -> std.sync.Shared<std.sync.Mutex<Vec<str>>> { std.sync.Shared.new_mutex<Vec<str>>([]) }
+
+priv layer Lines.Capture: std.Log, Lines {
+    let state: std.sync.Shared<std.sync.Mutex<Vec<str>>> = no_lines()
+    fn enabled(_level: std.log.Level, _target: str) -> bool { true }
+    fn emit(level: std.log.Level, target: str, _ctx: Option<std.log.SpanContext>, msg: str, fields: [std.log.Field]) {
+        let line = "${level.as_str()} $target: $msg"
+        for f in fields { if f is .Str(k, v) { line.push(" $k=$v") } }
+        std.sync.Shared.with_mutex(state) { mut lines => lines.push(line.clone()) }
+    }
+    fn begin_span(_level: std.log.Level, _target: str, _parent: Option<std.log.SpanContext>, _name: str, _fields: [std.log.Field]) -> Option<std.log.SpanOpen> { .None }
+    fn end_span(move open: std.log.SpanOpen, _status: std.log.SpanStatus, _fields: [std.log.Field]) { let _ = std.log.SpanOpen.into_parts(move open) }
+    fn all() -> Vec<str> { std.sync.Shared.with_mutex(state) { mut lines => lines.clone() } }
+}
+
+test "a reported failure is logged with its type and causes" {
+    provide { Lines.Capture, Reporter.Log } {
+        assert report(laravel.Error.msg("no such table: posts").context("the post `42` can't be loaded").with_kind("QueryFailed"))
+        assert report(laravel.Error.msg("plain"))
+        assert !report(laravel.abort(403))
+        assert Lines.all() == [
+            "error laravel::errors: the post `42` can't be loaded: no such table: posts type=QueryFailed causes=[\"no such table: posts\"]",
+            "error laravel::errors: plain",
+        ]
+    }
+}
