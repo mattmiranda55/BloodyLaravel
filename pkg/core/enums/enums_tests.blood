@@ -4,7 +4,7 @@ namespace laravel.enums
 @std.Json(rename_all: "snake_case")
 priv enum Status { Pending, OnHold }
 
-@derive(Eq, std.Json)
+@derive(Copy, Eq, std.Json)
 priv enum Shape { Round(u64), Flat }
 
 test "names are the ones in json" {
