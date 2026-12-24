@@ -1,0 +1,158 @@
+/// The store that keeps values and locks in Redis.
+namespace laravel.cache
+
+/// Keeps values on `config.connection` and locks on `config.lock_connection`, so flushing the cache
+/// keeps the locks. Give the two connections different databases. Redis expires entries itself.
+///
+/// ```blood
+/// provide { redis.Manager.Connect(config.redis), Store.Redis(config.cache.redis) } { ... }
+/// ```
+pub layer Store.Redis(move config: laravel.config.Cache.RedisStore): Store needs { laravel.redis.Manager } {
+    fn name() -> str { "redis" }
+
+    fn get(key: str) -> Option<str> fails { StoreError } {
+        text_reply(ask(config.connection, [.Str("GET"), .Str(key.clone())])?)?
+    }
+    fn put(key: str, value: str, ttl: std.time.Duration) fails { StoreError } {
+        let _ = ask(config.connection, put_command(key, value, ttl))?
+    }
+    fn add(key: str, value: str, ttl: std.time.Duration) -> bool fails { StoreError } {
+        set_if_missing(config.connection, key, value, ttl)?
+    }
+    fn increment(key: str, by: i64) -> Option<i64> fails { StoreError } {
+        match count_with(config.connection, INCREMENT, key, ["$by"])? {
+            .Int(value) => .Some(value)
+            _ => .None
+        }
+    }
+    fn increment_or_add(key: str, by: i64, ttl: std.time.Duration) -> i64 fails { StoreError } {
+        match count_with(config.connection, INCREMENT_OR_ADD, key, ["$by", lifetime(ttl)])? {
+            .Int(value) => value
+            other => fail unexpected_reply(other)
+        }
+    }
+    fn forget(key: str) -> bool fails { StoreError } { is_one(ask(config.connection, [.Str("DEL"), .Str(key.clone())])?) }
+    fn flush() fails { StoreError } { let _ = ask(config.connection, [.Str("FLUSHDB")])? }
+    fn compare_and_swap(key: str, current: Option<str>, new: str, ttl: std.time.Duration) -> bool fails { StoreError } {
+        let (has_current, expected) = match current {
+            .Some(value) => ("1", value.clone())
+            .None => ("0", "")
+        }
+        is_one(run(config.connection, COMPARE_AND_SWAP, key, [has_current, expected, new.clone(), lifetime(ttl)])?)
+    }
+    fn touch(key: str, ttl: std.time.Duration) -> bool fails { StoreError } {
+        is_one(ask(config.connection, [.Str("PEXPIRE"), .Str(key.clone()), .Str(lifetime(ttl))])?)
+    }
+    fn many(keys: [str]) -> Vec<Option<str>> fails { StoreError } {
+        if keys.len() == 0 { return [] }
+        let command: Vec<redis.Arg> = [.Str("MGET")]
+        for key in keys { command.push(.Str(key.clone())) }
+        let reply = ask(config.connection, command)?
+        let .Array(found) = reply else { fail unexpected_reply(reply) }
+        let values: Vec<Option<str>> = []
+        for value in found { values.push(text_reply(value)?) }
+        values
+    }
+    fn put_many(values: [(str, str)], ttl: std.time.Duration) fails { StoreError } {
+        if values.len() == 0 { return }
+        let commands: Vec<Vec<redis.Arg>> = []
+        for pair in values { commands.push(put_command(pair.0, pair.1, ttl)) }
+        let _ = try { laravel.redis.connection(config.connection).pipeline { mut pipe =>
+            for command in commands { pipe.command(command) }
+        }? } catch { e => fail StoreError.Failed(e) }
+    }
+
+    fn acquire_lock(name: str, owner: str, ttl: std.time.Duration) -> bool fails { StoreError } {
+        set_if_missing(config.lock_connection, name, owner, ttl)?
+    }
+    fn release_lock(name: str, owner: str) -> bool fails { StoreError } {
+        is_one(run(config.lock_connection, RELEASE_LOCK, name, [owner.clone()])?)
+    }
+    fn force_release_lock(name: str) fails { StoreError } {
+        let _ = ask(config.lock_connection, [.Str("DEL"), .Str(name.clone())])?
+    }
+    fn refresh_lock(name: str, owner: str, ttl: std.time.Duration) -> bool fails { StoreError } {
+        is_one(run(config.lock_connection, REFRESH_LOCK, name, [owner.clone(), lifetime(ttl)])?)
+    }
+    fn lock_owner(name: str) -> Option<str> fails { StoreError } {
+        text_reply(ask(config.lock_connection, [.Str("GET"), .Str(name.clone())])?)?
+    }
+}
+
+priv const INCREMENT: str = "if redis.call('exists', KEYS[1]) == 1 then return redis.call('incrby', KEYS[1], ARGV[1]) end
+return false"
+
+priv const INCREMENT_OR_ADD: str = "redis.call('set', KEYS[1], 0, 'NX', 'PX', ARGV[2])
+return redis.call('incrby', KEYS[1], ARGV[1])"
+
+priv const COMPARE_AND_SWAP: str = "local current = redis.call('get', KEYS[1])
+if (ARGV[1] == '1' and current == ARGV[2]) or (ARGV[1] == '0' and not current) then
+    redis.call('set', KEYS[1], ARGV[3], 'PX', ARGV[4])
+    return 1
+end
+return 0"
+
+priv const RELEASE_LOCK: str = "if redis.call('get', KEYS[1]) == ARGV[1] then return redis.call('del', KEYS[1]) end
+return 0"
+
+priv const REFRESH_LOCK: str = "if redis.call('get', KEYS[1]) == ARGV[1] then return redis.call('pexpire', KEYS[1], ARGV[2]) end
+return 0"
+
+priv fn lifetime(ttl: std.time.Duration) -> str { "${laravel.redis.milliseconds(ttl)}" }
+
+priv fn put_command(key: str, value: str, ttl: std.time.Duration) -> Vec<redis.Arg> {
+    [.Str("PSETEX"), .Str(key.clone()), .Str(lifetime(ttl)), .Str(value.clone())]
+}
+
+priv fn ask(connection: str, command: [redis.Arg]) -> redis.Value needs { laravel.redis.Manager } fails { StoreError } {
+    try { laravel.redis.connection(connection).command(command)? } catch { e => fail StoreError.Failed(e) }
+}
+
+priv fn run(connection: str, script: str, key: str, args: [str]) -> redis.Value needs { laravel.redis.Manager } fails { StoreError } {
+    try { laravel.redis.connection(connection).eval(script, [key.clone()], args)? } catch { e => fail StoreError.Failed(e) }
+}
+
+/// Runs a counter's script. A value that can't be counted is the store's own error, since Redis works.
+priv fn count_with(connection: str, script: str, key: str, args: [str]) -> redis.Value
+    needs { laravel.redis.Manager } fails { StoreError }
+{
+    try { run(connection, script, key, args)? } catch {
+        e => {
+            if e.msg_contains("not an integer") { fail not_an_integer(key) }
+            if e.msg_contains("overflow") { fail overflows(key) }
+            fail e
+        }
+    }
+}
+
+priv fn StoreError.msg_contains(e: StoreError, text: str) -> bool {
+    match e {
+        .Failed(error) => error.message.contains(text)
+        .Unusable(error) => error.message.contains(text)
+    }
+}
+
+priv fn set_if_missing(connection: str, key: str, value: str, ttl: std.time.Duration) -> bool
+    needs { laravel.redis.Manager } fails { StoreError }
+{
+    let reply = ask(connection, [.Str("SET"), .Str(key.clone()), .Str(value.clone()), .Str("NX"), .Str("PX"), .Str(lifetime(ttl))])?
+    !(reply is .Null)
+}
+
+priv fn is_one(reply: redis.Value) -> bool { reply is .Int(n) && n > 0 }
+
+priv fn unexpected_reply(reply: redis.Value) -> StoreError {
+    StoreError.msg("the Redis cache store got an unexpected reply: ${reply.type_name()}")
+}
+
+priv fn text_reply(reply: redis.Value) -> Option<str> fails { StoreError } {
+    match reply {
+        .Null => .None
+        .Bulk(bytes) => {
+            let text = try { std.bytes.to_str(bytes)? } catch { _ => fail StoreError.msg("a cached value isn't UTF-8") }
+            .Some(text)
+        }
+        .SimpleString(text) => .Some(text.clone())
+        other => fail unexpected_reply(other)
+    }
+}

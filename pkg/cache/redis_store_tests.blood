@@ -1,0 +1,93 @@
+namespace laravel.cache
+
+priv fn redis_config() -> laravel.config.Cache.RedisStore {
+    laravel.config.Cache.RedisStore { connection: "cache", lock_connection: "default" }
+}
+
+/// What the store must do on a server, where an entry's lifetime passes in real time.
+priv fn check_redis_store() needs { Store, std.sys.Clock, std.sys.Random } fails { laravel.Error } {
+    put<Vec<str>>("user", ["Taylor"], MINUTE)?
+    assert get<Vec<str>>("user")? == .Some(["Taylor"])
+    assert get<str>("missing")? == .None
+    assert add("claim", "first", MINUTE)?
+    assert !add("claim", "second", MINUTE)?
+    assert increment("visits", 1)? == .None
+    assert increment_or_add("visits", 5, MINUTE)? == 5
+    assert increment_or_add("visits", 5, MINUTE)? == 10
+    assert decrement("visits", 3)? == .Some(7)
+    assert error_of(try { increment("claim", 1)? }).contains("the cached value of `claim` isn't an integer")
+    forever("most", std.i64.MAX)?
+    assert error_of(try { increment("most", 1)? }).contains("incrementing the cached value of `most` overflows")
+    assert many<i64>(["visits", "missing"])? == [.Some(7), .None]
+    put_many<i64>([("a", 1), ("b", 2)], MINUTE)?
+    assert many<i64>(["b", "a"])? == [.Some(2), .Some(1)]
+    assert touch("a", HOUR)?
+    assert !touch("missing", HOUR)?
+    assert forget("a")?
+    assert !forget("a")?
+
+    put("short", 1i64, std.time.millis(30))?
+    std.sys.Clock.sleep(std.time.millis(60))
+    assert !has("short")?
+
+    assert store_ok(try { Store.compare_and_swap("bucket", .None, "1", MINUTE)? })
+    assert !store_ok(try { Store.compare_and_swap("bucket", .None, "2", MINUTE)? })
+    assert !store_ok(try { Store.compare_and_swap("bucket", .Some("9"), "2", MINUTE)? })
+    assert store_ok(try { Store.compare_and_swap("bucket", .Some("1"), "2", MINUTE)? })
+
+    let held = lock("report", MINUTE)?
+    let other = lock("report", MINUTE)?
+    assert held.acquire()?
+    assert !other.acquire()?
+    assert held.is_owned()?
+    assert !other.release()?
+    assert held.refresh()?
+    // Flushing keeps the locks...
+    flush()?
+    assert !has("claim")?
+    assert held.is_locked()?
+    assert held.release()?
+    assert !held.is_locked()?
+    assert other.acquire()?
+    other.force_release()?
+    assert !other.is_locked()?
+
+    let limit = laravel.rate_limit.per_minute(2)
+    let _ = laravel.rate_limit.throttle("login", limit)?
+    let _ = laravel.rate_limit.throttle("login", limit)?
+    assert error_of(try { laravel.rate_limit.throttle("login", limit)? }) != ""
+}
+
+priv fn store_ok(outcome: Result<bool, StoreError>) -> bool { outcome is .Ok(done) && done }
+
+test "the Redis store sends its commands to the connections of its configuration, and to the server of LARAVEL_TEST_REDIS_URL" {
+    provide { laravel.redis.Manager.Fake, Store.Redis(redis_config()) } {
+        put("name", "Taylor", MINUTE)?
+        laravel.redis.Sent.reply(redis.Value.Null)
+        assert !add("name", "Abigail", MINUTE)?
+        laravel.redis.Sent.reply(redis.Value.Null)
+        assert get<str>("name")? == .None
+        laravel.redis.Sent.reply(redis.Value.Int(1))
+        assert touch("name", MINUTE)?
+        flush()?
+        assert laravel.redis.Sent.commands() == [
+            "PSETEX name 60000 \"Taylor\"", "SET name \"Abigail\" NX PX 60000", "GET name", "PEXPIRE name 60000", "FLUSHDB",
+        ]
+        laravel.redis.Sent.reply(redis.Value.SimpleError(redis.ServerError.parse("LOADING Redis is loading the dataset in memory")))
+        assert error_of(try { get<str>("name")? }).contains("Redis connection `cache` failed: LOADING")
+    }
+    let url = provide { std.sys.SystemEnv } { std.sys.Env.var("LARAVEL_TEST_REDIS_URL") }
+    let .Some(server) = url else { return }
+    let connections: std.Map<str, laravel.config.Redis.Connection> = std.Map.new()
+    let definition = laravel.config.Redis.Connection.new(server)
+    definition.database = Option.Some(2)
+    connections.insert("default", definition.clone())
+    definition.database = Option.Some(3)
+    connections.insert("cache", definition)
+    let config = laravel.config.Redis { default: "default", connections }
+    provide { std.sys.Host, std.Log.Null, laravel.redis.Manager.Connect(config), Store.Redis(redis_config()) } {
+        let _ = laravel.redis.connection("default").command([.Str("FLUSHDB")])?
+        let _ = laravel.redis.connection("cache").command([.Str("FLUSHDB")])?
+        check_redis_store()?
+    }
+}
