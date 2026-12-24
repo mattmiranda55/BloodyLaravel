@@ -1,0 +1,138 @@
+/// The `Cookie` and `Set-Cookie` headers.
+///
+/// Names and values are percent-encoded, as Laravel for Rust does it.
+namespace laravel.cookie
+
+/// The cookie as the value of a `Set-Cookie` header.
+///
+/// There's none when the path or domain holds a control character or a `;`, which would end the
+/// attribute and start another.
+pub fn Cookie.to_header(c: Cookie) -> Option<str> {
+    let out = ""
+    push_encoded(mut out, c.name)
+    out.push("=")
+    push_encoded(mut out, c.value)
+    if c.http_only == .Some(true) { out.push("; HttpOnly") }
+    if c.same_site is .Some(site) { out.push("; SameSite=$site") }
+    // Browsers refuse a `SameSite=None` cookie that isn't secure.
+    if c.secure ?? c.same_site == .Some(.None) { out.push("; Secure") }
+    if c.path is .Some(path) {
+        if !is_attribute(path) { return .None }
+        out.push("; Path=$path")
+    }
+    if c.domain is .Some(domain) {
+        if !is_attribute(domain) { return .None }
+        out.push("; Domain=${without_dot(domain)}")
+    }
+    if c.max_age is .Some(seconds) { out.push("; Max-Age=$seconds") }
+    if c.expires is .Some(at) { out.push("; Expires=${at.to_http_date()}") }
+    .Some(out)
+}
+
+/// The cookie that a `Set-Cookie` header's value sets. There's none without a name, or when its
+/// text isn't UTF-8 once decoded.
+///
+/// An attribute that isn't known or can't be read is skipped, as a browser does.
+pub fn parse_set_cookie(header: str) -> Option<Cookie> {
+    let parts = header.split(";")
+    let (name, value) = pair(parts[0])?
+    let c = Cookie { name, value }
+    for part in parts[1..] {
+        let at = part.find("=") ?? part.len()
+        let key = std.text.ascii_lower_str(part[..at].trim())
+        let text: str = if at < part.len() { part[at + 1..].trim() } else { "" }
+        match key {
+            "httponly" => c.http_only = .Some(true)
+            "secure" => c.secure = .Some(true)
+            "path" => c.path = .Some(text)
+            "domain" => if !without_dot(text).is_empty() { c.domain = .Some(without_dot(text)) }
+            "samesite" => c.same_site = SameSite.parse(text)
+            "max-age" => if seconds(text) is .Some(age) { c.max_age = .Some(age) }
+            "expires" => if (try laravel.time.Timestamp.parse_http_date(text)) is .Ok(at) { c.expires = .Some(at) }
+            _ => {}
+        }
+    }
+    .Some(c)
+}
+
+/// The names and values in a request's `Cookie` header, in order. A pair without a name, or whose
+/// text isn't UTF-8 once decoded, is skipped.
+///
+/// A name can come twice. Collect untrusted names in a `std.SecureMap`, not a `Map`.
+pub fn parse(header: str) -> Vec<(str, str)> {
+    let found: Vec<(str, str)> = []
+    for part in header.split(";") {
+        if pair(part) is .Some(p) { found.push(p.clone()) }
+    }
+    found
+}
+
+/// The decoded name and value of `name=value`.
+priv fn pair(text: str) -> Option<(str, str)> {
+    let at = (try text.find("=")).ok()?
+    let name = decoded(text[..at].trim())?
+    let value = decoded(text[at + 1..].trim())?
+    if name.is_empty() { .None } else { .Some((name, value)) }
+}
+
+/// The seconds of a `Max-Age`. A negative one is zero, and one too large for a `u64` its largest.
+priv fn seconds(text: str) -> Option<u64> {
+    let digits: str = if text.starts_with("-") { text[1..].clone() } else { text.clone() }
+    if digits.is_empty() { return .None }
+    for byte in std.bytes.of_str(digits) { if !std.text.is_ascii_digit(byte) { return .None } }
+    if text.starts_with("-") { return .Some(0) }
+    .Some(std.num.parse_u64(digits) ?? std.u64.MAX)
+}
+
+/// A leading dot in a domain means nothing to browsers.
+priv fn without_dot(domain: str) -> str { if domain.starts_with(".") { domain[1..].clone() } else { domain.clone() } }
+
+/// Whether `text` can be an attribute's value: no control characters and no `;`.
+priv fn is_attribute(text: str) -> bool {
+    for byte in std.bytes.of_str(text) { if byte < ' ' || byte == 127 || byte == ';' { return false } }
+    true
+}
+
+/// Whether a byte stands for itself in a cookie's name or value.
+priv fn is_plain(byte: u8) -> bool {
+    if std.text.is_ascii_alnum(byte) { return true }
+    match byte {
+        '!' | '$' | '&' | '\'' | '*' | '+' | '-' | '.' | '_' | '~' => true
+        _ => false
+    }
+}
+
+priv fn push_encoded(mut out: str, text: str) {
+    let encoded = std.bytes.Bytes.with_capacity(text.len())
+    for byte in std.bytes.of_str(text) {
+        if is_plain(byte) {
+            encoded.push_byte(byte)
+        } else {
+            encoded.push_byte('%')
+            encoded.push_byte(std.enc.hex_digit_upper(byte.to_u64() >> 4))
+            encoded.push_byte(std.enc.hex_digit_upper(byte.to_u64()))
+        }
+    }
+    // Always ASCII by now.
+    out.push(std.text.from_utf8_lossy(encoded))
+}
+
+/// `text` with each `%XX` decoded. A `%` without two hex digits stays as it is.
+priv fn decoded(text: str) -> Option<str> {
+    let source = std.bytes.of_str(text)
+    let out: Vec<u8> = Vec.with_capacity(source.len())
+    let i: u64 = 0
+    while i < source.len() {
+        if source[i] == '%' && i + 2 < source.len() {
+            let (high, low) = (std.enc.hex_nibble(source[i + 1]), std.enc.hex_nibble(source[i + 2]))
+            if high is .Some(h) && low is .Some(l) {
+                out.push(h * 16 + l)
+                i += 3
+                continue
+            }
+        }
+        out.push(source[i])
+        i += 1
+    }
+    (try std.text.from_utf8(out)).ok()
+}

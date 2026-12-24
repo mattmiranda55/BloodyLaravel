@@ -1,0 +1,147 @@
+/// Cookies as values: the [[Cookie]] an application builds, and the attributes it can have.
+///
+/// The HTTP layer attaches cookies to responses and encrypts them. `header.blood` reads and writes
+/// the `Cookie` and `Set-Cookie` headers.
+namespace laravel.cookie
+
+/// When the browser sends a cookie with requests from other sites.
+@derive(Copy, Eq)
+pub enum SameSite {
+    /// With top-level navigations from other sites. The default.
+    Lax
+    /// Only with requests from the same site.
+    Strict
+    /// With every request. Browsers reject such a cookie unless it's `secure`.
+    None
+}
+
+impl std.Default for SameSite {
+    fn default() -> SameSite { .Lax }
+}
+
+impl std.Show for SameSite {
+    fn show(x: Self, mut s: str) {
+        s.push(match x {
+            .Lax => "Lax"
+            .Strict => "Strict"
+            .None => "None"
+        })
+    }
+}
+
+/// The attribute that `lax`, `strict` or `none` names, in any case.
+pub fn SameSite.parse(name: str) -> Option<SameSite> {
+    match std.text.ascii_lower_str(name) {
+        "lax" => .Some(.Lax)
+        "strict" => .Some(.Strict)
+        "none" => .Some(.None)
+        _ => .None
+    }
+}
+
+/// A cookie with attributes: `Cookie.new("theme", "dark").forever().http_only(false)`.
+///
+/// Without a lifetime it lasts until the browser closes. The attributes it doesn't set come from
+/// [[Defaults]] when it's written.
+@derive(Eq, Show)
+pub struct Cookie {
+    pub name: str
+    pub value: str
+    pub path: Option<str> = .None
+    pub domain: Option<str> = .None
+    pub secure: Option<bool> = .None
+    pub http_only: Option<bool> = .None
+    pub same_site: Option<SameSite> = .None
+    /// `Max-Age`, in seconds.
+    pub max_age: Option<u64> = .None
+    pub expires: Option<laravel.time.Timestamp> = .None
+}
+
+/// The longest that browsers keep a cookie, 400 days in seconds.
+priv const FOREVER: u64 = 34_560_000
+
+/// A cookie that lasts until the browser closes.
+pub fn Cookie.new(name: str, value: str) -> Cookie { Cookie { name: name.clone(), value: value.clone() } }
+
+/// The cookie that makes a browser delete its copy of `name`.
+///
+/// The browser deletes only a cookie with the same path and domain, so give the removal the ones
+/// the cookie was set with: `Cookie.removal("tour").path("/admin")`.
+pub fn Cookie.removal(name: str) -> Cookie {
+    Cookie { name: name.clone(), value: "", max_age: .Some(0), expires: .Some(laravel.time.UNIX_EPOCH) }
+}
+
+/// Keeps the cookie for `lifetime`, such as `laravel.time.days(30)`, by setting its `Max-Age`.
+/// Months count from now, in UTC.
+pub fn Cookie.max_age(move c: Cookie, lifetime: laravel.time.Span) -> Cookie needs { std.sys.Clock } {
+    c.max_age = .Some(lifetime.exact().as_seconds())
+    c
+}
+
+/// Keeps the cookie until `at`, by setting its `Expires` attribute to the second.
+pub fn Cookie.expires(move c: Cookie, at: laravel.time.Timestamp) -> Cookie {
+    c.expires = .Some(at)
+    c
+}
+
+/// Keeps the cookie for 400 days, the longest that browsers allow.
+pub fn Cookie.forever(move c: Cookie) -> Cookie {
+    c.max_age = .Some(FOREVER)
+    c
+}
+
+/// Sends the cookie only with requests for `path` and the paths under it.
+pub fn Cookie.path(move c: Cookie, path: str) -> Cookie {
+    c.path = .Some(path.clone())
+    c
+}
+
+/// Sends the cookie to `domain` and its subdomains.
+pub fn Cookie.domain(move c: Cookie, domain: str) -> Cookie {
+    c.domain = .Some(domain.clone())
+    c
+}
+
+/// Sends the cookie only over HTTPS, or over any connection when `secure` is false.
+pub fn Cookie.secure(move c: Cookie, secure: bool) -> Cookie {
+    c.secure = .Some(secure)
+    c
+}
+
+/// Hides the cookie from JavaScript, or lets scripts read it when `http_only` is false.
+pub fn Cookie.http_only(move c: Cookie, http_only: bool) -> Cookie {
+    c.http_only = .Some(http_only)
+    c
+}
+
+/// Sets when the browser sends the cookie with requests from other sites.
+pub fn Cookie.same_site(move c: Cookie, same_site: SameSite) -> Cookie {
+    c.same_site = .Some(same_site)
+    c
+}
+
+/// Whether both cookies are the same one to a browser: the same name, path and domain. A response
+/// that sets a cookie again replaces the earlier one.
+pub fn Cookie.replaces(c: Cookie, other: Cookie) -> bool {
+    c.name == other.name && c.path == other.path && c.domain == other.domain
+}
+
+/// The attributes for cookies that don't set their own, from the session's configuration.
+@derive(Eq, Show)
+pub struct Defaults {
+    pub path: str = "/"
+    pub domain: Option<str> = .None
+    pub secure: bool = false
+    pub same_site: SameSite = .Lax
+}
+
+/// The cookie with `defaults` for each attribute it doesn't set. It's `HttpOnly` unless it says
+/// otherwise.
+pub fn Cookie.with_defaults(move c: Cookie, defaults: Defaults) -> Cookie {
+    if c.path is .None { c.path = .Some(defaults.path.clone()) }
+    if c.domain is .None { c.domain = defaults.domain.clone() }
+    if c.secure is .None { c.secure = .Some(defaults.secure) }
+    if c.http_only is .None { c.http_only = .Some(true) }
+    if c.same_site is .None { c.same_site = .Some(defaults.same_site) }
+    c
+}
