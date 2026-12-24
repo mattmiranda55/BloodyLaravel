@@ -200,7 +200,17 @@ test "locales belong to broader ones that share their script" {
         ("zh_Hans_CN", "zh_hans_cn zh_hans zh")
         ("sr_Latn", "sr_latn")
         ("sr_RS", "sr_rs sr")
+        ("sr_ME", "sr_me sr_latn")
+        ("en_EE", "en_ee en_150 en_001 en")
+        ("es_JP", "es_jp es_419 es")
+        ("pa_PK", "pa_pk pa_arab")
+        ("az_IR", "az_ir az_arab")
+        ("yue_CN", "yue_cn yue_hans")
+        ("hi_Latn", "hi_latn en_in en_001 en")
+        ("fr_Latn", "fr_latn fr")
+        ("zh_Hant_x_a", "zh_hant_x_a zh_hant")
         ("nb", "nb no")
+        ("nn_NO", "nn_no nn no")
         ("e_text", "e_text e")
     ]
     for (locale, expected) in cases { assert std.text.join(broader(locale), " ") == expected }

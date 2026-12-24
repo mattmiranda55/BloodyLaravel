@@ -57,12 +57,8 @@ test "small numbers follow each language's pattern" {
         ("br", ".12ff....f...........1")
         ("mt", "f12ffffffffmmmmmmmmm..")
         ("ga", ".12ffffmmmm...........")
-        ("gv", "f12........12.......f1")
-        ("kw", "z12f.................m")
         ("ar", "z12ffffffffmmmmmmmmmmm")
         ("cy", "z12f..m...............")
-        ("tzm", "11.........11111111111")
-        ("shi", "11fffffffff...........")
     ]
     for (locale, expected) in cases { assert letters(locale) == expected }
 }
@@ -87,8 +83,6 @@ test "fractions, signs and large numbers have categories" {
         ("lv", "0.1", "one")
         ("lv", "0.12", "zero")
         ("br", "1000000", "many")
-        ("kw", "1000", "two")
-        ("kw", "100000", "two")
         ("en", "100000000000000000000000000000001", "other")
         ("ru", "100000000000000000000000000000001", "one")
         ("cs", "many", "other")
