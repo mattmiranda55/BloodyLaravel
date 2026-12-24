@@ -1,0 +1,20 @@
+namespace laravel.url
+
+test "segments are encoded and stay one segment" {
+    assert encode_segment("a b/c") == "a%20b%2Fc"
+    assert encode_segment("a-b._~") == "a-b._~"
+    assert encode_segment("it's(1)*") == "it%27s%281%29%2A"
+    assert encode_segment("..") == "%2E%2E"
+    assert encode_path("a/../b c") == "a/%2E%2E/b%20c"
+}
+
+test "queries use form encoding" {
+    assert encode_query([("tab", "open orders"), ("a[b]", "~*")]) == "tab=open+orders&a%5Bb%5D=%7E*"
+    assert encode_query([]) == ""
+}
+
+test "malformed encoding decodes to nothing" {
+    assert decode("caf%C3%A9+x") == .Some("caf\u{e9}+x")
+    assert decode("%FF") is .None
+    assert decode("%zz") is .None
+}

@@ -1,0 +1,45 @@
+namespace laravel.http
+
+test "requests copy what was sent" {
+    let request = Request.new(.Post, "/users?role=member").with_header("X-Token", " a ")
+    assert request.path == "/users"
+    assert request.query_string == "role=member"
+    assert request.header("x-token") == .Some(" a ")
+    assert request.header("missing") is .None
+}
+
+test "bearer tokens are read whatever the scheme's case" {
+    let token = Request.new(.Get, "/").with_header("authorization", "Bearer abc")
+    assert token.bearer_token() == .Some("abc")
+    assert token.with_header("authorization", "BEARER  abc").bearer_token() == .Some("abc")
+    assert Request.new(.Get, "/").with_header("authorization", "Basic abc").bearer_token() is .None
+    assert Request.new(.Get, "/").with_header("authorization", "Bearer ").bearer_token() is .None
+}
+
+test "cookies are read by name" {
+    let request = Request.new(.Get, "/").with_header("cookie", "theme=dark; laravel_session=abc")
+    assert request.cookie("laravel_session") == .Some("abc")
+    assert request.cookie("other") is .None
+}
+
+test "route parameters are read as types" {
+    let request = Request.new(.Get, "/")
+    request.params = [("team", "42"), ("month", "13x")]
+    assert request.route("team") == .Some("42")
+    assert request.route_as<u64>("team")? == 42
+    assert request.route_as<str>("team")? == "42"
+    assert request.route_as_option<u8>("year")? is .None
+    let status: u16 = try { request.route_as<u8>("month")?; 0 } catch { e => e.status }
+    assert status == 404
+    let missing: u16 = try { request.route_as<u8>("tema")?; 0 } catch { e => e.status }
+    assert missing == 500
+}
+
+test "attributes replace earlier ones" {
+    let request = Request.new(.Get, "/")
+    request.set("locale", json_text("en"))
+    request.set("locale", json_text("fr"))
+    assert request.attributes.len() == 1
+    let .Some(locale) = request.get("locale") else { assert false; return }
+    assert locale.as_str() == .Some("fr")
+}

@@ -1,0 +1,59 @@
+namespace laravel.http
+
+priv fn accepting(accept: str) -> Request { Request.new(.Get, "/").with_header("accept", accept) }
+
+test "accepted types are ordered by preference" {
+    let request = accepting("text/html;Q=0.8, application/json, text/csv;Q=0, */*;q=0.1")
+    assert request.acceptable_types() == ["application/json", "text/html", "*/*"]
+    assert request.wants_json()
+}
+
+test "clients get the type they prefer" {
+    let agent = accepting("text/markdown, text/html;q=0.9")
+    assert agent.prefers(["text/html", "text/markdown"]) == .Some("text/markdown")
+    assert agent.prefers(["json"]) is .None
+    let browser = accepting("text/html,application/xhtml+xml,*/*;q=0.8")
+    assert browser.prefers(["text/markdown", "text/html"]) == .Some("text/html")
+    assert browser.prefers(["json", "csv"]) == .Some("json")
+    let api = accepting("application/json")
+    assert api.prefers(["application/vnd.api+json"]) == .Some("application/vnd.api+json")
+    assert api.prefers(["html", "json"]) == .Some("json")
+    assert Request.new(.Get, "/").prefers(["html"]) is .None
+}
+
+test "clients asking for a JSON type prefer JSON" {
+    let request = accepting("application/vnd.api+json, text/html;q=0.5")
+    assert request.wants_json()
+    assert request.prefers(["html", "json"]) == .Some("json")
+}
+
+test "clients accept what their header allows" {
+    let csv = accepting("text/*")
+    assert csv.accepts(["text/csv"]) && csv.accepts(["csv"])
+    assert !csv.accepts(["application/pdf"])
+    assert Request.new(.Get, "/").accepts(["application/pdf"])
+    assert accepting("*/*").accepts(["application/pdf"])
+    assert !accepting("text/csv;q=0").accepts(["text/csv"])
+}
+
+test "ajax requests expect JSON unless they prefer another type" {
+    let ajax = Request.new(.Get, "/").with_header("x-requested-with", "XMLHttpRequest")
+    assert ajax.expects_json()
+    assert ajax.clone().with_header("accept", "*/*").expects_json()
+    assert ajax.clone().with_header("accept", "application/json, text/plain, */*").expects_json()
+    assert !ajax.clone().with_header("accept", "text/html, */*; q=0.01").expects_json()
+    assert !ajax.with_header("x-inertia", "true").expects_json()
+}
+
+test "routes in the API group expect JSON" {
+    let request = accepting("text/html")
+    assert !request.expects_json()
+    request.matched = .Some(laravel.routing.Route { methods: [.Get], uri: "/api/x", action: "x", group: .Api })
+    assert request.expects_json()
+}
+
+test "prefetches are recognized" {
+    assert Request.new(.Get, "/").with_header("sec-purpose", "prefetch;prerender").prefetch()
+    assert Request.new(.Get, "/").with_header("x-moz", "Prefetch").prefetch()
+    assert !Request.new(.Get, "/").prefetch()
+}

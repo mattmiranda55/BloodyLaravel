@@ -1,0 +1,45 @@
+namespace laravel.http
+
+priv fn at(uri: str) -> Request { Request.new(.Get, uri).with_header("host", "example.com") }
+
+test "hosts are validated" {
+    for host in ["example.com", "example.com:8443", "10.0.0.5:8000", "[::1]:8000", "[::1]"] {
+        assert is_valid_host(host)
+    }
+    for host in ["example.com:@evil.com", "example.com@evil.com", "example.com/evil", "example.com:abc", "example.com:", "", "[evil.com]", "[::1", ":80", "example.com:123456"] {
+        assert !is_valid_host(host)
+    }
+}
+
+test "the host and scheme are known" {
+    let request = at("/a?b=1").with_header("host", "shop.example.com:8443")
+    assert request.host() == "shop.example.com"
+    assert !request.is_secure()
+    assert request.url() == "http://shop.example.com:8443/a"
+    assert request.full_url() == "http://shop.example.com:8443/a?b=1"
+    assert host_of("[::1]:80") == "[::1]"
+}
+
+test "the origin skips malformed hosts and schemes" {
+    let request = at("/").with_header("host", "example.com:@evil.com").with_header("x-forwarded-proto", "javascript")
+    assert request.origin() == "http://localhost"
+    let proxied = at("/").with_header("x-forwarded-proto", "https, http").with_header("x-forwarded-host", "shop.test, inner")
+    assert proxied.origin() == "https://shop.test"
+}
+
+test "URLs change their query" {
+    let request = at("/users?sort=email&page=3&filters[role]=admin")
+    assert request.full_url_with_query([("sort", "name"), ("dir", "asc")]) == "http://example.com/users?page=3&filters%5Brole%5D=admin&sort=name&dir=asc"
+    assert request.full_url_with_query([("page", "4")]) == "http://example.com/users?sort=email&filters%5Brole%5D=admin&page=4"
+    assert request.full_url_without_query(["page", "filters"]) == "http://example.com/users?sort=email"
+    assert request.full_url_without_query(["sort", "page", "filters"]) == "http://example.com/users"
+}
+
+test "paths resemble patterns written as readable text" {
+    assert at("/admin/users").resembles("admin/*")
+    assert at("/caf%C3%A9/menu").resembles("caf\u{e9}/*")
+    assert at("/my%20files/report").resembles("my files/*")
+    assert at("/caf%C3%A9/menu").resembles("caf%C3%A9/*")
+    assert at("/").resembles("/")
+    assert !at("/cafe/menu").resembles("caf\u{e9}/*")
+}

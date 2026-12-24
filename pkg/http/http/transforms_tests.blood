@@ -1,0 +1,29 @@
+namespace laravel.http
+
+test "patterns match with stars" {
+    assert resembles("admin/users", "admin/*")
+    assert resembles("items.3.note", "*.note")
+    assert resembles("a.b.c", "a.*.c")
+    assert resembles("", "*")
+    assert resembles("aXbXc", "a*X*c")
+    assert !resembles("admin", "admin/*")
+    assert !resembles("items.3.notes", "*.note")
+}
+
+test "strings are trimmed and emptied at any depth" {
+    let transforms: Vec<Transform> = [
+        .Trim { except: ["password", "0.sku", "*.note"] }
+        .EmptyToNull { except: [] }
+    ]
+    let form = std.json.Value.parse("{\"name\":\"  Ann \\u00a0\",\"password\":\" x \",\"tags\":[\" a \",\"  \"],\"n\":1}")?
+    assert transform_input(transforms, form).encode() == "{\"name\":\"Ann\",\"password\":\" x \",\"tags\":[\"a\",null],\"n\":1}"
+    let list = std.json.Value.parse("[{\"sku\":\"  A  \",\"note\":\"\"},{\"sku\":\"  B  \",\"note\":\"  hi  \"}]")?
+    assert transform_input(transforms, list).encode() == "[{\"sku\":\"  A  \",\"note\":null},{\"sku\":\"B\",\"note\":\"  hi  \"}]"
+    assert transform_input(transforms, json_text("   ")).is_null()
+}
+
+test "trimming drops wide spaces and NUL but keeps text" {
+    let transforms: Vec<Transform> = [.Trim { except: [] }]
+    assert transform_input(transforms, json_text("\u{3000}caf\u{e9}\u{2003}")).encode() == "\"caf\u{e9}\""
+    assert transform_input(transforms, json_text("\u{0} a b \u{0}")).encode() == "\"a b\""
+}

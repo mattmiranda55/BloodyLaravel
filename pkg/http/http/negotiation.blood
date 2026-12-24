@@ -1,0 +1,108 @@
+/// Content negotiation: which kind of response a client asked for.
+namespace laravel.http
+
+priv struct Weighted { value: str, quality: f64 }
+
+/// The media types the client accepts, most wanted first. Types refused with `q=0` are left out.
+pub fn Request.acceptable_types(request: Request) -> Vec<str> { request.weighted("accept") }
+
+/// The languages the client accepts, most wanted first.
+pub fn Request.languages(request: Request) -> Vec<str> { request.weighted("accept-language") }
+
+priv fn Request.weighted(request: Request, name: str) -> Vec<str> {
+    let items: Vec<Weighted> = []
+    for (header, value) in request.headers {
+        if header != name { continue }
+        for item in value.split(",") {
+            let parts = item.split(";")
+            let wanted = Weighted { value: parts[0].trim().ascii_lower_str(), quality: quality_of(parts) }
+            if wanted.value.len() > 0 && wanted.quality > 0.0 { items.push(move wanted) }
+        }
+    }
+    items.sort_by { (a: Weighted, b: Weighted) -> Ordering =>
+        if a.quality > b.quality { .Less } else if a.quality < b.quality { .Greater } else { .Equal }
+    }
+    [item.value.clone() for item in items]
+}
+
+priv fn quality_of(parts: Vec<str>) -> f64 {
+    for i in 1..parts.len() {
+        let pair = std.text.split_once(parts[i], "=") ?? continue
+        if pair.before.trim().eq_ignore_ascii_case("q") { return std.json.decode<f64>(pair.after.trim()) ?? 1.0 }
+    }
+    1.0
+}
+
+/// Whether the client accepts one of `types`, such as `text/csv` or `csv`. A client that sends no
+/// `Accept` header accepts anything.
+pub fn Request.accepts(request: Request, types: Vec<str>) -> bool {
+    if request.header("accept") is .None { return true }
+    for accept in request.acceptable_types() {
+        if accepts_anything(accept) { return true }
+        for kind in types { if matches_type(accept, full_type(kind)) { return true } }
+    }
+    false
+}
+
+/// The one of `types` the client wants most, such as `json` from `["html", "json"]`. `None` when
+/// it accepts none of them or didn't say.
+pub fn Request.prefers(request: Request, types: Vec<str>) -> Option<str> {
+    for accept in request.acceptable_types() {
+        for kind in types {
+            let full = full_type(kind)
+            if accepts_anything(accept) || matches_type(accept, full) || matches_type(full, accept) {
+                return .Some(kind.clone())
+            }
+        }
+    }
+    .None
+}
+
+/// Whether the client wants JSON more than any other type.
+pub fn Request.wants_json(request: Request) -> bool {
+    let types = request.acceptable_types()
+    types.len() > 0 && (types[0].contains("/json") || types[0].contains("+json"))
+}
+
+/// Whether errors should be JSON: the route is in the API group, or the client asked for JSON,
+/// or it's an XMLHttpRequest that accepts anything.
+pub fn Request.expects_json(request: Request) -> bool {
+    if request.is_precognitive() || request.wants_json() { return true }
+    if request.matched is .Some(route) { if route.group == .Api { return true } }
+    request.ajax() && request.header("x-inertia") is .None && request.accepts_any_type()
+}
+
+priv fn Request.accepts_any_type(request: Request) -> bool {
+    let types = request.acceptable_types()
+    types.len() == 0 || accepts_anything(types[0])
+}
+
+/// Whether the request came from an `XMLHttpRequest`.
+pub fn Request.ajax(request: Request) -> bool { request.header("x-requested-with") == .Some("XMLHttpRequest") }
+
+/// Whether the form is asking to be validated before it's submitted.
+pub fn Request.is_precognitive(request: Request) -> bool { request.header("precognition") == .Some("true") }
+
+/// Whether a browser is loading the page before it's needed.
+pub fn Request.prefetch(request: Request) -> bool {
+    for name in ["sec-purpose", "purpose", "x-moz"] {
+        let value = request.header(name) ?? ""
+        let purpose = value[0..std.text.find_byte_in(value, 0, value.len(), ';')].trim()
+        if purpose.eq_ignore_ascii_case("prefetch") { return true }
+    }
+    false
+}
+
+priv fn accepts_anything(accept: str) -> bool { accept == "*/*" || accept == "*" }
+
+priv fn full_type(kind: str) -> str {
+    if kind.contains("/") { kind.ascii_lower_str() } else { std.mime.from_extension(kind) ?? kind.clone() }
+}
+
+// `text/*` matches `text/csv`, and `application/json` matches `application/vnd.api+json`.
+priv fn matches_type(accept: str, kind: str) -> bool {
+    if accept == kind { return true }
+    let wanted = std.text.split_once(accept, "/") ?? return false
+    let given = std.text.split_once(kind, "/") ?? return false
+    wanted.before == given.before && (wanted.after == "*" || given.after.ends_with("+${wanted.after}"))
+}

@@ -1,0 +1,83 @@
+namespace laravel.http
+
+priv fn loaded(move request: Request) -> Request fails { laravel.Error } {
+    request.load_input()?
+    request
+}
+
+priv fn json_request(body: str) -> Request { Request.new(.Post, "/").with_body("application/json", body) }
+
+priv fn load_status(move request: Request, limits: Limits) -> u16 {
+    try { request.load_input(limits)?; 200 } catch { e => e.status }
+}
+
+@derive(std.Json, Eq, Show)
+priv struct Item { sku: str }
+
+test "input comes from the body before the query string" {
+    let request = loaded(Request.new(.Post, "/users?role=member&page=2").with_body("application/json", "{\"role\":\"admin\"}"))?
+    assert request.text("role") == .Some("admin")
+    assert request.integer("page") == .Some(2)
+    let .Some(role) = request.query("role") else { assert false; return }
+    assert role.as_str() == .Some("member")
+    assert request.post("page") is .None
+    assert request.all().encode() == "{\"page\":\"2\",\"role\":\"admin\"}"
+}
+
+test "forms and JSON are read by their content type" {
+    let form = loaded(Request.new(.Post, "/").with_body("application/x-www-form-urlencoded; charset=utf-8", "name=Ann&subscribe=on"))?
+    assert form.text("name") == .Some("Ann")
+    assert form.boolean("subscribe")
+    assert !form.boolean("name")
+    for kind in ["application/json; charset=utf-8", "Application/JSON", "application/vnd.api+json"] {
+        assert Request.new(.Post, "/").with_body(kind, "{}").body_kind() == .Json
+    }
+    let other = loaded(Request.new(.Post, "/").with_body("text/plain", "name=Ann"))?
+    assert !other.has("name")
+}
+
+test "filled ignores null and empty text" {
+    let request = loaded(json_request("{\"a\":null,\"b\":\"\",\"c\":0}"))?
+    assert request.has("a") && !request.filled("a")
+    assert request.has("b") && !request.filled("b")
+    assert request.filled("c")
+    assert !request.has("d")
+}
+
+test "JSON bodies may be lists or single values" {
+    let items = loaded(json_request("[{\"sku\":\"A\"},{\"sku\":\"B\"}]"))?.json<Vec<Item>>()?
+    assert items == [Item { sku: "A" }, Item { sku: "B" }]
+    assert loaded(json_request("3"))?.json<u32>()? == 3
+}
+
+test "JSON that doesn't fit is unprocessable and other bodies are bad requests" {
+    let request = loaded(json_request("{\"name\":\"B\"}"))?
+    let error = try { request.json<Item>()?; laravel.Error.new(200, "") } catch { e => e }
+    assert error.status == 422
+    assert error.errors == [("sku", ["The sku field is required."])]
+    assert load_status(json_request("{oops"), Limits {}) == 400
+    let text = loaded(Request.new(.Post, "/").with_body("text/plain", "3"))?
+    let status: u16 = try { text.json<u32>()?; 200 } catch { e => e.status }
+    assert status == 400
+}
+
+test "bodies over a limit are refused" {
+    assert load_status(json_request("{\"long\":\"abcdefghijkl\"}"), Limits { body: 10 }) == 413
+    let form = Request.new(.Post, "/").with_body("application/x-www-form-urlencoded", "a=1&b=2&c=3")
+    assert load_status(form.clone(), Limits { fields: 2 }) == 413
+    assert load_status(move form, Limits { fields: 3 }) == 200
+}
+
+test "loading again checks the closer limit" {
+    let request = json_request("{\"long\":\"abcdefghijkl\"}")
+    request.load_input()?
+    assert load_status(move request, Limits { body: 10 }) == 413
+}
+
+test "transforms run as input is read" {
+    let request = json_request("{\"title\":\"  Hello  \",\"summary\":\"\"}")
+    request.transforms = [.Trim { except: [] }, .EmptyToNull { except: [] }]
+    request.load_input()?
+    assert request.all().encode() == "{\"title\":\"Hello\",\"summary\":null}"
+    assert request.content.len() == 34
+}

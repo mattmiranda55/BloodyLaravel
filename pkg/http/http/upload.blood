@@ -1,0 +1,199 @@
+/// Uploaded files, read from `multipart/form-data` bodies.
+namespace laravel.http
+
+/// A file a form uploaded, held in memory.
+@derive(Eq)
+pub struct UploadedFile {
+    /// The form field, as a dotted path such as `photos.0`.
+    pub field: str
+    /// The name the client gave, without its directories. Don't use it as a path.
+    pub client_name: str
+    /// The type the client claimed.
+    pub client_content_type: Option<str> = .None
+    pub bytes: Vec<u8>
+}
+
+/// The type detected from the file's first bytes, whatever the client claimed.
+pub fn UploadedFile.content_type(file: UploadedFile) -> str { std.mime.sniff(file.bytes) }
+
+/// The extension in the name the client gave, such as `png`.
+pub fn UploadedFile.client_extension(file: UploadedFile) -> Option<str> {
+    let parts = std.text.rsplit_once(file.client_name, ".") ?? return .None
+    if parts.before.len() == 0 { return .None }
+    .Some(parts.after)
+}
+
+pub fn UploadedFile.size(file: UploadedFile) -> u64 { file.bytes.len() }
+
+/// The file uploaded as `field`, such as `avatar` or `photos.0`.
+pub fn Request.file(request: Request, field: str) -> Option<view UploadedFile> {
+    for i in 0..request.files.len() {
+        if request.files[i].field == field { return .Some(request.files[i]) }
+    }
+    .None
+}
+
+/// Every file uploaded in the list `field`, such as `photos`.
+pub fn Request.files_in(request: Request, field: str) -> Vec<UploadedFile> {
+    [file.clone() for file in request.files if file.field.starts_with("$field.")]
+}
+
+/// A multipart body's text fields and files.
+pub struct MultipartForm {
+    pub fields: Vec<(str, str)> = []
+    pub files: Vec<UploadedFile> = []
+}
+
+priv const MAX_PART_HEADERS: u64 = 16_384
+
+/// Reads a `multipart/form-data` body. Text over `limits.body` and files over `limits.files` fail with 413.
+pub fn parse_multipart(body: [u8], content_type: str, limits: Limits) -> MultipartForm fails { laravel.Error } {
+    let .Some(boundary) = boundary_of(content_type) else { fail malformed("multipart boundary not found in Content-Type") }
+    let form = MultipartForm {}
+    let text_bytes: u64 = 0
+    let open = "--$boundary"
+    let next = "\r\n--$boundary"
+    let at = open.len()
+    if !starts_at(body, 0, open) {
+        // Skip a preamble before the first boundary.
+        let .Some(first) = find_bytes(body, 0, next) else { fail malformed("incomplete multipart stream") }
+        at = first + next.len()
+    }
+    loop {
+        if starts_at(body, at, "--") { break }
+        let .Some(line) = find_bytes(body, at, "\r\n") else { fail malformed("incomplete multipart stream") }
+        let head_from = line + 2
+        let (head_to, content) = if starts_at(body, head_from, "\r\n") {
+            (head_from, head_from + 2)
+        } else {
+            let .Some(blank) = find_bytes(body, head_from, "\r\n\r\n") else { fail malformed("incomplete part headers") }
+            (blank, blank + 4)
+        }
+        if head_to - head_from > MAX_PART_HEADERS {
+            fail too_large("a multipart part header is larger than $MAX_PART_HEADERS bytes")
+        }
+        // The boundary may follow the headers at once when the part is empty.
+        let .Some(end) = find_bytes(body, content - 2, next) else { fail malformed("incomplete part data") }
+        let data = if end < content { b"" } else { body[content..end] }
+        let part = read_part_head(std.text.from_utf8_lossy(body[head_from..head_to]))
+        if part.name is .Some(name) {
+            text_bytes += name.len()
+            if part.file_name is .Some(file_name) {
+                form.add_file(name, base_name(file_name), part.content_type, data, limits)?
+                text_bytes += file_name.len()
+            } else {
+                if form.fields.len() >= limits.fields { fail too_large("the form has more than ${limits.fields} fields") }
+                text_bytes += data.len()
+                form.fields.push((name.clone(), std.text.from_utf8_lossy(data)))
+            }
+            if text_bytes > limits.body { fail too_large("the form's text fields are larger than their limit") }
+        }
+        at = end + next.len()
+    }
+    form
+}
+
+priv fn starts_at(body: [u8], at: u64, text: str) -> bool { std.bytes.starts_with(body[at..], text) }
+
+priv fn find_bytes(body: [u8], from: u64, text: str) -> Option<u64> {
+    let at = std.bytes.find(body, from, body.len(), text)
+    if at >= body.len() { .None } else { .Some(at) }
+}
+
+priv fn malformed(why: str) -> laravel.Error { laravel.abort_with(400, "Invalid multipart body: $why") }
+
+priv fn MultipartForm.add_file(
+    mut form: MultipartForm,
+    name: str,
+    client_name: str,
+    client_content_type: Option<str>,
+    data: [u8],
+    limits: Limits,
+) fails { laravel.Error } {
+    // A file input left empty sends a part with no name and no bytes.
+    if client_name.len() == 0 && data.len() == 0 { return }
+    let .Some(segments) = key_segments(name) else { return }
+    if form.files.len() >= limits.files { fail too_large("the form uploads more than ${limits.files} files") }
+    let field = segments[0].clone()
+    for i in 1..segments.len() {
+        let index = if segments[i].len() > 0 { segments[i].clone() } else { "${form.count_in(field)}" }
+        field.push(".$index")
+    }
+    form.files.push(UploadedFile { field, client_name: client_name.clone(), client_content_type: client_content_type.clone(), bytes: data.to_vec() })
+}
+
+priv fn MultipartForm.count_in(form: MultipartForm, field: str) -> u64 {
+    let count: u64 = 0
+    for file in form.files { if file.field.starts_with("$field.") { count += 1 } }
+    count
+}
+
+priv struct PartHead {
+    name: Option<str> = .None
+    file_name: Option<str> = .None
+    content_type: Option<str> = .None
+}
+
+priv fn read_part_head(head: str) -> PartHead {
+    let part = PartHead {}
+    for line in head.split("\r\n") {
+        let colon = std.text.find_byte_in(line, 0, line.len(), ':')
+        if colon >= line.len() { continue }
+        let value = line[colon + 1..].trim()
+        if line[0..colon].eq_ignore_ascii_case("content-disposition") {
+            part.name = header_parameter(value, "name")
+            part.file_name = header_parameter(value, "filename")
+        } else if line[0..colon].eq_ignore_ascii_case("content-type") {
+            part.content_type = .Some(value)
+        }
+    }
+    part
+}
+
+priv fn boundary_of(content_type: str) -> Option<str> {
+    let .Some(boundary) = header_parameter(content_type, "boundary") else { return .None }
+    if boundary.len() == 0 || boundary.len() > 70 { .None } else { .Some(boundary) }
+}
+
+/// A parameter of a header value, such as `name` in `form-data; name="avatar"`.
+pub fn header_parameter(value: str, name: str) -> Option<str> {
+    let bytes: [u8] = value
+    let at = std.text.find_byte_in(value, 0, value.len(), ';')
+    loop {
+        if at >= bytes.len() { return .None }
+        at += 1
+        let equals = std.text.find_byte_in(value, at, value.len(), '=')
+        if equals >= bytes.len() { return .None }
+        let key = value[at..equals].trim()
+        let text = ""
+        at = equals + 1
+        if at < bytes.len() && bytes[at] == '"' {
+            at += 1
+            let from = at
+            loop {
+                if at >= bytes.len() || bytes[at] == '"' { break }
+                // Browsers escape quotes as `%22` and other clients as `\"`.
+                if bytes[at] == '\\' && at + 1 < bytes.len() && (bytes[at + 1] == '"' || bytes[at + 1] == '\\') {
+                    text.push(value[from..at])
+                    text.push(value[at + 1..at + 2])
+                    at += 2
+                    from = at
+                } else { at += 1 }
+            }
+            text.push(value[from..at])
+            at = std.text.find_byte_in(value, at, value.len(), ';')
+        } else {
+            let end = std.text.find_byte_in(value, at, value.len(), ';')
+            text = value[at..end].trim()
+            at = end
+        }
+        if key.eq_ignore_ascii_case(name) { return .Some(text) }
+    }
+}
+
+priv fn base_name(name: str) -> str {
+    let from: u64 = 0
+    let bytes: [u8] = name
+    for i in 0..bytes.len() { if bytes[i] == '/' || bytes[i] == '\\' { from = i + 1 } }
+    name[from..].clone()
+}

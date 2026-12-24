@@ -1,0 +1,63 @@
+namespace laravel.http
+
+priv fn upload(body: str) -> Request {
+    Request.new(.Post, "/photos").with_body("multipart/form-data; boundary=XX", body)
+}
+
+priv fn upload_error(body: str, limits: Limits) -> laravel.Error {
+    let request = upload(body)
+    try { request.load_input(limits)?; laravel.Error.new(200, "") } catch { e => e }
+}
+
+test "multipart forms hold text and files" {
+    let request = upload("--XX\r\nContent-Disposition: form-data; name=\"title\"\r\n\r\nHoliday\r\n--XX\r\ncontent-disposition: form-data; name=\"photo\"; filename=\"C:\\fakepath\\a b.png\"\r\nContent-Type: image/png\r\n\r\nline\r\nmore\r\n--XX--\r\n")
+    request.load_input()?
+    assert request.text("title") == .Some("Holiday")
+    let .Some(photo) = request.file("photo") else { assert false; return }
+    assert photo.client_name == "a b.png"
+    assert photo.client_extension() == .Some("png")
+    assert photo.client_content_type == .Some("image/png")
+    assert photo.bytes == text_bytes("line\r\nmore")
+    assert photo.size() == 10
+}
+
+test "listed files are numbered" {
+    let request = upload("--XX\r\nContent-Disposition: form-data; name=\"photos[]\"; filename=\"1.txt\"\r\n\r\na\r\n--XX\r\nContent-Disposition: form-data; name=\"photos[]\"; filename=\"2.txt\"\r\n\r\nb\r\n--XX--")
+    request.load_input()?
+    let photos = request.files_in("photos")
+    assert photos.len() == 2
+    assert photos[1].field == "photos.1"
+    assert photos[1].client_name == "2.txt"
+}
+
+test "empty file inputs and empty parts" {
+    let request = upload("--XX\r\nContent-Disposition: form-data; name=\"photo\"; filename=\"\"\r\nContent-Type: application/octet-stream\r\n\r\n\r\n--XX\r\nContent-Disposition: form-data; name=\"note\"\r\n\r\n\r\n--XX--\r\n")
+    request.load_input()?
+    assert request.files.len() == 0
+    assert request.text("note") == .Some("")
+}
+
+test "malformed multipart bodies are bad requests" {
+    assert upload_error("nothing here", Limits {}).status == 400
+    assert upload_error("--XX\r\nContent-Disposition: form-data; name=\"a\"\r\n\r\ncut off", Limits {}).status == 400
+    assert upload_error("--XX\r\nContent-Disposition: form-data", Limits {}).status == 400
+    let missing = Request.new(.Post, "/").with_body("multipart/form-data", "--XX--")
+    let status: u16 = try { missing.load_input()?; 200 } catch { e => e.status }
+    assert status == 400
+}
+
+test "uploads over a limit are refused" {
+    let body = "--XX\r\nContent-Disposition: form-data; name=\"a\"; filename=\"1\"\r\n\r\nabcdef\r\n--XX\r\nContent-Disposition: form-data; name=\"b\"; filename=\"2\"\r\n\r\nb\r\n--XX--"
+    assert upload_error(body, Limits {}).status == 200
+    assert upload_error(body, Limits { files: 1 }).status == 413
+    assert upload_error(body, Limits { upload: 20 }).status == 413
+    let text = "--XX\r\nContent-Disposition: form-data; name=\"a\"\r\n\r\nabcdef\r\n--XX--"
+    assert upload_error(text, Limits { body: 7 }).status == 200
+    assert upload_error(text, Limits { body: 6 }).status == 413
+}
+
+test "header parameters may be quoted" {
+    assert header_parameter("form-data; name=\"a;b\"; filename=\"x\\\"y.png\"", "filename") == .Some("x\"y.png")
+    assert header_parameter("multipart/form-data; Boundary=abc", "boundary") == .Some("abc")
+    assert header_parameter("form-data", "name") is .None
+}

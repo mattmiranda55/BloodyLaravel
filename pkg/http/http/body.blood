@@ -1,0 +1,174 @@
+/// Reads a request's body and query string into input.
+namespace laravel.http
+
+/// How large a request's input may be.
+@derive(Copy, Eq, Show)
+pub struct Limits {
+    /// Bytes of a JSON or form body, or of a multipart form's text fields.
+    pub body: u64 = 2_097_152
+    /// Bytes of a multipart body.
+    pub upload: u64 = 16_777_216
+    pub fields: u64 = 1_000
+    pub files: u64 = 20
+}
+
+/// What a `Content-Type` says a body holds.
+@derive(Copy, Eq, Show)
+pub enum BodyKind { Json, Form, Multipart, Other }
+
+/// What the request's `Content-Type` says its body holds.
+pub fn Request.body_kind(request: Request) -> BodyKind {
+    let .Some(header) = request.header("content-type") else { return .Other }
+    let kind = header[0..std.text.find_byte_in(header, 0, header.len(), ';')].trim().ascii_lower_str()
+    if kind == "application/json" || kind.ends_with("+json") { .Json }
+    else if kind == "application/x-www-form-urlencoded" { .Form }
+    else if kind == "multipart/form-data" { .Multipart }
+    else { .Other }
+}
+
+/// Reads the query string and body into input, once. The kernel calls it before route middleware.
+///
+/// Fails with 413 when the body is over a limit and 400 when its JSON or multipart is malformed.
+pub fn Request.load_input(mut request: Request, limits: Limits = Limits {}) fails { laravel.Error } {
+    request.check_size(limits)?
+    if request.loaded { return }
+    let query = parse_form(request.query_string)
+    request.query_input = transform_input(request.transforms, query)
+    let body = request.read_body(limits)?
+    request.body_input = transform_input(request.transforms, body)
+    request.loaded = true
+}
+
+priv fn Request.check_size(request: Request, limits: Limits) fails { laravel.Error } {
+    let multipart = request.body_kind() == .Multipart
+    let limit = if multipart { limits.upload } else { limits.body }
+    if request.content.len() > limit {
+        fail too_large("the request body is larger than its ${size_text(limit)} limit")
+    }
+}
+
+priv fn Request.read_body(mut request: Request, limits: Limits) -> std.json.Value fails { laravel.Error } {
+    match request.body_kind() {
+        .Json => {
+            if request.content.len() == 0 { return std.json.object().finish() }
+            std.json.Value.parse_bytes(request.content) catch {
+                bad => fail laravel.abort_with(400, "Invalid JSON body: ${bad.format()}")
+            }
+        }
+        .Form => {
+            if count_fields(request.content) > limits.fields {
+                fail too_large("the form has more than ${limits.fields} fields")
+            }
+            parse_form(std.text.from_utf8_lossy(request.content))
+        }
+        .Multipart => {
+            let content_type = (request.header("content-type") ?? "").clone()
+            let form = parse_multipart(request.content, content_type, limits)?
+            request.files = move form.files
+            parse_pairs(form.fields)
+        }
+        .Other => std.json.object().finish()
+    }
+}
+
+/// The bytes of `text`.
+pub fn text_bytes(text: str) -> Vec<u8> {
+    let bytes: [u8] = text
+    bytes.to_vec()
+}
+
+/// The error for a body, or part of one, over a limit.
+pub fn too_large(limit: str) -> laravel.Error {
+    laravel.abort_with(413, "The POST data is too large.").context(limit)
+}
+
+priv fn size_text(bytes: u64) -> str {
+    if bytes >= 1_048_576 && bytes % 1_048_576 == 0 { "${bytes / 1_048_576} MB" } else { "$bytes-byte" }
+}
+
+/// A submitted value by dotted path, from the body or else the query string.
+///
+/// `None` until [[Request.load_input]] has run, which the kernel does before route middleware.
+pub fn Request.input(request: Request, path: str) -> Option<view std.json.Value> {
+    if request.post(path) is .Some(value) { return .Some(value) }
+    request.query(path)
+}
+
+/// A value the body submitted, by dotted path.
+pub fn Request.post(request: Request, path: str) -> Option<view std.json.Value> {
+    input_at(request.body_input, path)
+}
+
+/// A value from the query string, by dotted path.
+pub fn Request.query(request: Request, path: str) -> Option<view std.json.Value> {
+    input_at(request.query_input, path)
+}
+
+/// A submitted value as text. Numbers and booleans are written out. `None` for null and missing values.
+pub fn Request.text(request: Request, path: str) -> Option<str> {
+    let .Some(value) = request.input(path) else { return .None }
+    match value {
+        .Str { value: text } => .Some(text.clone())
+        .Number { .. } | .Bool { .. } => .Some(value.encode())
+        .Null | .List { .. } | .Object { .. } => .None
+    }
+}
+
+/// A submitted whole number, from a JSON number or text.
+pub fn Request.integer(request: Request, path: str) -> Option<i64> {
+    let .Some(text) = request.text(path) else { return .None }
+    let number = std.text.parse_i64(text) ?? return .None
+    .Some(number)
+}
+
+/// Whether a submitted value is `1`, `true`, `on` or `yes`.
+pub fn Request.boolean(request: Request, path: str) -> bool {
+    let text = (request.text(path) ?? "").ascii_lower_str()
+    text == "1" || text == "true" || text == "on" || text == "yes"
+}
+
+/// Whether the input has `path`, even when it's null.
+pub fn Request.has(request: Request, path: str) -> bool { request.input(path) is .Some(_) }
+
+/// Whether the input has `path` and it isn't null or empty text.
+pub fn Request.filled(request: Request, path: str) -> bool {
+    let .Some(value) = request.input(path) else { return false }
+    !value.is_null() && !(value.is_str() && value.len() == 0)
+}
+
+/// All input: the query string's fields with the body's over them. A JSON body that isn't an
+/// object is left out.
+pub fn Request.all(request: Request) -> std.json.Value {
+    let merged = std.json.object()
+    if request.query_input is .Object { keys, values } {
+        for i in 0..keys.len() {
+            if request.post(keys.get(i)) is .None { merged.push(keys.get(i), values.get(i)) }
+        }
+    }
+    if request.body_input is .Object { keys, values } {
+        for i in 0..keys.len() { merged.push(keys.get(i), values.get(i)) }
+    }
+    merged.finish()
+}
+
+/// Decodes the JSON body, after middleware's changes to it, as a `T`.
+///
+/// Fails with 400 when the body isn't JSON, and 422 when it doesn't fit `T`.
+pub fn Request.json<T: std.Json>(request: Request) -> T fails { laravel.Error } {
+    if request.body_kind() != .Json { fail laravel.abort_with(400, "The request body isn't JSON.") }
+    if !request.loaded { fail laravel.Error.msg("the body hasn't been read: call `load_input` first") }
+    std.json.decode<T>(request.body_input.encode()) catch {
+        bad => fail misfit(bad)
+    }
+}
+
+priv fn misfit(bad: std.json.Bad) -> laravel.Error {
+    let field = bad.path() ?? "body"
+    if bad.found == .Missing { return laravel.Error.invalid_field(field, "The $field field is required.") }
+    laravel.Error.invalid_field(field, "The $field field must be of type ${bad.expected}.")
+}
+
+/// Changes the submitted input. `change` receives the body's input and returns what replaces it.
+pub fn Request.change_input(mut request: Request, change: |std.json.Value| -> std.json.Value) {
+    request.body_input = change(request.body_input)
+}

@@ -1,0 +1,139 @@
+/// Changes middleware makes to submitted text before a handler reads it.
+namespace laravel.http
+
+/// Password fields, which are never trimmed or flashed.
+pub const PASSWORD_FIELDS: [str; 3] = ["password", "password_confirmation", "current_password"]
+
+/// A change made to each submitted string. `except` lists dotted paths to leave alone, in which
+/// `*` stands for any text, as in `items.*.note`.
+@derive(Eq, Show)
+pub enum Transform {
+    /// Drops spaces around the text.
+    Trim { except: Vec<str> }
+    /// Makes empty text null.
+    EmptyToNull { except: Vec<str> }
+}
+
+/// `input` with `transforms` applied, in order, to every string in it.
+pub fn transform_input(transforms: Vec<Transform>, input: std.json.Value) -> std.json.Value {
+    transform_nested(transforms, if input.is_str() { "0" } else { "" }, input)
+}
+
+priv fn transform_nested(transforms: Vec<Transform>, path: str, input: std.json.Value) -> std.json.Value {
+    match input {
+        .Str { value } => transform_text(transforms, path, value.clone())
+        .List { items } => {
+            let changed = std.buf.new<std.json.Value>()
+            for i in 0..items.len() {
+                changed.push(transform_nested(transforms, child_path(path, "$i"), items.get(i)))
+            }
+            .List { items: move changed }
+        }
+        .Object { keys, values } => {
+            let changed = std.buf.new<std.json.Value>()
+            for i in 0..values.len() {
+                changed.push(transform_nested(transforms, child_path(path, keys.get(i)), values.get(i)))
+            }
+            .Object { keys: keys.clone(), values: move changed }
+        }
+        .Null | .Bool { .. } | .Number { .. } => input.clone()
+    }
+}
+
+priv fn transform_text(transforms: Vec<Transform>, path: str, move text: str) -> std.json.Value {
+    for transform in transforms {
+        match transform {
+            .Trim { except } => {
+                let trimmed = trim_input(text)
+                if trimmed.len() != text.len() && !resembles_any(path, except) { text = move trimmed }
+            }
+            .EmptyToNull { except } => {
+                if text.len() == 0 && !resembles_any(path, except) { return .Null }
+            }
+        }
+    }
+    .Str { value: move text }
+}
+
+// Laravel also trims Unicode spaces and NUL.
+priv fn trim_input(text: str) -> str {
+    let bytes: [u8] = text
+    let from: u64 = 0
+    let to = bytes.len()
+    loop {
+        let width = space_at(bytes, from)
+        if from >= to || width == 0 { break }
+        from += width
+    }
+    loop {
+        let width = space_before(bytes, to)
+        if to <= from || width == 0 { break }
+        to -= width
+    }
+    if from >= to { "" } else { text[from..to].clone() }
+}
+
+// The bytes of the space starting at `at`, or 0.
+priv fn space_at(bytes: [u8], at: u64) -> u64 {
+    if at >= bytes.len() { return 0 }
+    let first = bytes[at]
+    if first == 0 || first == ' ' || (first >= 9 && first <= 13) { return 1 }
+    if first == 0xC2 && at + 1 < bytes.len() {
+        return if bytes[at + 1] == 0x85 || bytes[at + 1] == 0xA0 { 2 } else { 0 }
+    }
+    if at + 2 >= bytes.len() { return 0 }
+    let second = bytes[at + 1]
+    let third = bytes[at + 2]
+    let wide = (first == 0xE1 && second == 0x9A && third == 0x80)
+        || (first == 0xE2 && second == 0x80 && ((third >= 0x80 && third <= 0x8A) || third == 0xA8 || third == 0xA9 || third == 0xAF))
+        || (first == 0xE2 && second == 0x81 && third == 0x9F)
+        || (first == 0xE3 && second == 0x80 && third == 0x80)
+    if wide { 3 } else { 0 }
+}
+
+priv fn space_before(bytes: [u8], to: u64) -> u64 {
+    for width in 1u64..=3 {
+        if width <= to && space_at(bytes, to - width) == width { return width }
+    }
+    0
+}
+
+priv fn child_path(path: str, key: str) -> str { if path.len() == 0 { key.clone() } else { "$path.$key" } }
+
+priv fn resembles_any(path: str, patterns: Vec<str>) -> bool {
+    for pattern in patterns { if resembles(path, pattern) { return true } }
+    false
+}
+
+/// Whether `text` matches `pattern`, in which `*` stands for any text.
+pub fn resembles(text: str, pattern: str) -> bool {
+    let t: [u8] = text
+    let p: [u8] = pattern
+    let at: u64 = 0
+    let next: u64 = 0
+    // Where to go back to when the text after the last `*` stops matching.
+    let star: Option<u64> = .None
+    let resume: u64 = 0
+    loop {
+        if at >= t.len() { break }
+        if next < p.len() && p[next] == '*' {
+            star = .Some(next)
+            resume = at
+            next += 1
+        } else if next < p.len() && p[next] == t[at] {
+            at += 1
+            next += 1
+        } else if star is .Some(last) {
+            resume += 1
+            at = resume
+            next = last + 1
+        } else {
+            return false
+        }
+    }
+    loop {
+        if next >= p.len() || p[next] != '*' { break }
+        next += 1
+    }
+    next == p.len()
+}

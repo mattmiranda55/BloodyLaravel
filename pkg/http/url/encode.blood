@@ -1,0 +1,42 @@
+/// Percent-encoding for URLs.
+namespace laravel.url
+
+/// Encodes one path segment. `.` and `..` are encoded too, since clients resolve them away.
+pub fn encode_segment(segment: str) -> str {
+    if segment == "." { return "%2E" }
+    if segment == ".." { return "%2E%2E" }
+    let encoded = ""
+    std.url.encode_component(mut encoded, segment)
+    encoded
+}
+
+/// Encodes a path's segments and keeps its slashes.
+pub fn encode_path(path: str) -> str {
+    let encoded = ""
+    let first = true
+    for segment in path.split("/") {
+        if !first { encoded.push("/") }
+        first = false
+        encoded.push(encode_segment(segment))
+    }
+    encoded
+}
+
+/// Writes pairs as a query string, as in `page=2&q=a+b`.
+pub fn encode_query(pairs: Vec<(str, str)>) -> str {
+    let encoded = ""
+    for (key, value) in pairs {
+        if encoded.len() > 0 { encoded.push("&") }
+        std.url.encode_form(mut encoded, key)
+        encoded.push("=")
+        std.url.encode_form(mut encoded, value)
+    }
+    encoded
+}
+
+/// Decodes percent-encoding. `None` when it's malformed or not UTF-8.
+pub fn decode(text: str) -> Option<str> {
+    let decoded = ""
+    std.url.decode_segment(text, mut decoded) ?? return .None
+    .Some(decoded)
+}

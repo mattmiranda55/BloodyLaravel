@@ -1,0 +1,59 @@
+/// One registered route.
+namespace laravel.routing
+
+/// Which route file a route came from. Errors under `Api` are always JSON.
+@derive(Copy, Eq, Show)
+pub enum Group { None, Web, Api }
+
+/// What answers a route.
+@derive(Eq, Show)
+pub enum Target {
+    /// The application's `laravel.http.Handlers` layer, by the route's `action`.
+    Handler
+    /// A redirect. `to` may use the route's parameters.
+    Redirect { to: str, status: u16 }
+    /// A view, by name.
+    View { name: str }
+    /// A plain 404, which answers unknown URIs under the API prefix.
+    NotFound
+}
+
+/// What a route parameter must look like. A request that doesn't fit gets a 404.
+@derive(Eq, Show)
+pub enum Constraint {
+    /// ASCII digits only.
+    Number
+    /// ASCII letters only.
+    Alpha
+    /// ASCII letters and digits only.
+    AlphaNumeric
+    Uuid
+    Ulid
+    /// One of these values.
+    In { values: Vec<str> }
+}
+
+/// One registered route.
+@derive(Eq, Show)
+pub struct Route {
+    pub methods: Vec<http.Method>
+    /// The path as written, such as `/posts/{post}/{page?}`.
+    pub uri: str
+    /// What `laravel.http.Handlers.call` matches on, such as `"users.show"`.
+    pub action: str
+    /// What `laravel.url` finds the route by. Defaults to `action`.
+    pub name: str = ""
+    /// The host it answers, such as `{account}.example.com`, or empty for every host.
+    pub domain: str = ""
+    /// Names of route middleware, outermost first, such as `auth` or `throttle:60,1`.
+    pub middleware: Vec<str> = []
+    pub constraints: Vec<(str, Constraint)> = []
+    pub group: Group = .None
+    pub target: Target = .Handler
+    /// The largest body kept in memory, in bytes. `None` uses the default.
+    pub max_body: Option<u64> = .None
+    /// The largest upload, in bytes. `None` uses the default.
+    pub max_upload: Option<u64> = .None
+    /// Whether this answers a GET that no route matched, under `uri` as a prefix.
+    pub fallback: bool = false
+}

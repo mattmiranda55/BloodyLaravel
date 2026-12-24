@@ -1,0 +1,44 @@
+namespace laravel.http
+
+test "forms parse flat and bracketed keys" {
+    let input = parse_form("name=Ann+Lee&tags[]=a&tags[]=b&user[address][city]=Oslo&empty=")
+    assert input.encode() == "{\"name\":\"Ann Lee\",\"tags\":[\"a\",\"b\"],\"user\":{\"address\":{\"city\":\"Oslo\"}},\"empty\":\"\"}"
+}
+
+test "numbered input is a list in index order" {
+    let input = parse_form("tags[10]=c&tags[2]=b&tags[0]=a&items[1][name]=second&items[0][name]=first")
+    assert input.encode() == "{\"tags\":[\"a\",\"b\",\"c\"],\"items\":[{\"name\":\"first\"},{\"name\":\"second\"}]}"
+}
+
+test "fields without a name are dropped" {
+    assert parse_form("=a&[]=b&[x]=c&d").encode() == "{\"d\":\"\"}"
+}
+
+test "keys nested too deeply are dropped" {
+    let ok = "ok${"[a]".repeat(64)}=1"
+    let deep = "deep${"[a]".repeat(65)}=1"
+    let input = parse_form("$ok&$deep")
+    assert input.get_view("ok") is .Some(_)
+    assert input.get_view("deep") is .None
+}
+
+test "later fields replace earlier ones and nest them" {
+    assert parse_form("a=1&a=2").encode() == "{\"a\":\"2\"}"
+    assert parse_form("a=1&a[b]=2").encode() == "{\"a\":{\"b\":\"2\"}}"
+    assert parse_form("a[b]=2&a=1").encode() == "{\"a\":\"1\"}"
+    assert parse_form("a[x]=1&a[]=2").encode() == "{\"a\":{\"x\":\"1\",\"0\":\"2\"}}"
+}
+
+test "looks up dot paths through objects and lists" {
+    let input = parse_form("items[0][name]=first&user[name]=Ann")
+    assert (input_at(input, "items.0.name") ?? json_text("")).as_str() == .Some("first")
+    assert input_at(input, "user.name") is .Some(_)
+    assert input_at(input, "items.1.name") is .None
+    assert input_at(input, "user.name.first") is .None
+    assert input_at(input, "") is .None
+}
+
+test "counts fields before decoding them" {
+    assert count_fields("") == 0
+    assert count_fields("a=1&b=2") == 2
+}

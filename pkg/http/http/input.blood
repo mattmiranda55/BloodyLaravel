@@ -1,0 +1,162 @@
+/// Input trees: what a form, a query string or a JSON body submitted, as a `std.json.Value`.
+///
+/// Forms use PHP's brackets: `tags[]=a` makes a list and `user[name]=Ann` an object. Numbered keys
+/// make a list in index order. Paths use dots, as in `items.0.name`.
+namespace laravel.http
+
+/// Form keys nested deeper than this are dropped.
+priv const MAX_NESTING: u64 = 64
+
+/// Forms with more fields than this are refused.
+pub const MAX_INPUT_VARS: u64 = 1_000
+
+/// A form field while its form is read: text, or the fields inside it.
+priv enum Field {
+    Text { value: str }
+    Fields { entries: Vec<Entry> }
+}
+
+priv struct Entry { key: str, field: Field }
+
+/// Reads a form body or a query string, as in `name=Ann&tags[]=a&tags[]=b`.
+pub fn parse_form(form: str) -> std.json.Value { parse_pairs(http.Form.parse(form)) }
+
+/// Builds the input tree of decoded form fields.
+pub fn parse_pairs(pairs: Vec<(str, str)>) -> std.json.Value {
+    let entries: Vec<Entry> = []
+    for (key, value) in pairs {
+        if key_segments(key) is .Some(segments) { insert(mut entries, segments, 0, value) }
+    }
+    object_of(move entries)
+}
+
+/// The number of fields in an undecoded form.
+pub fn count_fields(form: [u8]) -> u64 {
+    if form.len() == 0 { return 0 }
+    let count: u64 = 1
+    for byte in form { if byte == '&' { count += 1 } }
+    count
+}
+
+/// Splits `user[address][city]` into its names. `None` when the key has no name or nests too deeply.
+pub fn key_segments(key: str) -> Option<Vec<str>> {
+    let open = std.text.find_byte_in(key, 0, key.len(), '[')
+    if open == 0 || key.len() == 0 { return .None }
+    let segments: Vec<str> = [key[0..open].clone()]
+    let at = open
+    loop {
+        if at >= key.len() || std.text.byte(key, at) != '[' { break }
+        let close = std.text.find_byte_in(key, at, key.len(), ']')
+        if close >= key.len() { break }
+        if segments.len() > MAX_NESTING { return .None }
+        segments.push(key[at + 1..close].clone())
+        at = close + 1
+    }
+    .Some(segments)
+}
+
+priv fn insert(mut entries: Vec<Entry>, segments: Vec<str>, at: u64, value: str) {
+    let key = if segments[at].len() == 0 { next_index(entries) } else { segments[at].clone() }
+    let last = at + 1 == segments.len()
+    let index = entry_index(entries, key)
+    if last {
+        let field = Field.Text { value: value.clone() }
+        if index is .Some(i) { entries[i].field = move field } else { entries.push(Entry { key, field }) }
+        return
+    }
+    let place = match index {
+        .Some(i) => i
+        .None => {
+            entries.push(Entry { key, field: Field.Fields { entries: [] } })
+            entries.len() - 1
+        }
+    }
+    let inner: Vec<Entry> = match std.mem.replace(mut entries[place].field, Field.Text { value: "" }) {
+        .Fields { entries: nested } => nested
+        .Text { .. } => []
+    }
+    insert(mut inner, segments, at + 1, value)
+    entries[place].field = Field.Fields { entries: move inner }
+}
+
+priv fn entry_index(entries: Vec<Entry>, key: str) -> Option<u64> {
+    for i in 0..entries.len() { if entries[i].key == key { return .Some(i) } }
+    .None
+}
+
+// PHP numbers `[]` after the highest index so far.
+priv fn next_index(entries: Vec<Entry>) -> str {
+    let next: u64 = 0
+    for entry in entries {
+        if list_index(entry.key) is .Some(n) { if n >= next { next = n + 1 } }
+    }
+    "$next"
+}
+
+priv fn list_index(key: str) -> Option<u64> {
+    if key.len() == 0 || key.len() > 9 || (key.len() > 1 && std.text.byte(key, 0) == '0') { return .None }
+    let n = std.text.parse_u64(key) ?? return .None
+    .Some(n)
+}
+
+priv fn value_of(move field: Field) -> std.json.Value {
+    match move field {
+        .Text { value } => .Str { value }
+        .Fields { entries } => {
+            for entry in entries { if list_index(entry.key) is .None { return object_of(move entries) } }
+            list_of(move entries)
+        }
+    }
+}
+
+priv fn list_of(move entries: Vec<Entry>) -> std.json.Value {
+    entries.sort_by { (a: Entry, b: Entry) -> Ordering =>
+        (list_index(a.key) ?? 0).cmp(list_index(b.key) ?? 0)
+    }
+    let values: Vec<std.json.Value> = []
+    for entry in move entries {
+        let Entry { field, .. } = move entry
+        values.push(value_of(move field))
+    }
+    json_list(move values)
+}
+
+priv fn object_of(move entries: Vec<Entry>) -> std.json.Value {
+    let keys = std.buf.new<str>()
+    let values = std.buf.new<std.json.Value>()
+    for entry in move entries {
+        let Entry { key, field } = move entry
+        keys.push(move key)
+        values.push(value_of(move field))
+    }
+    .Object { keys: move keys, values: move values }
+}
+
+/// The value at a dotted path, such as `user.address.city` or `items.0.name`.
+pub fn input_at(input: std.json.Value, path: str) -> Option<view std.json.Value> {
+    let dot = std.text.find_byte_in(path, 0, path.len(), '.')
+    let head: view str = path[0..dot]
+    let found: Option<view std.json.Value> = match input {
+        .Object { .. } => input.get_view(head)
+        .List { .. } => match list_index(head) {
+            .Some(i) => input.at_view(i)
+            .None => .None
+        }
+        .Null | .Bool { .. } | .Number { .. } | .Str { .. } => .None
+    }
+    if dot >= path.len() { return found }
+    match found {
+        .Some(inner) => input_at(inner, path[dot + 1..])
+        .None => .None
+    }
+}
+
+/// A JSON list holding `items`.
+pub fn json_list(move items: Vec<std.json.Value>) -> std.json.Value {
+    let list = std.buf.new<std.json.Value>()
+    for item in move items { list.push(move item) }
+    .List { items: move list }
+}
+
+/// A JSON string.
+pub fn json_text(text: str) -> std.json.Value { .Str { value: text.clone() } }

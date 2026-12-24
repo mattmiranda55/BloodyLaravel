@@ -1,0 +1,136 @@
+/// Where a request was sent: its scheme, host and URL.
+namespace laravel.http
+
+/// The client's address: the connection's, or the one a trusted proxy forwarded.
+///
+/// `None` when neither is known. Blood's HTTP server doesn't tell an application who connected, so
+/// without `TrustProxies` this is only set in tests.
+pub fn Request.ip(request: Request) -> Option<view str> {
+    if request.client is .Some(_) { view_text(request.client) } else { view_text(request.peer) }
+}
+
+priv fn view_text(text: Option<str>) -> Option<view str> {
+    match text {
+        .Some(value) => .Some(value)
+        .None => .None
+    }
+}
+
+/// The scheme and host, such as `https://example.com:8443`.
+///
+/// The `TrustProxies` layer drops forwarded headers that didn't come from a trusted proxy.
+pub fn Request.origin(request: Request) -> str { "${request.scheme()}://${request.authority()}" }
+
+/// `http` or `https`.
+pub fn Request.scheme(request: Request) -> str {
+    let forwarded = request.first_forwarded("x-forwarded-proto").ascii_lower_str()
+    if forwarded == "https" { "https" } else { "http" }
+}
+
+priv fn Request.authority(request: Request) -> str {
+    let forwarded = request.first_forwarded("x-forwarded-host")
+    if is_valid_host(forwarded) { return forwarded }
+    let host = request.header("host") ?? ""
+    if !is_valid_host(host) { return "localhost" }
+    host.clone()
+}
+
+priv fn Request.first_forwarded(request: Request, name: str) -> str {
+    let value = request.header(name) ?? ""
+    value[0..std.text.find_byte_in(value, 0, value.len(), ',')].trim()
+}
+
+/// The host without its port.
+pub fn Request.host(request: Request) -> str { host_of(request.authority()) }
+
+/// An authority without its port. IPv6 addresses keep their brackets.
+pub fn host_of(authority: str) -> str {
+    if authority.starts_with("[") {
+        let close = std.text.find_byte_in(authority, 0, authority.len(), ']')
+        return authority[0..std.num.min(close + 1, authority.len())].clone()
+    }
+    authority[0..std.text.find_byte_in(authority, 0, authority.len(), ':')].clone()
+}
+
+/// Whether the client connected over HTTPS.
+pub fn Request.is_secure(request: Request) -> bool { request.scheme() == "https" }
+
+/// The URL without its query string.
+pub fn Request.url(request: Request) -> str { "${request.origin()}${request.path}" }
+
+/// The URL with its query string.
+pub fn Request.full_url(request: Request) -> str {
+    if request.query_string.len() == 0 { request.url() } else { "${request.url()}?${request.query_string}" }
+}
+
+/// The path and query string.
+pub fn Request.path_and_query(request: Request) -> str {
+    if request.query_string.len() == 0 { request.path.clone() } else { "${request.path}?${request.query_string}" }
+}
+
+/// The URL with `pairs` in its query string, in place of parameters with the same names.
+pub fn Request.full_url_with_query(request: Request, pairs: Vec<(str, str)>) -> str {
+    let query = request.query_without([pair.0.clone() for pair in pairs])
+    for (key, value) in pairs { query.push((key.clone(), value.clone())) }
+    request.url_with(query)
+}
+
+/// The URL without the query parameters `names`, or their nested fields.
+pub fn Request.full_url_without_query(request: Request, names: Vec<str>) -> str {
+    request.url_with(request.query_without(names))
+}
+
+priv fn Request.query_without(request: Request, names: Vec<str>) -> Vec<(str, str)> {
+    let query = http.Form.parse(request.query_string)
+    query.retain { pair => !names_param(pair.0, names) }
+    query
+}
+
+priv fn names_param(key: str, names: Vec<str>) -> bool {
+    for name in names { if key == name || key.starts_with("$name[") { return true } }
+    false
+}
+
+priv fn Request.url_with(request: Request, query: Vec<(str, str)>) -> str {
+    if query.len() == 0 { request.url() } else { "${request.url()}?${laravel.url.encode_query(query)}" }
+}
+
+/// Whether the path matches `pattern`, in which `*` stands for any text, as in `admin/*`.
+/// Write the pattern as readable text: the path is decoded first.
+pub fn Request.resembles(request: Request, pattern: str) -> bool {
+    let path = trim_slashes(request.path)
+    let wanted = trim_slashes(pattern)
+    let decoded = laravel.url.decode(path) ?? path.clone()
+    resembles(decoded, wanted) || resembles(path, wanted)
+}
+
+priv fn trim_slashes(path: str) -> str { path.trim_matches("/") }
+
+/// Whether `value` is a host name or IP address, with or without a port.
+pub fn is_valid_host(value: str) -> bool {
+    let bytes: [u8] = value
+    let port_at: u64 = 0
+    if value.starts_with("[") {
+        let close = std.text.find_byte_in(value, 0, value.len(), ']')
+        if close >= bytes.len() || !is_ipv6(value[1..close]) { return false }
+        port_at = close + 1
+    } else {
+        port_at = bytes.len()
+        for i in 0..bytes.len() { if bytes[i] == ':' { port_at = i } }
+        if port_at == 0 { return false }
+        for i in 0..port_at {
+            let byte = bytes[i]
+            if !std.text.is_ascii_alnum(byte) && byte != '-' && byte != '.' && byte != '_' { return false }
+        }
+    }
+    if port_at == bytes.len() { return true }
+    let digits = bytes.len() - port_at - 1
+    if bytes[port_at] != ':' || digits == 0 || digits > 5 { return false }
+    for i in port_at + 1..bytes.len() { if !std.text.is_ascii_digit(bytes[i]) { return false } }
+    true
+}
+
+priv fn is_ipv6(text: str) -> bool {
+    let address = std.sys.IpAddr.parse(text) ?? return false
+    address.family() == .V6
+}
