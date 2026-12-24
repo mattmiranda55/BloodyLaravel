@@ -1,0 +1,47 @@
+/// Enums as text columns: each variant is stored under its JSON name.
+///
+/// ```
+/// @derive(Copy, Eq, std.Json, std.Variants)
+/// @std.Json(rename_all: "snake_case")
+/// pub enum Plan { Free, Pro }
+///
+/// impl sql.ToVal for Plan {
+///     fn to_val(plan: Plan) -> sql.Val fails { sql.Error } { laravel.enums.to_val(plan)? }
+/// }
+/// impl sql.FromVal for Plan {
+///     fn from_val(value: sql.Val) -> Plan fails { sql.Error } { laravel.enums.from_val<Plan>(value)? }
+/// }
+/// ```
+///
+/// `std.Variants` lists an enum's variants with `values`.
+namespace laravel.enums
+
+/// The variant's name in JSON, such as `pro`. It fails for a value whose JSON isn't a string, such
+/// as a variant that carries data.
+pub fn name<E: std.Json>(value: E) -> str fails { laravel.Error } {
+    std.json.decode<str>(std.json.encode(value)) catch {
+        _ => fail laravel.Error.msg("only an enum whose variants carry no data has names")
+    }
+}
+
+/// The variant that `name` is the JSON name of, or `.None` when there isn't one.
+pub fn from_name<E: std.Json>(name: str) -> Option<E> { (try std.json.decode<E>(std.json.encode(name))).ok() }
+
+/// Every variant's name in JSON, in the order of the declaration, such as for a select field.
+pub fn names<E: std.Json + std.Variants>() -> Vec<str> fails { laravel.Error } {
+    let found: Vec<str> = []
+    for value in std.Variants.values<E>() { found.push(name(value)?) }
+    found
+}
+
+/// The variant's JSON name as a text parameter.
+pub fn to_val<E: std.Json>(value: E) -> sql.Val fails { sql.Error } {
+    .Text(name(value) catch { laravel.Error { .. } => fail sql.Error.Decode })
+}
+
+/// The variant that a text column holds. It fails for a name that no variant has.
+pub fn from_val<E: std.Json>(value: sql.Val) -> E fails { sql.Error } {
+    let text = sql.FromVal.from_val<str>(value)?
+    let .Some(found) = from_name<E>(text) else { fail sql.Error.Decode }
+    found
+}

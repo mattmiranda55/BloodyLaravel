@@ -1,0 +1,25 @@
+namespace laravel.enums
+
+@derive(Copy, Eq, std.Json, std.Variants)
+@std.Json(rename_all: "snake_case")
+priv enum Status { Pending, OnHold }
+
+@derive(Eq, std.Json)
+priv enum Shape { Round(u64), Flat }
+
+test "names are the ones in json" {
+    assert name(Status.OnHold)? == "on_hold"
+    assert names<Status>()? == ["pending", "on_hold"]
+    assert from_name<Status>("on_hold") == .Some(Status.OnHold)
+    assert from_name<Status>("OnHold") == .None
+    assert from_name<Status>("\"on_hold\"") == .None
+    assert (try name(Shape.Round(1))).is_err()
+}
+
+test "enums are stored by name" {
+    assert to_val(Status.OnHold)? is .Text(text) && text == "on_hold"
+    assert from_val<Status>(sql.Val.Text("pending"))? == .Pending
+    assert (try from_val<Status>(sql.Val.Text("done"))).is_err()
+    assert (try from_val<Status>(sql.Val.Null)).is_err()
+    assert (try to_val(Shape.Round(1))).is_err()
+}
