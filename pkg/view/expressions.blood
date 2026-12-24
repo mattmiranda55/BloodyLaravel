@@ -1,0 +1,429 @@
+/// Reads the expressions in a template's tags.
+namespace laravel.view
+
+// How tightly operators bind, from the loosest.
+const LEVEL_OR: u64 = 1
+const LEVEL_AND: u64 = 2
+const LEVEL_NOT: u64 = 3
+const LEVEL_COMPARE: u64 = 4
+const LEVEL_ADD: u64 = 5
+const LEVEL_CONCAT: u64 = 6
+const LEVEL_MULTIPLY: u64 = 7
+const LEVEL_POWER: u64 = 8
+
+/// Reads an expression, with `x if y else z`.
+priv fn parse_expression(mut p: Parser) -> u32 fails { TemplateError } {
+    deeper(mut p)?
+    let value: u32 = parse_binary(mut p, LEVEL_OR)?
+    let line: u32 = next_line(p)
+    while skip_word(mut p, "if")? {
+        let when: u32 = parse_binary(mut p, LEVEL_OR)?
+        let no: u32 = if skip_word(mut p, "else")? { parse_expression(mut p)? } else { NO_NODE }
+        value = add_node(mut p, .Choose { when, yes: value, no }, line)
+    }
+    p.depth -= 1
+    value
+}
+
+/// The operator the current token starts, and how tightly it binds.
+priv fn operator(p: Parser) -> Option<(Op, u64)> fails { TemplateError } {
+    match current(p)? {
+        .Plus => .Some((.Add, LEVEL_ADD))
+        .Minus => .Some((.Subtract, LEVEL_ADD))
+        .Tilde => .Some((.Concat, LEVEL_CONCAT))
+        .Star => .Some((.Multiply, LEVEL_MULTIPLY))
+        .Slash => .Some((.Divide, LEVEL_MULTIPLY))
+        .DoubleSlash => .Some((.FloorDivide, LEVEL_MULTIPLY))
+        .Percent => .Some((.Remainder, LEVEL_MULTIPLY))
+        .DoubleStar => .Some((.Power, LEVEL_POWER))
+        .Equal => .Some((.Equal, LEVEL_COMPARE))
+        .NotEqual => .Some((.NotEqual, LEVEL_COMPARE))
+        .Less => .Some((.Less, LEVEL_COMPARE))
+        .LessEqual => .Some((.LessEqual, LEVEL_COMPARE))
+        .Greater => .Some((.Greater, LEVEL_COMPARE))
+        .GreaterEqual => .Some((.GreaterEqual, LEVEL_COMPARE))
+        .Name => {
+            let word: str = token_text(p)
+            if word == "in" { return .Some((.In, LEVEL_COMPARE)) }
+            if word == "not" { return .Some((.NotIn, LEVEL_COMPARE)) }
+            .None
+        }
+        _ => .None
+    }
+}
+
+/// Reads values joined by operators that bind at least this tightly.
+priv fn parse_binary(mut p: Parser, level: u64) -> u32 fails { TemplateError } {
+    let line: u32 = next_line(p)
+    let left: u32 = NO_NODE
+    if level <= LEVEL_NOT && skip_word(mut p, "not")? {
+        deeper(mut p)?
+        let value: u32 = parse_binary(mut p, LEVEL_NOT)?
+        p.depth -= 1
+        left = add_node(mut p, .Not(value), line)
+    } else {
+        left = parse_unary(mut p)?
+    }
+    loop {
+        if level <= LEVEL_AND && skip_word(mut p, "and")? {
+            let right: u32 = parse_binary(mut p, LEVEL_NOT)?
+            left = add_node(mut p, .And { left, right }, line)
+            continue
+        }
+        if level <= LEVEL_OR && skip_word(mut p, "or")? {
+            let right: u32 = parse_binary(mut p, LEVEL_AND)?
+            left = add_node(mut p, .Or { left, right }, line)
+            continue
+        }
+        let .Some(found) = operator(p)? else { break }
+        let (op, binds): (Op, u64) = found
+        if binds < level { break }
+        if binds == LEVEL_COMPARE {
+            left = parse_comparison(mut p, left, line)?
+            continue
+        }
+        advance(mut p)
+        let right: u32 = parse_binary(mut p, binds + 1)?
+        left = add_node(mut p, .Binary { op, left, right }, line)
+    }
+    left
+}
+
+/// Reads the comparisons after a value. `a < b < c` compares both pairs, and reads `b` once.
+priv fn parse_comparison(mut p: Parser, first: u32, line: u32) -> u32 fails { TemplateError } {
+    let steps: Vec<u32> = [first]
+    let last: Op = .Equal
+    while operator(p)? is .Some(found) {
+        let (op, binds): (Op, u64) = found
+        if binds != LEVEL_COMPARE { break }
+        advance(mut p)
+        if op == .NotIn { expect_word(mut p, "in", "in")? }
+        let right: u32 = parse_binary(mut p, LEVEL_ADD)?
+        steps.push(add_node(mut p, .Binary { op, left: NO_NODE, right }, line))
+        last = op
+    }
+    if steps.len() == 2 {
+        if node_at(p.t, steps[1]) is .Binary { right, .. } {
+            return add_node(mut p, .Binary { op: last, left: first, right }, line)
+        }
+    }
+    let run: Run = add_run(mut p, steps)
+    add_node(mut p, .Chain(run), line)
+}
+
+/// Reads a value with its minus signs, attributes, calls, filters and tests.
+priv fn parse_unary(mut p: Parser) -> u32 fails { TemplateError } {
+    let value: u32 = parse_signed(mut p)?
+    let line: u32 = next_line(p)
+    loop {
+        if skip(mut p, .Pipe)? {
+            let name: u32 = parse_dotted_name(mut p)?
+            let args: Run = if current(p)? == .OpenParen { parse_args(mut p)? } else { Run {} }
+            value = add_node(mut p, .Filter { name, base: value, args }, line)
+        } else if skip_word(mut p, "is")? {
+            let negated: bool = skip_word(mut p, "not")?
+            let name: u32 = parse_dotted_name(mut p)?
+            let args: Run = parse_test_args(mut p)?
+            value = add_node(mut p, .Test { name, base: value, args }, line)
+            if negated { value = add_node(mut p, .Not(value), line) }
+        } else {
+            break
+        }
+    }
+    value
+}
+
+/// A test's arguments, in parentheses or as one value: `is divisibleby 3`.
+priv fn parse_test_args(mut p: Parser) -> Run fails { TemplateError } {
+    let lone: bool = match current(p)? {
+        .OpenParen => return parse_args(mut p)?
+        .Quoted(_) | .Int(_) | .Large(_) | .Float(_) | .Minus | .OpenBracket | .OpenBrace => true
+        .Name => !is_one_of(token_text(p), ["and", "or", "else", "is", "if", "in", "not", "recursive"])
+        _ => false
+    }
+    if !lone { return Run {} }
+    let value: u32 = parse_signed(mut p)?
+    add_run(mut p, [value])
+}
+
+priv fn parse_signed(mut p: Parser) -> u32 fails { TemplateError } {
+    let line: u32 = next_line(p)
+    let signs: u64 = 0
+    while skip(mut p, .Minus)? { signs += 1 }
+    deeper(mut p)?
+    let value: u32 = parse_primary(mut p)?
+    value = parse_postfix(mut p, value)?
+    p.depth -= 1
+    if signs > MAX_NESTING { fail mistake("template exceeds maximum recursion limits") }
+    for _ in 0..signs { value = add_node(mut p, .Negate(value), line) }
+    value
+}
+
+/// Reads the attributes, items, slices and calls after a value.
+priv fn parse_postfix(mut p: Parser, base: u32) -> u32 fails { TemplateError } {
+    let value: u32 = base
+    // Each step nests the value in another part, so they're bounded as other nesting is...
+    let steps: u64 = 0
+    loop {
+        let line: u32 = next_line(p)
+        if skip(mut p, .Dot)? {
+            match current(p)? {
+                .Name => {
+                    let name: u32 = add_name(mut p, token_text(p))
+                    advance(mut p)
+                    value = add_node(mut p, .Attribute { base: value, name }, line)
+                }
+                .Int(n) => {
+                    advance(mut p)
+                    let index: u32 = add_constant(mut p, .Int(n), line)
+                    value = add_node(mut p, .Item { base: value, index }, line)
+                }
+                _ => fail unexpected(mut p, "identifier or integer")
+            }
+        } else if skip(mut p, .OpenBracket)? {
+            value = parse_subscript(mut p, value, line)?
+        } else if current(p)? == .OpenParen {
+            let args: Run = parse_args(mut p)?
+            value = add_node(mut p, .Call { callee: value, args }, line)
+        } else {
+            break
+        }
+        steps += 1
+        if steps > MAX_NESTING { fail mistake("template exceeds maximum recursion limits") }
+    }
+    value
+}
+
+/// Reads `[i]` or `[from:to:step]`, after the `[`.
+priv fn parse_subscript(mut p: Parser, base: u32, line: u32) -> u32 fails { TemplateError } {
+    let start: u32 = NO_NODE
+    if current(p)? != .Colon {
+        if current(p)? == .CloseBracket { fail mistake("empty subscript") }
+        start = parse_expression(mut p)?
+        if skip(mut p, .CloseBracket)? { return add_node(mut p, .Item { base, index: start }, line) }
+    }
+    if !skip(mut p, .Colon)? { fail unexpected(mut p, "`]`") }
+    let stop: u32 = NO_NODE
+    let step: u32 = NO_NODE
+    if current(p)? != .CloseBracket && current(p)? != .Colon { stop = parse_expression(mut p)? }
+    if skip(mut p, .Colon)? && current(p)? != .CloseBracket { step = parse_expression(mut p)? }
+    expect_token(mut p, .CloseBracket, "`]`")?
+    let bounds: Run = add_run(mut p, [start, stop, step])
+    add_node(mut p, .Slice { base, bounds }, line)
+}
+
+/// Reads a filter's or a test's name, which may have dots.
+priv fn parse_dotted_name(mut p: Parser) -> u32 fails { TemplateError } {
+    let name: str = expect_name(mut p)?
+    while skip(mut p, .Dot)? {
+        name.push(".")
+        name.push(expect_name(mut p)?)
+    }
+    add_name(mut p, name)
+}
+
+/// Reads a chain of filters without a value: `upper|trim`.
+priv fn parse_filter_chain(mut p: Parser) -> u32 fails { TemplateError } {
+    let filter: u32 = NO_NODE
+    while current(p)? != .TagEnd {
+        let line: u32 = next_line(p)
+        if filter != NO_NODE { expect_token(mut p, .Pipe, "`|`")? }
+        let name: u32 = parse_dotted_name(mut p)?
+        let args: Run = if current(p)? == .OpenParen { parse_args(mut p)? } else { Run {} }
+        filter = add_node(mut p, .Filter { name, base: filter, args }, line)
+    }
+    if filter == NO_NODE { fail mistake("expected a filter") }
+    filter
+}
+
+/// Reads arguments in parentheses.
+priv fn parse_args(mut p: Parser) -> Run fails { TemplateError } {
+    let args: Vec<u32> = []
+    let named: bool = false
+    expect_token(mut p, .OpenParen, "`(`")?
+    while !skip(mut p, .CloseParen)? {
+        if args.len() > 0 {
+            expect_token(mut p, .Comma, "`,`")?
+            if skip(mut p, .CloseParen)? { break }
+        }
+        let line: u32 = next_line(p)
+        if skip(mut p, .DoubleStar)? {
+            let value: u32 = parse_expression(mut p)?
+            args.push(add_node(mut p, .SpreadNamed(value), line))
+            named = true
+        } else if skip(mut p, .Star)? {
+            let value: u32 = parse_expression(mut p)?
+            args.push(add_node(mut p, .Spread(value), line))
+        } else {
+            let value: u32 = parse_expression(mut p)?
+            if node_at(p.t, value) is .Variable(name) && current(p)? == .Assign {
+                advance(mut p)
+                // The name isn't read as a variable...
+                p.t.nodes[value.to_u64()] = .Break
+                let given: u32 = parse_expression(mut p)?
+                args.push(add_node(mut p, .Named { name, value: given }, line))
+                named = true
+            } else if named {
+                fail mistake("non-keyword arg after keyword arg")
+            } else {
+                args.push(value)
+            }
+        }
+        if args.len() > 2000 { fail mistake("Too many arguments in function call") }
+    }
+    add_run(mut p, args)
+}
+
+/// Reads a call, which `call` blocks and `do` need.
+priv fn parse_call_expression(mut p: Parser) -> u32 fails { TemplateError } {
+    let value: u32 = parse_expression(mut p)?
+    let found: str = match node_at(p.t, value) {
+        .Call { .. } => return value
+        .Constant(_) => "constant"
+        .Variable(_) => "variable"
+        .Attribute { .. } => "attribute lookup"
+        .Item { .. } => "item lookup"
+        .Slice { .. } => "slice"
+        .Not(_) | .Negate(_) => "unary operator"
+        .Choose { .. } => "conditional"
+        .Filter { .. } => "filter expression"
+        .Test { .. } => "test expression"
+        .List(_) => "list literal"
+        .Map(_) => "map literal"
+        _ => "binary operator"
+    }
+    fail mistake("expected call expression in call block, got $found")
+}
+
+/// Reads a constant, a variable, a list, a map or an expression in parentheses.
+priv fn parse_primary(mut p: Parser) -> u32 fails { TemplateError } {
+    let line: u32 = next_line(p)
+    let tok: Tok = current(p)?
+    if tok == .End { fail unexpected(mut p, "expression") }
+    let word: str = if tok == .Name { token_text(p) } else { "" }
+    advance(mut p)
+    match tok {
+        .Name => {
+            match word {
+                "true" | "True" => return add_constant(mut p, .Bool(true), line)
+                "false" | "False" => return add_constant(mut p, .Bool(false), line)
+                "none" | "None" => return add_constant(mut p, .Null, line)
+                _ => ()
+            }
+            let name: u32 = add_name(mut p, word)
+            add_node(mut p, .Variable(name), line)
+        }
+        .Quoted(i) => {
+            let text: str = p.strings[i.to_u64()].clone()
+            // Strings beside each other are one string...
+            while current(p)? is .Quoted(next) {
+                text.push(p.strings[next.to_u64()])
+                advance(mut p)
+            }
+            add_constant(mut p, .Str(move text), line)
+        }
+        .Int(n) => add_constant(mut p, .Int(n), line)
+        .Large(i) => {
+            let digits: str = p.strings[i.to_u64()].clone()
+            add_constant(mut p, .Exact(move digits), line)
+        }
+        .Float(x) => add_constant(mut p, .Float(x), line)
+        .OpenParen => {
+            if skip(mut p, .CloseParen)? { return add_node(mut p, .List(Run {}), line) }
+            let value: u32 = parse_expression(mut p)?
+            if skip(mut p, .CloseParen)? { return value }
+            if current(p)? != .Comma { fail unexpected(mut p, "`)`") }
+            advance(mut p)
+            let items: Vec<u32> = [value]
+            parse_items(mut p, .CloseParen, "`)`", mut items)?
+            let run: Run = add_run(mut p, items)
+            add_node(mut p, .List(run), line)
+        }
+        .OpenBracket => {
+            let items: Vec<u32> = []
+            parse_items(mut p, .CloseBracket, "`]`", mut items)?
+            let run: Run = add_run(mut p, items)
+            add_node(mut p, .List(run), line)
+        }
+        .OpenBrace => parse_map(mut p, line)?
+        _ => fail mistake("unexpected ${token_name(tok)}")
+    }
+}
+
+/// Reads values with commas between them, up to a closing token.
+priv fn parse_items(mut p: Parser, close: Tok, wanted: str, mut items: Vec<u32>) fails { TemplateError } {
+    while !skip(mut p, close)? {
+        items.push(parse_expression(mut p)?)
+        if skip(mut p, close)? { return }
+        if !skip(mut p, .Comma)? { fail unexpected(mut p, "`,`") }
+    }
+}
+
+priv fn parse_map(mut p: Parser, line: u32) -> u32 fails { TemplateError } {
+    let parts: Vec<u32> = []
+    while !skip(mut p, .CloseBrace)? {
+        if parts.len() > 0 {
+            expect_token(mut p, .Comma, "`,`")?
+            if skip(mut p, .CloseBrace)? { break }
+        }
+        parts.push(parse_expression(mut p)?)
+        expect_token(mut p, .Colon, "`:`")?
+        parts.push(parse_expression(mut p)?)
+    }
+    let run: Run = add_run(mut p, parts)
+    add_node(mut p, .Map(run), line)
+}
+
+/// Reads a name something is assigned to.
+priv fn parse_assigned_name(mut p: Parser) -> u32 fails { TemplateError } {
+    let name: str = expect_name(mut p)?
+    if is_one_of(name, ["true", "True", "false", "False", "none", "None", "loop", "self"]) {
+        fail mistake("cannot assign to reserved variable name $name")
+    }
+    add_name(mut p, name)
+}
+
+priv fn parse_target_name(mut p: Parser, dotted: bool) -> u32 fails { TemplateError } {
+    let line: u32 = next_line(p)
+    let name: u32 = parse_assigned_name(mut p)?
+    let target: u32 = add_node(mut p, .Variable(name), line)
+    while dotted && skip(mut p, .Dot)? {
+        let attribute: u32 = add_name(mut p, expect_name(mut p)?)
+        target = add_node(mut p, .Attribute { base: target, name: attribute }, line)
+    }
+    target
+}
+
+/// Reads what's assigned to: a name, or names to take a list apart into.
+priv fn parse_target(mut p: Parser, dotted: bool) -> u32 fails { TemplateError } {
+    deeper(mut p)?
+    let line: u32 = next_line(p)
+    let items: Vec<u32> = []
+    let several: bool = false
+    loop {
+        match current(p)? {
+            .CloseParen | .PrintEnd | .TagEnd => break
+            _ => ()
+        }
+        if at_word(p, "in")? { break }
+        if skip(mut p, .OpenParen)? {
+            items.push(parse_target(mut p, dotted)?)
+            expect_token(mut p, .CloseParen, "`)`")?
+        } else {
+            items.push(parse_target_name(mut p, dotted)?)
+        }
+        if !skip(mut p, .Comma)? { break }
+        several = true
+    }
+    p.depth -= 1
+    if !several && items.len() == 1 { return items[0] }
+    let run: Run = add_run(mut p, items)
+    add_node(mut p, .List(run), line)
+}
+
+priv fn is_one_of(word: str, words: [str]) -> bool {
+    for other in words {
+        if other == word { return true }
+    }
+    false
+}

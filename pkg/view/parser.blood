@@ -1,0 +1,435 @@
+/// Turns a template's tokens into its parts.
+namespace laravel.view
+
+priv struct Parser {
+    t: Template
+    tokens: Vec<Token>
+    strings: Vec<str>
+    mistake: Option<TemplateError>
+    at: u64 = 0
+    /// The line of the last token that was read, which errors name.
+    line: u64 = 1
+    depth: u64 = 0
+    in_loop: bool = false
+    in_macro: bool = false
+}
+
+/// How deeply the parts of a template may be nested.
+const MAX_NESTING: u64 = 150
+
+/// Parses a template. Its name is what other templates call it, and its path is the file that
+/// errors name.
+pub fn Template.parse(name: str, path: str, source: str) -> Template fails { TemplateError } {
+    let lexed: Lexed = lex_template(source)
+    let p: Parser = new_parser(name, path, source, move lexed)
+    try {
+        p.t.body = parse_until(mut p, [])?
+    } catch { e => fail e.at(path, p.line) }
+    p.t
+}
+
+/// Parses a lone expression, such as `user.name|upper`. It becomes the template's one part.
+priv fn parse_lone_expression(source: str) -> Template fails { TemplateError } {
+    let lexed: Lexed = lex_expression(source)
+    let p: Parser = new_parser("<expression>", "<expression>", source, move lexed)
+    try {
+        let e: u32 = parse_expression(mut p)?
+        if current(p)? != .End { fail mistake("unexpected input after expression") }
+        let print: u32 = add_node(mut p, .Print(e), 1)
+        p.t.body = add_run(mut p, [print])
+    } catch { e => fail e.at("<expression>", p.line) }
+    p.t
+}
+
+priv fn new_parser(name: str, path: str, source: str, move lexed: Lexed) -> Parser {
+    Parser {
+        t: Template { name: name.clone(), path: path.clone(), source: source.clone() }
+        tokens: move lexed.tokens
+        strings: move lexed.strings
+        mistake: move lexed.mistake
+    }
+}
+
+/// The token to read next. Fails at the place the template couldn't be split into tokens.
+priv fn current(p: Parser) -> Tok fails { TemplateError } {
+    let tok: Tok = p.tokens[std.num.min(p.at, p.tokens.len() - 1)].tok
+    if tok == .End && p.mistake is .Some(e) {
+        fail TemplateError { fault: e.fault, detail: e.detail.clone(), path: p.t.path.clone(), line: e.line }
+    }
+    tok
+}
+
+/// Goes past the current token. The last token stays current.
+priv fn advance(mut p: Parser) {
+    if p.at < p.tokens.len() {
+        p.line = p.tokens[p.at].line.to_u64()
+        p.at += 1
+    }
+}
+
+/// The line of the token to read next.
+priv fn next_line(p: Parser) -> u32 { p.tokens[std.num.min(p.at, p.tokens.len() - 1)].line }
+
+/// What the current token was read from.
+priv fn token_text(p: Parser) -> str {
+    let token: Token = p.tokens[std.num.min(p.at, p.tokens.len() - 1)]
+    p.t.source[token.start.to_u64()..token.end.to_u64()].clone()
+}
+
+/// Whether the current token is this name.
+priv fn at_word(p: Parser, word: str) -> bool fails { TemplateError } {
+    current(p)? == .Name && token_text(p) == word
+}
+
+/// Goes past the current token if it's this one.
+priv fn skip(mut p: Parser, tok: Tok) -> bool fails { TemplateError } {
+    if current(p)? != tok { return false }
+    advance(mut p)
+    true
+}
+
+priv fn skip_word(mut p: Parser, word: str) -> bool fails { TemplateError } {
+    if !at_word(p, word)? { return false }
+    advance(mut p)
+    true
+}
+
+/// The error of finding the current token where something else belongs.
+priv fn unexpected(mut p: Parser, wanted: str) -> TemplateError {
+    let tok: Tok = try { current(p)? } catch { e => return e }
+    if tok == .End { return mistake("unexpected end of input, expected $wanted") }
+    advance(mut p)
+    mistake("unexpected ${token_name(tok)}, expected $wanted")
+}
+
+priv fn expect_token(mut p: Parser, tok: Tok, wanted: str) fails { TemplateError } {
+    if !skip(mut p, tok)? { fail unexpected(mut p, wanted) }
+}
+
+priv fn expect_word(mut p: Parser, word: str, wanted: str) fails { TemplateError } {
+    if !skip_word(mut p, word)? { fail unexpected(mut p, wanted) }
+}
+
+/// Reads a name.
+priv fn expect_name(mut p: Parser) -> str fails { TemplateError } {
+    if current(p)? != .Name { fail unexpected(mut p, "identifier") }
+    let name: str = token_text(p)
+    advance(mut p)
+    name
+}
+
+/// Adds a part, and gives its place.
+priv fn add_node(mut p: Parser, node: Node, line: u32) -> u32 {
+    p.t.nodes.push(node)
+    p.t.lines.push(line)
+    (p.t.nodes.len() - 1).to_u32()
+}
+
+priv fn add_run(mut p: Parser, places: Vec<u32>) -> Run {
+    let at: u32 = p.t.kids.len().to_u32()
+    p.t.kids.append_copy(places)
+    Run { at, n: places.len().to_u32() }
+}
+
+/// The place of a name in the template's names.
+priv fn add_name(mut p: Parser, name: str) -> u32 {
+    for i in 0..p.t.names.len() {
+        if p.t.names[i] == name { return i.to_u32() }
+    }
+    p.t.names.push(name.clone())
+    (p.t.names.len() - 1).to_u32()
+}
+
+priv fn add_constant(mut p: Parser, move value: Value, line: u32) -> u32 {
+    p.t.constants.push(move value)
+    let at: u32 = (p.t.constants.len() - 1).to_u32()
+    add_node(mut p, .Constant(at), line)
+}
+
+/// Goes one level deeper, which a template may only do so often.
+priv fn deeper(mut p: Parser) fails { TemplateError } {
+    p.depth += 1
+    if p.depth > MAX_NESTING { fail mistake("template exceeds maximum recursion limits") }
+}
+
+/// Reads parts up to a tag that starts with one of these words, or to the end of the template.
+priv fn parse_until(mut p: Parser, ends: Vec<str>) -> Run fails { TemplateError } {
+    let parts: Vec<u32> = []
+    loop {
+        let line: u32 = next_line(p)
+        match current(p)? {
+            .End => break
+            .Text => {
+                let token: Token = p.tokens[p.at]
+                advance(mut p)
+                parts.push(add_node(mut p, .Text { start: token.start, end: token.end }, line))
+            }
+            .PrintStart => {
+                advance(mut p)
+                let value: u32 = parse_expression(mut p)?
+                parts.push(add_node(mut p, .Print(value), line))
+                expect_token(mut p, .PrintEnd, "end of variable block")?
+            }
+            _ => {
+                advance(mut p)
+                if current(p)? == .End { fail mistake("unexpected end of input, expected keyword") }
+                if current(p)? == .Name && ends.contains(token_text(p)) { break }
+                deeper(mut p)?
+                parts.push(parse_statement(mut p)?)
+                p.depth -= 1
+                expect_token(mut p, .TagEnd, "end of block")?
+            }
+        }
+    }
+    add_run(mut p, parts)
+}
+
+/// Reads the end of a tag, and then parts up to the tag that closes it.
+priv fn parse_body(mut p: Parser, end: str) -> Run fails { TemplateError } {
+    expect_token(mut p, .TagEnd, "end of block")?
+    let body: Run = parse_until(mut p, [end.clone()])?
+    advance(mut p)
+    body
+}
+
+/// Reads a statement: what's between `{%` and `%}`, and its body.
+priv fn parse_statement(mut p: Parser) -> u32 fails { TemplateError } {
+    let line: u32 = next_line(p)
+    if current(p)? != .Name {
+        if current(p)? == .End { fail unexpected(mut p, "block keyword") }
+        let found: str = token_name(current(p)?)
+        advance(mut p)
+        fail mistake("unknown $found, expected statement")
+    }
+    let word: str = expect_name(mut p)?
+    let node: Node = match word {
+        "for" => parse_for(mut p)?
+        "if" => parse_if(mut p)?
+        "with" => parse_with(mut p)?
+        "set" => parse_set(mut p)?
+        "autoescape" => {
+            let on: u32 = parse_expression(mut p)?
+            .Escape { on, body: parse_body(mut p, "endautoescape")? }
+        }
+        "filter" => {
+            let filter: u32 = parse_filter_chain(mut p)?
+            .FilterBlock { filter, body: parse_body(mut p, "endfilter")? }
+        }
+        "block" => parse_block(mut p)?
+        "extends" => .Extends(parse_expression(mut p)?)
+        "include" => parse_include(mut p)?
+        "import" => {
+            let from: u32 = parse_expression(mut p)?
+            expect_word(mut p, "as", "as")?
+            let target: u32 = parse_expression(mut p)?
+            skip_context(mut p)?
+            .Import { from, target }
+        }
+        "from" => parse_from_import(mut p)?
+        "macro" => parse_macro(mut p)?
+        "call" => parse_call_block(mut p)?
+        "do" => .Do(parse_call_expression(mut p)?)
+        "continue" | "break" => {
+            if !p.in_loop { fail mistake("'$word' must be placed inside a loop") }
+            if word == "break" { .Break } else { .Continue }
+        }
+        _ => fail mistake("unknown statement $word")
+    }
+    add_node(mut p, node, line)
+}
+
+priv fn parse_for(mut p: Parser) -> Node fails { TemplateError } {
+    let outer: bool = std.mem.replace(mut p.in_loop, true)
+    let target: u32 = parse_target(mut p, false)?
+    expect_word(mut p, "in", "in")?
+    let items: u32 = parse_binary(mut p, LEVEL_OR)?
+    let filter: u32 = if skip_word(mut p, "if")? { parse_expression(mut p)? } else { NO_NODE }
+    let recursive: bool = skip_word(mut p, "recursive")?
+    expect_token(mut p, .TagEnd, "end of block")?
+    let body: Run = parse_until(mut p, ["endfor", "else"])?
+    let otherwise: Run = Run {}
+    if skip_word(mut p, "else")? {
+        expect_token(mut p, .TagEnd, "end of block")?
+        otherwise = parse_until(mut p, ["endfor"])?
+    }
+    advance(mut p)
+    p.in_loop = outer
+    .For { over: Loop { target, items, filter, recursive }, body, otherwise }
+}
+
+priv fn parse_if(mut p: Parser) -> Node fails { TemplateError } {
+    let when: u32 = parse_binary(mut p, LEVEL_OR)?
+    expect_token(mut p, .TagEnd, "end of block")?
+    let yes: Run = parse_until(mut p, ["endif", "else", "elif"])?
+    let line: u32 = next_line(p)
+    let no: Run = Run {}
+    if skip_word(mut p, "elif")? {
+        deeper(mut p)?
+        let next: Node = parse_if(mut p)?
+        p.depth -= 1
+        let at: u32 = add_node(mut p, next, line)
+        no = add_run(mut p, [at])
+    } else if skip_word(mut p, "else")? {
+        expect_token(mut p, .TagEnd, "end of block")?
+        no = parse_until(mut p, ["endif"])?
+        advance(mut p)
+    } else {
+        advance(mut p)
+    }
+    .If { when, yes, no }
+}
+
+priv fn parse_with(mut p: Parser) -> Node fails { TemplateError } {
+    let bindings: Vec<u32> = []
+    while current(p)? != .TagEnd {
+        if bindings.len() > 0 { expect_token(mut p, .Comma, "comma")? }
+        if skip(mut p, .OpenParen)? {
+            bindings.push(parse_target(mut p, false)?)
+            expect_token(mut p, .CloseParen, "`)`")?
+        } else {
+            bindings.push(parse_target_name(mut p, false)?)
+        }
+        expect_token(mut p, .Assign, "assignment operator")?
+        bindings.push(parse_expression(mut p)?)
+    }
+    let run: Run = add_run(mut p, bindings)
+    .With { bindings: run, body: parse_body(mut p, "endwith")? }
+}
+
+priv fn parse_set(mut p: Parser) -> Node fails { TemplateError } {
+    let target: u32 = parse_target(mut p, true)?
+    if current(p)? == .TagEnd || current(p)? == .Pipe {
+        let filter: u32 = if skip(mut p, .Pipe)? { parse_filter_chain(mut p)? } else { NO_NODE }
+        return .SetBlock { target, filter, body: parse_body(mut p, "endset")? }
+    }
+    expect_token(mut p, .Assign, "assignment operator")?
+    let line: u32 = next_line(p)
+    let value: u32 = parse_expression(mut p)?
+    if current(p)? == .Comma {
+        let items: Vec<u32> = [value]
+        while skip(mut p, .Comma)? {
+            if current(p)? == .TagEnd { break }
+            items.push(parse_expression(mut p)?)
+        }
+        let run: Run = add_run(mut p, items)
+        value = add_node(mut p, .List(run), line)
+    }
+    .Set { target, value }
+}
+
+priv fn parse_block(mut p: Parser) -> Node fails { TemplateError } {
+    if p.in_macro { fail mistake("block tags in macros are not allowed") }
+    let outer: bool = std.mem.replace(mut p.in_loop, false)
+    let name: str = expect_name(mut p)?
+    skip_word(mut p, "scoped")?
+    let required: bool = skip_word(mut p, "required")?
+    if p.t.block_names().contains(name) { fail mistake("block '$name' defined twice") }
+    // The block is known from here on, so one inside it can't have its name...
+    let id: u32 = add_name(mut p, name)
+    let line: u32 = next_line(p)
+    let place: u32 = add_node(mut p, .Block { name: id, required, body: Run {} }, line)
+    p.t.blocks.push(place)
+    let body: Run = parse_body(mut p, "endblock")?
+    if required {
+        for i in 0..run_len(body) {
+            if node_at(p.t, kid_at(p.t, body, i)) is .Text { start, end } {
+                let text: view str = p.t.source[start.to_u64()..end.to_u64()]
+                if text.trim_view().len() == 0 { continue }
+            }
+            fail mistake("Required blocks can only contain comments or whitespace")
+        }
+    }
+    if current(p)? == .Name {
+        let closing: str = token_text(p)
+        if closing != name { fail mistake("mismatching name on block. Got `$closing`, expected `$name`") }
+        advance(mut p)
+    }
+    p.in_loop = outer
+    let block: Node = .Block { name: id, required, body }
+    p.t.nodes[place.to_u64()] = block
+    block
+}
+
+priv fn parse_include(mut p: Parser) -> Node fails { TemplateError } {
+    let name: u32 = parse_expression(mut p)?
+    let skipped: bool = skip_context(mut p)?
+    let optional: bool = skip_word(mut p, "ignore")?
+    if optional {
+        expect_word(mut p, "missing", "missing keyword")?
+        if !skipped { skip_context(mut p)? }
+    }
+    .Include { name, optional }
+}
+
+/// Goes past `with context` or `without context`, which change nothing.
+priv fn skip_context(mut p: Parser) -> bool fails { TemplateError } {
+    if !skip_word(mut p, "with")? && !skip_word(mut p, "without")? { return false }
+    expect_word(mut p, "context", "context")?
+    true
+}
+
+priv fn parse_from_import(mut p: Parser) -> Node fails { TemplateError } {
+    let from: u32 = parse_expression(mut p)?
+    expect_word(mut p, "import", "import")?
+    let names: Vec<u32> = []
+    loop {
+        if skip_context(mut p)? || current(p)? == .TagEnd { break }
+        if names.len() > 0 {
+            expect_token(mut p, .Comma, "`,`")?
+            if skip_context(mut p)? || current(p)? == .TagEnd { break }
+        }
+        let name: u32 = parse_assigned_name(mut p)?
+        names.push(name)
+        names.push(if skip_word(mut p, "as")? { parse_assigned_name(mut p)? } else { name })
+    }
+    .FromImport { from, names: add_run(mut p, names) }
+}
+
+priv fn parse_macro(mut p: Parser) -> Node fails { TemplateError } {
+    let from: u64 = p.t.nodes.len()
+    let decl: MacroDecl = MacroDecl { name: expect_name(mut p)?, line: p.line }
+    expect_token(mut p, .OpenParen, "`(`")?
+    parse_params(mut p, mut decl)?
+    .Macro(parse_macro_body(mut p, move decl, from, "endmacro")?)
+}
+
+priv fn parse_call_block(mut p: Parser) -> Node fails { TemplateError } {
+    let from: u64 = p.t.nodes.len()
+    let caller: MacroDecl = MacroDecl { name: "caller", line: p.line }
+    if skip(mut p, .OpenParen)? { parse_params(mut p, mut caller)? }
+    let call: u32 = parse_call_expression(mut p)?
+    .CallBlock { call, caller: parse_macro_body(mut p, move caller, from, "endcall")? }
+}
+
+/// Reads a macro's parameters and their defaults, after the `(`.
+priv fn parse_params(mut p: Parser, mut decl: MacroDecl) fails { TemplateError } {
+    while !skip(mut p, .CloseParen)? {
+        if decl.params.len() > 0 {
+            expect_token(mut p, .Comma, "`,`")?
+            if skip(mut p, .CloseParen)? { return }
+        }
+        decl.params.push(parse_assigned_name(mut p)?)
+        if skip(mut p, .Assign)? {
+            decl.defaults.push(parse_expression(mut p)?)
+        } else if decl.defaults.len() > 0 {
+            fail unexpected(mut p, "`=`")
+        }
+    }
+}
+
+/// Reads a macro's body, and gives the macro's place. The macro's parts are the ones from `from`
+/// on, which includes its defaults.
+priv fn parse_macro_body(mut p: Parser, move decl: MacroDecl, from: u64, end: str) -> u32 fails { TemplateError } {
+    let in_loop: bool = std.mem.replace(mut p.in_loop, false)
+    let in_macro: bool = std.mem.replace(mut p.in_macro, true)
+    decl.body = parse_body(mut p, end)?
+    p.in_loop = in_loop
+    p.in_macro = in_macro
+    for i in from..p.t.nodes.len() {
+        if p.t.nodes[i] is .Variable(name) && !decl.params.contains(name) && !decl.reads.contains(name) {
+            decl.reads.push(name)
+        }
+    }
+    p.t.macros.push(move decl)
+    (p.t.macros.len() - 1).to_u32()
+}

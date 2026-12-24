@@ -1,0 +1,209 @@
+namespace laravel.view
+
+/// A part and what's in it, as nested lists.
+priv fn outline(t: Template, i: u32) -> str {
+    if i == NO_NODE { return "-" }
+    match node_at(t, i) {
+        .Constant(c) => {
+            let list: Value = .List([t.constants[c.to_u64()].clone()])
+            "$list".replace("[", "").replace("]", "")
+        }
+        .Variable(name) => name_at(t, name)
+        .Attribute { base, name } => "${outline(t, base)}.${name_at(t, name)}"
+        .Item { base, index } => "${outline(t, base)}[${outline(t, index)}]"
+        .Slice { base, bounds } => "(slice ${outline(t, base)} ${outline_run(t, bounds)})"
+        .Not(value) => "(not ${outline(t, value)})"
+        .Negate(value) => "(- ${outline(t, value)})"
+        .And { left, right } => "(and ${outline(t, left)} ${outline(t, right)})"
+        .Or { left, right } => "(or ${outline(t, left)} ${outline(t, right)})"
+        .Binary { op, left, right } => "(${operator_sign(op)} ${outline(t, left)} ${outline(t, right)})"
+        .Chain(run) => "(chain ${outline_run(t, run)})"
+        .Choose { when, yes, no } => "(if ${outline(t, when)} ${outline(t, yes)} ${outline(t, no)})"
+        .Filter { name, base, args } => "(|${name_at(t, name)} ${outline(t, base)}${outline_args(t, args)})"
+        .Test { name, base, args } => "(is ${name_at(t, name)} ${outline(t, base)}${outline_args(t, args)})"
+        .Call { callee, args } => "(call ${outline(t, callee)}${outline_args(t, args)})"
+        .List(run) => "[${outline_run(t, run)}]"
+        .Map(run) => "{${outline_run(t, run)}}"
+        .Named { name, value } => "${name_at(t, name)}=${outline(t, value)}"
+        .Spread(value) => "*${outline(t, value)}"
+        .SpreadNamed(value) => "**${outline(t, value)}"
+        .Text { start, end } => "'${t.source[start.to_u64()..end.to_u64()].clone()}'"
+        .Print(value) => "{{${outline(t, value)}}}"
+        .If { when, yes, no } => "(if ${outline(t, when)} [${outline_run(t, yes)}] [${outline_run(t, no)}])"
+        .For { over, body, otherwise } => {
+            let kind: str = if over.recursive { "tree" } else { "for" }
+            "($kind ${outline(t, over.target)} ${outline(t, over.items)} ${outline(t, over.filter)} [${outline_run(t, body)}] [${outline_run(t, otherwise)}])"
+        }
+        .Set { target, value } => "(set ${outline(t, target)} ${outline(t, value)})"
+        .SetBlock { target, filter, body } => "(set ${outline(t, target)} ${outline(t, filter)} [${outline_run(t, body)}])"
+        .With { bindings, body } => "(with ${outline_run(t, bindings)} [${outline_run(t, body)}])"
+        .Escape { on, body } => "(escape ${outline(t, on)} [${outline_run(t, body)}])"
+        .FilterBlock { filter, body } => "(filter ${outline(t, filter)} [${outline_run(t, body)}])"
+        .Block { name, required, body } => "(block ${name_at(t, name)} $required [${outline_run(t, body)}])"
+        .Extends(name) => "(extends ${outline(t, name)})"
+        .Include { name, optional } => "(include ${outline(t, name)} $optional)"
+        .Import { from, target } => "(import ${outline(t, from)} ${outline(t, target)})"
+        .FromImport { from, names } => {
+            let out: str = "(from ${outline(t, from)}"
+            for k in 0..run_len(names) { out.push(" ${name_at(t, kid_at(t, names, k))}") }
+            "$out)"
+        }
+        .Macro(m) => outline_macro(t, m)
+        .CallBlock { call, caller } => "(call-block ${outline(t, call)} ${outline_macro(t, caller)})"
+        .Do(call) => "(do ${outline(t, call)})"
+        .Break => "(break)"
+        .Continue => "(continue)"
+    }
+}
+
+priv fn outline_run(t: Template, run: Run) -> str {
+    let out: str = ""
+    for i in 0..run_len(run) {
+        if i > 0 { out.push(" ") }
+        out.push(outline(t, kid_at(t, run, i)))
+    }
+    out
+}
+
+priv fn outline_args(t: Template, args: Run) -> str {
+    if run_len(args) == 0 { "" } else { " ${outline_run(t, args)}" }
+}
+
+priv fn outline_macro(t: Template, i: u32) -> str {
+    let decl: view MacroDecl = t.macros[i.to_u64()]
+    let out: str = "(macro ${decl.name}"
+    for param in decl.params { out.push(" ${name_at(t, param)}") }
+    for default in decl.defaults { out.push(" =${outline(t, default)}") }
+    out.push(" [${outline_run(t, decl.body)}] reads")
+    for name in decl.reads { out.push(" ${name_at(t, name)}") }
+    "$out)"
+}
+
+priv fn operator_sign(op: Op) -> str {
+    match op {
+        .Add => "+"
+        .Subtract => "-"
+        .Multiply => "*"
+        .Divide => "/"
+        .FloorDivide => "//"
+        .Remainder => "%"
+        .Power => "**"
+        .Concat => "~"
+        .Equal => "=="
+        .NotEqual => "!="
+        .Less => "<"
+        .LessEqual => "<="
+        .Greater => ">"
+        .GreaterEqual => ">="
+        .In => "in"
+        .NotIn => "not in"
+    }
+}
+
+priv fn parsed(source: str) -> str {
+    try {
+        let t = Template.parse("page", "page.html", source)?
+        outline_run(t, t.body)
+    } catch { e => "$e" }
+}
+
+/// The outline of an expression.
+priv fn parsed_value(source: str) -> str {
+    let out = parsed("{{ $source }}")
+    if out.starts_with("{{") && out.ends_with("}}") { out[2..out.len() - 2].clone() } else { out }
+}
+
+test "operators bind as they do in Jinja" {
+    assert parsed_value("1 + 2 * 3 - 4") == "(- (+ 1 (* 2 3)) 4)"
+    assert parsed_value("2 ** 3 ** 2") == "(** (** 2 3) 2)"
+    assert parsed_value("a ~ b + c ~ d") == "(+ (~ a b) (~ c d))"
+    assert parsed_value("a or b and not c == d") == "(or a (and b (not (== c d))))"
+    assert parsed_value("not a in b") == "(not (in a b))"
+    assert parsed_value("a not in b and c") == "(and (not in a b) c)"
+    assert parsed_value("(1 + 2) * 3") == "(* (+ 1 2) 3)"
+    assert parsed_value("a < b <= c") == "(chain a (< - b) (<= - c))"
+}
+
+test "minus signs, attributes, items and slices" {
+    assert parsed_value("-a.b[0].1") == "(- a.b[0][1])"
+    assert parsed_value("--1") == "(- (- 1))"
+    assert parsed_value("a[1:]") == "(slice a 1 - -)"
+    assert parsed_value("a[:n:2]") == "(slice a - n 2)"
+    assert parsed_value("a[::-1]") == "(slice a - - (- 1))"
+}
+
+test "filters and tests follow a value" {
+    assert parsed_value("a|trim|join(', ')|my.own") == "(|my.own (|join (|trim a) \", \"))"
+    assert parsed_value("-1|abs") == "(|abs (- 1))"
+    assert parsed_value("n is divisibleby 3 and m is not none") == "(and (is divisibleby n 3) (not (is none m)))"
+    assert parsed_value("a is defined if b else c") == "(if b (is defined a) c)"
+    assert parsed_value("x if y") == "(if y x -)"
+}
+
+test "calls take positions, names and spreads" {
+    assert parsed_value("f(1, *xs, key=2, **more)") == "(call f 1 *xs key=2 **more)"
+    assert parsed_value("a.b(c,)") == "(call a.b c)"
+    assert parsed_value("f(a=1, 2)") == "syntax error: non-keyword arg after keyword arg (page.html:1)"
+}
+
+test "lists, maps and strings beside each other" {
+    assert parsed_value("[1, 'a' \"b\", (), (1,), (1, 2)]") == "[1 \"ab\" [] [1] [1 2]]"
+    assert parsed_value("{'a': 1, 'b': [none],}") == "{\"a\" 1 \"b\" [None]}"
+}
+
+test "loops, with their filters and else" {
+    assert parsed("{% for k, v in m if v recursive %}a{% else %}b{% endfor %}") == "(tree [k v] m v ['a'] ['b'])"
+    assert parsed("{% for x in xs %}{% if x %}{% continue %}{% endif %}{% break %}{% endfor %}") == "(for x xs - [(if x [(continue)] []) (break)] [])"
+}
+
+test "conditions with several branches" {
+    assert parsed("{% if a %}1{% elif b %}2{% else %}3{% endif %}4") == "(if a ['1'] [(if b ['2'] ['3'])]) '4'"
+}
+
+test "assignments" {
+    assert parsed("{% set a, b = 1, 2 %}{% set ns.x = 1 %}{% set c|trim %} d {% endset %}") == "(set [a b] [1 2]) (set ns.x 1) (set c (|trim -) [' d '])"
+    assert parsed("{% with a = 1, b = a %}{{ b }}{% endwith %}") == "(with a 1 b a [{{b}}])"
+}
+
+test "inheritance, includes and imports" {
+    assert parsed("{% extends 'a' %}{% block b scoped %}c{% endblock b %}") == "(extends \"a\") (block b false ['c'])"
+    assert parsed("{% include ['a', 'b'] ignore missing with context %}") == "(include [\"a\" \"b\"] true)"
+    assert parsed("{% import 'a' as b %}{% from 'a' import c, d as e %}") == "(import \"a\" b) (from \"a\" c c d e)"
+}
+
+test "macros know the names they read" {
+    assert parsed("{% macro m(a, b=c) %}{{ a }}{{ d }}{% endmacro %}") == "(macro m a b =c [{{a}} {{d}}] reads c d)"
+    assert parsed("{% call(x) f(y) %}{{ x }}{% endcall %}") == "(call-block (call f y) (macro caller x [{{x}}] reads f y))"
+    assert parsed("{% do f() %}{% autoescape false %}a{% endautoescape %}{% filter upper %}b{% endfilter %}") == "(do (call f)) (escape False ['a']) (filter (|upper -) ['b'])"
+}
+
+test "mistakes name what was expected, and their line" {
+    assert parsed("a\n{{ }}") == "syntax error: unexpected end of variable block (page.html:2)"
+    assert parsed("{{ a b }}") == "syntax error: unexpected identifier, expected end of variable block (page.html:1)"
+    assert parsed("{% if a %}\nb") == "syntax error: unexpected end of input, expected end of block (page.html:2)"
+    assert parsed("\n\n{% shout %}") == "syntax error: unknown statement shout (page.html:3)"
+    assert parsed("{% for a of x %}") == "syntax error: unexpected identifier, expected in (page.html:1)"
+    assert parsed("{% set loop = 1 %}") == "syntax error: cannot assign to reserved variable name loop (page.html:1)"
+    assert parsed("{% break %}") == "syntax error: 'break' must be placed inside a loop (page.html:1)"
+    assert parsed("{% block a %}{% endblock %}\n{% block a %}{% endblock %}") == "syntax error: block 'a' defined twice (page.html:2)"
+    assert parsed("{% block a %}{% endblock b %}") == "syntax error: mismatching name on block. Got `b`, expected `a` (page.html:1)"
+    assert parsed("{% block a required %}b{% endblock %}") == "syntax error: Required blocks can only contain comments or whitespace (page.html:1)"
+    assert parsed("{% macro m() %}{% block a %}{% endblock %}{% endmacro %}") == "syntax error: block tags in macros are not allowed (page.html:1)"
+    assert parsed("{% do a %}") == "syntax error: expected call expression in call block, got variable (page.html:1)"
+    assert parsed("{{ 'a }}") == "syntax error: unexpected end of string (page.html:1)"
+}
+
+test "nesting has a limit" {
+    let limit = "syntax error: template exceeds maximum recursion limits (page.html:1)"
+    assert parsed("{{ ${std.text.repeat("(", 1000)} }}") == limit
+    assert parsed("{{ ${std.text.repeat("[", 1000)} }}") == limit
+    assert parsed("{{ ${std.text.repeat("-", 1000)}1 }}") == limit
+    assert parsed("{{ ${std.text.repeat("not ", 1000)}1 }}") == limit
+    assert parsed("{{ a${std.text.repeat(".b", 1000)} }}") == limit
+    assert parsed("{{ a${std.text.repeat("(1", 1000)} }}") == limit
+    assert parsed(std.text.repeat("{% if a %}", 1000)) == limit
+    assert parsed("{% if a %}${std.text.repeat("{% elif a %}", 1000)}") == limit
+    assert parsed("{{ 1${std.text.repeat(" if a else 1", 1000)} }}") == limit
+    let fits = "{{ ${std.text.repeat("(", 70)}1${std.text.repeat(")", 70)} }}"
+    assert parsed(fits) == "{{1}}"
+}

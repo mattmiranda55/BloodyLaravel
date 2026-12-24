@@ -1,0 +1,150 @@
+/// Parsed templates. A template's parts refer to each other by their places in its lists, so a
+/// render can keep a template and what it's rendering at the same time, and a copy is cheap.
+namespace laravel.view
+
+/// No part, where one could be.
+const NO_NODE: u32 = 4294967295
+
+/// A run of places in `Template.kids`.
+@derive(Copy)
+priv struct Run {
+    at: u32 = 0
+    n: u32 = 0
+}
+
+/// An operator with a value on both sides.
+@derive(Copy, Eq)
+priv enum Op {
+    Add
+    Subtract
+    Multiply
+    Divide
+    FloorDivide
+    Remainder
+    Power
+    Concat
+    Equal
+    NotEqual
+    Less
+    LessEqual
+    Greater
+    GreaterEqual
+    In
+    NotIn
+}
+
+/// A part of a template.
+@derive(Copy)
+priv enum Node {
+    // Expressions
+    Constant(u32)
+    Variable(u32)
+    Attribute { base: u32, name: u32 }
+    Item { base: u32, index: u32 }
+    /// The bounds are the start, the stop and the step.
+    Slice { base: u32, bounds: Run }
+    Not(u32)
+    Negate(u32)
+    And { left: u32, right: u32 }
+    Or { left: u32, right: u32 }
+    Binary { op: Op, left: u32, right: u32 }
+    /// `a < b <= c`: a value, and then `Binary` parts without a left side.
+    Chain(Run)
+    Choose { when: u32, yes: u32, no: u32 }
+    /// Without a base in a `filter` block, where the base is what the block prints.
+    Filter { name: u32, base: u32, args: Run }
+    Test { name: u32, base: u32, args: Run }
+    Call { callee: u32, args: Run }
+    List(Run)
+    /// Keys and values, one after the other.
+    Map(Run)
+    // Arguments
+    Named { name: u32, value: u32 }
+    Spread(u32)
+    SpreadNamed(u32)
+    // Statements
+    Text { start: u32, end: u32 }
+    Print(u32)
+    If { when: u32, yes: Run, no: Run }
+    For { over: Loop, body: Run, otherwise: Run }
+    Set { target: u32, value: u32 }
+    SetBlock { target: u32, filter: u32, body: Run }
+    /// Targets and values, one after the other.
+    With { bindings: Run, body: Run }
+    Escape { on: u32, body: Run }
+    FilterBlock { filter: u32, body: Run }
+    Block { name: u32, required: bool, body: Run }
+    Extends(u32)
+    Include { name: u32, optional: bool }
+    Import { from: u32, target: u32 }
+    /// Names and what they're called here, one after the other.
+    FromImport { from: u32, names: Run }
+    Macro(u32)
+    CallBlock { call: u32, caller: u32 }
+    Do(u32)
+    Break
+    Continue
+}
+
+/// What a `for` goes over.
+@derive(Copy)
+priv struct Loop {
+    target: u32
+    items: u32
+    filter: u32
+    recursive: bool
+}
+
+/// A macro, or the body of a `call` block.
+priv struct MacroDecl {
+    name: str
+    /// The parameters' names, by their places in `Template.names`.
+    params: Vec<u32> = []
+    /// The defaults of the last parameters.
+    defaults: Vec<u32> = []
+    body: Run = Run {}
+    line: u64 = 0
+    /// The names the macro reads that aren't its parameters.
+    reads: Vec<u32> = []
+}
+
+/// A parsed template.
+pub struct Template {
+    /// What `extends` and `include` call it.
+    pub name: str
+    /// Its file, which errors in it name.
+    pub path: str
+    pub source: str
+    priv nodes: Vec<Node> = []
+    priv lines: Vec<u32> = []
+    priv kids: Vec<u32> = []
+    priv names: Vec<str> = []
+    priv constants: Vec<Value> = []
+    priv macros: Vec<MacroDecl> = []
+    priv body: Run = Run {}
+    /// The template's `Block` parts.
+    priv blocks: Vec<u32> = []
+}
+
+/// The part at a place. A place always comes from the same template, so there is one.
+priv fn node_at(t: Template, i: u32) -> Node { t.nodes[i.to_u64()] }
+
+/// The place of the part at a position of a run.
+priv fn kid_at(t: Template, run: Run, i: u64) -> u32 { t.kids[run.at.to_u64() + i] }
+
+priv fn run_len(run: Run) -> u64 { run.n.to_u64() }
+
+/// A name of the template.
+priv fn name_at(t: Template, i: u32) -> str { t.names[i.to_u64()].clone() }
+
+/// The line a part starts at.
+priv fn line_at(t: Template, i: u32) -> u64 { t.lines[i.to_u64()].to_u64() }
+
+/// The names of the template's blocks, in the order they're written.
+pub fn Template.block_names(t: Template) -> Vec<str> {
+    let names: Vec<str> = []
+    for i in t.blocks {
+        if node_at(t, i) is .Block { name, .. } { names.push(name_at(t, name)) }
+    }
+    names
+}
