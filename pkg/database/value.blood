@@ -128,6 +128,13 @@ pub fn vector_text(embedding: [f32]) -> str {
     out
 }
 
+/// Text in single quotes, for the parts of MySQL and MariaDB statements that take no escapes, or
+/// `None` when it has a character that needs one.
+pub fn plain_text(text: str) -> Option<str> {
+    if text.contains("\\") || text.contains("\0") { return .None }
+    .Some("'${text.replace("'", "''")}'")
+}
+
 /// `v` written as a literal, for SQL that takes no parameters, such as a column's default.
 pub fn escape(driver: Driver, v: Value) -> str fails { laravel.Error } {
     let mysql = driver.is_mysql_family()

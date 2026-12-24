@@ -1,0 +1,135 @@
+/// Transactions that every query joins, and the work to do once they commit.
+namespace laravel.db
+
+/// Work to do after a commit: a name that your [[AfterCommit]] layer knows, and its JSON payload.
+@derive(Eq, Show)
+pub struct Work {
+    pub name: str
+    pub payload: str
+}
+
+/// The payload as a `T`.
+pub fn Work.decode<T: std.Json>(w: Work) -> T fails { laravel.Error } {
+    std.json.decode<T>(w.payload) catch { e => fail laravel.Error.from_show(e).context("the payload of `${w.name}` can't be read") }
+}
+
+/// Does the work registered with [[after_commit]]. Write a layer that matches on the work's name:
+///
+/// ```
+/// pub layer AfterCommit.App: laravel.db.AfterCommit needs { std.Log } {
+///     fn run(work: laravel.db.Work) fails { laravel.Error } {
+///         match work.name {
+///             "order.placed" => std.log.info("order ${work.decode<i64>()?} placed")
+///             _ => fail work.unknown()
+///         }
+///     }
+/// }
+/// ```
+pub service AfterCommit {
+    fn run(work: Work) fails { laravel.Error }
+}
+
+/// The error for work whose name no [[AfterCommit]] layer knows.
+pub fn Work.unknown(w: Work) -> laravel.Error { laravel.Error.msg("no after-commit work is named `${w.name}`") }
+
+/// For applications that register no after-commit work.
+pub layer AfterCommit.None: AfterCommit {
+    fn run(work: Work) fails { laravel.Error } { fail work.unknown() }
+}
+
+/// The transaction that queries join, kept by [[Connection]].
+pub service Transactions {
+    /// How many transactions and savepoints are open.
+    fn level() -> u64
+    /// Does `work` after the outermost transaction commits, or now when none is open.
+    fn after_commit(work: Work) fails { laravel.Error }
+    /// The failure of the last commit's work, taken once.
+    fn take_work_error() -> Option<laravel.Error>
+}
+
+/// Runs `body` in a transaction: it commits when `body` returns, and rolls back when it fails.
+///
+/// Every query in `body`, and in the functions it calls, joins the transaction. Inside another
+/// transaction this is a savepoint, so a failure only undoes the writes of `body`.
+///
+/// ```
+/// laravel.db.transaction(|| {
+///     let id = laravel.db.table("orders").insert_get_id(order)?
+///     laravel.db.table("order_items").insert([item(id)])?
+///     id
+/// })?
+/// ```
+@inline
+pub fn transaction<T>(body: || -> T from { body } fails E) -> T needs { sql.Db, Transactions } fails { laravel.Error, E } {
+    let open: Option<u64> = .Some(begin()?)
+    defer abandon(open)
+    let out = body()?
+    let id = open.take()
+    commit(id)?
+    out
+}
+
+/// [[transaction]], run again after a deadlock or a lock timeout until `attempts` have failed.
+///
+/// `body` returns a `Result`, so wrap it in `try`. It must be safe to run more than once: register
+/// side effects with [[after_commit]].
+@inline
+pub fn transaction_with_attempts<T>(attempts: u32, body: || -> Result<T, laravel.Error> from { body }) -> T needs { sql.Db, Transactions } fails { laravel.Error } {
+    let left = attempts
+    loop {
+        let open: Option<u64> = .Some(begin()?)
+        defer abandon(open)
+        match body() {
+            .Ok(value) => {
+                let id = open.take()
+                match (try commit(id)) {
+                    .Ok(_) => break value
+                    .Err(e) => retry(mut left, e)?
+                }
+            }
+            .Err(e) => retry(mut left, e)?
+        }
+    }
+}
+
+/// Whether running the transaction again can succeed: a deadlock, or a wait for a lock that ran out.
+pub fn is_concurrency_error(e: laravel.Error) -> bool { e.kind == "Busy" || e.kind == "Timeout" }
+
+/// Whether the transaction committed and only its after-commit work failed.
+pub fn is_after_commit_error(e: laravel.Error) -> bool { e.kind == "AfterCommit" }
+
+/// Whether queries are in a transaction.
+pub fn in_transaction() -> bool needs { Transactions } { Transactions.level() > 0 }
+
+/// Does the work `name` with `payload` once the outermost transaction commits, or now when none is
+/// open. A rollback discards it.
+///
+/// The work is kept in memory, so it's lost if the process stops first. Queue a job for work that
+/// must happen.
+pub fn after_commit<T: std.Json>(name: str, payload: T) needs { Transactions } fails { laravel.Error } {
+    Transactions.after_commit(Work { name: name.clone(), payload: std.json.encode(payload) })?
+}
+
+priv fn begin() -> u64 needs { sql.Db } fails { laravel.Error } {
+    sql.Db.begin(.Immediate) catch { e => fail connection_error(e) }
+}
+
+priv fn commit(id: Option<u64>) needs { sql.Db, Transactions } fails { laravel.Error } {
+    let .Some(id) = id else { return }
+    let done = try sql.Db.commit(id)
+    if done is .Err(e) {
+        let _ = (try sql.Db.rollback(id)).ok()
+        fail connection_error(e)
+    }
+    if Transactions.take_work_error() is .Some(e) { fail e.clone() }
+}
+
+/// Rolls back a transaction that didn't commit.
+priv fn abandon(open: Option<u64>) needs { sql.Db } {
+    if open is .Some(id) { let _ = (try sql.Db.rollback(id)).ok() }
+}
+
+priv fn retry(mut left: u32, e: laravel.Error) fails { laravel.Error } {
+    if left <= 1 || !is_concurrency_error(e) { fail e.clone() }
+    left -= 1
+}

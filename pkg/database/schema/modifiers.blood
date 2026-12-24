@@ -1,0 +1,415 @@
+/// The modifiers that chain on a [[Definition]].
+namespace laravel.db.schema
+
+/// Notes the first modifier that doesn't apply.
+priv fn Definition.misused(mut d: Definition, message: str) {
+    if d.misuse is .None { d.misuse = .Some(message.clone()) }
+}
+
+/// Refuses a modifier of columns on a definition that has none.
+priv fn Definition.on_columns(mut d: Definition, modifier: str) {
+    if d.columns.is_empty() { d.misused("`$modifier` applies only to columns") }
+}
+
+priv fn not_for(modifier: str, one: ColumnSpec) -> str {
+    "`$modifier` doesn't apply to the ${one.kind.name()} column `${one.name}`"
+}
+
+priv fn is_temporal(t: Type) -> bool { t is .DateTime(_) || t is .Timestamp { .. } || t is .Time { .. } || t is .Date }
+
+/// Allows `NULL`.
+pub fn Definition.nullable(move d: Definition) -> Definition {
+    d.on_columns("nullable")
+    for one in mut d.columns { one.nullable = true }
+    d
+}
+
+/// The value of rows that don't set the column: a literal such as `0` or `"draft"`, or SQL such as
+/// `laravel.db.raw("current_date")`.
+pub fn Definition.default<T: laravel.db.IntoExpr>(move d: Definition, value: T) -> Definition {
+    d.on_columns("default")
+    let e = T.into_expr(value)
+    for one in mut d.columns { one.value = .Some(.Default(e.clone())) }
+    d
+}
+
+/// Defaults a date or time column to the current time.
+pub fn Definition.use_current(move d: Definition) -> Definition {
+    d.on_columns("use_current")
+    let wrong: Option<str> = .None
+    for one in mut d.columns {
+        if is_temporal(one.kind) { one.value = .Some(.CurrentTimestamp) } else { wrong = .Some(not_for("use_current", one)) }
+    }
+    if wrong is .Some(message) { d.misused(message) }
+    d
+}
+
+/// Sets a date or time column to the current time when its row changes, on MySQL and MariaDB.
+pub fn Definition.use_current_on_update(move d: Definition) -> Definition {
+    d.on_columns("use_current_on_update")
+    let wrong: Option<str> = .None
+    for one in mut d.columns {
+        if is_temporal(one.kind) { one.on_update_current = true } else { wrong = .Some(not_for("use_current_on_update", one)) }
+    }
+    if wrong is .Some(message) { d.misused(message) }
+    d
+}
+
+/// Computes the column from others when its row is written.
+pub fn Definition.stored_as<T: laravel.db.IntoExpr>(move d: Definition, value: T) -> Definition {
+    d.on_columns("stored_as")
+    let e = T.into_expr(value)
+    for one in mut d.columns { one.value = .Some(.Stored(e.clone())) }
+    d
+}
+
+/// Computes the column from others when it's read. PostgreSQL needs version 18.
+pub fn Definition.virtual_as<T: laravel.db.IntoExpr>(move d: Definition, value: T) -> Definition {
+    d.on_columns("virtual_as")
+    let e = T.into_expr(value)
+    for one in mut d.columns { one.value = .Some(.Virtual(e.clone())) }
+    d
+}
+
+/// Changes the type of each column with `change`, which returns `None` when `modifier` doesn't apply.
+priv fn Definition.retype(move d: Definition, modifier: str, change: |Type| -> Option<Type>) -> Definition {
+    d.on_columns(modifier)
+    let wrong: Option<str> = .None
+    for one in mut d.columns {
+        match change(one.kind) {
+            .Some(kind) => one.kind = kind
+            .None => wrong = .Some(not_for(modifier, one))
+        }
+    }
+    if wrong is .Some(message) { d.misused(message) }
+    d
+}
+
+/// Makes an integer unsigned, on MySQL and MariaDB.
+pub fn Definition.unsigned(move d: Definition) -> Definition {
+    d.retype("unsigned", |t| -> Option<Type> {
+        match t { .Integer { size, auto_increment, .. } => .Some(.Integer { size, unsigned: true, auto_increment }), _ => .None }
+    })
+}
+
+/// Numbers new rows, which makes the integer the primary key.
+pub fn Definition.auto_increment(move d: Definition) -> Definition {
+    d.retype("auto_increment", |t| -> Option<Type> {
+        match t { .Integer { size, unsigned, .. } => .Some(.Integer { size, unsigned, auto_increment: true }), _ => .None }
+    })
+}
+
+/// The length of a string, char or binary column.
+pub fn Definition.length(move d: Definition, length: u32) -> Definition {
+    d.retype("length", |t| -> Option<Type> {
+        match t {
+            .String(_) => .Some(.String(length))
+            .Char(_) => .Some(.Char(length))
+            .Binary { fixed, .. } => .Some(.Binary { length: .Some(length), fixed })
+            _ => .None
+        }
+    })
+}
+
+/// Makes a binary column hold exactly its length, on MySQL and MariaDB.
+pub fn Definition.fixed(move d: Definition) -> Definition {
+    d.retype("fixed", |t| -> Option<Type> {
+        match t { .Binary { length, .. } => .Some(.Binary { length, fixed: true }), _ => .None }
+    })
+}
+
+/// The fractional digits of a time column's seconds, or the bits of a float.
+pub fn Definition.precision(move d: Definition, digits: u8) -> Definition {
+    d.retype("precision", |t| -> Option<Type> {
+        match t {
+            .DateTime(_) => .Some(.DateTime(digits))
+            .Time { time_zone, .. } => .Some(.Time { precision: digits, time_zone })
+            .Timestamp { time_zone, .. } => .Some(.Timestamp { precision: digits, time_zone })
+            .Float(_) => .Some(.Float(digits))
+            _ => .None
+        }
+    })
+}
+
+/// The first number of an auto-incrementing column, except on SQLite.
+pub fn Definition.starting_value(move d: Definition, value: u64) -> Definition {
+    d.on_columns("starting_value")
+    for one in mut d.columns { one.starting_value = .Some(value) }
+    d
+}
+
+/// Adds a comment, except on SQLite.
+pub fn Definition.comment(move d: Definition, text: str) -> Definition {
+    d.on_columns("comment")
+    for one in mut d.columns { one.comment = .Some(text.clone()) }
+    d
+}
+
+/// The character set of a text column, on MySQL and MariaDB.
+pub fn Definition.charset(move d: Definition, name: str) -> Definition {
+    d.on_columns("charset")
+    for one in mut d.columns { one.charset = .Some(name.clone()) }
+    d
+}
+
+/// The collation of a text column.
+pub fn Definition.collation(move d: Definition, name: str) -> Definition {
+    d.on_columns("collation")
+    for one in mut d.columns { one.collation = .Some(name.clone()) }
+    d
+}
+
+/// Places the new column after `column`, on MySQL and MariaDB.
+pub fn Definition.after(move d: Definition, column: str) -> Definition {
+    d.on_columns("after")
+    for one in mut d.columns { one.position = .Some(.After(column.clone())) }
+    d
+}
+
+/// Places the new column first, on MySQL and MariaDB.
+pub fn Definition.first(move d: Definition) -> Definition {
+    d.on_columns("first")
+    for one in mut d.columns { one.position = .Some(.First) }
+    d
+}
+
+/// Leaves the column out of `select *`, on MySQL and MariaDB.
+pub fn Definition.invisible(move d: Definition) -> Definition {
+    d.on_columns("invisible")
+    for one in mut d.columns { one.invisible = true }
+    d
+}
+
+/// Makes the column the primary key.
+pub fn Definition.primary(move d: Definition) -> Definition {
+    d.on_columns("primary")
+    for one in mut d.columns { one.indexes.push(.Primary) }
+    d
+}
+
+/// Adds a unique index.
+pub fn Definition.unique(move d: Definition) -> Definition {
+    d.on_columns("unique")
+    for one in mut d.columns { one.indexes.push(.Unique) }
+    d
+}
+
+/// Adds an index, which is a vector index on a vector column.
+pub fn Definition.index(move d: Definition) -> Definition {
+    d.on_columns("index")
+    for one in mut d.columns { one.indexes.push(if one.kind is .Vector(_) { .Vector } else { .Index }) }
+    d
+}
+
+/// Adds a full-text index, except on SQLite.
+pub fn Definition.full_text(move d: Definition) -> Definition {
+    d.on_columns("full_text")
+    for one in mut d.columns { one.indexes.push(.FullText) }
+    d
+}
+
+/// Adds a spatial index, except on SQLite.
+pub fn Definition.spatial_index(move d: Definition) -> Definition {
+    d.on_columns("spatial_index")
+    for one in mut d.columns { one.indexes.push(.Spatial) }
+    d
+}
+
+/// Changes the column that exists instead of adding one. Repeat the modifiers it should keep.
+pub fn Definition.change(move d: Definition) -> Definition {
+    d.on_columns("change")
+    for one in mut d.columns { one.change = true }
+    d
+}
+
+/// Converts the values of a column that [[Definition.change]] changes, on PostgreSQL.
+pub fn Definition.using<T: laravel.db.IntoExpr>(move d: Definition, value: T) -> Definition {
+    d.on_columns("using")
+    let e = T.into_expr(value)
+    for one in mut d.columns { one.using = .Some(e.clone()) }
+    d
+}
+
+/// Changes only the table's metadata, on MySQL and MariaDB, or fails.
+pub fn Definition.instant(move d: Definition) -> Definition {
+    for one in mut d.columns { one.instant = true }
+    let applied = !d.columns.is_empty()
+    for one in mut d.commands {
+        if one is .DropColumns { columns, lock, .. } {
+            one = .DropColumns { columns: columns.clone(), instant: true, lock }
+            applied = true
+        }
+    }
+    if !applied { d.misused("`instant` applies only to columns, and to dropping them") }
+    d
+}
+
+/// The strongest lock MySQL and MariaDB may take for the change, or it fails.
+pub fn Definition.lock(move d: Definition, lock: Lock) -> Definition {
+    let applied = false
+    for one in mut d.columns {
+        applied = true
+        if one.foreign is .Some(foreign) {
+            let locked = foreign.clone()
+            locked.lock = .Some(lock)
+            one.foreign = .Some(locked)
+        } else {
+            one.lock = .Some(lock)
+        }
+    }
+    for one in mut d.commands {
+        match one {
+            .Index(index) => {
+                let locked = index.clone()
+                locked.lock = .Some(lock)
+                one = .Index(locked)
+                applied = true
+            }
+            .Foreign(foreign) => {
+                let locked = foreign.clone()
+                locked.lock = .Some(lock)
+                one = .Foreign(locked)
+                applied = true
+            }
+            .DropColumns { columns, instant, .. } => {
+                one = .DropColumns { columns: columns.clone(), instant, lock: .Some(lock) }
+                applied = true
+            }
+            _ => ()
+        }
+    }
+    if !applied { d.misused("`lock` applies only to columns, indexes and foreign keys") }
+    d
+}
+
+/// Edits each index of the definition.
+priv fn Definition.on_index(move d: Definition, modifier: str, edit: |mut IndexSpec| -> ()) -> Definition {
+    let applied = false
+    for one in mut d.commands {
+        if one is .Index(index) {
+            let edited = index.clone()
+            edit(mut edited)
+            one = .Index(edited)
+            applied = true
+        }
+    }
+    if !applied { d.misused("`$modifier` applies only to indexes") }
+    d
+}
+
+/// The PostgreSQL text search configuration of a full-text index, `english` by default.
+pub fn Definition.language(move d: Definition, language: str) -> Definition {
+    d.on_index("language", |mut index: IndexSpec| -> () { index.language = .Some(language.clone()) })
+}
+
+/// The kind of index to build, such as `gin` on PostgreSQL.
+pub fn Definition.algorithm(move d: Definition, algorithm: str) -> Definition {
+    d.on_index("algorithm", |mut index: IndexSpec| -> () { index.algorithm = .Some(algorithm.clone()) })
+}
+
+/// Lets writes continue while PostgreSQL builds the index. It can't run in a transaction.
+pub fn Definition.online(move d: Definition) -> Definition {
+    d.on_index("online", |mut index: IndexSpec| -> () { index.online = true })
+}
+
+/// Edits each foreign key of the definition.
+priv fn Definition.on_foreign(move d: Definition, modifier: str, edit: |mut ForeignKeySpec| -> ()) -> Definition {
+    let applied = false
+    for one in mut d.columns {
+        if one.foreign is .Some(foreign) {
+            let edited = foreign.clone()
+            edit(mut edited)
+            one.foreign = .Some(edited)
+            applied = true
+        }
+    }
+    for one in mut d.commands {
+        if one is .Foreign(foreign) {
+            let edited = foreign.clone()
+            edit(mut edited)
+            one = .Foreign(edited)
+            applied = true
+        }
+    }
+    if !applied { d.misused("`$modifier` applies only to foreign keys; call `constrained` or `references` before it") }
+    d
+}
+
+/// Names the index or the foreign key, in place of its conventional name.
+pub fn Definition.name(move d: Definition, name: str) -> Definition {
+    if !d.commands.is_empty() && d.commands[d.commands.len() - 1] is .Index(_) {
+        return d.on_index("name", |mut index: IndexSpec| -> () { index.name = .Some(name.clone()) })
+    }
+    d.on_foreign("name", |mut foreign: ForeignKeySpec| -> () { foreign.name = .Some(name.clone()) })
+}
+
+/// References `id` in the table that the column's name implies: `users` for `user_id`.
+pub fn Definition.constrained(move d: Definition) -> Definition {
+    d.on_columns("constrained")
+    for one in mut d.columns {
+        let base = std.text.strip_suffix(one.name, "_id") ?? one.name.clone()
+        one.foreign = .Some(foreign_key(one.name, laravel.inflector.plural(base)))
+    }
+    d
+}
+
+/// References `id` in `table`.
+pub fn Definition.references(move d: Definition, table: str) -> Definition {
+    d.on_columns("references")
+    for one in mut d.columns { one.foreign = .Some(foreign_key(one.name, table)) }
+    d
+}
+
+priv fn foreign_key(column: str, table: str) -> ForeignKeySpec {
+    ForeignKeySpec { columns: [column.clone()], table: table.clone(), references: ["id"] }
+}
+
+/// The column that a foreign key references, in place of `id`.
+pub fn Definition.column(move d: Definition, name: str) -> Definition {
+    d.on_foreign("column", |mut foreign: ForeignKeySpec| -> () { foreign.references = [name.clone()] })
+}
+
+/// What happens to the row when the one it references is deleted.
+pub fn Definition.on_delete(move d: Definition, action: ReferentialAction) -> Definition {
+    d.on_foreign("on_delete", |mut foreign: ForeignKeySpec| -> () { foreign.on_delete = .Some(action) })
+}
+
+/// What happens to the row when the one it references changes its key.
+pub fn Definition.on_update(move d: Definition, action: ReferentialAction) -> Definition {
+    d.on_foreign("on_update", |mut foreign: ForeignKeySpec| -> () { foreign.on_update = .Some(action) })
+}
+
+/// Lets a transaction put off the check until it commits, except on MySQL and MariaDB.
+pub fn Definition.deferrable(move d: Definition) -> Definition {
+    d.on_foreign("deferrable", |mut foreign: ForeignKeySpec| -> () { foreign.deferral = .Some(.Deferrable) })
+}
+
+/// Checks the key when a transaction commits, except on MySQL and MariaDB.
+pub fn Definition.initially_deferred(move d: Definition) -> Definition {
+    d.on_foreign("initially_deferred", |mut foreign: ForeignKeySpec| -> () { foreign.deferral = .Some(.InitiallyDeferred) })
+}
+
+/// Deletes the row with the one it references.
+pub fn Definition.cascade_on_delete(move d: Definition) -> Definition { d.on_delete(.Cascade) }
+
+/// Changes the key with the one it references.
+pub fn Definition.cascade_on_update(move d: Definition) -> Definition { d.on_update(.Cascade) }
+
+/// Refuses to delete a row that this one references.
+pub fn Definition.restrict_on_delete(move d: Definition) -> Definition { d.on_delete(.Restrict) }
+
+/// Refuses to change a key that this row references.
+pub fn Definition.restrict_on_update(move d: Definition) -> Definition { d.on_update(.Restrict) }
+
+/// Sets the key to `NULL` when the row it references is deleted.
+pub fn Definition.null_on_delete(move d: Definition) -> Definition { d.on_delete(.SetNull) }
+
+/// Sets the key to `NULL` when the one it references changes.
+pub fn Definition.null_on_update(move d: Definition) -> Definition { d.on_update(.SetNull) }
+
+/// Refuses to delete a row that this one references, at the end of the statement.
+pub fn Definition.no_action_on_delete(move d: Definition) -> Definition { d.on_delete(.NoAction) }
+
+/// Refuses to change a key that this row references, at the end of the statement.
+pub fn Definition.no_action_on_update(move d: Definition) -> Definition { d.on_update(.NoAction) }
+

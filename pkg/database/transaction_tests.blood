@@ -1,0 +1,141 @@
+namespace laravel.db
+
+/// After-commit work that writes to the database, so tests see when it ran and what it could read.
+priv layer Notes: AfterCommit needs { sql.Db } {
+    fn run(work: Work) fails { laravel.Error } {
+        match work.name {
+            "note" => {
+                let body = work.decode<str>()?
+                let _ = table("notes").insert([note("$body, ${table("notes").count()?} committed")])?
+            }
+            "fail" => fail laravel.Error.msg("the mail server is down")
+            _ => fail work.unknown()
+        }
+    }
+}
+
+priv fn note(body: str) -> Values { values().set("body", body) }
+
+priv fn write(body: str) needs { sql.Db } fails { laravel.Error } { let _ = table("notes").insert([note(body)])? }
+
+priv fn notes() -> Vec<str> needs { sql.Db } fails { laravel.Error } { table("notes").order_by("id").pluck<str>("body")? }
+
+priv fn notes_table() needs { sql.Db } fails { laravel.Error } {
+    unprepared("create table notes (id integer primary key autoincrement, body text not null unique)")?
+}
+
+priv fn write_nested(body: str, fails_after: bool) needs { sql.Db, Transactions } fails { laravel.Error } {
+    transaction(|| {
+        write(body)?
+        after_commit("note", body)?
+        if fails_after { fail laravel.Error.msg("changed my mind") }
+    })?
+}
+
+test "a transaction commits its writes, or none of them" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory, AfterCommit.None, Connection } {
+        notes_table()?
+        let count = transaction(|| {
+            write("first")?
+            write("second")?
+            assert in_transaction()
+            table("notes").count()?
+        })?
+        assert count == 2 && !in_transaction()
+        let failed = try transaction(|| {
+            write("third")?
+            write("first")?
+        })
+        assert failed is .Err(e) && is_unique_violation(e)
+        assert !in_transaction()
+        assert notes()? == ["first", "second"]
+    }
+}
+
+test "nested transactions are savepoints" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory, Notes } { provide { Connection } {
+        notes_table()?
+        transaction(|| {
+            write("outer")?
+            write_nested("kept", false)?
+            assert message_of(try write_nested("undone", true)) == "changed my mind"
+            assert Transactions.level() == 1
+            transaction(|| {
+                assert Transactions.level() == 2
+                write_nested("deep", false)?
+            })?
+            write("end")?
+        })?
+        // The work waited for the outermost commit, and the rolled back savepoint took its own along.
+        assert notes()? == ["outer", "kept", "deep", "end", "kept, 4 committed", "deep, 5 committed"]
+        let failed = try transaction(|| {
+            write_nested("lost", false)?
+            fail laravel.Error.msg("rolled back")
+        })
+        assert message_of(failed) == "rolled back"
+        assert table("notes").count()? == 6
+    } }
+}
+
+test "after-commit work runs at once outside a transaction, and its failure keeps the data" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory, Notes } { provide { Connection } {
+        notes_table()?
+        after_commit("note", "now")?
+        assert notes()? == ["now, 0 committed"]
+        let failed = try transaction(|| {
+            write("saved")?
+            after_commit("fail", 0i64)?
+            after_commit("note", "never")?
+        })
+        let .Err(e) = failed else { fail laravel.Error.msg("expected an error") }
+        assert is_after_commit_error(e)
+        assert e.message == "database transaction committed, but an after-commit callback failed"
+        assert e.causes == ["the mail server is down"]
+        assert notes()? == ["now, 0 committed", "saved"]
+        assert message_of(try after_commit("other", 1i64)) == "no after-commit work is named `other`"
+        transaction(|| { write("again")? })?
+    } }
+}
+
+test "only concurrency failures run a transaction again" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory, AfterCommit.None, Connection } {
+        notes_table()?
+        let runs = 0u32
+        let value = transaction_with_attempts(3, || try {
+            runs += 1
+            write("attempt")?
+            if runs < 3 { fail connection_error(.Busy) }
+            runs
+        })?
+        assert value == 3 && notes()? == ["attempt"]
+        runs = 0
+        let busy = try transaction_with_attempts<()>(2, || try {
+            runs += 1
+            fail connection_error(.Timeout)
+        })
+        assert busy is .Err(e) && is_concurrency_error(e)
+        assert runs == 2
+        runs = 0
+        let duplicate = try transaction_with_attempts(3, || try {
+            runs += 1
+            write("attempt")?
+        })
+        assert duplicate is .Err(e) && is_unique_violation(e)
+        assert runs == 1 && !in_transaction()
+    }
+}
+
+test "transactions of the sql package join too" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory, AfterCommit.None, Connection } {
+        notes_table()?
+        let undone = try sql.tx_write(|mut _tx: sql.Tx| -> () {
+            let _ = sql"insert into notes (body) values (${"inside"})".exec()?
+            assert in_transaction()
+            fail sql.Error.Busy
+        })
+        assert undone is .Err(sql.Error.Busy)
+        assert notes()? == [] && !in_transaction()
+        sql.tx_write(|mut tx| { let _ = tx.exec(sql"insert into notes (body) values (${"handle"})")? })?
+        assert notes()? == ["handle"]
+    }
+}

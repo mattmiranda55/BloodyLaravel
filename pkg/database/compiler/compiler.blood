@@ -7,6 +7,55 @@ pub struct Compiler {
     pub driver: laravel.db.Driver
     pub text: str = ""
     pub bindings: Vec<laravel.db.Value> = []
+    pub literals: Literals = .Bound
+    /// Why a value couldn't become a literal.
+    pub failure: Option<laravel.Error> = .None
+}
+
+/// How a statement writes its values. The ones that define tables take no parameters.
+@derive(Copy, Eq)
+pub enum Literals {
+    Bound
+    /// The literal is the whole of a column's default.
+    Default
+    /// The literal is part of an expression that the database stores.
+    Expression
+}
+
+/// The expression with its values as literals, for a statement that takes no parameters.
+pub fn literal_expr(driver: laravel.db.Driver, e: laravel.db.Expr, literals: Literals) -> str fails { laravel.Error } {
+    let c = Compiler { driver, literals }
+    c.expr(e)?
+    c.unbound()?
+}
+
+/// The condition with its values as literals, for a check constraint.
+pub fn literal_condition(driver: laravel.db.Driver, condition: laravel.db.Condition) -> str fails { laravel.Error } {
+    let c = Compiler { driver, literals: .Expression }
+    c.condition(condition, .Top)?
+    c.unbound()?
+}
+
+priv fn Compiler.unbound(move c: Compiler) -> str fails { laravel.Error } {
+    if c.failure is .Some(e) { fail e.clone() }
+    c.text
+}
+
+priv fn literal(driver: laravel.db.Driver, value: laravel.db.Value, literals: Literals) -> str fails { laravel.Error } {
+    if literals is .Default {
+        match value {
+            .Integer(n) => return "$n"
+            .Double(n) => if n.is_finite() {
+                let text = std.text.show(n)
+                return std.text.strip_suffix(text, ".0") ?? text
+            }
+            _ => ()
+        }
+    }
+    if driver is .MariaDb && literals is .Expression && value is .Text(text) {
+        return laravel.db.plain_text(text) ?? fail refuse(r"MariaDB stores checks, generated columns, and the defaults of text and JSON columns as expressions, which can't contain text with `\` or NUL, as in `".concat(text).concat("`"))
+    }
+    laravel.db.escape(driver, value)?
 }
 
 /// What surrounds a condition, which decides whether it needs parentheses.
@@ -39,6 +88,13 @@ pub fn Compiler.separate(mut c: Compiler, index: u64, separator: str) {
 pub fn Compiler.name(mut c: Compiler, name: str) { laravel.db.push_quoted(mut c.text, c.driver, name) }
 
 pub fn Compiler.bind(mut c: Compiler, move value: laravel.db.Value) {
+    if !(c.literals is .Bound) {
+        match (try literal(c.driver, value, c.literals)) {
+            .Ok(text) => c.text.push(text)
+            .Err(e) => if c.failure is .None { c.failure = .Some(e.clone()) }
+        }
+        return
+    }
     c.bindings.push(value)
     if c.driver is .Postgres { c.text.push("$$${c.bindings.len()}") } else { c.text.push("?") }
 }

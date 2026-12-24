@@ -1,0 +1,171 @@
+/// The connection of one request, job or command.
+namespace laravel.db
+
+priv struct Pending {
+    level: u64
+    work: Work
+}
+
+priv struct Session {
+    /// The id of the open transaction.
+    root: Option<u64>
+    /// The numbers of the savepoints open in it, outermost first.
+    savepoints: Vec<u64>
+    next_savepoint: u64
+    pending: Vec<Pending>
+    work_error: Option<laravel.Error>
+}
+
+priv fn new_session() -> std.sync.Mutex<Session> {
+    std.sync.Mutex.new(Session { root: .None, savepoints: [], next_savepoint: 1, pending: [], work_error: .None })
+}
+
+/// Marks the ids of savepoints, which the database below doesn't know.
+priv const SAVEPOINT: u64 = 0x4000_0000_0000_0000
+/// Keeps savepoint names apart from the ones `sql.InTx` makes.
+priv const FIRST_NAME: u64 = 1_000_000
+
+/// A connection whose queries join the transaction that [[transaction]] opened.
+///
+/// It holds one transaction at a time, so provide one for each request, job or command, over the
+/// pool they share. Tasks that run beside each other need one each as well.
+///
+/// ```
+/// provide { sql.pg.Pool(config), laravel.db.AfterCommit.None, laravel.db.Connection } { .. }
+/// ```
+///
+/// An [[AfterCommit]] layer that queries the database goes in a `provide` around this one's.
+pub layer Connection: sql.Db, Transactions needs { sql.Db, AfterCommit } {
+    let session: std.sync.Mutex<Session> = new_session()
+
+    fn dialect() -> sql.Dialect { sql.Db.dialect() }
+
+    fn run(tx: sql.TxScope, kind: sql.BatchKind, s: str, params: [sql.Val], stmt_id: u64) -> sql.BatchOut fails { sql.Error } {
+        sql.Db.run(joined(session, tx), kind, s, params, stmt_id)?
+    }
+
+    fn run_batch(tx: sql.TxScope, ops: [sql.BatchOp]) -> Vec<sql.BatchOut> fails { sql.Error } {
+        sql.Db.run_batch(joined(session, tx), ops)?
+    }
+
+    fn exec_script(s: str) fails { sql.Error } {
+        if session.with(|mut st: Session| -> bool { st.root is .Some(_) }) { fail sql.Error.Usage }
+        sql.Db.exec_script(s)?
+    }
+
+    fn begin(mode: sql.TxMode) -> u64 fails { sql.Error } { session_begin(session, mode)? }
+
+    fn commit(tx_id: u64) fails { sql.Error } { session_commit(session, tx_id)? }
+
+    fn rollback(tx_id: u64) fails { sql.Error } { session_rollback(session, tx_id)? }
+
+    fn run_savepoint(tx_id: u64, op: sql.SavepointOp, seq: u64) fails { sql.Error } {
+        sql.Db.run_savepoint(root_of(session, tx_id), op, seq)?
+    }
+
+    fn level() -> u64 { session.with(|mut st: Session| -> u64 { depth(st) }) }
+
+    fn after_commit(work: Work) fails { laravel.Error } {
+        let waits = session.with(|mut st: Session| -> bool {
+            let level = depth(st)
+            if level > 0 { st.pending.push(Pending { level, work: work.clone() }) }
+            level > 0
+        })
+        if !waits { AfterCommit.run(work)? }
+    }
+
+    fn take_work_error() -> Option<laravel.Error> { session.with(|mut st: Session| -> Option<laravel.Error> { st.work_error.take() }) }
+}
+
+priv fn depth(st: Session) -> u64 { if st.root is .Some(_) { st.savepoints.len() + 1 } else { 0 } }
+
+priv fn joined(session: std.sync.Mutex<Session>, tx: sql.TxScope) -> sql.TxScope {
+    match tx {
+        .In(id) => .In(root_of(session, id))
+        .Auto => session.with(|mut st: Session| -> sql.TxScope {
+            match st.root { .Some(id) => .In(id), .None => .Auto }
+        })
+    }
+}
+
+priv fn root_of(session: std.sync.Mutex<Session>, id: u64) -> u64 {
+    if id & SAVEPOINT == 0 { return id }
+    session.with(|mut st: Session| -> u64 { st.root.unwrap_or(id) })
+}
+
+priv fn session_begin(session: std.sync.Mutex<Session>, mode: sql.TxMode) -> u64 needs { sql.Db } fails { sql.Error } {
+    let (root, number) = session.with(|mut st: Session| -> (Option<u64>, u64) { (st.root, st.next_savepoint) })
+    let .Some(root) = root else {
+        let id = sql.Db.begin(mode)?
+        session.with(|mut st: Session| -> () { st.root = .Some(id) })
+        return id
+    }
+    sql.Db.run_savepoint(root, .Save, FIRST_NAME + number)?
+    session.with(|mut st: Session| -> () {
+        st.savepoints.push(number)
+        st.next_savepoint = number + 1
+    })
+    SAVEPOINT | number
+}
+
+priv fn last_of(items: [u64]) -> Option<u64> { if items.is_empty() { .None } else { .Some(items[items.len() - 1]) } }
+
+/// The open transaction, and the savepoint in it that `id` names, which has to be the innermost.
+priv fn innermost(session: std.sync.Mutex<Session>, id: u64) -> (u64, Option<u64>) fails { sql.Error } {
+    let (root, last) = session.with(|mut st: Session| -> (Option<u64>, Option<u64>) { (st.root, last_of(st.savepoints)) })
+    let .Some(root) = root else { fail sql.Error.Transaction }
+    let expected = match last { .Some(number) => SAVEPOINT | number, .None => root }
+    if id != expected { fail sql.Error.Transaction }
+    (root, last)
+}
+
+priv fn session_commit(session: std.sync.Mutex<Session>, id: u64) needs { sql.Db, AfterCommit } fails { sql.Error } {
+    let (root, savepoint) = innermost(session, id)?
+    if savepoint is .Some(number) {
+        sql.Db.run_savepoint(root, .Release, FIRST_NAME + number)?
+        session.with(|mut st: Session| -> () {
+            st.savepoints.truncate(st.savepoints.len() - 1)
+            let level = depth(st)
+            for one in mut st.pending { if one.level > level { one.level = level } }
+        })
+        return
+    }
+    sql.Db.commit(root)?
+    let pending = session.with(|mut st: Session| -> Vec<Pending> {
+        st.root = .None
+        let pending = st.pending.clone()
+        st.pending = []
+        pending
+    })
+    // The first failure stops the work after it.
+    for one in pending {
+        if (try AfterCommit.run(one.work)) is .Err(e) {
+            let error = committed_error(e)
+            session.with(|mut st: Session| -> () { st.work_error = .Some(error.clone()) })
+            return
+        }
+    }
+}
+
+priv fn session_rollback(session: std.sync.Mutex<Session>, id: u64) needs { sql.Db } fails { sql.Error } {
+    let (root, savepoint) = innermost(session, id)?
+    session.with(|mut st: Session| -> () {
+        let level = depth(st)
+        st.pending.retain(|one: Pending| -> bool { one.level < level })
+        match savepoint {
+            .Some(_) => st.savepoints.truncate(st.savepoints.len() - 1)
+            .None => st.root = .None
+        }
+    })
+    let .Some(number) = savepoint else { return sql.Db.rollback(root)? }
+    sql.Db.run_savepoint(root, .Rollback, FIRST_NAME + number)?
+    sql.Db.run_savepoint(root, .Release, FIRST_NAME + number)?
+}
+
+/// The failure of after-commit work, whose data stays committed.
+priv fn committed_error(e: laravel.Error) -> laravel.Error {
+    let error = laravel.Error.msg("database transaction committed, but an after-commit callback failed").with_kind("AfterCommit")
+    error.causes.push(e.message.clone())
+    for cause in e.causes { error.causes.push(cause.clone()) }
+    error
+}
