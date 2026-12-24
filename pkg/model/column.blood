@@ -1,0 +1,31 @@
+/// The typed columns of a model.
+namespace laravel.model
+
+/// A column whose values you compare with a `T`, and that a row holds as a `V`: `Option<T>` when it
+/// may be `NULL`, and `T` otherwise. `Post.c().title` is the column `title` of `Post`.
+///
+/// Anything that takes a column of the query builder takes one of these too.
+pub struct Column<T, V> {
+    pub table: str
+    pub name: str
+}
+
+/// The column `name` of `table`. `@derive(laravel.model.Model)` calls it.
+pub fn Column.of<T, V>(table: str, name: str) -> Column<T, V> { Column { table: table.clone(), name: name.clone() } }
+
+/// The column as an expression of the query builder, qualified with its table.
+pub fn Column.expr<T, V>(c: Column<T, V>) -> laravel.db.Expr { laravel.db.column_of(c.table, c.name) }
+
+impl<T, V> laravel.db.IntoColumn for Column<T, V> { fn into_column(c: Column<T, V>) -> laravel.db.Expr { c.expr() } }
+impl<T, V> laravel.db.IntoExpr for Column<T, V> { fn into_expr(c: Column<T, V>) -> laravel.db.Expr { c.expr() } }
+impl<T, V> laravel.db.IntoOrder for Column<T, V> { fn into_order(c: Column<T, V>) -> laravel.db.Order { c.expr().asc() } }
+impl<T, V> laravel.db.IntoSelection for Column<T, V> {
+    fn into_selection(c: Column<T, V>) -> laravel.db.Selection { laravel.db.Selection { expr: c.expr() } }
+}
+
+/// `=`
+pub fn Column.eq<T: laravel.db.IntoExpr, V>(c: Column<T, V>, value: T) -> laravel.db.Condition { c.expr().eq(value) }
+/// `=` when there is a value, and no condition when there is none, such as for an optional filter.
+pub fn Column.eq_if_some<T: laravel.db.IntoExpr, V>(c: Column<T, V>, value: Option<T>) -> Option<laravel.db.Condition> { c.expr().eq_if_some(value) }
+/// Whether the column of a nullable foreign key is `NULL`.
+pub fn Column.is_null<T>(c: Column<T, Option<T>>) -> laravel.db.Condition { c.expr().is_null() }

@@ -1,0 +1,21 @@
+namespace laravel.model
+
+@derive(Eq, Show, laravel.model.Model)
+priv struct Tag {
+    id: i64
+    name: str
+}
+
+test "a two-field model" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        laravel.db.unprepared("create table tags (id integer primary key, name text not null)")?
+        let _ = laravel.db.table("tags").insert([laravel.db.values().set("name", "rust")])?
+        let .Some(tag) = Tag.find(1)? else { fail laravel.Error.msg("missing") }
+        assert tag == Tag { id: 1, name: "rust" }
+        assert tag.update { t => t.name = "blood" }?
+        assert !tag.update { t => t.name = "blood" }?
+        assert Tag.find(1)? == .Some(Tag { id: 1, name: "blood" })
+        assert laravel.db.table("tags").filter(Tag.c().name.eq("blood")).get<Tag>()?.len() == 1
+        assert Fill.fill(Tag.New { name: "x" }).entries.len() == 1
+    }
+}

@@ -1,2 +1,118 @@
-/// Models, relationships, pagination and factories.
+/// Models: structs whose values are rows of a table.
 namespace laravel.model
+
+/// What `@laravel.model.Model(..)` accepts, on the struct and on its fields.
+pub struct Attrs {
+    /// On the struct: the table's name, when it isn't the struct's name in snake case and plural.
+    pub table: str = ""
+    /// On a field: the column's name, when it isn't the field's.
+    pub column: str = ""
+    /// On a field: the model's key, when it isn't `id`.
+    pub key: bool = false
+    /// On a field: the database has a default, so a create may leave the column out.
+    pub default: bool = false
+}
+
+/// What the derive knows about a column.
+@derive(Eq, Show)
+pub struct Field {
+    pub name: str
+    /// Whether a create has to give it a value.
+    pub required: bool
+}
+
+/// What the derive knows about a model.
+@derive(Eq, Show)
+pub struct Meta {
+    /// The struct's name, which error messages use.
+    pub name: str
+    pub table: str
+    /// The key's column.
+    pub key: str
+    pub fields: Vec<Field>
+}
+
+@deriver(
+    laravel.model.derive_model,
+    attrs: laravel.model.Attrs,
+    outputs: [
+        "default",
+        "struct {T}.Cols",
+        "struct {T}.New",
+        "fn {T}.c",
+        "fn {T}.find",
+        "fn {T}.update",
+        "impl laravel.db.FromRow for {T}",
+        "impl laravel.model.Fill for {T}.New",
+    ],
+    uses: [
+        laravel.db.column,
+        laravel.db.FromRow,
+        laravel.model.Column,
+        laravel.model.Column.of,
+        laravel.model.Field,
+        laravel.model.Meta,
+        laravel.model.Fill,
+        laravel.model.Draft,
+        laravel.model.internal.set,
+        laravel.model.internal.set_some,
+        laravel.model.internal.value_of,
+        laravel.model.internal.find,
+        laravel.model.internal.update,
+        sql.Db,
+        std.Option,
+        std.Vec,
+    ],
+)
+pub trait Model {
+    fn meta() -> Meta
+    fn read(columns: [str], cells: [sql.Val]) -> Self fails { laravel.Error }
+    fn values(model: Self) -> Draft
+    fn key(model: Self) -> laravel.db.Value
+}
+
+/// Column values that are about to be written.
+pub struct Draft {
+    pub entries: Vec<(str, laravel.db.Value)> = []
+}
+
+/// Values for the columns of a model.
+pub trait Fill {
+    fn fill(values: Self) -> Draft
+}
+
+/// The value a column of type `T` binds.
+pub fn laravel.model.internal.value_of<T: laravel.db.IntoExpr>(value: T) -> laravel.db.Value {
+    match T.into_expr(value) {
+        .Value(v) => v
+        _ => .Null
+    }
+}
+
+pub fn laravel.model.internal.set<T: laravel.db.IntoExpr>(mut draft: Draft, column: str, value: T) {
+    draft.entries.push((column.clone(), laravel.model.internal.value_of(value)))
+}
+
+pub fn laravel.model.internal.set_some<T: laravel.db.IntoExpr>(mut draft: Draft, column: str, value: Option<T>) {
+    if value is .Some(v) { laravel.model.internal.set(mut draft, column, v) }
+}
+
+pub fn laravel.model.internal.find<M: Model, K: laravel.db.IntoExpr>(key: K) -> Option<M> needs { sql.Db } fails { laravel.Error } {
+    let meta = M.meta()
+    let rows = laravel.db.table(meta.table).filter(laravel.db.col(meta.key).eq(key)).limit(1).to_sql(laravel.db.driver()?)?.rows()?
+    for row in rows.items { return .Some(M.read(rows.columns, row.vals)?) }
+    .None
+}
+
+pub fn laravel.model.internal.update<M: Model>(mut model: M, change: (mut M) -> ()) -> bool needs { sql.Db } fails { laravel.Error } {
+    let meta = M.meta()
+    let before = M.values(model)
+    change(mut model)
+    let after = M.values(model)
+    let set = laravel.db.values()
+    for i in 0..after.entries.len() {
+        if after.entries[i].1 != before.entries[i].1 { set = set.set(after.entries[i].0, after.entries[i].1) }
+    }
+    if set.is_empty() { return false }
+    laravel.db.table(meta.table).filter(laravel.db.col(meta.key).eq(M.key(model))).update(set)? > 0
+}

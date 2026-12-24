@@ -1,0 +1,174 @@
+/// The deriver behind `@derive(laravel.model.Model)`.
+namespace laravel.model
+
+priv fn refused(field: str, reason: str) -> std.meta.Refused {
+    std.meta.Refused { field: field.clone(), reason: reason.clone() }
+}
+
+priv struct PlannedColumn {
+    field: str
+    name: str
+    ty: std.meta.Ty
+    /// The type without its `Option`.
+    inner: std.meta.Ty
+    nullable: bool
+    key: bool
+    required: bool
+}
+
+priv struct Uses {
+    column: std.meta.Def
+    column_of: std.meta.Def
+    reader: std.meta.Def
+    from_row: std.meta.Def
+    field: std.meta.Def
+    meta: std.meta.Def
+    fill: std.meta.Def
+    draft: std.meta.Def
+    set: std.meta.Def
+    set_some: std.meta.Def
+    value_of: std.meta.Def
+    find: std.meta.Def
+    update: std.meta.Def
+    db: std.meta.Def
+    option: std.meta.Def
+    vec: std.meta.Def
+}
+
+priv fn load_uses(s: std.meta.Schema) -> Uses fails { std.meta.Refused } {
+    Uses {
+        column: std.meta.declared_use(s, "laravel.model.Column")?
+        column_of: std.meta.declared_use(s, "laravel.model.Column.of")?
+        reader: std.meta.declared_use(s, "laravel.db.column")?
+        from_row: std.meta.declared_use(s, "laravel.db.FromRow")?
+        field: std.meta.declared_use(s, "laravel.model.Field")?
+        meta: std.meta.declared_use(s, "laravel.model.Meta")?
+        fill: std.meta.declared_use(s, "laravel.model.Fill")?
+        draft: std.meta.declared_use(s, "laravel.model.Draft")?
+        set: std.meta.declared_use(s, "laravel.model.internal.set")?
+        set_some: std.meta.declared_use(s, "laravel.model.internal.set_some")?
+        value_of: std.meta.declared_use(s, "laravel.model.internal.value_of")?
+        find: std.meta.declared_use(s, "laravel.model.internal.find")?
+        update: std.meta.declared_use(s, "laravel.model.internal.update")?
+        db: std.meta.declared_use(s, "sql.Db")?
+        option: std.meta.declared_use(s, "std.Option")?
+        vec: std.meta.declared_use(s, "std.Vec")?
+    }
+}
+
+priv fn named(mut b: std.meta.Builder, def: std.meta.Def, args: Vec<std.meta.Ty>) -> std.meta.Ty {
+    std.meta.push_ty(mut b, std.meta.TyNode.Named { def, args: args.clone() })
+}
+
+priv fn param_sig(name: str, ty: std.meta.Ty, convention: std.meta.Convention) -> std.meta.ParamSig {
+    std.meta.ParamSig { name: name.clone(), ty, convention, attrs: [], refined: .None }
+}
+
+priv fn function(name: str, params: Vec<std.meta.ParamSig>, return_type: std.meta.Ty, needs: Vec<std.meta.Ty>, body: std.meta.Expr) -> std.meta.Item {
+    std.meta.Item.Fn { name: name.clone(), params: params.clone(), return_type, needs: needs.clone(), overflow: .Default, body }
+}
+
+priv fn impl_fn(name: str, body: std.meta.Expr) -> std.meta.ImplFn {
+    std.meta.ImplFn { name: name.clone(), overflow: .Default, body }
+}
+
+priv fn plan_columns(s: std.meta.Schema, fields: Vec<std.meta.Field>) -> Vec<PlannedColumn> fails { std.meta.Refused } {
+    let out: Vec<PlannedColumn> = []
+    let marked = false
+    for f in fields { if std.meta.attr_bool(f.attrs, "key")? { marked = true } }
+    for f in fields {
+        let inner = std.meta.instance_item(s, f.ty, "std.Option")
+        let key = if marked { std.meta.attr_bool(f.attrs, "key")? } else { f.name == "id" }
+        out.push(PlannedColumn {
+            field: f.name.clone()
+            name: std.meta.attr_str(f.attrs, "column", f.name)?
+            ty: f.ty
+            inner: inner ?? f.ty
+            nullable: inner.is_some()
+            key
+            required: inner.is_none() && !key && !std.meta.attr_bool(f.attrs, "default")?
+        })
+    }
+    out
+}
+
+@budget(max_steps: 4000000)
+pub fn derive_model(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Refused } {
+    let info = std.meta.def_info(s, s.target)
+    let fields = match info.shape {
+        std.meta.DefShape.Struct { linear: false, fields } => fields
+        _ => fail refused("", "a model is a struct with named fields")
+    }
+    let u = load_uses(s)?
+    let columns = plan_columns(s, fields)?
+    let table = std.meta.attr_str(std.meta.def_attrs(s, s.target), "table", laravel.inflector.plural(laravel.str.snake(info.name)))?
+    let b = std.meta.builder(s)
+    let self_ty = named(mut b, s.target, [])
+    let db = named(mut b, u.db, [])
+    let bool_ty = std.meta.push_ty(mut b, .Bool)
+    let unit_ty = std.meta.push_ty(mut b, .Unit)
+    let p0 = std.meta.param(mut b, 0)
+    let p1 = std.meta.param(mut b, 1)
+
+    let col_fields: Vec<std.meta.StructField> = []
+    let col_inits: Vec<std.meta.FieldInit> = []
+    let new_fields: Vec<std.meta.StructField> = []
+    let metas: Vec<std.meta.Expr> = []
+    let reads: Vec<std.meta.FieldInit> = []
+    let sets: Vec<std.meta.Expr> = []
+    let fills: Vec<std.meta.Expr> = []
+    let key: Option<PlannedColumn> = .None
+    let draft = std.meta.local(mut b, "draft")
+    for c in columns {
+        if c.key { key = .Some(c.clone()) }
+        col_fields.push(std.meta.StructField { name: c.field.clone(), ty: named(mut b, u.column, [c.inner, c.ty]) })
+        col_inits.push(std.meta.FieldInit { name: c.field.clone(), value: quote { $(u.column_of)::<$(c.inner), $(c.ty)>($table, $(c.name)) } })
+        metas.push(quote { $(u.field) { name: $(c.name), required: $(c.required) } })
+        reads.push(std.meta.FieldInit { name: c.field.clone(), value: quote { $(u.reader)::<$(c.ty)>($p0, $p1, $(c.name))? } })
+        sets.push(quote { $(u.set)::<$(c.ty)>(mut $draft, $(c.name), $p0.$(c.field)) })
+        if c.required {
+            new_fields.push(std.meta.StructField { name: c.field.clone(), ty: c.ty })
+            fills.push(quote { $(u.set)::<$(c.ty)>(mut $draft, $(c.name), $p0.$(c.field)) })
+        } else {
+            let none = std.meta.push_expr(mut b, .EnumInit { ty: u.option, type_args: [c.inner], variant: "None", fields: [] })
+            new_fields.push(std.meta.StructField { name: c.field.clone(), ty: named(mut b, u.option, [c.inner]), default: .Some(none) })
+            fills.push(quote { $(u.set_some)::<$(c.inner)>(mut $draft, $(c.name), $p0.$(c.field)) })
+        }
+    }
+    let .Some(key) = key else { fail refused("", "a model needs a key: name a field `id`, or mark one with `@laravel.model.Model(key: true)`") }
+
+    let cols_ty = std.meta.push_ty(mut b, .Emitted { item: 0 })
+    let cols_def = std.meta.emitted_def(0)
+    let new_ty = std.meta.push_ty(mut b, .Emitted { item: 1 })
+    let draft_ty = named(mut b, u.draft, [])
+    let empty = quote { $(u.draft) {} }
+    let values_block = quote { ..$sets; $draft }
+    let values = std.meta.let_expr(mut b, "draft", draft_ty, empty, values_block)
+    let empty = quote { $(u.draft) {} }
+    let fill_block = quote { ..$fills; $draft }
+    let fill = std.meta.let_expr(mut b, "draft", draft_ty, empty, fill_block)
+    let read = std.meta.quote_record(mut b, s.target, reads)
+    let meta = quote { $(u.meta) { name: $(info.name), table: $table, key: $(key.name), fields: [..$metas] } }
+    let key_body = quote { $(u.value_of)::<$(key.ty)>($p0.$(key.field)) }
+
+    let find = quote { $(u.find)::<$self_ty, $(key.ty)>($p0)? }
+    let change_ty = std.meta.push_ty(mut b, .Closure { ty: std.meta.ClosureType { params: [.Mut { ty: self_ty }], ret: unit_ty, forwards_fails: false } })
+    let update = quote { $(u.update)::<$self_ty>(mut $p0, $p1)? }
+    let name = info.name.clone()
+    let items: Vec<std.meta.Item> = [
+        std.meta.Item.Struct { name: "$name.Cols", fields: col_fields }
+        std.meta.Item.Struct { name: "$name.New", fields: new_fields }
+        function("$name.c", [], cols_ty, [], quote { $cols_def { ..$col_inits } })
+        function("$name.find", [param_sig("key", key.ty, .Read)], named(mut b, u.option, [self_ty]), [db], find)
+        function("$name.update", [param_sig("model", self_ty, .Inout), param_sig("change", change_ty, .Read)], bool_ty, [db], update)
+        std.meta.Item.Impl { trait_def: s.trait_def, self_type: self_ty, fns: [
+            impl_fn("meta", meta)
+            impl_fn("read", read)
+            impl_fn("values", values)
+            impl_fn("key", key_body)
+        ] }
+        std.meta.Item.Impl { trait_def: u.from_row, self_type: self_ty, fns: [impl_fn("from_row", read)] }
+        std.meta.Item.Impl { trait_def: u.fill, self_type: new_ty, fns: [impl_fn("fill", fill)] }
+    ]
+    std.meta.items(b, items)
+}
