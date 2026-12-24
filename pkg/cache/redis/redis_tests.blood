@@ -1,0 +1,181 @@
+namespace laravel.redis
+
+priv fn bulk(text: str) -> redis.Value { redis.Value.Bulk(std.bytes.of_str(text)) }
+
+priv fn list(texts: [str]) -> redis.Value {
+    let values: Vec<redis.Value> = []
+    for text in texts { values.push(bulk(text)) }
+    redis.Value.Array(values)
+}
+
+/// The message of a failure, or an empty string when nothing failed.
+priv fn message_of<T>(outcome: Result<T, laravel.Error>) -> str {
+    match outcome {
+        .Ok(_) => ""
+        .Err(e) => e.describe()
+    }
+}
+
+test "top level helpers run everyday commands and read their replies" {
+    provide { Manager.Fake } {
+        set("name", "Taylor")?
+        Sent.reply(bulk("Taylor"))
+        assert get("name")? == .Some("Taylor")
+        Sent.reply(redis.Value.Null)
+        assert get("missing")? == .None
+        set_ex("name", "Taylor", std.time.seconds(300))?
+        Sent.reply(redis.Value.Int(1))
+        assert set_nx("lock", "1")?
+        Sent.reply(redis.Value.Int(2))
+        assert del(["a", "b"])? == 2
+        assert del([])? == 0
+        Sent.reply(redis.Value.Int(1))
+        assert exists("name")?
+        Sent.reply(redis.Value.Int(1))
+        assert expire("name", std.time.millis(1_500))?
+        Sent.reply(redis.Value.Int(299_000))
+        assert ttl("name")? == .Some(std.time.seconds(299))
+        Sent.reply(redis.Value.Int(-1))
+        assert ttl("forever")? == .None
+        Sent.reply(redis.Value.Int(5))
+        assert incr("views", 2)? == 5
+        Sent.reply(redis.Value.Int(4))
+        assert decr("views", 1)? == 4
+        Sent.reply(redis.Value.Array([bulk("1"), redis.Value.Null]))
+        assert mget(["a", "b"])? == [.Some("1"), .None]
+        assert Sent.commands() == [
+            "SET name Taylor", "GET name", "GET missing", "SETEX name 300 Taylor", "SETNX lock 1", "DEL a b", "EXISTS name",
+            "EXPIRE name 2", "PTTL name", "PTTL forever", "INCRBY views 2", "DECRBY views 1", "MGET a b",
+        ]
+    }
+}
+
+test "helpers cover hashes, lists, sets and sorted sets" {
+    provide { Manager.Fake } {
+        Sent.reply(bulk("Taylor"))
+        assert hget("user:1", "name")? == .Some("Taylor")
+        Sent.reply(redis.Value.Int(1))
+        assert hset("user:1", "name", "Taylor")? == 1
+        Sent.reply(redis.Value.Int(1))
+        assert hdel("user:1", ["name"])? == 1
+        Sent.reply(list(["name", "Taylor", "role", "admin"]))
+        assert hgetall("user:1")? == [("name", "Taylor"), ("role", "admin")]
+        Sent.reply(redis.Value.Map([redis.MapEntry { key: bulk("name"), value: bulk("Taylor") }]))
+        assert hgetall("user:1")? == [("name", "Taylor")]
+        Sent.reply(redis.Value.Int(1))
+        assert lpush("queue", ["a"])? == 1
+        Sent.reply(redis.Value.Int(2))
+        assert rpush("queue", ["b", "c"])? == 2
+        Sent.reply(bulk("a"))
+        assert lpop("queue")? == .Some("a")
+        Sent.reply(redis.Value.Null)
+        assert rpop("queue")? == .None
+        Sent.reply(list(["a", "b"]))
+        assert lrange("queue", 0, -1)? == ["a", "b"]
+        Sent.reply(redis.Value.Int(2))
+        assert llen("queue")? == 2
+        Sent.reply(redis.Value.Int(1))
+        assert sadd("tags", ["rust"])? == 1
+        Sent.reply(redis.Value.Int(1))
+        assert srem("tags", ["rust"])? == 1
+        Sent.reply(redis.Value.Set([bulk("rust")]))
+        assert smembers("tags")? == ["rust"]
+        Sent.reply(redis.Value.Int(0))
+        assert !sismember("tags", "php")?
+        Sent.reply(redis.Value.Int(1))
+        assert zadd("scores", "alice", 42.5)? == 1
+        Sent.reply(redis.Value.Int(1))
+        assert zrem("scores", ["alice"])? == 1
+        Sent.reply(list(["alice", "bob"]))
+        assert zrange("scores", 0, -1)? == ["alice", "bob"]
+        Sent.reply(bulk("42.5"))
+        assert zscore("scores", "alice")? == .Some(42.5)
+        Sent.reply(redis.Value.Null)
+        assert zscore("scores", "carol")? == .None
+        assert Sent.commands() == [
+            "HGET user:1 name", "HSET user:1 name Taylor", "HDEL user:1 name", "HGETALL user:1", "HGETALL user:1",
+            "LPUSH queue a", "RPUSH queue b c", "LPOP queue", "RPOP queue", "LRANGE queue 0 -1", "LLEN queue",
+            "SADD tags rust", "SREM tags rust", "SMEMBERS tags", "SISMEMBER tags php",
+            "ZADD scores 42.5 alice", "ZREM scores alice", "ZRANGE scores 0 -1", "ZSCORE scores alice", "ZSCORE scores carol",
+        ]
+    }
+}
+
+@derive(Copy, Eq, Show, std.Json)
+priv struct OrderShipped { id: u64 }
+
+test "pipelines, transactions, scripts and messages are commands" {
+    provide { Manager.Fake } {
+        let c = connection("reports")
+        for n in 1i64..=2 { Sent.reply(redis.Value.Int(n)) }
+        let replies = c.transaction { mut tx =>
+            tx.incr("user_visits", 1)
+            tx.incr("total_visits", 1)
+        }?
+        assert replies == [redis.Value.Int(1), redis.Value.Int(2)]
+        let _ = c.pipeline { mut pipe => for id in 1u64..=2 { pipe.set("post:$id:views", "0") } }?
+        assert c.pipeline { mut _pipe => () }?.is_empty()
+        let _ = c.eval("return ARGV[1]", ["key"], ["arg"])?
+        Sent.reply(redis.Value.Int(2))
+        assert c.publish_json("orders", OrderShipped { id: 42 })? == 2
+        assert Sent.commands() == [
+            "INCRBY user_visits 1", "INCRBY total_visits 1", "SET post:1:views 0", "SET post:2:views 0",
+            "EVAL return ARGV[1] 1 key arg", "PUBLISH orders {\"id\":42}",
+        ]
+    }
+}
+
+test "a refused command and an unexpected reply are errors" {
+    provide { Manager.Fake } {
+        Sent.reply(redis.Value.SimpleError(redis.ServerError.parse("WRONGTYPE Operation against a key holding the wrong kind of value")))
+        assert message_of(try { connection("reports").get("tags")? }).starts_with("Redis connection `reports` failed: ")
+        Sent.reply(list(["a"]))
+        assert message_of(try { get("name")? }) == "Redis connection `default` answered with array instead of text"
+        Sent.reply(redis.Value.Bulk([255u8]))
+        assert message_of(try { get("name")? }).contains("bytes that aren't UTF-8")
+        Sent.reply(redis.Value.SimpleError(redis.ServerError.parse("ERR nope")))
+        assert message_of(try { default_connection().pipeline { mut pipe => pipe.get("a") }? }).contains("nope")
+    }
+}
+
+test "messages are read from pushes" {
+    let message = message_in([bulk("message"), bulk("orders"), bulk("{\"id\":42}")])
+    assert message == .Some(Message { channel: "orders", body: std.bytes.of_str("{\"id\":42}") })
+    if message is .Some(m) {
+        assert m.json<OrderShipped>()? == OrderShipped { id: 42 }
+        assert message_of(try { m.json<Vec<u64>>()? }).contains("the message on the Redis channel `orders` can't be read")
+    }
+    assert message_in([bulk("pmessage"), bulk("users.*"), bulk("users.1"), bulk("hi")])
+        == .Some(Message { channel: "users.1", pattern: .Some("users.*"), body: std.bytes.of_str("hi") })
+    assert message_in([bulk("subscribe"), bulk("orders"), redis.Value.Int(1)]) == .None
+}
+
+test "reads are told apart from writes" {
+    assert is_read([.Str("GET"), .Str("name")])
+    assert is_read([.Str("hgetall"), .Str("user:1")])
+    assert !is_read([.Str("SET"), .Str("name"), .Str("Taylor")])
+    assert !is_read([.Str("INCR"), .Str("visits")])
+    assert !is_read([.Str("EVALSHA"), .Str("abc"), .Int(0)])
+}
+
+test "connections are configured without their secrets in messages" {
+    let config = laravel.config.Redis.Connection.new("redis://app:secret@redis.internal:6380/2")
+    let client = client_config("default", config)?
+    assert (client.host, client.port, client.db) == ("redis.internal", 6380, 2)
+    assert (client.connect_timeout_ms, client.read_timeout_ms) == (1_000, 5_000)
+    config.database = Option.Some(3)
+    assert client_config("default", config)?.db == 3
+    let invalid = message_of(try { client_config("cache", laravel.config.Redis.Connection.new("http://app:secret@host"))? })
+    assert invalid.starts_with("Redis connection `cache` is invalid: ")
+    assert !invalid.contains("secret")
+    let cluster = laravel.config.Redis.Connection.cluster(["redis://10.0.0.1:6379"])
+    assert message_of(try { client_config("sessions", cluster)? }).contains("`sessions` is a cluster")
+}
+
+test "lifetimes are whole milliseconds and seconds Redis accepts" {
+    assert milliseconds(std.time.Duration { ns: 0 }) == 1
+    assert milliseconds(std.time.Duration { ns: 1_500_000 }) == 1
+    assert milliseconds(std.time.seconds(60)) == 60_000
+    assert whole_seconds(std.time.Duration { ns: 0 }) == 1
+    assert whole_seconds(std.time.millis(1_001)) == 2
+}

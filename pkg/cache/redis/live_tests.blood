@@ -1,0 +1,167 @@
+/// Runs commands on a real server when `LARAVEL_TEST_REDIS_URL` names a disposable one, such as
+/// `redis://127.0.0.1:6400`. It empties database 1.
+namespace laravel.redis
+
+test "an unreachable server is reported by name, and commands run on the server of LARAVEL_TEST_REDIS_URL" {
+    let connections: std.Map<str, laravel.config.Redis.Connection> = std.Map.new()
+    provide { std.sys.Host, std.Log.Null, Manager.Connect(laravel.config.Redis { default: "default", connections }) } {
+        Manager.add_connection("gone", laravel.config.Redis.Connection.new("redis://:secret@127.0.0.1:1"))
+        let message = message_of(try { connection("gone").get("name")? })
+        assert message.starts_with("Redis connection `gone` failed: ")
+        assert !message.contains("secret")
+        Manager.remove_connection("gone")
+        assert message_of(try { connection("gone").get("name")? }) == "Redis connection `gone` isn't defined"
+        assert message_of(try { get("name")? }) == "Redis connection `default` isn't defined"
+
+        let .Some(url) = std.sys.Env.var("LARAVEL_TEST_REDIS_URL") else { return }
+        let definition = laravel.config.Redis.Connection.new(url)
+        definition.database = Option.Some(1)
+        Manager.add_connection("default", definition)
+        Manager.add_connection("cache", definition)
+        definition.response_timeout = .Some(laravel.time.ExactDuration.from_millis(100))
+        Manager.add_connection("slow", definition)
+        let _ = default_connection().command([.Str("FLUSHDB")])?
+        check_commands()?
+        let _ = default_connection().command([.Str("FLUSHDB")])?
+        check_batches()?
+        let _ = default_connection().command([.Str("FLUSHDB")])?
+        check_lost_connections()?
+        let _ = default_connection().command([.Str("FLUSHDB")])?
+        check_replicas()?
+        let _ = default_connection().command([.Str("FLUSHDB")])?
+        check_timeouts()?
+        let _ = default_connection().command([.Str("FLUSHDB")])?
+        check_dedicated()?
+        let _ = default_connection().command([.Str("FLUSHDB")])?
+        check_subscriptions()?
+    }
+}
+
+/// Everyday commands reach the server.
+priv fn check_commands() needs { Manager } fails { laravel.Error } {
+    set("name", "Taylor")?
+    assert get("name")? == .Some("Taylor")
+    assert get("missing")? == .None
+    assert ttl("name")? == .None
+    assert !set_nx("name", "Abigail")?
+    assert expire("name", std.time.seconds(300))?
+    assert (ttl("name")? ?? std.time.seconds(0)).ns > 290_000_000_000
+    set_ex("code", "1234", std.time.seconds(300))?
+    assert mget(["code", "missing"])? == [.Some("1234"), .None]
+    assert incr("views", 5)? == 5
+    assert decr("views", 2)? == 3
+    assert exists("views")?
+    assert hset("user:1", "name", "Taylor")? == 1
+    assert hget("user:1", "name")? == .Some("Taylor")
+    assert hgetall("user:1")? == [("name", "Taylor")]
+    assert hdel("user:1", ["name", "missing"])? == 1
+    assert rpush("queue", ["b", "c"])? == 2
+    assert lpush("queue", ["a"])? == 3
+    assert lrange("queue", 0, -1)? == ["a", "b", "c"]
+    assert (lpop("queue")?, rpop("queue")?, llen("queue")?) == (.Some("a"), .Some("c"), 1)
+    assert sadd("tags", ["rust", "blood", "rust"])? == 2
+    assert sismember("tags", "blood")?
+    assert srem("tags", ["rust"])? == 1
+    assert smembers("tags")? == ["blood"]
+    assert zadd("scores", "alice", 42.5)? == 1
+    assert zadd("scores", "bob", 7.0)? == 1
+    assert zrange("scores", 0, -1)? == ["bob", "alice"]
+    assert zscore("scores", "alice")? == .Some(42.5)
+    assert zscore("scores", "carol")? == .None
+    assert zrem("scores", ["alice"])? == 1
+    assert del(["name", "views", "missing"])? == 2
+    assert message_of(try { get("tags")? }).contains("WRONGTYPE")
+    // A refused command leaves the connection usable...
+    assert get("code")? == .Some("1234")
+}
+
+/// Pipelines, transactions and scripts.
+priv fn check_batches() needs { Manager } fails { laravel.Error } {
+    let c = connection("cache")
+    let replies = c.pipeline { mut pipe =>
+        pipe.set("a", "1")
+        pipe.incr("a", 4)
+        pipe.get("a")
+    }?
+    assert replies == [redis.Value.SimpleString("OK"), redis.Value.Int(5), bulk("5")]
+    assert c.transaction { mut tx =>
+        tx.incr("a", 1)
+        tx.incr("a", 1)
+    }? == [redis.Value.Int(6), redis.Value.Int(7)]
+    // One command's error is reported, and a command Redis can't queue stops them all...
+    assert message_of(try { c.transaction { mut tx =>
+        tx.rpush("a", "text")
+        tx.incr("a", 1)
+    }? }).contains("WRONGTYPE")
+    assert c.get("a")? == .Some("8")
+    assert message_of(try { c.transaction { mut tx =>
+        tx.incr("a", 1)
+        tx.command([.Str("NOPE")])
+    }? }).contains("NOPE")
+    assert c.get("a")? == .Some("8")
+    assert c.eval("return {KEYS[1], ARGV[1]}", ["key"], ["arg"])? == list(["key", "arg"])
+}
+
+/// A lost connection repeats reads but not writes.
+priv fn check_lost_connections() needs { Manager } fails { laravel.Error } {
+    set("name", "Taylor")?
+    // Closes the socket that `default` keeps, from another connection...
+    let id = integer(default_connection(), default_connection().command([.Str("CLIENT"), .Str("ID")])?)?
+    let _ = connection("cache").command([.Str("CLIENT"), .Str("KILL"), .Str("ID"), .Int(id)])?
+    assert get("name")? == .Some("Taylor")
+
+    let id = integer(default_connection(), default_connection().command([.Str("CLIENT"), .Str("ID")])?)?
+    let _ = connection("cache").command([.Str("CLIENT"), .Str("KILL"), .Str("ID"), .Int(id)])?
+    assert message_of(try { incr("visits", 1)? }).starts_with("Redis connection `default` failed: ")
+    assert get("visits")? == .None
+    assert incr("visits", 1)? == 1
+}
+
+/// A write that a replica refused is repeated on a new connection.
+priv fn check_replicas() needs { Manager } fails { laravel.Error } {
+    let c = default_connection()
+    let script = "if redis.call('incr', KEYS[1]) == 1 then return redis.error_reply('READONLY a replica') end return 'written'"
+    assert c.eval(script, ["tries"], [])? == bulk("written")
+    assert get("tries")? == .Some("2")
+}
+
+/// A server that doesn't answer in time is an error, and the next command connects again.
+priv fn check_timeouts() needs { Manager } fails { laravel.Error } {
+    let blocked = message_of(try { connection("slow").command([.Str("BLPOP"), .Str("nothing"), .Int(1)])? })
+    assert blocked.contains("didn't answer in time")
+    connection("slow").set("name", "Taylor")?
+    assert connection("slow").get("name")? == .Some("Taylor")
+}
+
+/// Dedicated connections run blocking commands.
+priv fn check_dedicated() needs { Manager, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { laravel.Error } {
+    let _ = rpush("jobs", ["first"])?
+    let popped = default_connection().dedicated { mut client =>
+        try { client.cmd_strs(["BLPOP", "jobs", "1"])? }
+    }?
+    assert popped is .Ok(reply) && reply == list(["jobs", "first"])
+}
+
+/// Subscriptions receive messages and come back after a lost connection.
+priv fn check_subscriptions() needs { Manager, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.Log } fails { laravel.Error } {
+    let orders = default_connection().subscribe(["live.orders", "live.other"])?
+    defer orders.close()
+    let users = default_connection().psubscribe(["live.users.*"])?
+    defer users.close()
+    assert default_connection().publish_json("live.orders", OrderShipped { id: 42 })? == 1
+    assert default_connection().publish("live.other", "hello")? == 1
+    assert default_connection().publish("live.users.1", "joined")? == 1
+    let first = orders.next()
+    assert first is .Some(message) && message.channel == "live.orders" && message.json<OrderShipped>()? == OrderShipped { id: 42 }
+    assert orders.next() == .Some(Message { channel: "live.other", body: std.bytes.of_str("hello") })
+    assert users.next() == .Some(Message { channel: "live.users.1", pattern: .Some("live.users.*"), body: std.bytes.of_str("joined") })
+
+    let _ = default_connection().command([.Str("CLIENT"), .Str("KILL"), .Str("TYPE"), .Str("pubsub")])?
+    // The first read finds the connection gone, and a message sent once it's back arrives...
+    let back = received(mut orders)
+    assert back.is_err()
+    drop_client(mut orders)
+    assert reopen(mut orders)
+    assert default_connection().publish("live.other", "again")? == 1
+    assert orders.next() == .Some(Message { channel: "live.other", body: std.bytes.of_str("again") })
+}

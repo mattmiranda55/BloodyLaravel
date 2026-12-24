@@ -1,0 +1,64 @@
+/// Testing code that uses Redis without a server.
+namespace laravel.redis
+
+/// What a test told [[Manager.Fake]] to answer, and what it was sent.
+pub service Sent {
+    /// The commands so far, such as `SET name Taylor`, in order.
+    fn commands() -> Vec<str>
+    /// Answers the next command that has no reply yet with `value`.
+    fn reply(value: redis.Value)
+}
+
+/// Records commands instead of sending them, and answers each with the next [[Sent.reply]], or `OK`
+/// when there's none.
+pub layer Manager.Fake: Manager, Sent {
+    let state: Shared<Mutex<FakeState>> = Shared.new_mutex(FakeState {})
+
+    fn send(_connection: str, commands: [Vec<redis.Arg>], _atomic: bool) -> Vec<redis.Value> {
+        Shared.with_mutex(state) { mut fake =>
+            let replies: Vec<redis.Value> = []
+            for command in commands {
+                fake.commands.push(command_text(command))
+                replies.push(if fake.answered < fake.replies.len() { fake.replies[fake.answered].clone() } else { redis.Value.SimpleString("OK") })
+                fake.answered += 1
+            }
+            replies
+        }
+    }
+    fn settings(connection: str) -> redis.Config fails { laravel.Error } {
+        fail laravel.Error.msg("the fake Redis connection `$connection` has no server")
+    }
+    fn add_connection(_name: str, _config: laravel.config.Redis.Connection) {}
+    fn remove_connection(_name: str) {}
+    fn purge(_name: str) {}
+
+    fn commands() -> Vec<str> { Shared.with_mutex(state) { mut fake => fake.commands.clone() } }
+    fn reply(value: redis.Value) {
+        Shared.with_mutex(state) { mut fake =>
+            // Commands sent before this reply were answered already...
+            if fake.answered > fake.replies.len() { fake.answered = fake.replies.len() }
+            fake.replies.push(value.clone())
+        }
+    }
+}
+
+priv struct FakeState {
+    commands: Vec<str> = []
+    replies: Vec<redis.Value> = []
+    answered: u64 = 0
+}
+
+priv fn command_text(command: [redis.Arg]) -> str {
+    let text = ""
+    for i in 0..command.len() {
+        if i > 0 { text.push(" ") }
+        match command[i] {
+            .Str(part) => text.push(part)
+            .Bytes(bytes) => text.push(std.text.from_utf8_lossy(bytes))
+            .Int(n) => text.push("$n")
+            .Uint(n) => text.push("$n")
+            .Float(x) => text.push("$x")
+        }
+    }
+    text
+}

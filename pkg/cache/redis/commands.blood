@@ -1,0 +1,153 @@
+/// Everyday commands on a chosen connection.
+namespace laravel.redis
+
+/// The text at a key, or `None` when it's missing.
+pub fn Connection.get(c: Connection, key: str) -> Option<str> needs { Manager } fails { laravel.Error } {
+    optional(c, c.command([.Str("GET"), .Str(key.clone())])?)?
+}
+
+/// Stores text at a key.
+pub fn Connection.set(c: Connection, key: str, value: str) needs { Manager } fails { laravel.Error } {
+    let _ = c.command([.Str("SET"), .Str(key.clone()), .Str(value.clone())])?
+}
+
+/// Stores text that expires after `ttl`, which is at least a second.
+pub fn Connection.set_ex(c: Connection, key: str, value: str, ttl: std.time.Duration) needs { Manager } fails { laravel.Error } {
+    let _ = c.command([.Str("SETEX"), .Str(key.clone()), .Uint(whole_seconds(ttl)), .Str(value.clone())])?
+}
+
+/// Stores text only when the key is missing, and says whether it did.
+pub fn Connection.set_nx(c: Connection, key: str, value: str) -> bool needs { Manager } fails { laravel.Error } {
+    boolean(c, c.command([.Str("SETNX"), .Str(key.clone()), .Str(value.clone())])?)?
+}
+
+/// Removes keys and returns how many there were.
+pub fn Connection.del(c: Connection, keys: [str]) -> u64 needs { Manager } fails { laravel.Error } {
+    if keys.len() == 0 { return 0 }
+    count(c, c.command(listed("DEL", .None, keys))?)?
+}
+
+/// Whether a key exists.
+pub fn Connection.exists(c: Connection, key: str) -> bool needs { Manager } fails { laravel.Error } {
+    boolean(c, c.command([.Str("EXISTS"), .Str(key.clone())])?)?
+}
+
+/// Expires a key after `ttl`, and says whether it exists.
+pub fn Connection.expire(c: Connection, key: str, ttl: std.time.Duration) -> bool needs { Manager } fails { laravel.Error } {
+    boolean(c, c.command([.Str("EXPIRE"), .Str(key.clone()), .Uint(whole_seconds(ttl))])?)?
+}
+
+/// How long a key has left, or `None` when it's missing or never expires.
+pub fn Connection.ttl(c: Connection, key: str) -> Option<std.time.Duration> needs { Manager } fails { laravel.Error } {
+    lifetime(c, c.command([.Str("PTTL"), .Str(key.clone())])?)?
+}
+
+/// Adds to an integer, starting from 0, and returns the result.
+pub fn Connection.incr(c: Connection, key: str, by: i64) -> i64 needs { Manager } fails { laravel.Error } {
+    integer(c, c.command([.Str("INCRBY"), .Str(key.clone()), .Int(by)])?)?
+}
+
+/// Subtracts from an integer, starting from 0, and returns the result.
+pub fn Connection.decr(c: Connection, key: str, by: i64) -> i64 needs { Manager } fails { laravel.Error } {
+    integer(c, c.command([.Str("DECRBY"), .Str(key.clone()), .Int(by)])?)?
+}
+
+/// The text at several keys, with `None` for each one that's missing.
+pub fn Connection.mget(c: Connection, keys: [str]) -> Vec<Option<str>> needs { Manager } fails { laravel.Error } {
+    if keys.len() == 0 { return [] }
+    optionals(c, c.command(listed("MGET", .None, keys))?)?
+}
+
+/// A hash's field, or `None` when it's missing.
+pub fn Connection.hget(c: Connection, key: str, field: str) -> Option<str> needs { Manager } fails { laravel.Error } {
+    optional(c, c.command([.Str("HGET"), .Str(key.clone()), .Str(field.clone())])?)?
+}
+
+/// Sets a hash's field and returns how many fields that added.
+pub fn Connection.hset(c: Connection, key: str, field: str, value: str) -> u64 needs { Manager } fails { laravel.Error } {
+    count(c, c.command([.Str("HSET"), .Str(key.clone()), .Str(field.clone()), .Str(value.clone())])?)?
+}
+
+/// Removes fields from a hash and returns how many there were.
+pub fn Connection.hdel(c: Connection, key: str, fields: [str]) -> u64 needs { Manager } fails { laravel.Error } {
+    if fields.len() == 0 { return 0 }
+    count(c, c.command(listed("HDEL", .Some(key.clone()), fields))?)?
+}
+
+/// A hash's fields and values.
+pub fn Connection.hgetall(c: Connection, key: str) -> Vec<(str, str)> needs { Manager } fails { laravel.Error } {
+    pairs(c, c.command([.Str("HGETALL"), .Str(key.clone())])?)?
+}
+
+/// Adds values to the start of a list and returns its length.
+pub fn Connection.lpush(c: Connection, key: str, values: [str]) -> u64 needs { Manager } fails { laravel.Error } {
+    count(c, c.command(listed("LPUSH", .Some(key.clone()), values))?)?
+}
+
+/// Adds values to the end of a list and returns its length.
+pub fn Connection.rpush(c: Connection, key: str, values: [str]) -> u64 needs { Manager } fails { laravel.Error } {
+    count(c, c.command(listed("RPUSH", .Some(key.clone()), values))?)?
+}
+
+/// Takes the first value of a list, or `None` when it's empty.
+pub fn Connection.lpop(c: Connection, key: str) -> Option<str> needs { Manager } fails { laravel.Error } {
+    optional(c, c.command([.Str("LPOP"), .Str(key.clone())])?)?
+}
+
+/// Takes the last value of a list, or `None` when it's empty.
+pub fn Connection.rpop(c: Connection, key: str) -> Option<str> needs { Manager } fails { laravel.Error } {
+    optional(c, c.command([.Str("RPOP"), .Str(key.clone())])?)?
+}
+
+/// The values from `start` to `stop`, both included. Negative positions count from the end.
+pub fn Connection.lrange(c: Connection, key: str, start: i64, stop: i64) -> Vec<str> needs { Manager } fails { laravel.Error } {
+    texts(c, c.command([.Str("LRANGE"), .Str(key.clone()), .Int(start), .Int(stop)])?)?
+}
+
+/// A list's length.
+pub fn Connection.llen(c: Connection, key: str) -> u64 needs { Manager } fails { laravel.Error } {
+    count(c, c.command([.Str("LLEN"), .Str(key.clone())])?)?
+}
+
+/// Adds members to a set and returns how many were new.
+pub fn Connection.sadd(c: Connection, key: str, members: [str]) -> u64 needs { Manager } fails { laravel.Error } {
+    if members.len() == 0 { return 0 }
+    count(c, c.command(listed("SADD", .Some(key.clone()), members))?)?
+}
+
+/// Removes members from a set and returns how many there were.
+pub fn Connection.srem(c: Connection, key: str, members: [str]) -> u64 needs { Manager } fails { laravel.Error } {
+    if members.len() == 0 { return 0 }
+    count(c, c.command(listed("SREM", .Some(key.clone()), members))?)?
+}
+
+/// A set's members, in no particular order.
+pub fn Connection.smembers(c: Connection, key: str) -> Vec<str> needs { Manager } fails { laravel.Error } {
+    texts(c, c.command([.Str("SMEMBERS"), .Str(key.clone())])?)?
+}
+
+/// Whether a set has a member.
+pub fn Connection.sismember(c: Connection, key: str, member: str) -> bool needs { Manager } fails { laravel.Error } {
+    boolean(c, c.command([.Str("SISMEMBER"), .Str(key.clone()), .Str(member.clone())])?)?
+}
+
+/// Adds a member to a sorted set, or changes its score, and returns how many were new.
+pub fn Connection.zadd(c: Connection, key: str, member: str, score: f64) -> u64 needs { Manager } fails { laravel.Error } {
+    count(c, c.command([.Str("ZADD"), .Str(key.clone()), .Float(score), .Str(member.clone())])?)?
+}
+
+/// Removes members from a sorted set and returns how many there were.
+pub fn Connection.zrem(c: Connection, key: str, members: [str]) -> u64 needs { Manager } fails { laravel.Error } {
+    if members.len() == 0 { return 0 }
+    count(c, c.command(listed("ZREM", .Some(key.clone()), members))?)?
+}
+
+/// The members from `start` to `stop`, both included, from the lowest score.
+pub fn Connection.zrange(c: Connection, key: str, start: i64, stop: i64) -> Vec<str> needs { Manager } fails { laravel.Error } {
+    texts(c, c.command([.Str("ZRANGE"), .Str(key.clone()), .Int(start), .Int(stop)])?)?
+}
+
+/// A member's score, or `None` when it isn't in the sorted set.
+pub fn Connection.zscore(c: Connection, key: str, member: str) -> Option<f64> needs { Manager } fails { laravel.Error } {
+    score(c, c.command([.Str("ZSCORE"), .Str(key.clone()), .Str(member.clone())])?)?
+}

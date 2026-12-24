@@ -1,0 +1,318 @@
+/// Named Redis connections, commands, pipelines, scripts and Pub / Sub.
+///
+/// The functions here run on the default connection, and [[connection]] chooses another. Provide
+/// [[Manager.Connect]] with the `redis` configuration section around the application. It connects when
+/// the first command runs.
+///
+/// ```blood
+/// let views = redis.incr("post:$id:views", 1)?
+/// ```
+namespace laravel.redis
+
+/// The application's Redis connections, by name. An empty name means the default connection.
+pub service Manager {
+    /// Sends commands together and returns one reply for each, where a command the server refused
+    /// has an error as its reply. With `atomic`, they run in one `MULTI` / `EXEC` transaction.
+    fn send(connection: str, commands: [Vec<redis.Arg>], atomic: bool) -> Vec<redis.Value> fails { laravel.Error }
+    /// How to connect to a connection's server, for [[dedicated]] connections and subscriptions.
+    fn settings(connection: str) -> redis.Config fails { laravel.Error }
+    /// Adds a connection, or replaces the one with the same name.
+    fn add_connection(name: str, config: laravel.config.Redis.Connection)
+    fn remove_connection(name: str)
+    /// Closes a connection's idle sockets, so its next command connects again.
+    fn purge(name: str)
+}
+
+/// Connects to the servers of `config`.
+///
+/// Each named connection keeps the sockets its commands used and reuses them. A socket that has
+/// been idle for more than 5 seconds is checked with a `PING` first. A read whose socket dropped is
+/// sent again once on a new one, and so is a command that a server refused because it became a
+/// replica. A write isn't, because the server may already have run it.
+pub layer Manager.Connect(move config: laravel.config.Redis): Manager
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.Log }
+{
+    let pool: Pool = open_pool(config)
+    defer close_pool(move pool)
+
+    fn send(connection: str, commands: [Vec<redis.Arg>], atomic: bool) -> Vec<redis.Value> fails { laravel.Error } {
+        pool_send(pool, connection, commands, atomic)?
+    }
+    fn settings(connection: str) -> redis.Config fails { laravel.Error } { pool_settings(pool, connection)? }
+    fn add_connection(name: str, config: laravel.config.Redis.Connection) {
+        close_idle(pool, name)
+        Shared.with_mutex(pool.state) { mut state => state.definitions.insert(name.clone(), config.clone()) }
+    }
+    fn remove_connection(name: str) {
+        close_idle(pool, name)
+        Shared.with_mutex(pool.state) { mut state => { let _ = state.definitions.remove(name) } }
+    }
+    fn purge(name: str) { close_idle(pool, name) }
+}
+
+/// A socket that's waiting for its next command.
+priv linear struct Idle {
+    name: str
+    client: redis.Client
+    /// When the server last answered, on the monotonic clock.
+    answered_at: u64
+}
+
+priv struct PoolState {
+    definitions: std.BTreeMap<str, laravel.config.Redis.Connection>
+    idle: Vec<Idle>
+}
+
+priv struct Pool {
+    default: str
+    state: Shared<Mutex<PoolState>>
+}
+
+/// How many idle sockets to keep for all the connections. More are closed after their command.
+priv const MOST_IDLE: u64 = 64
+
+/// Servers and proxies close idle sockets without a word, so one this old is checked before use.
+priv const PING_IDLE_AFTER: u64 = 5_000_000_000
+
+priv fn open_pool(config: laravel.config.Redis) -> Pool {
+    let definitions: std.BTreeMap<str, laravel.config.Redis.Connection> = std.BTreeMap.new()
+    config.connections.for_each { name, connection => definitions.insert(name.clone(), connection.clone()) }
+    Pool { default: config.default.clone(), state: Shared.new_mutex(PoolState { definitions, idle: [] }) }
+}
+
+priv fn close_pool(move pool: Pool) needs { std.sys.Net, std.sys.Poll } {
+    let Pool { default: _, state } = move pool
+    Shared.release_mutex_with(move state) { move last =>
+        let PoolState { definitions: _, idle } = move last
+        for entry in move idle { close_entry(move entry) }
+    }
+}
+
+priv fn close_entry(move entry: Idle) needs { std.sys.Net, std.sys.Poll } {
+    let Idle { name: _, client, answered_at: _ } = move entry
+    client.close()
+}
+
+priv fn close_idle(pool: Pool, name: str) needs { std.sys.Net, std.sys.Poll } {
+    while take_idle(pool, name) is .Some(entry) { close_entry(move entry) }
+}
+
+/// Takes the socket that answered last, which is the least likely to have been closed.
+priv fn take_idle(pool: Pool, name: str) -> Option<Idle> {
+    Shared.with_mutex(pool.state) { mut state =>
+        let at = state.idle.len()
+        while at > 0 {
+            at -= 1
+            if state.idle[at].name == name { return (try state.idle.swap_remove(at)).ok() }
+        }
+        .None
+    }
+}
+
+priv fn keep(pool: Pool, name: str, move client: redis.Client) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let entry = Idle { name: name.clone(), client: move client, answered_at: std.sys.Clock.now() }
+    let extra: Option<Idle> = Shared.with_mutex(pool.state) { mut state =>
+        if state.idle.len() >= MOST_IDLE { return .Some(move entry) }
+        state.idle.push(move entry)
+        .None
+    }
+    match move extra {
+        .Some(old) => close_entry(move old)
+        .None => ()
+    }
+}
+
+priv fn pool_settings(pool: Pool, connection: str) -> redis.Config fails { laravel.Error } {
+    let name = if connection.is_empty() { pool.default.clone() } else { connection.clone() }
+    let found = Shared.with_mutex(pool.state) { mut state => state.definitions.get_cloned(name) }
+    let .Some(definition) = found else { fail laravel.Error.msg("Redis connection `$name` isn't defined") }
+    client_config(name, definition)?
+}
+
+/// The client's settings for a configured connection. Messages never hold the URL, which may have a
+/// password.
+priv fn client_config(name: str, definition: laravel.config.Redis.Connection) -> redis.Config fails { laravel.Error } {
+    let url = match definition.source {
+        .Url(url) => url.clone()
+        .Cluster(_) => fail laravel.Error.msg("Redis connection `$name` is a cluster, which isn't supported")
+    }
+    let config = try { redis.Config.from_url(url)? } catch {
+        redis.Error.Config(reason) => fail laravel.Error.msg("Redis connection `$name` is invalid: $reason")
+        _ => fail laravel.Error.msg("Redis connection `$name` is invalid")
+    }
+    config.db = definition.database ?? config.db
+    config.connect_timeout_ms = std.num.max<u64>(definition.connect_timeout.as_millis(), 1)
+    config.read_timeout_ms = match definition.response_timeout {
+        .Some(timeout) => std.num.max<u64>(timeout.as_millis(), 1)
+        .None => 0
+    }
+    config.write_timeout_ms = config.read_timeout_ms
+    config
+}
+
+/// What a server said was wrong, with its code unless that's the plain `ERR`.
+priv fn server_reason(e: redis.ServerError) -> str {
+    if e.message().is_empty() { return e.code() }
+    if e.code() == "ERR" { e.message() } else { "${e.code()} ${e.message()}" }
+}
+
+/// The error of a connection that failed.
+priv fn connection_error(name: str, e: redis.Error) -> laravel.Error {
+    let reason = match e {
+        .Io(detail) => detail.clone()
+        .Timeout(detail) => "the server didn't answer in time ($detail)"
+        .Server(error) => server_reason(error)
+        .Auth(detail) => detail.clone()
+        .Tls(detail) => detail.clone()
+        .Closed | .Protocol(.UnexpectedEof) => "the server closed the connection"
+        other => "$other"
+    }
+    laravel.Error.msg(reason).with_kind("RedisError").context("Redis connection `$name` failed")
+}
+
+/// A socket ready for a command: an idle one that still answers, or a new one.
+priv fn checkout(pool: Pool, name: str, config: redis.Config) -> redis.Client
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { redis.Error }
+{
+    while take_idle(pool, name) is .Some(entry) {
+        let Idle { name: _, client, answered_at } = move entry
+        if std.sys.Clock.now() - answered_at <= PING_IDLE_AFTER { return client }
+        let alive = (try client.ping()).is_ok()
+        if alive { return client }
+        client.close()
+    }
+    redis.Client.connect(config)?
+}
+
+priv fn pool_send(pool: Pool, connection: str, commands: [Vec<redis.Arg>], atomic: bool) -> Vec<redis.Value>
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.Log } fails { laravel.Error }
+{
+    if commands.len() == 0 { return [] }
+    let config = pool_settings(pool, connection)?
+    let name = if connection.is_empty() { pool.default.clone() } else { connection.clone() }
+    let started = std.sys.Clock.now()
+    let outcome = try { attempt(pool, name, config, commands, atomic)? }
+    let took = std.sys.Clock.now() - started
+    match outcome {
+        .Ok(replies) => {
+            log_commands(name, commands, first_error(replies), took)
+            replies
+        }
+        .Err(e) => {
+            let error = connection_error(name, e)
+            log_commands(name, commands, .Some(error.message.clone()), took)
+            fail error
+        }
+    }
+}
+
+/// Sends the commands, and sends a lone command once more when that's safe.
+priv fn attempt(pool: Pool, name: str, config: redis.Config, commands: [Vec<redis.Arg>], atomic: bool) -> Vec<redis.Value>
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { redis.Error }
+{
+    let first = try { exchange(pool, name, config, commands, atomic)? }
+    let alone = commands.len() == 1 && !atomic
+    let again = match first {
+        .Ok(replies) => alone && replies.any { reply => is_read_only(reply) }
+        .Err(e) => alone && is_dropped(e) && is_read(commands[0])
+    }
+    if again { return exchange(pool, name, config, commands, atomic)? }
+    match move first {
+        .Ok(replies) => replies
+        .Err(e) => fail e
+    }
+}
+
+priv fn exchange(pool: Pool, name: str, config: redis.Config, commands: [Vec<redis.Arg>], atomic: bool) -> Vec<redis.Value>
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { redis.Error }
+{
+    let client = checkout(pool, name, config)?
+    let batch = redis.Pipeline.new()
+    if atomic { batch.cmd_strs(["MULTI"]) }
+    for command in commands { batch.cmd(command) }
+    if atomic { batch.cmd_strs(["EXEC"]) }
+    let outcome = try { client.exec_pipeline(move batch)? }
+    match move outcome {
+        .Err(e) => {
+            client.close()
+            fail e
+        }
+        .Ok(results) => {
+            let replies: Vec<redis.Value> = []
+            for result in results {
+                match result {
+                    .Ok(value) => replies.push(value.clone())
+                    .Err(e) => replies.push(redis.Value.SimpleError(e.clone()))
+                }
+            }
+            // A server that became a replica refuses writes, so the next command finds the new primary...
+            if (replies.any { reply => is_read_only(reply) }) { client.close() } else { keep(pool, name, move client) }
+            if atomic { transaction_replies(replies)? } else { replies }
+        }
+    }
+}
+
+/// The replies inside `EXEC`'s reply, or the error that kept the transaction from running.
+priv fn transaction_replies(replies: Vec<redis.Value>) -> Vec<redis.Value> fails { redis.Error } {
+    match replies[replies.len() - 1] {
+        .Array(items) => items.clone()
+        .Null => []
+        .SimpleError(e) => {
+            // Something was wrong with a command, which says more than EXECABORT does...
+            for reply in replies { if reply is .SimpleError(cause) { fail redis.Error.Server(cause.clone()) } }
+            fail redis.Error.Server(e.clone())
+        }
+        other => fail redis.Error.TypeMismatch { expected: "array", got: other.type_name() }
+    }
+}
+
+priv fn is_read_only(reply: redis.Value) -> bool { reply is .SimpleError(e) && e.is_readonly() }
+
+/// Whether the socket is gone, rather than slow.
+priv fn is_dropped(e: redis.Error) -> bool { e is .Io(_) | .Closed | .Protocol(.UnexpectedEof) }
+
+/// The first error among the replies.
+priv fn first_error(replies: [redis.Value]) -> Option<str> {
+    for reply in replies {
+        if reply is .SimpleError(e) { return .Some(server_reason(e)) }
+        if reply is .BulkError(e) { return .Some(server_reason(e)) }
+    }
+    .None
+}
+
+/// The name of a command, such as `GET`.
+priv fn command_name(command: [redis.Arg]) -> str {
+    if command.len() > 0 && command[0] is .Str(name) { return std.text.upper(name) }
+    "REDIS"
+}
+
+/// Commands that only read, so sending one twice does no harm.
+priv const READS: [str; 54] = [
+    "BITCOUNT", "BITPOS", "DBSIZE", "DUMP", "EXISTS", "GEODIST", "GEOHASH", "GEOPOS", "GEOSEARCH", "GET", "GETBIT",
+    "GETRANGE", "HEXISTS", "HGET", "HGETALL", "HKEYS", "HLEN", "HMGET", "HSTRLEN", "HVALS", "KEYS", "LINDEX", "LLEN",
+    "LPOS", "LRANGE", "MGET", "PING", "PTTL", "RANDOMKEY", "SCARD", "SDIFF", "SINTER", "SISMEMBER", "SMEMBERS",
+    "SMISMEMBER", "SRANDMEMBER", "STRLEN", "SUNION", "TIME", "TTL", "TYPE", "XINFO", "XLEN", "XPENDING", "XRANGE",
+    "XREVRANGE", "ZCARD", "ZCOUNT", "ZLEXCOUNT", "ZMSCORE", "ZRANGE", "ZRANK", "ZREVRANK", "ZSCORE",
+]
+
+priv fn is_read(command: [redis.Arg]) -> bool {
+    let name = command_name(command)
+    for read in READS { if read == name { return true } }
+    false
+}
+
+/// Logs a command without its arguments, which may be secret.
+priv fn log_commands(name: str, commands: [Vec<redis.Arg>], error: Option<str>, took: u64) needs { std.Log } {
+    let command = if commands.len() == 1 { command_name(commands[0]) } else { "PIPELINE" }
+    let fields: Vec<std.log.Field> = [
+        .Str("connection", name), .Str("command", command), .Uint("commands", commands.len()),
+        .Float("duration_ms", took.to_f64() / 1_000_000.0),
+    ]
+    match error {
+        .None => std.Log.log(.Debug, "laravel::redis", "Redis command executed", fields)
+        .Some(reason) => {
+            fields.push(.Str("error", reason))
+            std.Log.log(.Debug, "laravel::redis", "Redis command failed", fields)
+        }
+    }
+}

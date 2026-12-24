@@ -1,0 +1,89 @@
+/// Everyday commands on the default connection.
+namespace laravel.redis
+
+/// The text at a key, or `None` when it's missing.
+pub fn get(key: str) -> Option<str> needs { Manager } fails { laravel.Error } { default_connection().get(key)? }
+
+/// Stores text at a key.
+pub fn set(key: str, value: str) needs { Manager } fails { laravel.Error } { default_connection().set(key, value)? }
+
+/// Stores text that expires after `ttl`, which is at least a second.
+pub fn set_ex(key: str, value: str, ttl: std.time.Duration) needs { Manager } fails { laravel.Error } { default_connection().set_ex(key, value, ttl)? }
+
+/// Stores text only when the key is missing, and says whether it did.
+pub fn set_nx(key: str, value: str) -> bool needs { Manager } fails { laravel.Error } { default_connection().set_nx(key, value)? }
+
+/// Removes keys and returns how many there were.
+pub fn del(keys: [str]) -> u64 needs { Manager } fails { laravel.Error } { default_connection().del(keys)? }
+
+/// Whether a key exists.
+pub fn exists(key: str) -> bool needs { Manager } fails { laravel.Error } { default_connection().exists(key)? }
+
+/// Expires a key after `ttl`, and says whether it exists.
+pub fn expire(key: str, ttl: std.time.Duration) -> bool needs { Manager } fails { laravel.Error } { default_connection().expire(key, ttl)? }
+
+/// How long a key has left, or `None` when it's missing or never expires.
+pub fn ttl(key: str) -> Option<std.time.Duration> needs { Manager } fails { laravel.Error } { default_connection().ttl(key)? }
+
+/// Adds to an integer, starting from 0, and returns the result.
+pub fn incr(key: str, by: i64) -> i64 needs { Manager } fails { laravel.Error } { default_connection().incr(key, by)? }
+
+/// Subtracts from an integer, starting from 0, and returns the result.
+pub fn decr(key: str, by: i64) -> i64 needs { Manager } fails { laravel.Error } { default_connection().decr(key, by)? }
+
+/// The text at several keys, with `None` for each one that's missing.
+pub fn mget(keys: [str]) -> Vec<Option<str>> needs { Manager } fails { laravel.Error } { default_connection().mget(keys)? }
+
+/// A hash's field, or `None` when it's missing.
+pub fn hget(key: str, field: str) -> Option<str> needs { Manager } fails { laravel.Error } { default_connection().hget(key, field)? }
+
+/// Sets a hash's field and returns how many fields that added.
+pub fn hset(key: str, field: str, value: str) -> u64 needs { Manager } fails { laravel.Error } { default_connection().hset(key, field, value)? }
+
+/// Removes fields from a hash and returns how many there were.
+pub fn hdel(key: str, fields: [str]) -> u64 needs { Manager } fails { laravel.Error } { default_connection().hdel(key, fields)? }
+
+/// A hash's fields and values.
+pub fn hgetall(key: str) -> Vec<(str, str)> needs { Manager } fails { laravel.Error } { default_connection().hgetall(key)? }
+
+/// Adds values to the start of a list and returns its length.
+pub fn lpush(key: str, values: [str]) -> u64 needs { Manager } fails { laravel.Error } { default_connection().lpush(key, values)? }
+
+/// Adds values to the end of a list and returns its length.
+pub fn rpush(key: str, values: [str]) -> u64 needs { Manager } fails { laravel.Error } { default_connection().rpush(key, values)? }
+
+/// Takes the first value of a list, or `None` when it's empty.
+pub fn lpop(key: str) -> Option<str> needs { Manager } fails { laravel.Error } { default_connection().lpop(key)? }
+
+/// Takes the last value of a list, or `None` when it's empty.
+pub fn rpop(key: str) -> Option<str> needs { Manager } fails { laravel.Error } { default_connection().rpop(key)? }
+
+/// The values from `start` to `stop`, both included. Negative positions count from the end.
+pub fn lrange(key: str, start: i64, stop: i64) -> Vec<str> needs { Manager } fails { laravel.Error } { default_connection().lrange(key, start, stop)? }
+
+/// A list's length.
+pub fn llen(key: str) -> u64 needs { Manager } fails { laravel.Error } { default_connection().llen(key)? }
+
+/// Adds members to a set and returns how many were new.
+pub fn sadd(key: str, members: [str]) -> u64 needs { Manager } fails { laravel.Error } { default_connection().sadd(key, members)? }
+
+/// Removes members from a set and returns how many there were.
+pub fn srem(key: str, members: [str]) -> u64 needs { Manager } fails { laravel.Error } { default_connection().srem(key, members)? }
+
+/// A set's members, in no particular order.
+pub fn smembers(key: str) -> Vec<str> needs { Manager } fails { laravel.Error } { default_connection().smembers(key)? }
+
+/// Whether a set has a member.
+pub fn sismember(key: str, member: str) -> bool needs { Manager } fails { laravel.Error } { default_connection().sismember(key, member)? }
+
+/// Adds a member to a sorted set, or changes its score, and returns how many were new.
+pub fn zadd(key: str, member: str, score: f64) -> u64 needs { Manager } fails { laravel.Error } { default_connection().zadd(key, member, score)? }
+
+/// Removes members from a sorted set and returns how many there were.
+pub fn zrem(key: str, members: [str]) -> u64 needs { Manager } fails { laravel.Error } { default_connection().zrem(key, members)? }
+
+/// The members from `start` to `stop`, both included, from the lowest score.
+pub fn zrange(key: str, start: i64, stop: i64) -> Vec<str> needs { Manager } fails { laravel.Error } { default_connection().zrange(key, start, stop)? }
+
+/// A member's score, or `None` when it isn't in the sorted set.
+pub fn zscore(key: str, member: str) -> Option<f64> needs { Manager } fails { laravel.Error } { default_connection().zscore(key, member)? }

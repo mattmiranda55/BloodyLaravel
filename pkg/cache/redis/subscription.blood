@@ -1,0 +1,163 @@
+/// Listening for the messages that [[Connection.publish]] sends.
+namespace laravel.redis
+
+/// A message from a channel.
+@derive(Eq, Show)
+pub struct Message {
+    pub channel: str
+    /// The pattern the channel matched, for [[Connection.psubscribe]].
+    pub pattern: Option<str> = .None
+    pub body: Vec<u8> = []
+}
+
+/// The body as text, with any bytes that aren't UTF-8 replaced.
+pub fn Message.text(m: Message) -> str { std.text.from_utf8_lossy(m.body) }
+
+/// The body read from JSON.
+pub fn Message.json<T: std.Json>(m: Message) -> T fails { laravel.Error } {
+    try { std.json.decode<T>(m.text())? } catch {
+        bad => fail laravel.Error.msg(bad.format()).context("the message on the Redis channel `${m.channel}` can't be read")
+    }
+}
+
+/// A connection that listens for messages until it's closed.
+///
+/// A connection that's lost is opened again for up to 30 seconds. Messages published meanwhile are
+/// lost, because Redis doesn't keep them, so use a queue for work that must not be missed.
+pub linear struct Subscription {
+    /// The open connection, or nothing while it's lost.
+    priv open: Vec<redis.Client>
+    priv config: redis.Config
+    priv name: str
+    priv command: Vec<str>
+}
+
+/// Listens to channels on a connection of its own.
+///
+/// ```blood
+/// let messages = redis.default_connection().subscribe(["orders"])?
+/// defer messages.close()
+/// while messages.next() is .Some(message) { ship(message.json<OrderShipped>()?)? }
+/// ```
+pub fn Connection.subscribe(c: Connection, channels: [str]) -> Subscription
+    needs { Manager, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { laravel.Error }
+{
+    listen(c, "SUBSCRIBE", channels)?
+}
+
+/// Listens to every channel whose name matches a pattern, such as `users.*`.
+pub fn Connection.psubscribe(c: Connection, patterns: [str]) -> Subscription
+    needs { Manager, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { laravel.Error }
+{
+    listen(c, "PSUBSCRIBE", patterns)?
+}
+
+/// Waits for the next message. Returns `None` once a lost connection couldn't be opened again.
+pub fn Subscription.next(mut s: Subscription) -> Option<Message>
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.Log }
+{
+    loop {
+        match received(mut s) {
+            .Ok(.Some(message)) => return .Some(message)
+            // The server confirmed a subscription...
+            .Ok(.None) => ()
+            .Err(e) => {
+                drop_client(mut s)
+                std.Log.log(.Warn, "laravel::redis", "The Redis subscription's connection was lost, so it's reconnecting", [
+                    .Str("connection", s.name), .Str("error", connection_error(s.name, e).message),
+                ])
+                if !reopen(mut s) { return .None }
+            }
+        }
+    }
+}
+
+pub fn Subscription.close(move s: Subscription) needs { std.sys.Net, std.sys.Poll } {
+    let Subscription { open, config: _, name: _, command: _ } = move s
+    for client in move open { client.close() }
+}
+
+priv fn listen(c: Connection, command: str, topics: [str]) -> Subscription
+    needs { Manager, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { laravel.Error }
+{
+    if topics.len() == 0 { fail laravel.Error.msg("a Redis subscription needs a channel") }
+    let config = Manager.settings(c.name)?
+    // Waiting for a message may take forever, and RESP2 answers a subscription like any command...
+    config.read_timeout_ms = 0
+    config.protocol = .Resp2
+    let line: Vec<str> = [command.clone()]
+    for topic in topics { line.push(topic.clone()) }
+    let client = try { open_subscription(config, line)? } catch { e => fail connection_error(shown_name(c), e) }
+    Subscription { open: [move client], config, name: shown_name(c), command: line }
+}
+
+priv fn open_subscription(config: redis.Config, command: Vec<str>) -> redis.Client
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { redis.Error }
+{
+    let client = redis.Client.connect(config)?
+    let confirmed = try { client.cmd_strs(command)?.check_error()? }
+    if confirmed is .Err(e) {
+        client.close()
+        fail e
+    }
+    client
+}
+
+/// The next push, or `None` for a push that isn't a message.
+priv fn received(mut s: Subscription) -> Result<Option<Message>, redis.Error> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    if s.open.len() == 0 { return .Err(redis.Error.Closed) }
+    try { message_in(s.open[0].next_push()?) }
+}
+
+priv fn drop_client(mut s: Subscription) needs { std.sys.Net, std.sys.Poll } {
+    while s.open.try_pop() is .Some(client) { client.close() }
+}
+
+/// Reads `["message", channel, body]` or `["pmessage", pattern, channel, body]`.
+priv fn message_in(push: Vec<redis.Value>) -> Option<Message> {
+    if push.len() < 3 { return .None }
+    let kind = text_of(push[0]) ?? ""
+    let at: u64 = match kind {
+        "message" => 1
+        "pmessage" => 2
+        _ => return .None
+    }
+    if push.len() != at + 2 { return .None }
+    let .Bulk(body) = push[at + 1] else { return .None }
+    .Some(Message {
+        channel: text_of(push[at]) ?? ""
+        pattern: if at == 2 { text_of(push[1]) } else { .None }
+        body: body.clone()
+    })
+}
+
+/// How long to keep trying to open a lost connection.
+priv const RECONNECT_WINDOW: u64 = 30_000_000_000
+
+priv fn reopen(mut s: Subscription) -> bool
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.Log }
+{
+    let started = std.sys.Clock.now()
+    let delay: u64 = 100_000_000
+    loop {
+        match move (try open_subscription(s.config, s.command)) {
+            .Ok(client) => {
+                s.open.push(move client)
+                std.Log.log(.Info, "laravel::redis", "The Redis subscription reconnected", [.Str("connection", s.name)])
+                return true
+            }
+            .Err(e) => std.Log.log(.Warn, "laravel::redis", "The Redis subscription couldn't reconnect", [
+                .Str("connection", s.name), .Str("error", connection_error(s.name, e).message),
+            ])
+        }
+        let waited = std.sys.Clock.now() - started
+        if waited >= RECONNECT_WINDOW {
+            std.Log.log(.Error, "laravel::redis", "The Redis subscription stopped, since it couldn't reconnect within 30 seconds", [
+                .Str("connection", s.name),
+            ])
+            return false
+        }
+        std.sys.Clock.sleep(std.time.nanos(std.num.min<u64>(delay, RECONNECT_WINDOW - waited)))
+        delay = std.num.min<u64>(delay * 2, 5_000_000_000)
+    }
+}
