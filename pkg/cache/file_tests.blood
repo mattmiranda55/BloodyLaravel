@@ -1,0 +1,48 @@
+namespace laravel.cache
+
+test "the file store keeps values for their lifetime" {
+    provide { std.sys.Clock.Test, std.sys.MemFs, Store.File("storage/framework/cache") } { check_values()? }
+}
+
+test "the file store counts and gives values new lifetimes" {
+    provide { std.sys.Clock.Test, std.sys.MemFs, Store.File("storage/framework/cache") } { check_counters_and_lifetimes()? }
+}
+
+test "the file store locks for one owner at a time" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, std.sys.MemFs, Store.File("storage/framework/cache") } { check_locks()? }
+}
+
+test "flexible works over files" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, std.sys.MemFs, Store.File("storage/framework/cache") } { check_flexible()? }
+}
+
+test "a key can't leave the cache directory" {
+    provide { std.sys.Clock.Test, std.sys.MemFs, Store.File("cache") } {
+        put("../../etc/passwd", "value", MINUTE)?
+        assert get<str>("../../etc/passwd")? == .Some("value")
+        assert names_in("cache")? == ["data"]
+    }
+}
+
+test "pruning removes expired files" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, std.sys.MemFs, Store.File("cache") } {
+        put("old", 1u64, seconds(1))?
+        put("kept", 2u64, MINUTE)?
+        assert lock("reports", seconds(1))?.acquire()?
+        travel(seconds(2))
+        assert prune()?
+        assert !std.sys.Fs.exists(entry_path("cache/data", "old"))?
+        assert !std.sys.Fs.exists(entry_path("cache/locks", "reports"))?
+        assert get<u64>("kept")? == .Some(2)
+    }
+}
+
+test "a damaged file counts as a miss" {
+    provide { std.sys.Clock.Test, std.sys.MemFs, Store.File("cache") } {
+        put("key", 1u64, MINUTE)?
+        std.sys.Fs.write(entry_path("cache/data", "key"), std.bytes.of_str("junk"))?
+        assert get<u64>("key")? == .None
+        assert add("key", 2u64, MINUTE)?
+        assert get<u64>("key")? == .Some(2)
+    }
+}

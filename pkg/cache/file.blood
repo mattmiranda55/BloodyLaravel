@@ -1,0 +1,207 @@
+/// The `file` driver.
+namespace laravel.cache
+
+/// Keeps values in files under `directory`, for one machine without a database or Redis.
+///
+/// Laravel's own applications use `storage/framework/cache`. Every process on the machine shares
+/// the store. Each entry is one file named by a digest of its key, so a key can hold any character.
+/// Expired files stay until something reads or [[prune]]s them.
+pub layer Store.File(move directory: str): Store needs { std.sys.Fs, std.sys.Clock } {
+    fn name() -> str { "file" }
+
+    fn get(key: str) -> Option<str> fails { StoreError } {
+        let path = entry_path("$directory/data", key)
+        let .Some(entry) = read_entry(path)? else { return .None }
+        if is_live(entry, std.time.wall_ns()) { .Some(entry.value) } else { .None }
+    }
+
+    fn put(key: str, value: str, ttl: std.time.Duration) fails { StoreError } {
+        write_entry(entry_path("$directory/data", key), value, expires_at(std.time.wall_ns(), ttl))?
+    }
+
+    fn add(key: str, value: str, ttl: std.time.Duration) -> bool fails { StoreError } {
+        guarded(directory, key) { swap_file(entry_path("$directory/data", key), .None, value, ttl)? }?
+    }
+
+    fn increment(key: str, by: i64) -> Option<i64> fails { StoreError } {
+        guarded(directory, key) { increment_file(entry_path("$directory/data", key), key, by)? }?
+    }
+
+    fn forget(key: str) -> bool fails { StoreError } {
+        guarded(directory, key) {
+            let path = entry_path("$directory/data", key)
+            let had = live_file(path)?.is_some()
+            remove_entry(path)?
+            had
+        }?
+    }
+
+    fn flush() fails { StoreError } { remove_all("$directory/data")? }
+
+    fn increment_or_add(key: str, by: i64, ttl: std.time.Duration) -> i64 fails { StoreError } {
+        guarded(directory, key) {
+            let path = entry_path("$directory/data", key)
+            if increment_file(path, key, by)? is .Some(value) { return value }
+            write_entry(path, "$by", expires_at(std.time.wall_ns(), ttl))?
+            by
+        }?
+    }
+
+    fn compare_and_swap(key: str, current: Option<str>, new: str, ttl: std.time.Duration) -> bool fails { StoreError } {
+        guarded(directory, key) { swap_file(entry_path("$directory/data", key), current, new, ttl)? }?
+    }
+
+    fn touch(key: str, ttl: std.time.Duration) -> bool fails { StoreError } {
+        guarded(directory, key) {
+            let path = entry_path("$directory/data", key)
+            let .Some(entry) = live_file(path)? else { return false }
+            write_entry(path, entry.value, expires_at(std.time.wall_ns(), ttl))?
+            true
+        }?
+    }
+
+    fn prune() -> bool fails { StoreError } {
+        prune_files("$directory/data")?
+        prune_files("$directory/locks")?
+        true
+    }
+
+    fn acquire_lock(name: str, owner: str, ttl: std.time.Duration) -> bool fails { StoreError } {
+        guarded(directory, name) { swap_file(entry_path("$directory/locks", name), .None, owner, ttl)? }?
+    }
+
+    fn release_lock(name: str, owner: str) -> bool fails { StoreError } {
+        guarded(directory, name) {
+            let path = entry_path("$directory/locks", name)
+            let .Some(held) = live_file(path)? else { return false }
+            if held.value != owner { return false }
+            remove_entry(path)?
+            true
+        }?
+    }
+
+    fn force_release_lock(name: str) fails { StoreError } {
+        guarded(directory, name) { remove_entry(entry_path("$directory/locks", name))? }?
+    }
+
+    fn refresh_lock(name: str, owner: str, ttl: std.time.Duration) -> bool fails { StoreError } {
+        guarded(directory, name) { swap_file(entry_path("$directory/locks", name), .Some(owner.clone()), owner, ttl)? }?
+    }
+
+    fn lock_owner(name: str) -> Option<str> fails { StoreError } {
+        live_file(entry_path("$directory/locks", name))?.map { move held => held.value }
+    }
+}
+
+/// A name for any key that's safe in a path.
+priv fn digest_of(key: str) -> str { std.enc.hex_str(std.crypto.sha256(std.bytes.of_str(key))) }
+
+priv fn entry_path(directory: str, key: str) -> str {
+    let digest = digest_of(key)
+    "$directory/${digest[..2]}/${digest[2..4]}/$digest"
+}
+
+
+/// Runs `body` while no other thread or process changes the key. Keys share 256 guard files, which
+/// stay in place.
+priv fn guarded<T>(directory: str, key: str, body: () -> T fails E) -> T needs { std.sys.Fs } fails { StoreError, E } {
+    let guards = "$directory/guards"
+    let digest = digest_of(key)
+    try { std.sys.Fs.make_dir_all(guards)? } catch { e => fail unavailable(e) }
+    let fd = try { std.sys.Fs.open("$guards/${digest[..2]}", .ReadWriteCreateNoFollow)? } catch { e => fail unavailable(e) }
+    // Closing the file releases its lock...
+    defer std.sys.Fs.close_quiet(move fd)
+    try { std.sys.Fs.lock(fd, .Exclusive)? } catch { e => fail unavailable(e) }
+    body()?
+}
+
+priv fn unavailable(e: std.sys.IoError) -> StoreError {
+    .Failed(laravel.Error.from_show(e).context("the file cache store failed"))
+}
+
+/// The entry in a file, or `None` when the file is missing or isn't an entry.
+priv fn read_entry(path: str) -> Option<Entry> needs { std.sys.Fs } fails { StoreError } {
+    let text = try { std.sys.Fs.read_text(path)? } catch {
+        std.sys.IoError { kind: .NotFound, .. } => return .None
+        std.Malformed { .. } => return .None
+        std.sys.IoError { kind, path: at } => fail unavailable(std.sys.IoError { kind, path: at })
+    }
+    let split = try { text.split_once("\n")? } catch { std.NotFound { .. } => return .None }
+    let expiry = try { std.num.parse_i64(split.before)? } catch {
+        std.Malformed { .. } | std.Overflow { .. } => return .None
+    }
+    .Some(Entry { value: split.after.clone(), expires_at: expiry })
+}
+
+/// The entry in a file, unless it has expired.
+priv fn live_file(path: str) -> Option<Entry> needs { std.sys.Fs, std.sys.Clock } fails { StoreError } {
+    let .Some(entry) = read_entry(path)? else { return .None }
+    if is_live(entry, std.time.wall_ns()) { .Some(entry) } else { .None }
+}
+
+/// Replaces the file in one step, so a reader never sees half of a value.
+priv fn write_entry(path: str, value: str, expiry: i64) needs { std.sys.Fs } fails { StoreError } {
+    let bytes = std.bytes.of_str("$expiry\n$value")
+    let written = try { std.sys.Fs.write_atomic(path, bytes)?; true } catch {
+        std.sys.IoError { kind: .NotFound, .. } => false
+        e => fail unavailable(e)
+    }
+    if written { return }
+    try {
+        // The last part of an entry's path is its 64 character digest...
+        std.sys.Fs.make_dir_all(path[..path.len - 65].clone())?
+        std.sys.Fs.write_atomic(path, bytes)?
+    } catch { e => fail unavailable(e) }
+}
+
+priv fn remove_entry(path: str) needs { std.sys.Fs } fails { StoreError } {
+    let failure = try { std.sys.Fs.remove(path)?; return } catch { e => e }
+    // Something that's already gone needs no removing...
+    if !(failure.kind is .NotFound) { fail unavailable(failure) }
+}
+
+priv fn remove_all(directory: str) needs { std.sys.Fs } fails { StoreError } {
+    let failure = try { std.sys.Fs.remove_tree(directory)?; return } catch { e => e }
+    // Something that's already gone needs no removing...
+    if !(failure.kind is .NotFound) { fail unavailable(failure) }
+}
+
+/// Writes `new` when the live value is `current`. The caller guards the key.
+priv fn swap_file(path: str, current: Option<str>, new: str, ttl: std.time.Duration) -> bool needs { std.sys.Fs, std.sys.Clock } fails { StoreError } {
+    let matches = match live_file(path)? {
+        .Some(entry) => current is .Some(value) && value == entry.value
+        .None => current.is_none()
+    }
+    if matches { write_entry(path, new, expires_at(std.time.wall_ns(), ttl))? }
+    matches
+}
+
+/// Adds to the live value and keeps its expiry. The caller guards the key.
+priv fn increment_file(path: str, key: str, by: i64) -> Option<i64> needs { std.sys.Fs, std.sys.Clock } fails { StoreError } {
+    let .Some(entry) = live_file(path)? else { return .None }
+    let value = add_to_integer(key, entry.value, by)?
+    write_entry(path, "$value", entry.expires_at)?
+    .Some(value)
+}
+
+/// Removes the expired entries under `directory`.
+priv fn prune_files(directory: str) needs { std.sys.Fs, std.sys.Clock } fails { StoreError } {
+    for outer in names_in(directory)? {
+        for inner in names_in("$directory/$outer")? {
+            for file in names_in("$directory/$outer/$inner")? {
+                let path = "$directory/$outer/$inner/$file"
+                if read_entry(path)? is .Some(entry) && !is_live(entry, std.time.wall_ns()) { remove_entry(path)? }
+            }
+        }
+    }
+}
+
+priv fn names_in(directory: str) -> Vec<str> needs { std.sys.Fs } fails { StoreError } {
+    let names: Vec<str> = []
+    let entries = try { std.sys.Fs.list(directory)? } catch {
+        std.sys.IoError { kind: .NotFound, .. } => return names
+        e => fail unavailable(e)
+    }
+    for entry in entries { names.push(entry.name.clone()) }
+    names
+}
