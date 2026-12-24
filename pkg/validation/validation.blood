@@ -1,2 +1,0 @@
-/// Validation rules, messages and typed input.
-namespace laravel.validation

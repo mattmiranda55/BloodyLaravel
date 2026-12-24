@@ -1,0 +1,255 @@
+/// Validation rules, messages and typed input.
+namespace laravel.validation
+
+/// Submitted input as one tree, whether it came from JSON, a form, a query string or an upload.
+///
+/// A number keeps its exact text, so `1.10` and a 30-digit id are checked as they were sent. A form
+/// has only text, lists, objects and files.
+@derive(Eq)
+pub enum Value {
+    Null
+    Bool(bool)
+    Number(str)
+    Text(str)
+    List(Vec<Value>)
+    Object(Object)
+    File(File)
+}
+
+impl Default for Value {
+    fn default() -> Value { .Null }
+}
+
+/// An uploaded file. The HTTP kernel fills it from a multipart part.
+@derive(Eq, Default)
+pub struct File {
+    /// The name the client sent, which can be anything. Never use it as a path.
+    pub name: str = ""
+    /// The type the client claims. The `image` and `mimes` rules look at the contents instead.
+    pub content_type: str = ""
+    pub contents: Vec<u8> = []
+}
+
+/// The size in bytes.
+pub fn File.size(f: File) -> u64 { f.contents.len() }
+
+/// The part of the client's file name after its last `.`, or `""`.
+pub fn File.client_extension(f: File) -> str {
+    let dot = f.name.rfind(".") ?? return ""
+    // `.env` has no extension, as in PHP's `pathinfo` for the framework's file names.
+    if dot == 0 { return "" }
+    let tail: view str = f.name[dot + 1..f.name.len()]
+    tail.to_owned()
+}
+
+/// One field of an [[Object]].
+@derive(Eq)
+pub struct Entry {
+    pub key: str
+    pub value: Value
+}
+
+/// An object's fields in the order they were sent, found by key in logarithmic time.
+///
+/// Keys are compared, never hashed, so a client can't slow it down with colliding ones.
+pub struct Object {
+    priv entries: Vec<Entry> = []
+    priv index: std.BTreeMap<str, u64> = std.BTreeMap.new()
+}
+
+impl Default for Object {
+    fn default() -> Object { Object.new() }
+}
+
+/// Two objects are equal when they have the same fields, in any order.
+impl Eq for Object {
+    fn eq(a: Object, b: Object) -> bool {
+        if a.len() != b.len() { return false }
+        for entry in a.entries {
+            let .Some(other) = b.get(entry.key) else { return false }
+            if entry.value != other { return false }
+        }
+        true
+    }
+}
+
+pub fn Object.new() -> Object { Object { entries: [], index: std.BTreeMap.new() } }
+
+pub fn Object.len(o: Object) -> u64 { o.entries.len() }
+
+pub fn Object.is_empty(o: Object) -> bool { o.entries.is_empty() }
+
+/// The fields in the order they were sent.
+pub fn Object.entries(o: Object) -> [Entry] { o.entries.view_of() }
+
+pub fn Object.contains(o: Object, key: str) -> bool { o.index.contains(key) }
+
+pub fn Object.get(o: Object, key: str) -> Option<view Value> {
+    let .Some(at) = o.index.get_cloned(key) else { return .None }
+    let .Some(entry) = o.entries.get_view(at) else { return .None }
+    .Some(entry.value)
+}
+
+/// Sets a field. A field that is already there keeps its position.
+pub fn Object.set(mut o: Object, key: str, move value: Value) {
+    match o.index.get_cloned(key) {
+        .Some(at) => { o.entries[at].value = move value }
+        .None => {
+            o.index.insert(key.clone(), o.entries.len())
+            o.entries.push(Entry { key: key.clone(), value: move value })
+        }
+    }
+}
+
+/// Removes a field and returns its value.
+pub fn Object.remove(mut o: Object, key: str) -> Option<Value> {
+    let .Some(at) = o.index.remove(key) else { return .None }
+    let .Some(entry) = o.entries.try_remove(at) else { return .None }
+    let n = o.entries.len()
+    for i in at..n { o.index.insert(o.entries[i].key.clone(), i) }
+    let Entry { value, .. } = move entry
+    .Some(move value)
+}
+
+/// Text input.
+pub fn Value.text(text: str) -> Value { .Text(text.clone()) }
+
+pub fn Value.integer(n: i64) -> Value { .Number("$n") }
+
+/// An empty object, to fill with [[Value.set]].
+pub fn Value.object() -> Value { .Object(Object.new()) }
+
+pub fn Value.is_null(v: Value) -> bool { v is .Null }
+
+/// The text of a string value. A number isn't text: see [[Value.scalar_text]].
+pub fn Value.as_text(v: Value) -> Option<view str> {
+    match v {
+        .Text(text) => .Some(text)
+        _ => .None
+    }
+}
+
+/// The text of a string or a number, which is how both look in a form.
+pub fn Value.scalar_text(v: Value) -> Option<view str> {
+    match v {
+        .Text(text) | .Number(text) => .Some(text)
+        _ => .None
+    }
+}
+
+pub fn Value.as_object(v: Value) -> Option<view Object> {
+    match v {
+        .Object(object) => .Some(object)
+        _ => .None
+    }
+}
+
+pub fn Value.as_list(v: Value) -> Option<[Value]> {
+    match v {
+        .List(items) => .Some(items.view_of())
+        _ => .None
+    }
+}
+
+pub fn Value.as_file(v: Value) -> Option<view File> {
+    match v {
+        .File(file) => .Some(file)
+        _ => .None
+    }
+}
+
+/// Whether the value is text with nothing in it but white space. The default rules skip it.
+pub fn Value.is_blank(v: Value) -> bool {
+    match v {
+        .Text(text) => text.trim_bytes(is_blank_byte).is_empty()
+        _ => false
+    }
+}
+
+/// Whether `required` accepts the value: it isn't null, blank text, or an empty list or object.
+/// `0` and `false` are filled.
+pub fn Value.is_filled(v: Value) -> bool {
+    match v {
+        .Null => false
+        .Text(_) => !v.is_blank()
+        .List(items) => !items.is_empty()
+        .Object(object) => !object.is_empty()
+        .Bool(_) | .Number(_) | .File(_) => true
+    }
+}
+
+/// The bytes PHP's `trim` removes.
+priv fn is_blank_byte(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == 0 || b == 11
+}
+
+/// Reads a JSON document. A key that is there twice has its last value.
+pub fn Value.from_json(text: str) -> Value fails { std.json.Bad } {
+    from_dom(move std.json.Value.parse(text)?)
+}
+
+/// Reads a JSON request body.
+pub fn Value.from_json_bytes(bytes: [u8]) -> Value fails { std.json.Bad } {
+    from_dom(move std.json.Value.parse_bytes(bytes)?)
+}
+
+/// Converts a parsed JSON value.
+pub fn Value.from_dom(dom: std.json.Value) -> Value {
+    match dom {
+        .Null => .Null
+        .Bool { value } => .Bool(value)
+        .Number { value } => .Number(value.text.clone())
+        .Str { value } => .Text(value.clone())
+        .List { items } => {
+            let out: Vec<Value> = Vec.with_capacity(items.len())
+            for i in 0..items.len() { out.push(Value.from_dom(items[i])) }
+            .List(move out)
+        }
+        .Object { keys, values } => {
+            let out = Object.new()
+            for i in 0..std.num.min(keys.len(), values.len()) {
+                out.set(keys[i], Value.from_dom(values[i]))
+            }
+            .Object(move out)
+        }
+    }
+}
+
+priv fn from_dom(move dom: std.json.Value) -> Value { Value.from_dom(dom) }
+
+/// The value as JSON, without its files. A list or object that held only files is left out too, so
+/// this is what can be flashed to a session or logged.
+pub fn Value.to_dom(v: Value) -> Option<std.json.Value> {
+    match v {
+        .Null => .Some(.Null)
+        .Bool(value) => .Some(.Bool { value })
+        .Number(text) => .Some(.Number { value: std.json.Number { text: text.clone() } })
+        .Text(value) => .Some(.Str { value: value.clone() })
+        .File(_) => .None
+        .List(items) => {
+            let out: buf<std.json.Value> = std.buf.new()
+            for item in items {
+                if item.to_dom() is .Some(dom) { out.push(dom.clone()) }
+            }
+            if out.len() == 0 && !items.is_empty() { return .None }
+            .Some(.List { items: move out })
+        }
+        .Object(object) => {
+            let out = std.json.object()
+            let kept: u64 = 0
+            for entry in object.entries() {
+                if entry.value.to_dom() is .Some(dom) {
+                    out.push(entry.key, dom)
+                    kept += 1
+                }
+            }
+            if kept == 0 && !object.is_empty() { return .None }
+            .Some((move out).finish())
+        }
+    }
+}
+
+/// Shows the value as JSON; a file shows as `null`.
+impl Show for Value {
+    fn show(x: Value, mut s: str) { s.push((x.to_dom() ?? .Null).encode()) }
+}

@@ -1,0 +1,63 @@
+/// `Sometimes<T>`: a field the client may leave out, for forms that update only what was sent.
+namespace laravel.validation
+
+/// A field that is either missing or present. It tells a missing field apart from one that was sent
+/// as null, which `Option<T>` can't: `Sometimes<Option<str>>` has all three cases.
+///
+/// The rules of a missing field don't run, `required` included. With `@derive(std.Json)` alone, give
+/// the field a default: `name: Sometimes<str> = .Missing`.
+@derive(Eq, Show)
+pub enum Sometimes<T> {
+    Missing
+    Present(T)
+}
+
+impl<T> Default for Sometimes<T> {
+    fn default() -> Sometimes<T> { .Missing }
+}
+
+pub fn Sometimes.is_missing<T: ?Discard>(s: Sometimes<T>) -> bool { s is .Missing }
+
+pub fn Sometimes.is_present<T: ?Discard>(s: Sometimes<T>) -> bool { s is .Present(_) }
+
+/// The value that was sent.
+pub fn Sometimes.present<T>(s: Sometimes<T>) -> Option<view T> {
+    match s {
+        .Present(value) => .Some(value)
+        .Missing => .None
+    }
+}
+
+/// The value that was sent, or `fallback`, such as the value already in the database.
+pub fn Sometimes.or<T>(move s: Sometimes<T>, move fallback: T) -> T {
+    match move s {
+        .Present(value) => value
+        .Missing => fallback
+    }
+}
+
+/// Whether the field was sent as null.
+pub fn Sometimes.is_null<T>(s: Sometimes<Option<T>>) -> bool {
+    match s {
+        .Present(value) => value is .None
+        .Missing => false
+    }
+}
+
+/// A missing field reads as `Missing` and any other as its value. Writing `Missing` gives `null`,
+/// because a JSON writer can't leave a field out by its value.
+impl<T: std.Json> std.Json for Sometimes<T> {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        match x {
+            .Present(value) => std.Json.to_json(value, mut out, mut at)
+            .Missing => std.json.put(mut out, mut at, "null")
+        }
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> Sometimes<T> fails { std.json.Bad } {
+        .Present(std.Json.from_json(bytes, mut at)?)
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Sometimes<T> fails { std.json.Bad } {
+        .Present(std.Json.from_json_at(bytes, mut at, depth)?)
+    }
+    fn absent() -> Sometimes<T> fails { std.json.Bad } { .Missing }
+}

@@ -1,0 +1,190 @@
+/// The input tree: JSON, forms, dotted paths, and missing, null and blank values.
+namespace laravel.validation
+
+priv fn form(text: str) -> str { "${Value.from_form(text)}" }
+
+/// The JSON at `path`, `"missing"`, or a file's name.
+priv fn at(v: Value, path: str) -> str {
+    match v.at(path) {
+        .Some(found) => if found.as_file() is .Some(file) { "file ${file.name}" } else { "$found" }
+        .None => "missing"
+    }
+}
+
+priv fn filled(v: Value, path: str) -> bool { if v.at(path) is .Some(found) { found.is_filled() } else { false } }
+
+priv fn upload(name: str) -> File { File { name: name.clone() } }
+
+test "parses flat and bracketed keys" {
+    assert form("name=Taylor&tags[]=a&tags[]=b&user[address][city]=Little+Rock&empty=") ==
+        r#"{"name":"Taylor","tags":["a","b"],"user":{"address":{"city":"Little Rock"}},"empty":""}"#
+}
+
+test "fields without a name are dropped" {
+    assert form("name=Taylor&=x&[role]=admin&[]=y") == r#"{"name":"Taylor"}"#
+}
+
+test "keys nested too deeply are dropped" {
+    let allowed = "ok${"[a]".repeat(MAX_NESTING)}=1"
+    let too_deep = "deep${"[a]".repeat(MAX_NESTING + 1)}=1"
+    let input = Value.from_form("$allowed&$too_deep&name=Taylor")
+    assert input.has("ok")
+    assert !input.has("deep")
+    assert input.has("name")
+}
+
+test "a very deep key does not overflow the stack" {
+    assert form("a${"[b]".repeat(20000)}=1") == "{}"
+}
+
+test "later fields nest and replace values" {
+    assert form("a=x&a[k]=y&b[k]=y&b[]=z&c[0]=x&c[0]=y") == r#"{"a":{"k":"y"},"b":["z"],"c":{"0":"y"}}"#
+    assert form("_method=PUT&_method[=PATCH") == r#"{"_method":"PATCH"}"#
+    assert form("_method[x]=1&_method=PUT") == r#"{"_method":"PUT"}"#
+}
+
+test "builds long lists" {
+    let input = Value.from_form("list[]=1&".repeat(20000))
+    assert input.child_keys().len() == 1
+    assert at(input, "list.19999") == "\"1\""
+    assert at(input, "list.20000") == "missing"
+}
+
+test "decodes escapes and keeps bad ones" {
+    assert form("%5Fmethod=PU%54") == r#"{"_method":"PUT"}"#
+    assert form("a=100%&b=%zz&c") == r#"{"a":"100%","b":"%zz","c":""}"#
+}
+
+test "json keeps number text, order, and the last duplicate" {
+    let input = Value.from_json(r#"{"b":12.00,"a":[true,null,1e400,-0],"b":12345678901234567890.1234567890}"#)?
+    assert at(input, "b") == "12345678901234567890.1234567890"
+    assert "$input" == r#"{"b":12345678901234567890.1234567890,"a":[true,null,1e400,-0]}"#
+}
+
+test "json that nests too deeply is refused" {
+    let ok = "${"[".repeat(128)}${"]".repeat(128)}"
+    let deep = "${"[".repeat(200)}${"]".repeat(200)}"
+    assert (try { Value.from_json(ok)?.is_filled() } catch { std.json.Bad { .. } => false })
+    assert !(try { Value.from_json(deep)?.is_filled() } catch { std.json.Bad { .. } => false })
+}
+
+test "looks up dot paths through objects and lists" {
+    let input = Value.from_json(r#"{"user":{"roles":["admin"],"name":null}}"#)?
+    assert at(input, "user.roles.0") == "\"admin\""
+    assert at(input, "user.missing") == "missing"
+    assert at(input, "user.roles.1") == "missing"
+    assert at(input, "user.roles.+0") == "missing"
+    assert at(input, "user.roles.99999999999999999999999") == "missing"
+    assert at(input, "user.name.first") == "missing"
+}
+
+test "missing, null, blank and filled differ" {
+    let input = Value.from_json(r#"{"null":null,"blank":" \t\n","zero":0,"no":false,"list":[],"object":{},"text":"a"}"#)?
+    assert !input.has("missing")
+    assert input.has("null")
+    assert at(input, "null") == "null"
+    assert Value.text(" \t\r\n\0").is_blank()
+    assert !Value.Null.is_blank()
+    for path in ["null", "blank", "list", "object"] { assert !filled(input, path) }
+    for path in ["zero", "no", "text"] { assert filled(input, path) }
+    // A no-break space is text for PHP's `trim`.
+    assert !Value.text("\u{a0}").is_blank()
+}
+
+test "expands wildcards over lists and objects" {
+    let input = Value.from_json(r#"{"items":[{"sku":"a"},{}],"map":{"x":{"n":[1,2]},"y":{"n":[]}}}"#)?
+    assert input.expand("items.*.sku") == ["items.0.sku", "items.1.sku"]
+    assert input.expand("items.*") == ["items.0", "items.1"]
+    assert input.expand("map.*.n.*") == ["map.x.n.0", "map.x.n.1"]
+    assert input.expand("other.name") == ["other.name"]
+    assert input.expand("other.*.name").is_empty()
+}
+
+test "sets and forgets paths, and keeps list indexes" {
+    let input = Value.from_json(r#"{"cards":[{"cvc":"123","name":"a"},{"cvc":"456"}]}"#)?
+    input.forget("cards.1.cvc")
+    input.forget("cards.0")
+    input.forget("cards.0.name")
+    input.forget("cards.5.cvc")
+    assert "$input" == r#"{"cards":[null,{}]}"#
+    input.set("cards.1.name", Value.text("b"))
+    input.set("user.email", Value.text("c"))
+    assert "$input" == r#"{"cards":[null,{"name":"b"}],"user":{"email":"c"}}"#
+}
+
+test "removing a field keeps the others reachable" {
+    let input = Value.from_json(r#"{"a":1,"b":2,"c":3}"#)?
+    input.forget("a")
+    assert at(input, "c") == "3"
+    assert at(input, "b") == "2"
+    assert !input.has("a")
+}
+
+test "objects are equal in any order" {
+    assert Value.from_json(r#"{"a":1,"b":[2]}"#)? == Value.from_json(r#"{"b":[2],"a":1}"#)?
+    assert Value.from_json(r#"{"a":1}"#)? != Value.from_json(r#"{"a":2}"#)?
+    assert Value.from_json("1")? != Value.text("1")
+}
+
+test "files join lists and objects but replace nothing" {
+    let input = Object.new()
+    input.add_text("title", "Hi")
+    input.add_text("photos[]", "text")
+    assert input.add_file("avatar", upload("a.png")) is .None
+    assert input.add_file("photos[]", upload("b.png")) is .None
+    assert input.add_file("docs[tax][]", upload("c.pdf")) is .None
+    assert input.add_file("title", upload("d.png")) == .Some("title")
+    assert input.add_file("photos[0]", upload("e.png")) == .Some("photos.0")
+    assert input.add_file("title[x]", upload("f.png")) == .Some("title")
+    let tree: Value = .Object(move input)
+    assert at(tree, "avatar") == "file a.png"
+    assert at(tree, "photos.1") == "file b.png"
+    assert at(tree, "docs.tax.0") == "file c.pdf"
+    assert at(tree, "title") == "\"Hi\""
+    // JSON has no files, nor the containers that held nothing else.
+    assert "$tree" == r#"{"title":"Hi","photos":["text"]}"#
+}
+
+test "a file under another key turns a list into an object" {
+    let input = Object.new()
+    input.add_text("photos[]", "text")
+    assert input.add_file("photos[main]", upload("a.png")) is .None
+    assert input.add_file("photos[]", upload("b.png")) is .None
+    let tree: Value = .Object(move input)
+    assert at(tree, "photos.0") == "\"text\""
+    assert at(tree, "photos.main") == "file a.png"
+    assert at(tree, "photos.1") == "file b.png"
+}
+
+test "client extensions come from the last dot" {
+    assert upload("photo.tar.GZ").client_extension() == "GZ"
+    assert upload("README").client_extension() == ""
+    assert upload(".env").client_extension() == ""
+}
+
+test "each_text visits every text with its path" {
+    let input = Value.from_json(r#"{"name":" a ","tags":[" b ",1],"user":{"bio":"  "}}"#)?
+    input.each_text { path, value =>
+        let text = (value.as_text() ?? "").trim()
+        value = if text.is_empty() { .Null } else { .Text("$path=$text") }
+    }
+    assert "$input" == r#"{"name":"name=a","tags":["tags.0=b",1],"user":{"bio":null}}"#
+}
+
+@derive(std.Json)
+struct Patch {
+    name: Sometimes<str> = .Missing
+    bio: Sometimes<Option<str>> = .Missing
+}
+
+test "sometimes tells missing from null in std.json" {
+    let patch: Patch = std.json.decode(r#"{"bio":null}"#)?
+    assert patch.name.is_missing()
+    assert patch.bio.is_present()
+    assert patch.bio.is_null()
+    let both: Patch = std.json.decode(r#"{"name":"Ada","bio":"x"}"#)?
+    assert (both.name.present() is .Some(name) && name == "Ada")
+    assert !both.bio.is_null()
+    assert (move both.name).or("old") == "Ada"
+    assert (move patch.name).or("old") == "old"
+}

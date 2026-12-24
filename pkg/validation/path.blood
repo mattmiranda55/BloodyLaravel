@@ -1,0 +1,165 @@
+/// Dotted paths into an input tree: `user.email`, `items.0.sku`, and patterns such as `items.*.sku`.
+namespace laravel.validation
+
+/// The value at `path`, such as `items.0.sku`. `.None` means the field is missing; a field sent as
+/// null is `.Some(.Null)`.
+pub fn Value.at(v: Value, path: str) -> Option<view Value> {
+    let at: u64 = 0
+    let here: view Value = v
+    loop {
+        let end = path.find_from(".", at) ?? path.len()
+        let .Some(next) = here.child(path[at..end]) else { return .None }
+        here = next
+        if end == path.len() { return .Some(here) }
+        at = end + 1
+    }
+}
+
+/// The field `key` of an object, or the item at that index of a list.
+pub fn Value.child(v: Value, key: str) -> Option<view Value> {
+    if v.as_object() is .Some(object) { return object.get(key) }
+    let .Some(items) = v.as_list() else { return .None }
+    let index = parse_index(key) ?? return .None
+    if index < items.len() { .Some(items[index]) } else { .None }
+}
+
+/// Whether the field was sent, even as null.
+pub fn Value.has(v: Value, path: str) -> bool { v.at(path) is .Some(_) }
+
+/// Every path that `pattern` matches in this input, in order. `*` stands for each item of a list or
+/// each field of an object: `items.*.sku` gives `items.0.sku` and `items.1.sku`.
+///
+/// The last segment needn't exist, so a rule can still say that `items.1.sku` is missing.
+pub fn Value.expand(v: Value, pattern: str) -> Vec<str> {
+    let out: Vec<str> = []
+    expand_into(v, pattern, 0, "", mut out)
+    out
+}
+
+priv fn expand_into(v: Value, pattern: str, at: u64, parent: str, mut out: Vec<str>) {
+    let end = pattern.find_from(".", at) ?? pattern.len()
+    let segment = pattern[at..end].clone()
+    let last = end == pattern.len()
+    if segment == "*" {
+        for key in v.child_keys() {
+            let path = join_path(parent, key)
+            if last { out.push(move path) } else if v.child(key) is .Some(child) {
+                expand_into(child, pattern, end + 1, path, mut out)
+            }
+        }
+        return
+    }
+    let path = join_path(parent, segment)
+    if last {
+        out.push(move path)
+        return
+    }
+    if v.child(segment) is .Some(child) {
+        expand_into(child, pattern, end + 1, path, mut out)
+        return
+    }
+    let rest = pattern[end + 1..pattern.len()].clone()
+    if !has_wildcard(rest) { out.push(join_path(path, rest)) }
+}
+
+/// The keys of an object, or the indexes of a list.
+pub fn Value.child_keys(v: Value) -> Vec<str> {
+    let keys: Vec<str> = []
+    match v {
+        .Object(object) => { for entry in object.entries() { keys.push(entry.key.clone()) } }
+        .List(items) => { for i in 0..items.len() { keys.push("$i") } }
+        _ => {}
+    }
+    keys
+}
+
+priv fn has_wildcard(pattern: str) -> bool {
+    pattern == "*" || pattern.starts_with("*.") || pattern.ends_with(".*") || pattern.contains(".*.")
+}
+
+/// Sets the value at `path`, and creates the objects on the way there.
+pub fn Value.set(mut v: Value, path: str, move value: Value) {
+    let end = path.find(".") ?? path.len()
+    let last = end == path.len()
+    let key = path[0..end].clone()
+    let rest = if last { "" } else { path[end + 1..path.len()].clone() }
+    match move std.mem.take(mut v) {
+        .List(items) => {
+            let index = parse_index(key) ?? items.len()
+            if index < items.len() {
+                if last { items[index] = move value } else { items[index].set(rest, move value) }
+            }
+            v = .List(move items)
+        }
+        other => {
+            let object = match move other {
+                .Object(object) => move object
+                _ => Object.new()
+            }
+            if last { object.set(key, move value) } else {
+                if !object.contains(key) { object.set(key, .Object(Object.new())) }
+                if object.position(key) is .Some(i) { object.entries[i].value.set(rest, move value) }
+            }
+            v = .Object(move object)
+        }
+    }
+}
+
+/// Removes the value at `path`. An item of a list becomes null, so that the others keep their index.
+pub fn Value.forget(mut v: Value, path: str) {
+    let end = path.find(".") ?? path.len()
+    let last = end == path.len()
+    let key = path[0..end].clone()
+    let rest = if last { "" } else { path[end + 1..path.len()].clone() }
+    match move std.mem.take(mut v) {
+        .Object(object) => {
+            if last { let _ = object.remove(key) } else if object.position(key) is .Some(i) {
+                object.entries[i].value.forget(rest)
+            }
+            v = .Object(move object)
+        }
+        .List(items) => {
+            let index = parse_index(key) ?? items.len()
+            if index < items.len() {
+                if last { items[index] = .Null } else { items[index].forget(rest) }
+            }
+            v = .List(move items)
+        }
+        other => { v = move other }
+    }
+}
+
+/// Where the entry of `key` is.
+pub fn Object.position(o: Object, key: str) -> Option<u64> { o.index.get_cloned(key) }
+
+/// Changes every text in the tree, as the `TrimStrings` middleware does. `change` gets the dotted
+/// path and the value, and may replace the value with another kind, such as null.
+pub fn Value.each_text(mut v: Value, change: (str, mut Value) -> () from { change }) { each_text_below(mut v, "", change) }
+
+priv fn each_text_below(mut v: Value, path: str, change: (str, mut Value) -> () from { change }) {
+    if v is .Text(_) {
+        change(path, mut v)
+        return
+    }
+    match move std.mem.take(mut v) {
+        .Object(object) => {
+            for entry in mut object.entries { each_text_below(mut entry.value, join_path(path, entry.key), change) }
+            v = .Object(move object)
+        }
+        .List(items) => {
+            for i in 0..items.len() { each_text_below(mut items[i], join_path(path, "$i"), change) }
+            v = .List(move items)
+        }
+        other => { v = move other }
+    }
+}
+
+priv fn join_path(parent: str, key: str) -> str from {} { if parent.is_empty() { key.clone() } else { "$parent.$key" } }
+
+/// A list index: ASCII digits only, so `+1` and ` 1` are not indexes.
+priv fn parse_index(text: str) -> u64 fails { NotFound } {
+    if text.is_empty() || text.find_byte_from(0, is_not_digit) is .Some(_) { fail NotFound {} }
+    text.parse_u64() ?? fail NotFound {}
+}
+
+priv fn is_not_digit(b: u8) -> bool { !std.text.is_ascii_digit(b) }

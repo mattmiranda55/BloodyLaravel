@@ -1,0 +1,155 @@
+/// Forms and query strings as an input tree, with PHP's bracket names: `tags[]`, `user[address][city]`.
+namespace laravel.validation
+
+/// How many `[..]` a name may have. A field that nests deeper is dropped.
+pub const MAX_NESTING: u64 = 64
+
+/// Reads an `application/x-www-form-urlencoded` body or a query string. The result is an object.
+///
+/// Bad percent escapes stay as they were sent, and a later field replaces an earlier one with the
+/// same name.
+pub fn Value.from_form(form: str) -> Value {
+    let input = Object.new()
+    let at: u64 = 0
+    while at < form.len() {
+        let end = form.find_from("&", at) ?? form.len()
+        let pair: view str = form[at..end]
+        at = end + 1
+        if pair.is_empty() { continue }
+        let eq = pair.find("=") ?? pair.len()
+        let name = ""
+        std.enc.push_percent_decode_form_lossy(mut name, pair[0..eq])
+        let value = ""
+        if eq < pair.len() { std.enc.push_percent_decode_form_lossy(mut value, pair[eq + 1..pair.len()]) }
+        input.add_text(name, move value)
+    }
+    .Object(move input)
+}
+
+/// Adds a form or multipart text field, whose name may have brackets.
+pub fn Object.add_text(mut o: Object, name: str, move value: str) {
+    let .Some(segments) = key_segments(name) else { return }
+    if segments[0].is_empty() { return }
+    insert_field(mut o, segments, 0, move value)
+}
+
+/// Adds an uploaded file under a name that may have brackets.
+///
+/// A file never replaces another field. When its place is taken, this returns the dotted path of the
+/// conflict, and the field should fail with [[Invalid.reject]].
+pub fn Object.add_file(mut o: Object, name: str, move file: File) -> Option<str> {
+    let .Some(segments) = key_segments(name) else { return .None }
+    if segments[0].is_empty() { return .None }
+    insert_file(mut o, segments, 0, move file, "")
+}
+
+/// Splits `user[address][city]` into its segments; `[]` gives an empty one. `.None` when the name
+/// nests deeper than [[MAX_NESTING]].
+pub fn key_segments(name: str) -> Option<Vec<str>> {
+    let bracket = name.find("[") ?? return .Some([name.clone()])
+    let segments: Vec<str> = [name[0..bracket].clone()]
+    let at = bracket
+    while at < name.len() && name.byte(at) == '[' {
+        let end = name.find_from("]", at + 1) ?? break
+        if segments.len() > MAX_NESTING { return .None }
+        segments.push(name[at + 1..end].clone())
+        at = end + 1
+    }
+    .Some(move segments)
+}
+
+priv fn insert_field(mut o: Object, segments: Vec<str>, at: u64, move value: str) {
+    let key = segments[at].clone()
+    if at + 1 == segments.len() {
+        o.set(key, .Text(move value))
+        return
+    }
+    if !o.contains(key) { o.set(key, .Text("")) }
+    let .Some(i) = o.position(key) else { return }
+    insert_text(mut o.entries[i].value, segments, at + 1, move value)
+}
+
+/// Puts `value` below `target`, which a field of another shape turns into the shape it needs.
+priv fn insert_text(mut target: Value, segments: Vec<str>, at: u64, move value: str) {
+    let old = std.mem.take(mut target)
+    if !segments[at].is_empty() {
+        let fields = match move old {
+            .Object(fields) => move fields
+            _ => Object.new()
+        }
+        insert_field(mut fields, segments, at, move value)
+        target = .Object(move fields)
+        return
+    }
+    let item: Value = .Text("")
+    if at + 1 == segments.len() { item = .Text(move value) } else { insert_text(mut item, segments, at + 1, move value) }
+    let items: Vec<Value> = match move old {
+        .List(items) => move items
+        _ => []
+    }
+    items.push(move item)
+    target = .List(move items)
+}
+
+priv fn insert_file(mut o: Object, segments: Vec<str>, at: u64, move file: File, parent: str) -> Option<str> {
+    let key = segments[at].clone()
+    // `[]` below an object takes the first free index.
+    if key.is_empty() {
+        let n: u64 = 0
+        while o.contains("$n") { n += 1 }
+        key = "$n"
+    }
+    let path = join_path(parent, key)
+    if at + 1 == segments.len() {
+        if o.contains(key) { return .Some(move path) }
+        o.set(key, .File(move file))
+        return .None
+    }
+    if !o.contains(key) { o.set(key, container_for(segments, at + 1)) }
+    let .Some(i) = o.position(key) else { return .None }
+    insert_file_below(mut o.entries[i].value, segments, at + 1, move file, path)
+}
+
+priv fn insert_file_below(mut target: Value, segments: Vec<str>, at: u64, move file: File, path: str) -> Option<str> {
+    let last = at + 1 == segments.len()
+    match move std.mem.take(mut target) {
+        .List(items) => {
+            let index = if segments[at].is_empty() { items.len() } else { parse_index(segments[at]) ?? items.len() }
+            if index == items.len() && !segments[at].is_empty() {
+                // Another key turns the list into an object with its indexes as keys.
+                let fields = Object.new()
+                for i in 0..items.len() { fields.set("$i", items.take(i) ?? .Null) }
+                let conflict = insert_file(mut fields, segments, at, move file, path)
+                target = .Object(move fields)
+                return move conflict
+            }
+            let below = join_path(path, "$index")
+            let conflict: Option<str> = .None
+            if index < items.len() {
+                conflict = if last { .Some(move below) } else {
+                    insert_file_below(mut items[index], segments, at + 1, move file, below)
+                }
+            } else if last { items.push(.File(move file)) } else {
+                let item = container_for(segments, at + 1)
+                conflict = insert_file_below(mut item, segments, at + 1, move file, below)
+                items.push(move item)
+            }
+            target = .List(move items)
+            move conflict
+        }
+        .Object(fields) => {
+            let conflict = insert_file(mut fields, segments, at, move file, path)
+            target = .Object(move fields)
+            move conflict
+        }
+        other => {
+            target = move other
+            .Some(path.clone())
+        }
+    }
+}
+
+/// An empty list when the segment at `at` is `[]`, or else an empty object.
+priv fn container_for(segments: Vec<str>, at: u64) -> Value {
+    if segments[at].is_empty() { .List([]) } else { .Object(Object.new()) }
+}
