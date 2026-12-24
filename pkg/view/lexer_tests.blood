@@ -1,0 +1,74 @@
+namespace laravel.view
+
+/// The tokens of a template, each as its name and what it was read from.
+priv fn token_list(source: str) -> str {
+    let lexed = lex_template(source)
+    let out: str = ""
+    for token in lexed.tokens {
+        if token.tok == .End { break }
+        if out.len() > 0 { out.push(" ") }
+        let text: view str = source[token.start.to_u64()..token.end.to_u64()]
+        match token.tok {
+            .Quoted(i) => out.push("'${lexed.strings[i.to_u64()]}'")
+            .Large(i) => out.push("large:${lexed.strings[i.to_u64()]}")
+            .Int(n) => out.push("int:$n")
+            .Float(x) => out.push("float:$x")
+            .Text => out.push("[$text]")
+            _ => out.push(text)
+        }
+    }
+    if lexed.mistake is .Some(e) { out.push(" !${e.message()} at ${e.line}") }
+    out
+}
+
+test "text and tags are split" {
+    assert token_list("Hi {{ name }}, {% if a.b >= 2 %}x{% endif %}") == "[Hi ] {{ name }} [, ] {% if a . b >= int:2 %} [x] {% endif %}"
+    assert token_list("a { b } {") == "[a { b } {]"
+    assert token_list("") == ""
+}
+
+test "one newline at the end of a template is left out" {
+    assert token_list("a\n") == "[a]"
+    assert token_list("a\r\n") == "[a]"
+    assert token_list("a\n\n") == "[a\n]"
+}
+
+test "comments are left out" {
+    assert token_list("a{# {{ b }} #}c") == "[a] [c]"
+    assert token_list("a {#- b -#} c") == "[a] [c]"
+    assert token_list("a\n{# b") == "[a\n] !syntax error: unexpected end of comment at 2"
+}
+
+test "a minus removes the whitespace beside a tag" {
+    assert token_list("a \n {{- b -}} \n c") == "[a] {{- b -}} [c]"
+    assert token_list("a {{+ b +}} c") == "[a ] {{+ b +}} [ c]"
+}
+
+test "raw blocks keep their text" {
+    assert token_list("{% raw %}{{ a }}{% endraw %}") == "[{{ a }}]"
+    assert token_list("a {%- raw -%} b{% endraw %}") == "[a] [b]"
+    assert token_list("{% raw -%} {% if %} {%- endraw -%} b") == "[{% if %}] [b]"
+    assert token_list("{% raw %}a") == " !syntax error: unexpected end of raw block at 1"
+}
+
+test "braces inside a tag don't end it" {
+    assert token_list("{{ {'a': {'b': 1}} }}") == "{{ { 'a' : { 'b' : int:1 } } }}"
+}
+
+test "numbers in every form" {
+    assert token_list("{{ 1_000 0xff 0b101 0o17 1.5 2e3 1.5e-2 1.real }}") == "{{ int:1000 int:255 int:5 int:15 float:1.5 float:2000.0 float:0.015 int:1 . real }}"
+    assert token_list("{{ 99999999999999999999 }}") == "{{ large:99999999999999999999 }}"
+    assert token_list("{{ 1_ }}") == "{{ !syntax error: '_' may not occur at end of number at 1"
+    assert token_list("{{ 0b12 }}") == "{{ !syntax error: invalid integer (too large) at 1"
+}
+
+test "strings and their escapes" {
+    assert token_list(r#"{{ 'a"b' "c'd" }}"#) == r#"{{ 'a"b' 'c'd' }}"#
+    assert token_list(r"{{ 'it\'s \u00e9 \ud83d\ude00 \x41 \101 \q \é' }}") == r"{{ 'it's é 😀 A A \q \é' }}"
+    assert token_list("{{ 'a }}") == "{{ !syntax error: unexpected end of string at 1"
+    assert token_list(r"{{ '\ud83d' }}") == "{{ !bad string escape at 1"
+}
+
+test "mistakes carry their line" {
+    assert token_list("a\nb\n{{ ? }}") == "[a\nb\n] {{ !syntax error: unexpected character at 3"
+}

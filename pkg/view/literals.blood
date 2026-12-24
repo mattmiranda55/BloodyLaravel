@@ -1,0 +1,167 @@
+/// Reads the numbers and strings written in templates.
+namespace laravel.view
+
+/// How far reading a number has come.
+@derive(Copy, Eq)
+priv enum NumberPart { Radix, Whole, Fraction, Exponent, Signed }
+
+priv fn lex_number(mut l: Lexer) fails { TemplateError } {
+    let start: u64 = l.at
+    let second: u8 = if peek_byte(l, start) == '0' { peek_byte(l, start + 1) | 32 } else { 0 }
+    let radix: u64 = match second {
+        'b' => 2
+        'o' => 8
+        'x' => 16
+        _ => 10
+    }
+    let part: NumberPart = if radix == 10 { .Whole } else { .Radix }
+    let from: u64 = if radix == 10 { start } else { start + 2 }
+    let at: u64 = from
+    while at < l.end {
+        if number_step(l, at, part, radix) is .Some(next) { part = next } else { break }
+        at += 1
+    }
+    let written: str = l.source[from..at].clone()
+    l.at = at
+    if written.ends_with("_") { fail mistake("'_' may not occur at end of number") }
+    let digits: str = if written.contains("_") { written.replace("_", "") } else { move written }
+    let tok: Tok = if part == .Whole || part == .Radix {
+        match whole_number(digits, radix)? {
+            .Int(n) => .Int(n)
+            other => {
+                l.out.strings.push("$other")
+                .Large((l.out.strings.len() - 1).to_u32())
+            }
+        }
+    } else {
+        .Float(std.num.parse_f64(digits) ?? { fail mistake("invalid float") })
+    }
+    add_token(mut l, tok, start)
+}
+
+/// The part of a number the byte at a place belongs to, or `.None` when the number has ended.
+priv fn number_step(l: Lexer, at: u64, part: NumberPart, radix: u64) -> Option<NumberPart> {
+    let c: u8 = peek_byte(l, at)
+    let digit: bool = c >= '0' && c <= '9'
+    if c == '_' { return .Some(part) }
+    match part {
+        .Radix => {
+            let letter: u8 = c | 32
+            if digit || (radix == 16 && letter >= 'a' && letter <= 'f') { .Some(part) } else { .None }
+        }
+        .Whole => {
+            if digit { return .Some(part) }
+            if c == 'e' || c == 'E' { return .Some(.Exponent) }
+            if c != '.' { return .None }
+            let after: u8 = peek_byte(l, at + 2)
+            let exponent: bool = (peek_byte(l, at + 1) | 32) == 'e' && (after == '+' || after == '-' || (after >= '0' && after <= '9'))
+            // `1.real` reads an attribute of 1...
+            if !exponent && name_end(l, at + 1) > at + 1 { .None } else { .Some(.Fraction) }
+        }
+        .Fraction => if digit { .Some(part) } else if c == 'e' || c == 'E' { .Some(.Exponent) } else { .None }
+        .Exponent => if digit || c == '+' || c == '-' { .Some(.Signed) } else { .None }
+        .Signed => if digit { .Some(part) } else { .None }
+    }
+}
+
+/// The value of a whole number's digits.
+priv fn whole_number(digits: str, radix: u64) -> Value fails { TemplateError } {
+    let n: u64 = 0
+    let fits: bool = digits.len() > 0
+    for c in digits.chars() {
+        let digit: u32 = if c <= '9' { c - '0' } else { (c | 32) - 'a' + 10 }
+        if digit.to_u64() >= radix { fail mistake("invalid integer (too large)") }
+        let more: Option<u64> = try { .Some(n.checked_mul(radix)?.checked_add(digit.to_u64())?) } catch { std.Overflow => .None }
+        if more is .Some(m) { n = m } else { fits = false }
+    }
+    if fits && n <= 9223372036854775807 { return .Int(n.to_i64()) }
+    if radix != 10 || digits.len() == 0 || digits.len() > 39 { fail mistake("invalid integer (too large)") }
+    .Exact(digits.clone())
+}
+
+/// A string without its escapes: `\n`, `\u00e9`, `\x41`, `\101` and the others JavaScript and
+/// Python share. An escape that means nothing keeps its backslash.
+priv fn unescape_text(text: str) -> str fails { TemplateError } {
+    let out: str = std.text.with_capacity(text.len())
+    let at: u64 = 0
+    // The first half of a character written as two `\u` escapes...
+    let half: u32 = 0
+    while at < text.len() {
+        let c: u8 = text.byte(at)
+        let next: u8 = if at + 1 < text.len() { text.byte(at + 1) } else { 0 }
+        if c == '\\' && next == 'u' {
+            let unit: u32 = hex_digits(text, at + 2, 4)?
+            at += 6
+            if half != 0 {
+                if unit < 0xDC00 || unit > 0xDFFF { fail TemplateError.new(.BadEscape, "") }
+                out.push_scalar(0x10000 + ((half - 0xD800) << 10) + (unit - 0xDC00))
+                half = 0
+            } else if unit >= 0xD800 && unit <= 0xDBFF {
+                half = unit
+            } else if unit >= 0xDC00 && unit <= 0xDFFF {
+                fail TemplateError.new(.BadEscape, "")
+            } else {
+                out.push_scalar(unit)
+            }
+            continue
+        }
+        if half != 0 { fail TemplateError.new(.BadEscape, "") }
+        if c != '\\' {
+            let end: u64 = at + 1
+            while end < text.len() && text.byte(end) != '\\' { end += 1 }
+            let plain: view str = text[at..end]
+            out.push(plain)
+            at = end
+            continue
+        }
+        if at + 1 >= text.len() { fail TemplateError.new(.BadEscape, "") }
+        at += 2
+        match next {
+            '"' | '\\' | '/' | '\'' => out.push_scalar(next.to_u32())
+            'b' => out.push_scalar(8)
+            'f' => out.push_scalar(12)
+            'n' => out.push("\n")
+            'r' => out.push("\r")
+            't' => out.push("\t")
+            'x' => {
+                out.push_scalar(hex_digits(text, at, 2)?)
+                at += 2
+            }
+            _ => {
+                if next < '0' || next > '7' {
+                    out.push("\\")
+                    at -= 1
+                    // A character of several bytes is copied whole by the next turn...
+                    if next < 128 {
+                        out.push_scalar(next.to_u32())
+                        at += 1
+                    }
+                    continue
+                }
+                let code: u32 = (next - '0').to_u32()
+                for _ in 0..2u64 {
+                    if at >= text.len() || text.byte(at) < '0' || text.byte(at) > '7' { break }
+                    code = code * 8 + (text.byte(at) - '0').to_u32()
+                    at += 1
+                }
+                if code > 255 { fail TemplateError.new(.BadEscape, "") }
+                out.push_scalar(code)
+            }
+        }
+    }
+    if half != 0 { fail TemplateError.new(.BadEscape, "") }
+    out
+}
+
+/// The number that `count` hexadecimal digits at a place write.
+priv fn hex_digits(text: str, from: u64, count: u64) -> u32 fails { TemplateError } {
+    let n: u32 = 0
+    for at in from..from + count {
+        let c: u8 = if at < text.len() { text.byte(at) } else { 0 }
+        let letter: u8 = c | 32
+        if c >= '0' && c <= '9' { n = n * 16 + (c - '0').to_u32() }
+        else if letter >= 'a' && letter <= 'f' { n = n * 16 + (letter - 'a').to_u32() + 10 }
+        else { fail TemplateError.new(.BadEscape, "") }
+    }
+    n
+}

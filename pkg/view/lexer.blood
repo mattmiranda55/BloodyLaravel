@@ -1,0 +1,405 @@
+/// Splits a template into text and the tokens inside its tags.
+namespace laravel.view
+
+/// What a token is. Names and text are read from the source at the token's place.
+@derive(Copy, Eq)
+priv enum Tok {
+    /// Text outside of tags.
+    Text
+    PrintStart
+    PrintEnd
+    TagStart
+    TagEnd
+    Name
+    /// A string, at this place in `Lexed.strings`.
+    Quoted(u32)
+    Int(i64)
+    /// A whole number too large for an `Int`, at this place in `Lexed.strings`.
+    Large(u32)
+    Float(f64)
+    Plus
+    Minus
+    Star
+    Slash
+    DoubleSlash
+    DoubleStar
+    Percent
+    Dot
+    Comma
+    Colon
+    Tilde
+    Assign
+    Pipe
+    Equal
+    NotEqual
+    Greater
+    GreaterEqual
+    Less
+    LessEqual
+    OpenBracket
+    CloseBracket
+    OpenParen
+    CloseParen
+    OpenBrace
+    CloseBrace
+    /// The end of the template, or the place of the mistake in `Lexed.mistake`.
+    End
+}
+
+/// How errors name a token.
+priv fn token_name(tok: Tok) -> str {
+    match tok {
+        .Text => "template-data"
+        .PrintStart => "start of variable block"
+        .PrintEnd => "end of variable block"
+        .TagStart => "start of block"
+        .TagEnd => "end of block"
+        .Name => "identifier"
+        .Quoted(_) => "string"
+        .Int(_) | .Large(_) => "integer"
+        .Float(_) => "float"
+        .Plus => "`+`"
+        .Minus => "`-`"
+        .Star => "`*`"
+        .Slash => "`/`"
+        .DoubleSlash => "`//`"
+        .DoubleStar => "`**`"
+        .Percent => "`%`"
+        .Dot => "`.`"
+        .Comma => "`,`"
+        .Colon => "`:`"
+        .Tilde => "`~`"
+        .Assign => "`=`"
+        .Pipe => "`|`"
+        .Equal => "`==`"
+        .NotEqual => "`!=`"
+        .Greater => "`>`"
+        .GreaterEqual => "`>=`"
+        .Less => "`<`"
+        .LessEqual => "`<=`"
+        .OpenBracket => "`[`"
+        .CloseBracket => "`]`"
+        .OpenParen => "`(`"
+        .CloseParen => "`)`"
+        .OpenBrace => "`{`"
+        .CloseBrace => "`}`"
+        .End => "end of input"
+    }
+}
+
+@derive(Copy)
+priv struct Token {
+    tok: Tok
+    start: u32
+    end: u32
+    line: u32
+}
+
+/// A template's tokens.
+priv struct Lexed {
+    tokens: Vec<Token> = []
+    strings: Vec<str> = []
+    /// What's wrong at the last token, which the parser reports when it gets there.
+    mistake: Option<TemplateError> = .None
+}
+
+priv struct Lexer {
+    source: str
+    /// Where the source ends, without its last newline.
+    end: u64
+    at: u64 = 0
+    line: u32 = 1
+    /// How far the lines are counted.
+    counted: u64 = 0
+    open: i64 = 0
+    /// Whether the last tag ended with `-`, which removes the whitespace after it.
+    trim: bool = false
+    out: Lexed
+}
+
+/// The most a template's file may hold. Places in it are counted in 32 bits.
+const MAX_TEMPLATE_BYTES: u64 = 16_777_216
+
+/// The tokens of a template. One newline at its very end is left out.
+priv fn lex_template(source: str) -> Lexed {
+    let end: u64 = source.len()
+    if end > 0 && source.byte(end - 1) == '\n' { end -= 1 }
+    if end > 0 && source.byte(end - 1) == '\r' { end -= 1 }
+    let lexer: Lexer = Lexer { source: source.clone(), end, out: Lexed {} }
+    let mistake: Option<TemplateError> = if end > MAX_TEMPLATE_BYTES {
+        .Some(TemplateError.new(.Syntax, "the template is too large"))
+    } else {
+        try { lexer.text()?; .None } catch { e => .Some(e) }
+    }
+    lexer.count_lines(lexer.at)
+    if mistake is .Some(e) {
+        lexer.out.mistake = .Some(TemplateError { fault: e.fault, detail: e.detail.clone(), line: lexer.line.to_u64() })
+    }
+    let at: u32 = lexer.at.to_u32()
+    lexer.out.tokens.push(Token { tok: .End, start: at, end: at, line: lexer.line })
+    lexer.out
+}
+
+/// The tokens of a lone expression, without `{{` and `}}`.
+priv fn lex_expression(source: str) -> Lexed {
+    let lexer: Lexer = Lexer { source: source.clone(), end: source.len(), out: Lexed {} }
+    let mistake: Option<TemplateError> = try {
+        while lexer.at < lexer.end { lexer.token()? }
+        .None
+    } catch { e => .Some(e) }
+    if mistake is .Some(_) { lexer.out.mistake = move mistake }
+    let at: u32 = lexer.at.to_u32()
+    lexer.out.tokens.push(Token { tok: .End, start: at, end: at, line: lexer.line })
+    lexer.out
+}
+
+priv fn Lexer.count_lines(mut l: Lexer, to: u64) {
+    while l.counted < to && l.counted < l.source.len() {
+        if l.source.byte(l.counted) == '\n' { l.line += 1 }
+        l.counted += 1
+    }
+}
+
+/// Adds the token from `start` to where the lexer is.
+priv fn add_token(mut l: Lexer, tok: Tok, start: u64) {
+    let end: u64 = l.at
+    l.span(tok, start, end)
+}
+
+priv fn Lexer.span(mut l: Lexer, tok: Tok, start: u64, end: u64) {
+    l.count_lines(start)
+    l.out.tokens.push(Token { tok, start: start.to_u32(), end: end.to_u32(), line: l.line })
+}
+
+/// The byte at a place, or `0` past the end.
+priv fn peek_byte(l: Lexer, at: u64) -> u8 { if at < l.end { l.source.byte(at) } else { 0 } }
+
+priv fn mistake(detail: str) -> TemplateError { TemplateError.new(.Syntax, detail.clone()) }
+
+/// Reads text and tags until the end of the template.
+priv fn Lexer.text(mut l: Lexer) fails { TemplateError } {
+    while l.at < l.end {
+        if l.trim {
+            l.trim = false
+            l.at = l.skip_space(l.at)
+        }
+        let start: u64 = l.at
+        let tag: u64 = l.find_tag(start)
+        let stop: u64 = if tag < l.end && peek_byte(l, tag + 2) == '-' { l.trim_back(start, tag) } else { tag }
+        if stop > start { l.span(.Text, start, stop) }
+        l.at = tag
+        if tag >= l.end { return }
+        match peek_byte(l, tag + 1) {
+            '#' => l.comment()?
+            '{' => {
+                l.at = l.after_marker(tag + 2)
+                add_token(mut l, .PrintStart, tag)
+                l.tag('}')?
+            }
+            _ => {
+                if l.word_tag(tag + 2, "raw") is .Some(word) {
+                    l.at = word.after
+                    l.raw(word.sign)?
+                } else {
+                    l.at = l.after_marker(tag + 2)
+                    add_token(mut l, .TagStart, tag)
+                    l.tag('%')?
+                }
+            }
+        }
+    }
+}
+
+/// Where the next `{{`, `{%` or `{#` is, or the end.
+priv fn Lexer.find_tag(l: Lexer, from: u64) -> u64 {
+    for at in from..l.end {
+        if l.source.byte(at) != '{' { continue }
+        let next: u8 = peek_byte(l, at + 1)
+        if next == '{' || next == '%' || next == '#' { return at }
+    }
+    l.end
+}
+
+/// A place after a tag's first sign, `-` or `+`.
+priv fn Lexer.after_marker(l: Lexer, at: u64) -> u64 {
+    if peek_byte(l, at) == '-' || peek_byte(l, at) == '+' { at + 1 } else { at }
+}
+
+priv fn Lexer.skip_space(l: Lexer, from: u64) -> u64 {
+    let rest: view str = l.source[from..l.end]
+    from + (rest.len() - rest.trim_start_view().len())
+}
+
+/// Where the text from `from` to `to` ends without the whitespace at its end.
+priv fn Lexer.trim_back(l: Lexer, from: u64, to: u64) -> u64 {
+    let text: view str = l.source[from..to]
+    from + text.trim_end_view().len()
+}
+
+priv fn Lexer.comment(mut l: Lexer) fails { TemplateError } {
+    let from: u64 = l.after_marker(l.at + 2)
+    let end: u64 = l.source.find_from("#}", from) ?? l.end
+    if end + 2 > l.end {
+        l.at = l.end
+        fail mistake("unexpected end of comment")
+    }
+    l.trim = end > from && peek_byte(l, end - 1) == '-'
+    l.at = end + 2
+}
+
+/// The end of a tag of one word, such as `raw`, and the sign before its `%}`.
+@derive(Copy)
+priv struct WordTag { after: u64, sign: u8 }
+
+priv fn is_ascii_space(b: u8) -> bool { b == ' ' || (b >= 9 && b <= 13) }
+
+/// Reads `raw %}` at a place, after an optional sign.
+priv fn Lexer.word_tag(l: Lexer, from: u64, word: str) -> Option<WordTag> {
+    let at: u64 = l.after_marker(from)
+    while is_ascii_space(peek_byte(l, at)) { at += 1 }
+    if !l.source.matches_at(at, word) { return .None }
+    at += word.len()
+    while is_ascii_space(peek_byte(l, at)) { at += 1 }
+    let sign: u8 = peek_byte(l, at)
+    if sign == '-' || sign == '+' { at += 1 }
+    if peek_byte(l, at) == '%' && peek_byte(l, at + 1) == '}' { .Some(WordTag { after: at + 2, sign }) } else { .None }
+}
+
+/// Reads the text of a `raw` block, up to its `endraw`.
+priv fn Lexer.raw(mut l: Lexer, sign: u8) fails { TemplateError } {
+    let start: u64 = l.at
+    let at: u64 = start
+    while (try l.source.find_from("{%", at)).ok() is .Some(tag) {
+        if tag >= l.end { break }
+        at = tag + 2
+        if l.word_tag(at, "endraw") is .Some(word) {
+            let from: u64 = if sign == '-' { std.num.min(l.skip_space(start), tag) } else { start }
+            let to: u64 = if peek_byte(l, at) == '-' { l.trim_back(from, tag) } else { tag }
+            if to > from { l.span(.Text, from, to) }
+            l.at = word.after
+            l.trim = word.sign == '-'
+            return
+        }
+    }
+    l.at = l.end
+    fail mistake("unexpected end of raw block")
+}
+
+/// Reads the tokens of a tag up to `}}` or `%}`.
+priv fn Lexer.tag(mut l: Lexer, close: u8) fails { TemplateError } {
+    l.open = 0
+    while l.at < l.end {
+        if is_ascii_space(peek_byte(l, l.at)) {
+            l.at += 1
+            continue
+        }
+        if l.open == 0 {
+            let sign: u8 = peek_byte(l, l.at)
+            let mark: u64 = l.after_marker(l.at)
+            if peek_byte(l, mark) == close && peek_byte(l, mark + 1) == '}' {
+                let start: u64 = l.at
+                l.at = mark + 2
+                add_token(mut l, if close == '%' { .TagEnd } else { .PrintEnd }, start)
+                l.trim = sign == '-'
+                return
+            }
+        }
+        l.token()?
+    }
+}
+
+/// Reads one token.
+priv fn Lexer.token(mut l: Lexer) fails { TemplateError } {
+    let start: u64 = l.at
+    let c: u8 = peek_byte(l, start)
+    if is_ascii_space(c) {
+        l.at += 1
+        return
+    }
+    if c == '"' || c == '\'' { return l.quoted(c)? }
+    if c >= '0' && c <= '9' { return lex_number(mut l)? }
+    let name: u64 = name_end(l, start)
+    if name > start {
+        l.at = name
+        add_token(mut l, .Name, start)
+        return
+    }
+    if pair_token(c, peek_byte(l, start + 1)) is .Some(tok) {
+        l.at += 2
+        add_token(mut l, tok, start)
+        return
+    }
+    let tok: Tok = match c {
+        '+' => .Plus
+        '-' => .Minus
+        '*' => .Star
+        '/' => .Slash
+        '%' => .Percent
+        '.' => .Dot
+        ',' => .Comma
+        ':' => .Colon
+        '~' => .Tilde
+        '=' => .Assign
+        '|' => .Pipe
+        '>' => .Greater
+        '<' => .Less
+        '[' => .OpenBracket
+        ']' => .CloseBracket
+        '(' => .OpenParen
+        ')' => .CloseParen
+        '{' => .OpenBrace
+        '}' => .CloseBrace
+        _ => fail mistake("unexpected character")
+    }
+    if tok == .OpenBracket || tok == .OpenParen || tok == .OpenBrace { l.open += 1 }
+    if tok == .CloseBracket || tok == .CloseParen || tok == .CloseBrace { l.open -= 1 }
+    l.at += 1
+    add_token(mut l, tok, start)
+}
+
+priv fn pair_token(a: u8, b: u8) -> Option<Tok> {
+    if a == '/' && b == '/' { return .Some(.DoubleSlash) }
+    if a == '*' && b == '*' { return .Some(.DoubleStar) }
+    if b != '=' { return .None }
+    match a {
+        '=' => .Some(.Equal)
+        '!' => .Some(.NotEqual)
+        '>' => .Some(.GreaterEqual)
+        '<' => .Some(.LessEqual)
+        _ => .None
+    }
+}
+
+priv fn is_name_byte(b: u8, first: bool) -> bool {
+    if (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '_' { return true }
+    !first && b >= '0' && b <= '9'
+}
+
+/// Where the name at a place ends, or the place itself when there's no name.
+priv fn name_end(l: Lexer, from: u64) -> u64 {
+    let at: u64 = from
+    while is_name_byte(peek_byte(l, at), at == from) { at += 1 }
+    at
+}
+
+priv fn Lexer.quoted(mut l: Lexer, quote: u8) fails { TemplateError } {
+    let start: u64 = l.at
+    let at: u64 = start + 1
+    let escapes: bool = false
+    while at < l.end && peek_byte(l, at) != quote {
+        if peek_byte(l, at) == '\\' {
+            escapes = true
+            at += 1
+        }
+        at += 1
+    }
+    if at >= l.end {
+        l.at = l.end
+        fail mistake("unexpected end of string")
+    }
+    let inner: view str = l.source[start + 1..at]
+    let text: str = if escapes { unescape_text(inner)? } else { inner.to_owned() }
+    l.at = at + 1
+    l.out.strings.push(move text)
+    add_token(mut l, .Quoted((l.out.strings.len() - 1).to_u32()), start)
+}
