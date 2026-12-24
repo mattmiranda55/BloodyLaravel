@@ -1,0 +1,111 @@
+namespace laravel.lang
+
+test "categories follow the languages' rules" {
+    let cases: Vec<(str, str, str)> = [
+        ("en", "1", "one")
+        ("en", "0", "other")
+        ("fr", "0", "one")
+        ("pt_BR", "0", "one")
+        ("pt_PT", "0", "other")
+        ("cs", "3", "few")
+        ("cs", "1.5", "many")
+        ("ru", "21", "one")
+        ("ar", "2", "two")
+        ("ja", "1", "other")
+        ("not a locale", "1", "other")
+    ]
+    for (locale, count, expected) in cases { assert category(count, locale) == expected }
+}
+
+/// The categories of 0 to 21, by their first letters: `z1` is zero and `m` is many.
+priv fn letters(locale: str) -> str {
+    let out = ""
+    for n in 0..22 {
+        out.push(match category("$n", locale) {
+            "zero" => "z"
+            "one" => "1"
+            "two" => "2"
+            "few" => "f"
+            "many" => "m"
+            _ => "."
+        })
+    }
+    out
+}
+
+test "small numbers follow each language's pattern" {
+    let cases: Vec<(str, str)> = [
+        ("ja", "......................")
+        ("en", ".1....................")
+        ("hi", "11....................")
+        ("tr", ".1....................")
+        ("da", ".1....................")
+        ("is", ".1...................1")
+        ("mk", ".1...................1")
+        ("fil", "1111.1.11.1111.1.11.11")
+        ("lv", "z1........zzzzzzzzzzz1")
+        ("he", ".12...................")
+        ("ro", "f1ffffffffffffffffff..")
+        ("hr", ".1fff................1")
+        ("gd", ".12ffffffff12fffffff..")
+        ("sl", ".12ff.................")
+        ("cs", ".1fff.................")
+        ("pl", "m1fffmmmmmmmmmmmmmmmmm")
+        ("uk", "m1fffmmmmmmmmmmmmmmmm1")
+        ("be", "m1fffmmmmmmmmmmmmmmmm1")
+        ("lt", ".1ffffffff...........1")
+        ("br", ".12ff....f...........1")
+        ("mt", "f12ffffffffmmmmmmmmm..")
+        ("ga", ".12ffffmmmm...........")
+        ("gv", "f12........12.......f1")
+        ("kw", "z12f.................m")
+        ("ar", "z12ffffffffmmmmmmmmmmm")
+        ("cy", "z12f..m...............")
+        ("tzm", "11.........11111111111")
+        ("shi", "11fffffffff...........")
+    ]
+    for (locale, expected) in cases { assert letters(locale) == expected }
+}
+
+test "fractions, signs and large numbers have categories" {
+    let cases: Vec<(str, str, str)> = [
+        ("en", "1.0", "other")
+        ("en", "-1", "one")
+        ("en", "1e0", "one")
+        ("tr", "1.0", "one")
+        ("fr", "1.5", "one")
+        ("fr", "2000000", "many")
+        ("es", "1000000", "many")
+        ("es", "1000001", "other")
+        ("da", "0.5", "one")
+        ("he", "0.5", "one")
+        ("pl", "1.5", "other")
+        ("lt", "1.5", "many")
+        ("sl", "1.5", "few")
+        ("hr", "0.1", "one")
+        ("hr", "0.3", "few")
+        ("lv", "0.1", "one")
+        ("lv", "0.12", "zero")
+        ("br", "1000000", "many")
+        ("kw", "1000", "two")
+        ("kw", "100000", "two")
+        ("en", "100000000000000000000000000000001", "other")
+        ("ru", "100000000000000000000000000000001", "one")
+        ("cs", "many", "other")
+        ("pt_AO", "0", "other")
+    ]
+    for (locale, count, expected) in cases { assert category(count, locale) == expected }
+}
+
+test "plural forms are the ones a language needs" {
+    let cases: Vec<(str, str)> = [
+        ("en", "one other")
+        ("pt_BR", "one many other")
+        ("ja", "other")
+        ("cs", "one few many other")
+        ("ar-EG", "zero one two few many other")
+        ("xx", "other")
+    ]
+    for (locale, expected) in cases { assert std.text.join(plural_forms(locale) ?? [], " ") == expected }
+    for locale in ["spanish", "", "e", "es mx", "../es", "es_"] { assert plural_forms(locale) == .None }
+}

@@ -1,0 +1,144 @@
+/// Translating the application's text, into the language of each request.
+///
+/// Texts are written in English, and a language's JSON file translates them:
+///
+/// ```
+/// let title = laravel.lang.get("Dashboard")
+/// let greeting = laravel.lang.get("Welcome back, :name!", [("name", user.name)])
+/// let comments = laravel.lang.choice(count, ":count comment", ":count comments")
+/// ```
+namespace laravel.lang
+
+/// The application's translations. Call [[get]], [[choice]] and [[locale]] rather than its
+/// operations.
+pub shareable service Translator default Translator.English {
+    /// The translation of `text` into `locale`, with its placeholders. Without a locale, it's the
+    /// application's language.
+    fn find(text: str, locale: Option<str>) -> Option<str>
+    /// The translation of an English plural, in the form for `count`.
+    fn find_form(text: str, count: str, locale: Option<str>) -> Option<str>
+    fn default_locale() -> str
+    fn negotiate(preferred: [str]) -> str
+}
+
+/// Has no translations, for an application that speaks only English.
+pub layer Translator.English: Translator {
+    fn find(_text: str, _locale: Option<str>) -> Option<str> { .None }
+    fn find_form(_text: str, _count: str, _locale: Option<str>) -> Option<str> { .None }
+    fn default_locale() -> str { "en" }
+    fn negotiate(_preferred: [str]) -> str { "en" }
+}
+
+/// Translates with the `lang` directory of the application's base path, in its configured languages.
+/// It reads the files when it starts, and fails with an error naming one that isn't valid.
+pub layer Translator.Files(app: laravel.config.App): Translator needs { std.sys.Fs } fails { laravel.Error } {
+    let translations: Translations = load_for(app)?
+
+    fn find(text: str, locale: Option<str>) -> Option<str> { translations.find(text, languages_for(locale, configured(app))) }
+    fn find_form(text: str, count: str, locale: Option<str>) -> Option<str> {
+        translations.find_form(text, count, languages_for(locale, configured(app)))
+    }
+    fn default_locale() -> str { app.locale.clone() }
+    fn negotiate(preferred: [str]) -> str { translations.negotiate(preferred, app.locale) }
+}
+
+priv fn load_for(app: laravel.config.App) -> Translations needs { std.sys.Fs } fails { laravel.Error } {
+    Translations.load("${app.base_path}/lang")?
+}
+
+priv fn configured(app: laravel.config.App) -> Languages {
+    Languages { locale: app.locale.clone(), fallback: app.fallback_locale.clone() }
+}
+
+priv fn languages_for(locale: Option<str>, application: Languages) -> Languages {
+    match locale {
+        .Some(chosen) => Languages { locale: chosen.clone(), fallback: application.fallback.clone() }
+        .None => application.clone()
+    }
+}
+
+/// Translates with `translations`, such as the ones of the application's packages and its own.
+/// `languages` holds the application's language and its fallback.
+pub layer Translator.Of(translations: Translations, languages: Languages): Translator {
+    fn find(text: str, locale: Option<str>) -> Option<str> { translations.find(text, languages_for(locale, languages)) }
+    fn find_form(text: str, count: str, locale: Option<str>) -> Option<str> {
+        translations.find_form(text, count, languages_for(locale, languages))
+    }
+    fn default_locale() -> str { languages.locale.clone() }
+    fn negotiate(preferred: [str]) -> str { translations.negotiate(preferred, languages.locale) }
+}
+
+/// Translates `text` into the current language, and fills in its placeholders.
+///
+/// The text is the English wording, which is also the key of its translation. Name each value after
+/// its placeholder, without the colon. Without a translation, the text is used as written.
+///
+/// A placeholder written with a capital, such as `:Name`, capitalizes the value's first letter, and
+/// one in capitals, such as `:NAME`, capitalizes all of it.
+pub fn get(text: str, values: Vec<(str, str)> = []) -> str needs { Translator, laravel.context.Context } {
+    fill(Translator.find(text, laravel.context.locale()) ?? text.clone(), values)
+}
+
+/// Translates the singular or plural form of a text, whichever `count` needs in the current
+/// language, and fills in `:count` and its other placeholders.
+///
+/// `singular` is English, and so is `plural`, which is also the key of the translation. The count
+/// may be any number. To format it, pass your own `count` value, such as `("count", "1,204")`.
+///
+/// A language's JSON file gives the forms that the language needs. `other` is required, and stands in
+/// for a missing form:
+///
+/// ```json
+/// { ":count comments": { "=0": "Žádné komentáře", "one": ":count komentář", "few": ":count komentáře", "other": ":count komentářů" } }
+/// ```
+pub fn choice<N: Show>(count: N, singular: str, plural: str, values: Vec<(str, str)> = []) -> str
+    needs { Translator, laravel.context.Context } {
+    let number = without_empty_fraction("$count")
+    let written = if number == "1" { singular } else { plural }
+    let text = Translator.find_form(plural, number, laravel.context.locale()) ?? written.clone()
+    // The caller's values come first, so `count` can be a formatted number...
+    let all = values.clone()
+    all.push(("count", number))
+    fill(text, all)
+}
+
+/// A float such as 1.0 counts as 1.
+priv fn without_empty_fraction(number: str) -> str { std.text.strip_suffix(number, ".0") ?? number.clone() }
+
+/// The current language, such as `en`: the one [[set_locale]] chose, or `APP_LOCALE`.
+pub fn locale() -> str needs { Translator, laravel.context.Context } {
+    laravel.context.locale() ?? Translator.default_locale()
+}
+
+/// Sets the language of the current request, command or job, such as `es` or `pt_BR`.
+pub fn set_locale(locale: str) needs { laravel.context.Context } { laravel.context.set_locale(locale) }
+
+/// The application's language that best matches `preferred`, a list of language tags such as `es-mx`
+/// with the most preferred first, or the default language when none matches.
+pub fn negotiate(preferred: [str]) -> str needs { Translator } { Translator.negotiate(preferred) }
+
+/// Fills in `:name` placeholders. `:Name` capitalizes the value's first letter and `:NAME` all of it.
+/// A placeholder without a value stays as written, and a value's own placeholders do too.
+pub fn fill(template: str, values: [(str, str)]) -> str {
+    let out = ""
+    let at: u64 = 0
+    while (try template.find_from(":", at)).ok() is .Some(colon) {
+        out.push(template[at..colon])
+        let end = colon + 1
+        while end < template.len() && (std.text.is_ascii_alnum(template.byte(end)) || template.byte(end) == '_') { end += 1 }
+        if value_for(template[colon + 1..end], values) is .Some(value) { out.push(value) } else { out.push(template[colon..end]) }
+        at = end
+    }
+    out.push(template[at..])
+    out
+}
+
+priv fn value_for(placeholder: str, values: [(str, str)]) -> Option<str> {
+    if placeholder.is_empty() { return .None }
+    for (name, value) in values { if name == placeholder { return .Some(value.clone()) } }
+    for (name, value) in values {
+        if placeholder == laravel.str.upper_first(name) { return .Some(laravel.str.upper_first(value)) }
+        if placeholder == name.upper() { return .Some(value.upper()) }
+    }
+    .None
+}

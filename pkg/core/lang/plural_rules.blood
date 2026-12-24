@@ -1,0 +1,368 @@
+/// Which plural form a number takes in each language, by Unicode's cardinal rules.
+///
+/// The rules are the ones at https://cldr.unicode.org/index/cldr-spec/plural-rules.
+namespace laravel.lang
+
+/// The names of the plural forms, in order.
+pub const PLURAL_CATEGORIES: [str; 6] = ["zero", "one", "two", "few", "many", "other"]
+
+/// The plural forms that `locale` needs, in order, or `.None` when it isn't a locale. The name of a
+/// language, such as `spanish`, isn't one, since codes have two or three letters.
+pub fn plural_forms(locale: str) -> Option<Vec<str>> {
+    let tag = parse_tag(locale)?
+    if tag.language.len() > 3 { return .None }
+    let forms: Vec<str> = []
+    for form in PLURAL_CATEGORIES {
+        if uses(plural_rule(tag), form) { forms.push(form.clone()) }
+    }
+    .Some(forms)
+}
+
+/// The plural category of `count` in `locale`, such as `few` for 3 in Czech. An unknown language
+/// has only `other`.
+priv fn category(count: str, locale: str) -> str {
+    let .Some(tag) = parse_tag(locale) else { return "other" }
+    let .Some(number) = Operands.parse(count) else { return "other" }
+    form_of(plural_rule(tag), number)
+}
+
+/// A number as the rules see it, without its sign.
+@derive(Copy)
+priv struct Operands {
+    /// The whole part.
+    i: u64 = 0
+    /// How many digits are after the point.
+    v: u64 = 0
+    /// The digits after the point, as a number.
+    f: u64 = 0
+    /// The same without zeros at the end.
+    t: u64 = 0
+}
+
+/// Every rule looks at the last six digits or fewer, so a longer number keeps its last 18 with
+/// something before them.
+priv const KEPT_DIGITS: u64 = 18
+
+priv fn Operands.parse(count: str) -> Option<Operands> {
+    let (whole, fraction) = number_parts(count)?
+    let n = Operands { v: fraction.len() }
+    n.i = last_digits(whole)
+    n.f = last_digits(fraction)
+    let end = fraction.len()
+    while end > 0 && fraction.byte(end - 1) == '0' { end -= 1 }
+    n.t = last_digits(fraction[0..end])
+    .Some(n)
+}
+
+/// The digits before and after the point, without zeros at the start.
+priv fn number_parts(count: str) -> Option<(str, str)> {
+    if (try laravel.numeric.Decimal.parse(count)) is .Err(_) { return .None }
+    let unsigned = if count.starts_with("-") || count.starts_with("+") { count[1..].clone() } else { count.clone() }
+    if unsigned.contains("e") || unsigned.contains("E") {
+        // Written out, an exponent only moves the point.
+        unsigned = "${(try laravel.numeric.Decimal.parse(unsigned)).ok()?}"
+        if unsigned.contains("E") { return .None }
+    }
+    let point = (try unsigned.find(".")).ok() ?? unsigned.len()
+    let start: u64 = 0
+    while start < point && unsigned.byte(start) == '0' { start += 1 }
+    let after = if point < unsigned.len() { unsigned[point + 1..].clone() } else { "" }
+    .Some((unsigned[start..point].clone(), after))
+}
+
+priv fn last_digits(digits: str) -> u64 {
+    let start = std.u64.saturating_sub(digits.len(), KEPT_DIGITS)
+    let number = if start > 0 { digits[start..].parse_u64() ?? 0 } else { digits.parse_u64() ?? 0 }
+    // A digit in front keeps the number from being taken for a small one.
+    if start > 0 { number + 1_000_000_000_000_000_000 } else { number }
+}
+
+/// Languages that share their rules, named after one of them.
+@derive(Copy, Eq)
+priv enum PluralRule {
+    Japanese
+    Hindi
+    Armenian
+    English
+    Sinhala
+    Punjabi
+    Tamazight
+    Turkish
+    Danish
+    Icelandic
+    Macedonian
+    Tagalog
+    Latvian
+    Langi
+    Colognian
+    Hebrew
+    Sami
+    Shilha
+    Romanian
+    Serbian
+    French
+    Italian
+    Spanish
+    Gaelic
+    Slovenian
+    Sorbian
+    Czech
+    Polish
+    Belarusian
+    Lithuanian
+    Russian
+    Breton
+    Maltese
+    Irish
+    Manx
+    Cornish
+    Arabic
+    Welsh
+    Samogitian
+}
+
+priv fn plural_rule(tag: Tag) -> PluralRule {
+    match tag.language {
+        "am" | "as" | "bn" | "doi" | "fa" | "gu" | "hi" | "kn" | "pcm" | "zu" => .Hindi
+        "ff" | "hy" | "kab" => .Armenian
+        "ast" | "de" | "en" | "et" | "fi" | "fy" | "gl" | "ia" | "ie" | "io" | "ji" | "lij" | "nl" | "sc" | "sv" | "sw" | "ur" | "yi" => {
+            .English
+        }
+        "si" => .Sinhala
+        "ak" | "bho" | "csw" | "guw" | "ln" | "mg" | "nso" | "pa" | "ti" | "wa" => .Punjabi
+        "tzm" => .Tamazight
+        "af" | "an" | "asa" | "az" | "bal" | "bem" | "bez" | "bg" | "brx" | "ce" | "cgg" | "chr" | "ckb" | "dv" | "ee" | "el" => .Turkish
+        "eo" | "eu" | "fo" | "fur" | "gsw" | "ha" | "haw" | "hu" | "jgo" | "jmc" | "ka" | "kaj" | "kcg" | "kk" | "kkj" | "kl" => .Turkish
+        "ks" | "ksb" | "ku" | "ky" | "lb" | "lg" | "mas" | "mgo" | "ml" | "mn" | "mr" | "nah" | "nb" | "nd" | "ne" | "nn" => .Turkish
+        "nnh" | "no" | "nr" | "ny" | "nyn" | "om" | "or" | "os" | "pap" | "ps" | "rm" | "rof" | "rwk" | "saq" | "sd" | "sdh" => .Turkish
+        "seh" | "sn" | "so" | "sq" | "ss" | "ssy" | "st" | "syr" | "ta" | "te" | "teo" | "tig" | "tk" | "tn" | "tr" | "ts" => .Turkish
+        "ug" | "uz" | "ve" | "vo" | "vun" | "wae" | "xh" | "xog" => .Turkish
+        "da" => .Danish
+        "is" => .Icelandic
+        "mk" => .Macedonian
+        "ceb" | "fil" | "tl" => .Tagalog
+        "lv" | "prg" => .Latvian
+        "lag" => .Langi
+        "blo" | "ksh" => .Colognian
+        "he" | "iw" => .Hebrew
+        "iu" | "naq" | "sat" | "se" | "sma" | "smi" | "smj" | "smn" | "sms" => .Sami
+        "shi" => .Shilha
+        "mo" | "ro" => .Romanian
+        "bs" | "hr" | "sh" | "sr" => .Serbian
+        "fr" => .French
+        // Portuguese follows Brazil's rules, except in the countries that follow Portugal's.
+        "pt" => if explicit_parent(tag) is .Some(_) || tag.country == "pt" { .Italian } else { .French }
+        "ca" | "it" | "lld" | "scn" | "vec" => .Italian
+        "es" => .Spanish
+        "gd" => .Gaelic
+        "sl" => .Slovenian
+        "dsb" | "hsb" => .Sorbian
+        "cs" | "sk" => .Czech
+        "pl" => .Polish
+        "be" => .Belarusian
+        "lt" => .Lithuanian
+        "ru" | "uk" => .Russian
+        "br" => .Breton
+        "mt" => .Maltese
+        "ga" => .Irish
+        "gv" => .Manx
+        "kw" => .Cornish
+        "ar" | "ars" => .Arabic
+        "cy" => .Welsh
+        "sgs" => .Samogitian
+        _ => .Japanese
+    }
+}
+
+/// Whether some number has `form` under the rule.
+priv fn uses(rule: PluralRule, form: str) -> bool {
+    let forms = match rule {
+        .Japanese => "other"
+        .Hindi | .Armenian | .English | .Sinhala | .Punjabi | .Tamazight | .Turkish | .Danish | .Icelandic | .Macedonian | .Tagalog => {
+            "one other"
+        }
+        .Latvian | .Langi | .Colognian => "zero one other"
+        .Hebrew | .Sami => "one two other"
+        .Shilha | .Romanian | .Serbian => "one few other"
+        .French | .Italian | .Spanish => "one many other"
+        .Gaelic | .Slovenian | .Sorbian => "one two few other"
+        .Czech | .Polish | .Belarusian | .Lithuanian | .Russian => "one few many other"
+        .Breton | .Maltese | .Irish | .Manx | .Samogitian => "one two few many other"
+        .Cornish | .Arabic | .Welsh => "zero one two few many other"
+    }
+    " $forms ".contains(" $form ")
+}
+
+priv fn form_of(rule: PluralRule, x: Operands) -> str {
+    let i = x.i
+    let whole = x.v == 0
+    // `n` in the rules is the number itself, so its comparisons fail for one with a fraction.
+    let exact = x.t == 0
+    let i10 = i % 10
+    let i100 = i % 100
+    let million = whole && i != 0 && i % 1_000_000 == 0
+    match rule {
+        .Japanese => "other"
+        .Hindi => pick_one(i == 0 || exact && i == 1)
+        .Armenian => pick_one(i <= 1)
+        .English => pick_one(i == 1 && whole)
+        .Sinhala => pick_one(exact && i <= 1 || i == 0 && x.f == 1)
+        .Punjabi => pick_one(exact && i <= 1)
+        .Tamazight => pick_one(exact && (i <= 1 || i >= 11 && i <= 99))
+        .Turkish => pick_one(exact && i == 1)
+        .Danish => pick_one(exact && i == 1 || !exact && i <= 1)
+        .Icelandic => pick_one(exact && ends_in_one(i) || ends_in_one(x.t))
+        .Macedonian => pick_one(whole && ends_in_one(i) || ends_in_one(x.f))
+        .Tagalog => pick_one(!is_four_six_nine(if whole { i } else { x.f }))
+        .Latvian => {
+            if exact && (i10 == 0 || is_teen(i)) || x.v == 2 && is_teen(x.f) {
+                "zero"
+            } else {
+                pick_one(exact && ends_in_one(i) || x.v == 2 && ends_in_one(x.f) || x.v != 2 && x.f % 10 == 1)
+            }
+        }
+        .Langi => if exact && i == 0 { "zero" } else { pick_one(i <= 1) }
+        .Colognian => if exact && i == 0 { "zero" } else { pick_one(exact && i == 1) }
+        .Hebrew => if whole && i == 2 { "two" } else { pick_one(whole && i == 1 || !whole && i == 0) }
+        .Sami => if exact && i == 2 { "two" } else { pick_one(exact && i == 1) }
+        .Shilha => if exact && i >= 2 && i <= 10 { "few" } else { pick_one(i == 0 || exact && i == 1) }
+        .Romanian => {
+            if whole && i == 1 { "one" } else if !whole || i == 0 || i100 >= 1 && i100 <= 19 { "few" } else { "other" }
+        }
+        .Serbian => {
+            if whole && ends_in_one(i) || ends_in_one(x.f) {
+                "one"
+            } else if whole && ends_in_two_to_four(i) || ends_in_two_to_four(x.f) {
+                "few"
+            } else {
+                "other"
+            }
+        }
+        .French => if i <= 1 { "one" } else if million { "many" } else { "other" }
+        .Italian => if whole && i == 1 { "one" } else if million { "many" } else { "other" }
+        .Spanish => if exact && i == 1 { "one" } else if million { "many" } else { "other" }
+        .Gaelic => {
+            if !exact { return "other" }
+            if i == 1 || i == 11 { "one" } else if i == 2 || i == 12 { "two" } else if i >= 3 && i <= 19 { "few" } else { "other" }
+        }
+        .Slovenian => {
+            if !whole { return "few" }
+            if i100 == 1 { "one" } else if i100 == 2 { "two" } else if i100 == 3 || i100 == 4 { "few" } else { "other" }
+        }
+        .Sorbian => {
+            let last = if whole { i100 } else { x.f % 100 }
+            if last == 1 { "one" } else if last == 2 { "two" } else if last == 3 || last == 4 { "few" } else { "other" }
+        }
+        .Czech => {
+            if !whole { return "many" }
+            if i == 1 { "one" } else if i >= 2 && i <= 4 { "few" } else { "other" }
+        }
+        .Polish => {
+            if !whole { return "other" }
+            if i == 1 { "one" } else if ends_in_two_to_four(i) { "few" } else { "many" }
+        }
+        .Belarusian => {
+            if !exact { return "other" }
+            if ends_in_one(i) { "one" } else if ends_in_two_to_four(i) { "few" } else { "many" }
+        }
+        .Lithuanian => {
+            if x.f != 0 { return "many" }
+            if i10 == 1 && !is_teen(i) { "one" } else if i10 >= 2 && !is_teen(i) { "few" } else { "other" }
+        }
+        .Russian => {
+            if !whole { return "other" }
+            if ends_in_one(i) { "one" } else if ends_in_two_to_four(i) { "few" } else { "many" }
+        }
+        .Breton => breton(exact, i)
+        .Maltese => {
+            if !exact { return "other" }
+            if i == 1 {
+                "one"
+            } else if i == 2 {
+                "two"
+            } else if i == 0 || i100 >= 3 && i100 <= 10 {
+                "few"
+            } else if is_teen(i) {
+                "many"
+            } else {
+                "other"
+            }
+        }
+        .Irish => {
+            if !exact { return "other" }
+            match i {
+                1 => "one"
+                2 => "two"
+                3 | 4 | 5 | 6 => "few"
+                7 | 8 | 9 | 10 => "many"
+                _ => "other"
+            }
+        }
+        .Manx => {
+            if !whole { return "many" }
+            if i10 == 1 { "one" } else if i10 == 2 { "two" } else if i100 % 20 == 0 { "few" } else { "other" }
+        }
+        .Cornish => cornish(exact, i)
+        .Arabic => {
+            if !exact { return "other" }
+            if i <= 2 { small_number(i) } else if i100 >= 3 && i100 <= 10 { "few" } else if i100 >= 11 { "many" } else { "other" }
+        }
+        .Welsh => {
+            if !exact { return "other" }
+            match i {
+                0 | 1 | 2 => small_number(i)
+                3 => "few"
+                6 => "many"
+                _ => "other"
+            }
+        }
+        .Samogitian => {
+            if x.f != 0 { return "many" }
+            if i == 2 { "two" } else if ends_in_one(i) { "one" } else if i10 >= 2 && !is_teen(i) { "few" } else { "other" }
+        }
+    }
+}
+
+priv fn breton(exact: bool, i: u64) -> str {
+    if !exact { return "other" }
+    let ten = i % 100 / 10
+    let irregular = ten == 1 || ten == 7 || ten == 9
+    match i % 10 {
+        1 if !irregular => "one"
+        2 if !irregular => "two"
+        3 | 4 | 9 if !irregular => "few"
+        _ => if i != 0 && i % 1_000_000 == 0 { "many" } else { "other" }
+    }
+}
+
+priv fn cornish(exact: bool, i: u64) -> str {
+    if !exact { return "other" }
+    if i <= 1 { return small_number(i) }
+    let last = i % 100
+    let thousands = i % 100_000
+    let round = i % 1000 == 0 && (thousands >= 1000 && thousands <= 20_000 || thousands == 40_000 || thousands == 60_000 || thousands == 80_000)
+    if last % 20 == 2 || round || i % 1_000_000 == 100_000 { return "two" }
+    if last % 20 == 3 { "few" } else if last % 20 == 1 { "many" } else { "other" }
+}
+
+priv fn pick_one(one: bool) -> str { if one { "one" } else { "other" } }
+
+/// The forms of 0, 1 and 2 in languages that have one for each.
+priv fn small_number(i: u64) -> str { if i == 0 { "zero" } else if i == 1 { "one" } else { "two" } }
+
+/// 1, 21 or 101, but not 11.
+priv fn ends_in_one(number: u64) -> bool { number % 10 == 1 && number % 100 != 11 }
+
+/// 2, 3, 4 or 22, but not 12 to 14.
+priv fn ends_in_two_to_four(number: u64) -> bool {
+    let last = number % 10
+    last >= 2 && last <= 4 && number % 100 / 10 != 1
+}
+
+/// Ends in 11 to 19.
+priv fn is_teen(number: u64) -> bool { number % 100 >= 11 && number % 100 <= 19 }
+
+priv fn is_four_six_nine(number: u64) -> bool {
+    let last = number % 10
+    last == 4 || last == 6 || last == 9
+}

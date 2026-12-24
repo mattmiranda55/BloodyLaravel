@@ -1,0 +1,202 @@
+/// Every language's translations, read from JSON files.
+namespace laravel.lang
+
+/// The translations of the application's `lang` directory and its packages, by language and then by
+/// English text.
+pub struct Translations {
+    /// Sorted by their normalized names.
+    priv locales: Vec<Locale> = []
+}
+
+priv struct Locale {
+    /// The name that lookups use. See [[normalize]].
+    key: str
+    /// The locale as its file spells it, such as `pt_BR`.
+    name: str
+    /// Whether the application has a file for the locale, rather than only its packages.
+    application: bool
+    lines: Map<str, Line>
+}
+
+/// A text's translation into one language.
+priv enum Line {
+    Text(str)
+    /// The forms besides `other`, by plural category or by exact number, such as `=0`.
+    Plural { forms: Vec<(str, str)>, other: str }
+}
+
+/// The translation when no count chooses its form.
+priv fn plain_text(line: Line) -> str {
+    match line {
+        .Text(text) => text.clone()
+        .Plural { other, .. } => other.clone()
+    }
+}
+
+/// The form for `count`: the one for that exact number, then for its category in `locale`, and then
+/// `other`.
+priv fn text_for_count(line: Line, count: str, locale: str) -> str {
+    let .Plural { forms, other } = line else { return plain_text(line) }
+    for wanted in ["=$count", category(count, locale)] {
+        for (form, text) in forms { if form == wanted { return text.clone() } }
+    }
+    other.clone()
+}
+
+pub fn Translations.new() -> Translations { Translations {} }
+
+/// Reads the application's JSON files from `directory`, such as `lang/es.json`. There are no
+/// translations without the directory. It fails with an error naming a file that can't be read or
+/// that holds an invalid translation.
+pub fn Translations.load(directory: str) -> Translations needs { std.sys.Fs } fails { laravel.Error } {
+    let translations = Translations.new()
+    translations.add_directory(directory)?
+    translations
+}
+
+/// Adds the application's JSON files from `directory`, as [[Translations.load]] does. Add the
+/// packages' translations first.
+pub fn Translations.add_directory(mut translations: Translations, directory: str) needs { std.sys.Fs } fails { laravel.Error } {
+    let entries = std.sys.Fs.list(directory) catch {
+        std.sys.IoError { kind: .NotFound | .NotDir, .. } => return
+        std.sys.IoError { kind, .. } => fail unreadable(directory, kind)
+    }
+    for entry in entries {
+        let name = locale_of(entry.name) ?? continue
+        let path = "$directory/${entry.name}"
+        let json = std.sys.Fs.read(path) catch { std.sys.IoError { kind, .. } => fail unreadable(path, kind) }
+        add_file(mut translations, File { locale: name, application: true, path }, std.bytes.to_str(json) ?? "\u{0}")?
+    }
+}
+
+/// Adds a package's JSON translations for `locale`. They replace earlier packages' translations of
+/// the same text, and the application's own replace them. `path` names the file in errors.
+pub fn Translations.add_package(mut translations: Translations, locale: str, path: str, json: str) fails { laravel.Error } {
+    add_file(mut translations, File { locale: locale.clone(), application: false, path: path.clone() }, json)?
+}
+
+priv fn unreadable(path: str, kind: std.sys.IoKind) -> laravel.Error { laravel.Error.msg("`$path` can't be read: $kind") }
+
+/// The locale that a file of a `lang` directory translates into, such as `es` for `es.json`.
+priv fn locale_of(file: str) -> Option<str> {
+    if file.starts_with(".") || !file.ends_with(".json") { return .None }
+    .Some(file[0..file.len() - 5].clone())
+}
+
+priv struct File {
+    locale: str
+    application: bool
+    path: str
+}
+
+priv fn add_file(mut translations: Translations, file: File, json: str) fails { laravel.Error } {
+    let value = std.json.Value.parse(json) catch {
+        e => fail laravel.Error.msg("`${file.path}` isn't a JSON object: ${e.format_in(std.bytes.of_str(json))}")
+    }
+    let .Object { keys, values } = value else { fail laravel.Error.msg("`${file.path}` isn't a JSON object") }
+    let at = place_for(mut translations, file)
+    for i in 0..keys.len() {
+        let line = read_line(values[i]) catch {
+            e => fail laravel.Error.msg("`${file.path}` translates `${keys[i]}` with ${e.message}")
+        }
+        if line is .Some(translated) { translations.locales[at].lines.insert(keys[i].clone(), translated) }
+    }
+}
+
+/// Where the file's locale is in the list. It's added when it's new.
+priv fn place_for(mut translations: Translations, file: File) -> u64 {
+    let key = normalize(file.locale)
+    let at: u64 = 0
+    while at < translations.locales.len() && translations.locales[at].key < key { at += 1 }
+    if at == translations.locales.len() || translations.locales[at].key != key {
+        let added = Locale { key, name: "", application: false, lines: Map.new<str, Line>() }
+        translations.locales.insert(at, added) ?? ()
+    }
+    translations.locales[at].name = file.locale.clone()
+    if file.application { translations.locales[at].application = true }
+    at
+}
+
+/// Reads a translation: a string, or an object of plural forms. Empty text isn't translated yet, so
+/// an empty form counts as left out, and an empty string or `other` returns `.None`. It fails with
+/// what the value is, when it's neither.
+priv fn read_line(value: std.json.Value) -> Option<Line> fails { laravel.Error } {
+    if value is .Str(text) { return if text.is_empty() { .None } else { .Some(.Text(text.clone())) } }
+    let .Object { keys, values } = value else {
+        fail laravel.Error.msg("a value that isn't a string or an object of plural forms")
+    }
+    let forms: Vec<(str, str)> = []
+    let other: Option<str> = .None
+    for i in 0..keys.len() {
+        let form = keys[i]
+        if !is_form(form) {
+            fail laravel.Error.msg("the unknown plural form `$form`: use `zero`, `one`, `two`, `few`, `many`, `other`, or a number such as `=0`")
+        }
+        let .Str(text) = values[i] else { fail laravel.Error.msg("a plural form `$form` that isn't a string") }
+        if form == "other" { other = .Some(text.clone()) } else if !text.is_empty() { forms.push((form.clone(), text.clone())) }
+    }
+    let .Some(text) = other else { fail laravel.Error.msg("plural forms that don't include `other`") }
+    if text.is_empty() { .None } else { .Some(.Plural { forms, other: text }) }
+}
+
+priv fn is_form(name: str) -> bool {
+    for category in PLURAL_CATEGORIES { if category == name { return true } }
+    name.starts_with("=") && (try laravel.numeric.Decimal.parse(name[1..])).is_ok()
+}
+
+/// The languages a lookup reads: the current one, the broader ones it belongs to, and then the same
+/// for the fallback.
+priv fn lookup_order(languages: Languages) -> Vec<str> {
+    let order = broader(languages.locale)
+    for name in broader(languages.fallback) { order.push(name.clone()) }
+    order
+}
+
+/// The translation of `text`, with its placeholders.
+pub fn Translations.find(translations: Translations, text: str, languages: Languages) -> Option<str> {
+    for key in lookup_order(languages) {
+        for found in translations.locales {
+            if found.key == key && found.lines.get_view(text) is .Some(line) { return .Some(plain_text(line)) }
+        }
+    }
+    .None
+}
+
+/// The translation of an English plural into the form for `count`, by the rules of the language that
+/// the translation is in.
+pub fn Translations.find_form(translations: Translations, text: str, count: str, languages: Languages) -> Option<str> {
+    for key in lookup_order(languages) {
+        for found in translations.locales {
+            if found.key == key && found.lines.get_view(text) is .Some(line) { return .Some(text_for_count(line, count, found.name)) }
+        }
+    }
+    .None
+}
+
+/// The language to translate into, and the one for texts it doesn't translate.
+@derive(Eq)
+pub struct Languages {
+    pub locale: str = "en"
+    pub fallback: str = "en"
+}
+
+/// The application's language that best matches `preferred`, a list of tags such as `es-mx` with the
+/// most preferred first. It's `default` when none matches.
+pub fn Translations.negotiate(translations: Translations, preferred: [str], default: str) -> str {
+    let names: Vec<str> = [default.clone()]
+    for locale in translations.locales { if locale.application { names.push(locale.name.clone()) } }
+    let chains: Vec<Vec<str>> = []
+    for name in names { chains.push(broader(name)) }
+
+    for tag in preferred {
+        if tag == "*" { return default.clone() }
+        let wanted = broader(tag)
+        for name in wanted {
+            for i in 0..names.len() { if chains[i][0] == name { return names[i].clone() } }
+        }
+        for name in wanted {
+            for i in 0..names.len() { if chains[i].contains(name) { return names[i].clone() } }
+        }
+    }
+    default.clone()
+}

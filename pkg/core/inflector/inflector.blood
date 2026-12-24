@@ -140,7 +140,7 @@ priv fn change(word: str, many: bool) -> str {
 
 priv fn inflect(value: str, many: bool) -> str {
     let compound = value.contains("-") || value.contains(" ")
-    let start = if compound && listed(lower(value), many) is .Some(_) { 0 } else { last_word(value) }
+    let start = if compound && listed(value.lower(), many) is .Some(_) { 0 } else { last_word(value) }
     let stem = value[0..start]
     let word = value[start..]
     if word.is_empty() || !is_ascii_alphanumeric(word.byte(word.len() - 1)) { return value.clone() }
@@ -148,12 +148,12 @@ priv fn inflect(value: str, many: bool) -> str {
     if word.ends_with("s") && is_acronym(word[0..word.len() - 1]) {
         return if many { value.clone() } else { value[0..value.len() - 1].clone() }
     }
-    let small = lower(word)
+    let small = word.lower()
     let changed = change(small, many)
     if changed == small { return value.clone() }
     if is_acronym(word) {
         if many && has_lowercase(value) && changed == "${small}s" { return "$stem${word}s" }
-        return "$stem${upper(changed)}"
+        return "$stem${changed.upper()}"
     }
     let first = std.text.decode_char(word, 0)
     if is_upper(first.c) {
@@ -170,18 +170,6 @@ priv fn is_ascii_alphanumeric(b: u8) -> bool {
 priv fn is_upper(c: u32) -> bool {
     let char = std.text.Char(c)
     std.text.lower_char(char) != char && std.text.upper_char(char) == char
-}
-
-priv fn lower(text: str) -> str {
-    let out = ""
-    for c in text.chars() { std.text.push_char(mut out, std.text.lower_char(std.text.Char(c))) }
-    out
-}
-
-priv fn upper(text: str) -> str {
-    let out = ""
-    for c in text.chars() { std.text.push_char(mut out, std.text.upper_char(std.text.Char(c))) }
-    out
 }
 
 priv fn has_lowercase(text: str) -> bool {

@@ -1,0 +1,214 @@
+namespace laravel.lang
+
+priv const SPANISH: str = r#"{
+    "Welcome back, :name!": "¡Bienvenido de nuevo, :name!",
+    ":name is here.": ":Name está aquí.",
+    "Previous": "Anterior"
+}"#
+
+priv const FRENCH: str = r#"{"Settings": "Paramètres", "Dashboard": "Tableau de bord"}"#
+
+priv const CZECH: str = r#"{
+    ":count comments": {
+        "=0": "Žádné komentáře",
+        "one": ":count komentář",
+        "few": ":count komentáře",
+        "other": ":count komentářů"
+    },
+    ":name left :count comments": ":name: :count"
+}"#
+
+priv fn write_files(files: [(str, str)]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("/app/lang")?
+    for (name, json) in files { std.sys.Fs.write("/app/lang/$name", std.bytes.of_str(json))? }
+}
+
+priv fn app() -> laravel.config.App { laravel.config.App { base_path: "/app", fallback_locale: "fr" } }
+
+priv fn fresh() -> laravel.context.Values { laravel.context.Values {} }
+
+test "text is translated into the chosen locale, then its language, then the fallback" {
+    provide { std.sys.MemFs, laravel.context.Context.Scoped(fresh()) } {
+        write_files([
+            ("es.json", SPANISH)
+            ("fr.json", FRENCH)
+            ("pt_BR.json", r#"{"Dashboard": "Painel"}"#)
+            ("zh_Hans.json", r#"{"Dashboard": "仪表板"}"#)
+            ("zh_Hant.json", r#"{"Dashboard": "儀表板"}"#)
+            ("notes.txt", "not json")
+            (".draft.json", "not json")
+        ])?
+        provide { Translator.Files(app()) } {
+            assert locale() == "en"
+            assert get("Welcome back, :name!", [("name", "Taylor")]) == "Welcome back, Taylor!"
+            assert get("Settings") == "Paramètres"
+
+            set_locale("es")
+            assert locale() == "es"
+            assert get("Welcome back, :name!", [("name", "Taylor")]) == "¡Bienvenido de nuevo, Taylor!"
+            assert get("Settings") == "Paramètres"
+            assert get("Not translated anywhere") == "Not translated anywhere"
+
+            set_locale("es_MX")
+            assert get(":name is here.", [("name", "abigail")]) == "Abigail está aquí."
+            set_locale("pt-br")
+            assert get("Dashboard") == "Painel"
+            let cases: Vec<(str, str)> = [("zh_Hant_TW", "儀表板"), ("zh_TW", "儀表板"), ("zh_Hans_CN", "仪表板")]
+            for (name, dashboard) in cases {
+                set_locale(name)
+                assert get("Dashboard") == dashboard
+            }
+        }
+    }
+}
+
+test "a count chooses the plural form" {
+    provide { std.sys.MemFs, laravel.context.Context.Scoped(fresh()) } {
+        write_files([("cs.json", CZECH)])?
+        provide { Translator.Files(app()) } {
+            assert choice(0i64, ":count comment", ":count comments") == "0 comments"
+            assert choice(1.0f64, ":count comment", ":count comments") == "1 comment"
+            assert choice(2i64, ":count comment", ":count comments") == "2 comments"
+
+            set_locale("cs")
+            assert choice(0i64, ":count comment", ":count comments") == "Žádné komentáře"
+            assert choice(1i64, ":count comment", ":count comments") == "1 komentář"
+            assert choice(3.0f64, ":count comment", ":count comments") == "3 komentáře"
+            assert choice(5i64, ":count comment", ":count comments") == "5 komentářů"
+            assert choice(1.5f64, ":count comment", ":count comments") == "1.5 komentářů"
+            assert choice(1204i64, ":name left :count comment", ":name left :count comments", [("name", "Taylor"), ("count", "1,204")]) ==
+                "Taylor: 1,204"
+        }
+    }
+}
+
+test "a fallback translation follows its own language's plurals" {
+    provide { std.sys.MemFs, laravel.context.Context.Scoped(fresh()) } {
+        write_files([("fr.json", r#"{":count items": {"one": ":count article", "other": ":count articles"}}"#)])?
+        provide { Translator.Files(app()) } { assert choice(0i64, ":count item", ":count items") == "0 article" }
+    }
+}
+
+test "an application without translations speaks english" {
+    provide { std.sys.MemFs, laravel.context.Context.Scoped(fresh()) } {
+        provide { Translator.Files(app()) } { assert get("Dashboard") == "Dashboard" }
+        provide { Translator.English } {
+            assert get("Hi, :Name", [("name", "taylor")]) == "Hi, Taylor"
+            assert choice(2i64, ":count item", ":count items") == "2 items"
+            assert negotiate(["es"]) == "en"
+        }
+    }
+}
+
+priv fn load_error(name: str, json: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    write_files([(name.clone(), json.clone())])?
+    match try Translations.load("/app/lang") {
+        .Ok(_) => "none"
+        .Err(e) => e.message
+    }
+}
+
+test "invalid files fail with their name" {
+    let cases: Vec<(str, str)> = [
+        ("{", "`/app/lang/es.json` isn't a JSON object: ")
+        ("[]", "`/app/lang/es.json` isn't a JSON object")
+        (r#"{"A": 1}"#, "`/app/lang/es.json` translates `A` with a value that isn't a string or an object of plural forms")
+        (r#"{"A": {"some": "x", "other": "y"}}"#, "`/app/lang/es.json` translates `A` with the unknown plural form `some`: use")
+        (r#"{"A": {"one": 1, "other": "y"}}"#, "`/app/lang/es.json` translates `A` with a plural form `one` that isn't a string")
+        (r#"{"A": {"one": "x"}}"#, "`/app/lang/es.json` translates `A` with plural forms that don't include `other`")
+        (r#"{"A": "", "B": {"one": "", "other": ""}, "C": {"=1.5": "x", "other": ""}}"#, "none")
+    ]
+    for (json, expected) in cases {
+        provide { std.sys.MemFs } { assert load_error("es.json", json)?.starts_with(expected) }
+    }
+}
+
+test "empty translations aren't translated yet" {
+    let czech = Languages { locale: "cs" }
+    let translations = Translations.new()
+    translations.add_package("cs", "package", r#"{"A": "", ":count b": {"one": "", "other": "ostatní"}, "C": {"other": ""}}"#)?
+    assert translations.find("A", czech) == .None
+    assert translations.find("C", czech) == .None
+    assert translations.find_form(":count b", "1", czech) == .Some("ostatní")
+    assert translations.find(":count b", czech) == .Some("ostatní")
+}
+
+test "the application's translations replace its packages'" {
+    provide { std.sys.MemFs, laravel.context.Context.Scoped(fresh()) } {
+        write_files([("es.json", r#"{"Pay": "Pagar"}"#)])?
+        let translations = Translations.new()
+        translations.add_package("es", "billing/es.json", r#"{"Pay": "Abonar", "Invoice": "Factura"}"#)?
+        translations.add_package("fr", "billing/fr.json", r#"{"Pay": "Payer"}"#)?
+        translations.add_directory("/app/lang")?
+        provide { Translator.Of(translations, Languages { locale: "es" }) } {
+            assert get("Pay") == "Pagar"
+            assert get("Invoice") == "Factura"
+            // A language that only a package has isn't one the application speaks.
+            assert negotiate(["fr"]) == "es"
+        }
+    }
+}
+
+priv fn preferred(files: [str], tags: [str]) -> str needs { std.sys.Fs } fails { laravel.Error, std.sys.IoError } {
+    for name in files { write_files([("$name.json", "{}")])? }
+    Translations.load("/app/lang")?.negotiate(tags, "en")
+}
+
+test "the preferred locale is the best match among the application's languages" {
+    let files: Vec<str> = ["es", "pt_BR", "zh_Hans", "zh_Hant"]
+    let cases: Vec<(Vec<str>, str)> = [
+        (["fr", "es-MX"], "es")
+        (["de", "pt"], "pt_BR")
+        (["pt-BR"], "pt_BR")
+        (["zh-Hant-TW"], "zh_Hant")
+        (["en"], "en")
+        (["*"], "en")
+        (["de"], "en")
+        ([], "en")
+        (["", "not a tag", "es"], "es")
+    ]
+    for (tags, expected) in cases {
+        provide { std.sys.MemFs } { assert preferred(files, tags)? == expected }
+    }
+}
+
+test "the preferred locale is in the script that the visitor's region reads" {
+    let cases: Vec<(Vec<str>, Vec<str>, str)> = [
+        (["zh_Hans", "zh_Hant"], ["zh-TW", "zh"], "zh_Hant")
+        (["zh_Hans", "zh_Hant"], ["zh-HK"], "zh_Hant")
+        (["zh_Hans", "zh_Hant"], ["zh-CN"], "zh_Hans")
+        (["zh", "zh_Hant"], ["zh-TW"], "zh_Hant")
+        (["zh_CN", "zh_TW"], ["zh-HK"], "zh_TW")
+        (["zh_CN", "zh_TW"], ["zh-SG"], "zh_CN")
+        (["es", "es_AR"], ["es-MX"], "es")
+    ]
+    for (files, tags, expected) in cases {
+        provide { std.sys.MemFs } { assert preferred(files, tags)? == expected }
+    }
+}
+
+test "locales belong to broader ones that share their script" {
+    let cases: Vec<(str, str)> = [
+        ("en", "en")
+        ("pt-BR", "pt_br pt")
+        ("pt_AO", "pt_ao pt_pt pt")
+        ("es_MX", "es_mx es_419 es")
+        ("en_GB", "en_gb en_001 en")
+        ("en_DE", "en_de en_150 en_001 en")
+        ("zh_TW", "zh_tw zh_hant")
+        ("zh_Hant_HK", "zh_hant_hk zh_hant")
+        ("zh_Hans_CN", "zh_hans_cn zh_hans zh")
+        ("sr_Latn", "sr_latn")
+        ("sr_RS", "sr_rs sr")
+        ("nb", "nb no")
+        ("e_text", "e_text e")
+    ]
+    for (locale, expected) in cases { assert std.text.join(broader(locale), " ") == expected }
+}
+
+test "fill completes placeholders and their capitalized forms" {
+    let values: Vec<(str, str)> = [("name", "taylor")]
+    assert fill(":Name, :name, :NAME: :missing :name_full", values) == "Taylor, taylor, TAYLOR: :missing :name_full"
+    assert fill("At 10:30, a ratio of 2:", values) == "At 10:30, a ratio of 2:"
+    assert fill(":name", [("name", ":other"), ("other", "x")]) == ":other"
+}

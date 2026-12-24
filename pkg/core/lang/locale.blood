@@ -1,0 +1,142 @@
+/// Names of languages, such as `es` and `pt_BR`, and the broader languages they belong to.
+namespace laravel.lang
+
+/// The spelling that locales are compared by, so `pt-br` matches `pt_BR`.
+pub fn normalize(locale: str) -> str { locale.replace("-", "_").lower() }
+
+/// The parts of a locale, in lowercase. A part it doesn't have is empty.
+priv struct Tag {
+    language: str
+    script: str = ""
+    country: str = ""
+}
+
+/// Reads a locale such as `zh_Hant_TW`, or returns `.None` when it isn't one.
+priv fn parse_tag(locale: str) -> Option<Tag> {
+    let parts = normalize(locale).split("_")
+    let tag = Tag { language: parts[0].clone() }
+    let size = tag.language.len()
+    if size < 2 || size > 8 || size == 4 || !is_all(tag.language, { b => std.text.is_ascii_lower(b) }) { return .None }
+    let next: u64 = 1
+    if next < parts.len() && parts[next].len() == 4 && is_all(parts[next], { b => std.text.is_ascii_lower(b) }) {
+        tag.script = parts[next].clone()
+        next += 1
+    }
+    if next < parts.len() && is_region(parts[next]) {
+        tag.country = parts[next].clone()
+        next += 1
+    }
+    // Variants and extensions don't change the language, but they have to look like some.
+    for i in next..parts.len() {
+        let part = parts[i]
+        if part.is_empty() || part.len() > 8 || !is_all(part, { b => std.text.is_ascii_alnum(b) }) { return .None }
+    }
+    .Some(tag)
+}
+
+priv fn is_region(part: str) -> bool {
+    part.len() == 2 && is_all(part, { b => std.text.is_ascii_lower(b) }) || part.len() == 3 && is_all(part, { b => std.text.is_ascii_digit(b) })
+}
+
+priv fn is_all(text: str, holds: u8 -> bool) -> bool {
+    for i in 0..text.len() { if !holds(text.byte(i)) { return false } }
+    true
+}
+
+/// The [[normalize]]d locale, and then each broader one whose readers share its script: `pt_br` and
+/// `pt`, but `zh_tw` and `zh_hant`, since `zh` is Simplified Chinese.
+priv fn broader(locale: str) -> Vec<str> {
+    let found: Vec<str> = [normalize(locale)]
+    // Every step drops a part or follows a table without loops.
+    while broader_step(found[found.len() - 1]) is .Some(next) { found.push(next) }
+    found
+}
+
+/// The parent that Unicode gives a normalized locale. See
+/// https://www.unicode.org/reports/tr35/#Parent_Locales.
+priv fn broader_step(locale: str) -> Option<str> {
+    let .Some(tag) = parse_tag(locale) else {
+        return if (try locale.find("_")).ok() is .Some(at) { .Some(locale[0..at].clone()) } else { .None }
+    }
+    let language = tag.language
+    if tag.country.is_empty() {
+        if tag.script.is_empty() || tag.script == usual_script(language) {
+            if locale != language { return .Some(language.clone()) }
+            return if language == "nb" || language == "nn" { .Some("no") } else { .None }
+        }
+        return .None
+    }
+    if !tag.script.is_empty() { return .Some("${language}_${tag.script}") }
+    // `es_mx_x_beach` drops what follows the region first.
+    let short = "${language}_${tag.country}"
+    if locale != short { return .Some(short) }
+    if explicit_parent(tag) is .Some(parent) { return .Some(parent) }
+    let script = script_in(language, tag.country)
+    .Some(if script == usual_script(language) { language.clone() } else { "${language}_$script" })
+}
+
+/// The parent of a region that shares its spelling with others, such as Mexico with the rest of
+/// Latin America.
+priv fn explicit_parent(tag: Tag) -> Option<str> {
+    match tag.language {
+        "es" if is_among(tag.country, LATIN_AMERICA) => .Some("es_419")
+        "pt" if is_among(tag.country, PORTUGUESE_AS_IN_PORTUGAL) => .Some("pt_pt")
+        "en" if tag.country == "150" || is_among(tag.country, WORLD_ENGLISH) => .Some("en_001")
+        "en" if is_among(tag.country, EUROPEAN_ENGLISH) => .Some("en_150")
+        _ => .None
+    }
+}
+
+priv const LATIN_AMERICA: str = "ar bo br bz cl co cr cu do ec gt hn mx ni pa pe pr py sv us uy ve"
+priv const PORTUGUESE_AS_IN_PORTUGAL: str = "ao ch cv fr gq gw lu mo mz st tl"
+priv const EUROPEAN_ENGLISH: str = "at be ch cz de dk es fi fr hu it nl no pl pt ro se si sk"
+priv const WORLD_ENGLISH: str =
+    "ag ai au bb bm bs bw bz cc ck cm cx cy dg dm er fj fk fm gb gd gg gh gi gm gy hk id ie il im in io je jm ke ki kn ky lc lr ls mg mo ms mt mu mv mw my na nf ng nr nu nz pg pk pn pw rw sb sc sd sg sh sl ss sx sz tc tk to tt tv tz ug vc vg vu ws za zm zw"
+
+priv fn is_among(name: str, names: str) -> bool { " $names ".contains(" $name ") }
+
+/// The script that a language is written in unless its locale says otherwise.
+priv fn usual_script(language: str) -> str {
+    match language {
+        "zh" => "hans"
+        "ja" => "jpan"
+        "ko" => "kore"
+        "ar" | "fa" | "ur" | "ps" | "sd" | "ug" | "ckb" => "arab"
+        "ru" | "uk" | "be" | "bg" | "mk" | "sr" | "mn" | "ky" | "kk" | "tg" => "cyrl"
+        "hi" | "mr" | "ne" | "sa" | "kok" => "deva"
+        "bn" | "as" => "beng"
+        "pa" => "guru"
+        "gu" => "gujr"
+        "or" => "orya"
+        "ta" => "taml"
+        "te" => "telu"
+        "kn" => "knda"
+        "ml" => "mlym"
+        "si" => "sinh"
+        "th" => "thai"
+        "lo" => "laoo"
+        "my" => "mymr"
+        "km" => "khmr"
+        "bo" | "dz" => "tibt"
+        "ka" => "geor"
+        "hy" => "armn"
+        "el" => "grek"
+        "he" | "iw" | "yi" => "hebr"
+        "am" | "ti" => "ethi"
+        "dv" => "thaa"
+        _ => "latn"
+    }
+}
+
+/// The script that a language is written in where `country` is.
+priv fn script_in(language: str, country: str) -> str {
+    match (language, country) {
+        ("zh", "tw" | "hk" | "mo" | "au" | "bn" | "gb" | "gf" | "id" | "pa" | "pf" | "ph" | "sr" | "th" | "us" | "vn") => "hant"
+        ("sr", "me" | "ro" | "ru" | "tr") => "latn"
+        ("pa", "pk") | ("uz", "af") | ("az", "iq" | "ir") | ("kk", "cn") | ("ky", "cn") | ("tg", "pk") => "arab"
+        ("az", "ru") | ("uz", "cn") => "cyrl"
+        ("ky", "tr") => "latn"
+        ("mn", "cn") => "mong"
+        _ => usual_script(language)
+    }
+}
