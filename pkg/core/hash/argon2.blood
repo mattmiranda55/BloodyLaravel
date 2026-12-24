@@ -1,0 +1,80 @@
+/// Argon2id password hashes in the PHC text format, as PHP's `password_hash` writes them.
+///
+/// UNAUDITED, as all of Blood's `std.crypto` is.
+namespace laravel.hash.argon2
+
+/// The most memory [[check]] uses for a stored hash, in KiB: 1 GiB.
+pub const MAX_MEMORY: u32 = 1_048_576
+/// The most passes [[check]] makes for a stored hash.
+pub const MAX_TIME: u32 = 64
+/// The most lanes [[check]] accepts in a stored hash.
+pub const MAX_THREADS: u32 = 64
+
+/// What a hash costs. The defaults are Laravel's `hashing.argon` settings.
+@derive(Copy, Eq, Show)
+pub struct Options {
+    /// Memory in KiB.
+    pub memory: u32 = 65_536
+    /// Passes over the memory.
+    pub time: u32 = 4
+    pub threads: u32 = 1
+}
+
+/// Hashes `password` as `$argon2id$v=19$m=...`. Take 16 bytes of `salt` from `std.sys.Random`.
+///
+/// Fails when Argon2 can't run with `options`.
+pub fn hash(password: [u8], salt: [u8], options: Options) -> str fails { std.crypto.Argon2Error } {
+    let Options { memory, time, threads } = options
+    let digest = std.crypto.argon2id(password, salt, memory, time, threads, 32)?
+    let (salt64, digest64) = (std.enc.base64_str(salt, .StandardNoPad), std.enc.base64_str(digest, .StandardNoPad))
+    "$$argon2id$$v=19$$m=$memory,t=$time,p=$threads$$$salt64$$$digest64"
+}
+
+/// Whether `password` matches an Argon2id hash. It never matches a malformed hash, or one that asks
+/// for more than [[MAX_MEMORY]], [[MAX_TIME]] or [[MAX_THREADS]].
+pub fn check(password: [u8], hash: str) -> bool {
+    let .Some(parsed) = parse(hash) else { return false }
+    let Options { memory, time, threads } = parsed.options
+    if memory > MAX_MEMORY || time > MAX_TIME || threads > MAX_THREADS { return false }
+    let result = try std.crypto.argon2id(password, parsed.salt, memory, time, threads, parsed.digest.len())
+    let .Ok(digest) = result else { return false }
+    std.crypto.ct_eq(digest, parsed.digest)
+}
+
+/// The options of a well-formed Argon2id hash.
+pub fn options(hash: str) -> Option<Options> {
+    match parse(hash) {
+        .Some(parsed) => .Some(parsed.options)
+        .None => .None
+    }
+}
+
+priv struct Parsed {
+    options: Options
+    salt: Vec<u8>
+    digest: Vec<u8>
+}
+
+priv fn parse(hash: str) -> Option<Parsed> {
+    // Longer than any hash with a 64-byte salt and digest.
+    if hash.len() > 256 || !hash.starts_with("$$argon2id$$v=19$$") { return .None }
+    let parts = hash.split("$$")
+    if parts.len() != 6 { return .None }
+    let costs = parts[3].split(",")
+    if costs.len() != 3 { return .None }
+    let memory = cost(costs[0], "m=")?
+    let time = cost(costs[1], "t=")?
+    let threads = cost(costs[2], "p=")?
+    let salt = decode(parts[4])?
+    let digest = decode(parts[5])?
+    if salt.len() < 8 || digest.len() < 16 { return .None }
+    .Some(Parsed { options: Options { memory, time, threads }, salt, digest })
+}
+
+priv fn cost(text: str, name: str) -> Option<u32> {
+    if !text.starts_with(name) || text.len() > name.len() + 9 { return .None }
+    let value = std.num.parse_u32(text[name.len()..]) catch { std.Malformed { .. } | std.Overflow {} => return .None }
+    .Some(value)
+}
+
+priv fn decode(text: str) -> Option<Vec<u8>> { (try std.enc.base64_decode_vec(text, .StandardNoPad)).ok() }

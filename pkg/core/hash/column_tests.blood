@@ -1,0 +1,13 @@
+namespace laravel.hash
+
+test "stored hashes bind and decode as text" {
+    let hash = PasswordHash.new("$$2y$$04$$a00sXhTyLarJluVqJv6oIe39zZcRUDrmRAo3aeIuOn4SVlee0IjP2")
+    let query = sql"SELECT * FROM users WHERE password = $hash".build(.Sqlite)?
+    assert query.1 == [sql.Val.Text(hash.text.clone())]
+    let read: PasswordHash = sql.FromVal.from_val(.Text(hash.text.clone()))?
+    assert read == hash
+    let missing: Option<PasswordHash> = sql.FromVal.from_val(.Null)?
+    assert missing == .None
+    let number: Result<PasswordHash, sql.Error> = try sql.FromVal.from_val(.Int(4))
+    assert number.is_err()
+}

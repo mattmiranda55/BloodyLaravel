@@ -1,0 +1,141 @@
+/// Password hashing: `laravel.hash.make(password)?` and `laravel.hash.check(password, hash)`.
+///
+/// Provide [[Hasher.Bcrypt]] with `BCRYPT_ROUNDS`, or [[Hasher.Argon2id]].
+///
+/// UNAUDITED: neither the bcrypt in this folder nor Blood's `std.crypto` has had an independent
+/// security review.
+namespace laravel.hash
+
+/// The rounds `BCRYPT_ROUNDS` sets when it's missing.
+pub const DEFAULT_ROUNDS: u32 = 12
+/// The most bytes of a password bcrypt uses.
+pub const MAX_PASSWORD_BYTES: u64 = laravel.hash.bcrypt.MAX_PASSWORD_BYTES
+
+/// How the application hashes passwords.
+pub shareable service Hasher {
+    fn make(password: str) -> PasswordHash from {} fails { laravel.Error }
+    fn check(password: str, hash: str) -> bool
+    fn needs_rehash(hash: str) -> bool
+    /// Checks a login against the account's hash, or against nothing when there's no account.
+    fn check_login(password: str, hash: Option<PasswordHash>) -> bool
+}
+
+/// Hashes a password with the configured rounds and returns the hash to store.
+///
+/// With bcrypt it fails with a 422 when the password is longer than [[MAX_PASSWORD_BYTES]],
+/// because bcrypt would otherwise cut it short.
+pub fn make(password: str) -> PasswordHash from {} needs { Hasher } fails { laravel.Error } { Hasher.make(password)? }
+
+/// Whether a password matches a stored hash. An empty or malformed hash never matches.
+///
+/// Bcrypt uses only the first [[MAX_PASSWORD_BYTES]] of a password, so a longer one is compared by
+/// those. Hashes that other applications made from long passwords still verify.
+pub fn check(password: str, hash: str) -> bool needs { Hasher } { Hasher.check(password, hash) }
+
+/// Whether a stored hash should be replaced, because it isn't one [[make]] would write with the
+/// current settings. After [[check]] accepts the password, hash it again and store the result.
+pub fn needs_rehash(hash: str) -> bool needs { Hasher } { Hasher.needs_rehash(hash) }
+
+/// Whether a login's password matches the account's hash, if the account exists.
+///
+/// It takes at least as long as [[make]], so a failed login takes as long whether the account is
+/// missing, has no usable hash, or has a hash with fewer rounds.
+pub fn check_login(password: str, hash: Option<PasswordHash>) -> bool needs { Hasher } {
+    Hasher.check_login(password, hash)
+}
+
+/// `rounds`, or a failure that gives the range bcrypt accepts.
+pub fn valid_rounds(rounds: u32) -> u32 fails { laravel.Error } {
+    let (least, most) = (laravel.hash.bcrypt.MIN_ROUNDS, laravel.hash.bcrypt.MAX_ROUNDS)
+    if rounds < least || rounds > most {
+        fail laravel.Error.msg("bcrypt's rounds must be between $least and $most, not $rounds")
+            .context("the application's password hashing is invalid")
+    }
+    rounds
+}
+
+/// Bcrypt, writing `$2y$` hashes. The only kind of hash that matches is a bcrypt one.
+pub layer Hasher.Bcrypt(configured: u32): Hasher needs { std.sys.Random } fails { laravel.Error } {
+    let rounds: u32 = valid_rounds(configured)?
+
+    fn make(password: str) -> PasswordHash fails { laravel.Error } {
+        if password.len() > MAX_PASSWORD_BYTES {
+            fail laravel.Error.new(422, "The password may not be longer than $MAX_PASSWORD_BYTES bytes.")
+        }
+        PasswordHash { text: laravel.hash.bcrypt.hash(password, rounds, random_salt()?) }
+    }
+
+    fn check(password: str, hash: str) -> bool { laravel.hash.bcrypt.check(password, hash) }
+
+    fn needs_rehash(hash: str) -> bool { !bcrypt_is_current(hash, rounds) }
+
+    fn check_login(password: str, hash: Option<PasswordHash>) -> bool {
+        let stored = match hash {
+            .Some(h) => h.text.clone()
+            .None => ""
+        }
+        let matched = laravel.hash.bcrypt.check(password, stored)
+        spend_bcrypt(password, laravel.hash.bcrypt.rounds(stored), rounds)
+        matched
+    }
+}
+
+/// Argon2id. It also accepts bcrypt hashes, and [[needs_rehash]] says to replace them, so an
+/// application can move to Argon2id as its users log in.
+pub layer Hasher.Argon2id(options: laravel.hash.argon2.Options): Hasher needs { std.sys.Random } {
+    fn make(password: str) -> PasswordHash fails { laravel.Error } { argon2_make(password, options, random_salt()?)? }
+
+    fn check(password: str, hash: str) -> bool { check_any(password, hash) }
+
+    fn needs_rehash(hash: str) -> bool { laravel.hash.argon2.options(hash) != .Some(options) }
+
+    fn check_login(password: str, hash: Option<PasswordHash>) -> bool {
+        let stored = match hash {
+            .Some(h) => h.text.clone()
+            .None => ""
+        }
+        let matched = check_any(password, stored)
+        if laravel.hash.argon2.options(stored) != .Some(options) {
+            let _spent = try argon2_make(password, options, [0u8; 16])
+        }
+        matched
+    }
+}
+
+priv fn argon2_make(password: str, options: laravel.hash.argon2.Options, salt: [u8; 16]) -> PasswordHash fails { laravel.Error } {
+    let text = laravel.hash.argon2.hash(password, salt, options) catch {
+        e => fail laravel.Error.from_show(e).context("couldn't hash the password")
+    }
+    PasswordHash { text }
+}
+
+priv fn check_any(password: str, hash: str) -> bool {
+    laravel.hash.argon2.check(password, hash) || laravel.hash.bcrypt.check(password, hash)
+}
+
+priv fn bcrypt_is_current(hash: str, rounds: u32) -> bool {
+    hash.starts_with("$$2y$$") && laravel.hash.bcrypt.rounds(hash) == .Some(rounds)
+}
+
+/// Spends the time that's left after checking a hash with `spent` rounds, so that the total is what
+/// `rounds` take. Each round doubles the time, so `n` rounds take as long as `n - 1` rounds twice.
+priv fn spend_bcrypt(password: str, spent: Option<u32>, rounds: u32) {
+    let salt: [u8; 16] = [0u8; 16]
+    match spent {
+        .None => { let _spent = laravel.hash.bcrypt.hash(password, rounds, salt) }
+        .Some(first) => {
+            for n in first..std.num.max(first, rounds) {
+                let _spent = laravel.hash.bcrypt.hash(password, n, salt)
+            }
+        }
+    }
+}
+
+priv fn random_salt() -> [u8; 16] needs { std.sys.Random } fails { laravel.Error } {
+    let bytes = std.sys.Random.bytes(16) catch {
+        e => fail laravel.Error.from_show(e).context("couldn't hash the password: the operating system couldn't provide random bytes")
+    }
+    let salt: [u8; 16] = [0u8; 16]
+    for i in 0..16 { salt[i] = bytes[i] }
+    salt
+}

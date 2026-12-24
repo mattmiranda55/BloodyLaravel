@@ -1,0 +1,184 @@
+/// The bcrypt password hash, which Blood's standard library doesn't have.
+///
+/// UNAUDITED. It matches PHP's `password_hash` and the published vectors, but nobody has reviewed
+/// it independently. Like every bcrypt, it looks up S-boxes at addresses that depend on the
+/// password.
+namespace laravel.hash.bcrypt
+
+/// The fewest rounds bcrypt accepts.
+pub const MIN_ROUNDS: u32 = 4
+/// The most rounds bcrypt accepts.
+pub const MAX_ROUNDS: u32 = 31
+/// The most bytes of a password bcrypt uses.
+pub const MAX_PASSWORD_BYTES: u64 = 72
+
+/// The length of a bcrypt hash: `$2y$`, two digits, `$`, 22 characters of salt and 31 of digest.
+priv const HASH_LEN: u64 = 60
+priv const ALPHABET: [u8; 64] = b"./ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789"
+
+/// Hashes `password` with 2 to the power of `rounds` steps, as a `$2y$` hash.
+///
+/// Bytes after the first [[MAX_PASSWORD_BYTES]] don't count. Take `salt` from `std.sys.Random`.
+pub fn hash(password: [u8], rounds: u32, salt: [u8; 16]) -> str requires rounds >= MIN_ROUNDS && rounds <= MAX_ROUNDS {
+    let out = "$$2y$$"
+    out.push(if rounds < 10 { "0$rounds$$" } else { "$rounds$$" })
+    push64(mut out, salt)
+    push64(mut out, digest(password, rounds, salt))
+    out
+}
+
+/// Whether `password` matches a `$2y$`, `$2b$` or `$2a$` hash. A malformed hash never matches.
+pub fn check(password: [u8], hash: str) -> bool {
+    let .Some((rounds, salt)) = parse(hash) else { return false }
+    let expected = ""
+    push64(mut expected, digest(password, rounds, salt))
+    std.crypto.ct_eq(expected, std.bytes.of_str(hash).view_of()[29..])
+}
+
+/// The rounds of a well-formed bcrypt hash.
+pub fn rounds(hash: str) -> Option<u32> {
+    match parse(hash) {
+        .Some((rounds, _)) => .Some(rounds)
+        .None => .None
+    }
+}
+
+/// The rounds and salt of a hash, unless it's malformed.
+priv fn parse(hash: str) -> Option<(u32, [u8; 16])> {
+    if hash.len() != HASH_LEN { return .None }
+    if !hash.starts_with("$$2y$$") && !hash.starts_with("$$2b$$") && !hash.starts_with("$$2a$$") { return .None }
+    let (tens, ones) = (hash.byte(4), hash.byte(5))
+    if !std.text.is_ascii_digit(tens) || !std.text.is_ascii_digit(ones) || hash.byte(6) != '$' { return .None }
+    let rounds = (tens - '0').to_u32() * 10 + (ones - '0').to_u32()
+    if rounds < MIN_ROUNDS || rounds > MAX_ROUNDS { return .None }
+
+    let salt: [u8; 16] = [0u8; 16]
+    let (held, bits, at): (u32, u32, u64) = (0, 0, 0)
+    for i in 7..HASH_LEN {
+        let .Some(value) = value64(hash.byte(i)) else { return .None }
+        if i < 29 {
+            held = (held << 6) | value
+            bits += 6
+            if bits >= 8 {
+                bits -= 8
+                salt[at] = (held >> bits).to_u8()
+                held = held & ((1u32 << bits) - 1)
+                at += 1
+            }
+            // 22 characters hold four bits more than a salt. Bcrypt always writes them as zero.
+            if i == 28 && held != 0 { return .None }
+        }
+    }
+    .Some((rounds, salt))
+}
+
+priv fn value64(c: u8) -> Option<u32> {
+    for i in 0..64 { if ALPHABET[i] == c { return .Some(i.to_u32()) } }
+    .None
+}
+
+/// Appends `bytes` in bcrypt's own base64: another alphabet, and no padding.
+priv fn push64(mut out: str, bytes: [u8]) {
+    let (held, bits): (u32, u32) = (0, 0)
+    for byte in bytes {
+        held = ((held & 0xff) << 8) | byte.to_u32()
+        bits += 8
+        while bits >= 6 {
+            bits -= 6
+            push_digit(mut out, held >> bits)
+        }
+    }
+    if bits > 0 { push_digit(mut out, held << (6 - bits)) }
+}
+
+priv fn push_digit(mut out: str, value: u32) {
+    let digit: [u8; 1] = [ALPHABET[(value & 63).to_u64()]]
+    out.push(std.text.from_utf8_lossy(digit))
+}
+
+/// Blowfish's changing state: 18 subkeys and four S-boxes of 256 words.
+priv struct Blowfish {
+    p: [u32; 18]
+    s: [u32; 1024]
+}
+
+/// The first 23 bytes of the encrypted text, which is all a bcrypt hash keeps.
+priv fn digest(password: [u8], rounds: u32, salt: [u8; 16]) -> [u8; 23] {
+    let key: [u8; 73] = [0u8; 73]
+    let len = std.num.min(password.len, MAX_PASSWORD_BYTES)
+    for i in 0..len { key[i] = password[i] }
+    // The password ends with a zero byte, unless 72 bytes leave no room for it.
+    let key_words = cycle(key, std.num.min(len + 1, MAX_PASSWORD_BYTES))
+    let salt_words = cycle(salt, 16)
+    std.mem.volatile_zero(mut key)
+
+    let state = Blowfish { p: PI_P, s: PI_S }
+    expand(mut state, key_words, [salt_words[0], salt_words[1], salt_words[2], salt_words[3]])
+    let steps = 1u64 << rounds
+    for _step in 0..steps {
+        expand(mut state, key_words, [0, 0, 0, 0])
+        expand(mut state, salt_words, [0, 0, 0, 0])
+    }
+
+    // "OrpheanBeholderScryDoubt", encrypted 64 times.
+    let text: [u32; 6] = [0x4f727068, 0x65616e42, 0x65686f6c, 0x64657253, 0x63727944, 0x6f756274]
+    for pair in 0..3 {
+        for _i in 0..64 {
+            let (l, r) = encrypt(state, text[2 * pair], text[2 * pair + 1])
+            text[2 * pair] = l
+            text[2 * pair + 1] = r
+        }
+    }
+    let out: [u8; 23] = [0u8; 23]
+    for i in 0..23 { out[i] = (text[i / 4] >> (24 - 8 * (i % 4).to_u32())).to_u8() }
+    out
+}
+
+/// The first `len` bytes of `bytes`, repeated to fill 18 big-endian words.
+priv fn cycle(bytes: [u8], len: u64) -> [u32; 18] requires len > 0 && len <= bytes.len {
+    let words: [u32; 18] = [0u32; 18]
+    for i in 0..72 { words[i / 4] = (words[i / 4] << 8) | bytes[i % len].to_u32() }
+    words
+}
+
+/// Mixes `key` into the subkeys, then replaces the whole state with a chain of encryptions that
+/// `salt` feeds.
+priv fn expand(mut state: Blowfish, key: [u32; 18], salt: [u32; 4]) {
+    for i in 0..18 { state.p[i] = state.p[i] ^ key[i] }
+    let (l, r): (u32, u32) = (0, 0)
+    for i in 0..521 {
+        let half = 2 * (i % 2)
+        let (next_l, next_r) = encrypt(state, l ^ salt[half], r ^ salt[half + 1])
+        l = next_l
+        r = next_r
+        if i < 9 {
+            state.p[2 * i] = l
+            state.p[2 * i + 1] = r
+        } else {
+            state.s[2 * i - 18] = l
+            state.s[2 * i - 17] = r
+        }
+    }
+}
+
+/// Encrypts one 64-bit block.
+@inline @overflow(wrap)
+priv fn encrypt(state: Blowfish, left: u32, right: u32) -> (u32, u32) {
+    let (l, r) = (left, right)
+    for i in 0..8 {
+        l = l ^ state.p[2 * i]
+        r = r ^ round(state, l)
+        r = r ^ state.p[2 * i + 1]
+        l = l ^ round(state, r)
+    }
+    (r ^ state.p[17], l ^ state.p[16])
+}
+
+@inline @overflow(wrap)
+priv fn round(state: Blowfish, x: u32) -> u32 {
+    let a = state.s[(x >> 24).to_u64()]
+    let b = state.s[256 + ((x >> 16) & 255).to_u64()]
+    let c = state.s[512 + ((x >> 8) & 255).to_u64()]
+    let d = state.s[768 + (x & 255).to_u64()]
+    ((a + b) ^ c) + d
+}

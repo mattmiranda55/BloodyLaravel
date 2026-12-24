@@ -1,0 +1,45 @@
+/// Hashes from PHP 8's `password_hash`, and from OpenSSL through Python's `cryptography`.
+namespace laravel.hash.argon2
+
+priv const PHP: str = "$$argon2id$$v=19$$m=64,t=2,p=1$$S0hvLjc1N0pMazJraDdEbg$$V0UoBtrKwjz1qUDKgioeEO7nroSfzSHyiTa5ipIEGQA"
+priv const TWO_LANES: str = "$$argon2id$$v=19$$m=128,t=3,p=2$$c29tZXNhbHRzb21lc2FsdA$$D77/4CO1j+4UljcC+I1ojF/IF0TGisng4mRx41la1bM"
+
+test "hashes from PHP and OpenSSL verify" {
+    assert check("secret-password", PHP)
+    assert !check("secret-passwore", PHP)
+    assert check("ünïcödé", TWO_LANES)
+    assert !check("ünïcöde", TWO_LANES)
+}
+
+test "hashing with a known salt writes OpenSSL's hash" {
+    let written = hash("secret-password", "somesaltsomesalt", Options { memory: 64, time: 2, threads: 1 })?
+    assert written == "$$argon2id$$v=19$$m=64,t=2,p=1$$c29tZXNhbHRzb21lc2FsdA$$dWP0kWAYsXs+wpaTdO08oMm38LXFehlelVBOoSZCdPg"
+    assert hash("ünïcödé", "somesaltsomesalt", Options { memory: 128, time: 3, threads: 2 })? == TWO_LANES
+}
+
+test "malformed, costly and other hashes never match" {
+    let bad = [
+        "",
+        "secret-password",
+        PHP.replace("argon2id", "argon2i"),
+        PHP.replace("v=19", "v=16"),
+        PHP.replace("m=64,t=2", "t=2,m=64"),
+        PHP.replace("t=2", "t="),
+        PHP.replace("t=2", "t=0"),
+        PHP.replace("p=1", "p=0"),
+        PHP.replace("m=64", "m=1"),
+        PHP.replace("m=64", "m=999999999"),
+        PHP.replace("t=2", "t=999999999"),
+        PHP.replace("m=64", "m=99999999999999999999999"),
+        PHP[..PHP.len() - 1].clone(),
+        PHP[..50].clone(),
+        "$$2y$$04$$a00sXhTyLarJluVqJv6oIe39zZcRUDrmRAo3aeIuOn4SVlee0IjP2",
+    ]
+    for hash in bad { assert !check("secret-password", hash) }
+}
+
+test "the options are read from the hash" {
+    assert options(TWO_LANES) == .Some(Options { memory: 128, time: 3, threads: 2 })
+    assert options("secret-password") == .None
+    assert Options {} == Options { memory: 65_536, time: 4, threads: 1 }
+}

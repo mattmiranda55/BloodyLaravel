@@ -1,0 +1,88 @@
+namespace laravel.hash
+
+priv const SMALL: laravel.hash.argon2.Options = laravel.hash.argon2.Options { memory: 64, time: 1, threads: 1 }
+
+test "passwords hash as 2y with the configured rounds and check" {
+    provide { Hasher.Bcrypt(5), std.sys.Random.Live } {
+        let hash = make("secret-password")?
+        assert hash.text.starts_with("$$2y$$05$$")
+        assert hash.text.len() == 60
+        assert check("secret-password", hash.text)
+        assert !check("secret-passwore", hash.text)
+        assert make("secret-password")? != hash
+    }
+}
+
+test "hashes need rehashing unless they are 2y with the configured rounds" {
+    let hash = "$$2y$$04$$a00sXhTyLarJluVqJv6oIe39zZcRUDrmRAo3aeIuOn4SVlee0IjP2"
+    provide { Hasher.Bcrypt(4), std.sys.Random.Live } {
+        assert !needs_rehash(hash)
+        assert needs_rehash(hash.replace("$$2y$$", "$$2b$$"))
+        assert needs_rehash("")
+        assert needs_rehash("secret-password")
+    }
+    provide { Hasher.Bcrypt(5), std.sys.Random.Live } { assert needs_rehash(hash) }
+}
+
+test "passwords over 72 bytes are refused rather than cut short" {
+    provide { Hasher.Bcrypt(4), std.sys.Random.Live } {
+        let at_limit = ""
+        for _i in 0..36 { at_limit.push("é") }
+        assert check(at_limit, make(at_limit)?.text)
+        assert (try make("${at_limit}a")) == .Err(laravel.Error.new(422, "The password may not be longer than 72 bytes."))
+    }
+}
+
+test "rounds bcrypt doesn't accept are an error" {
+    assert valid_rounds(4)? == 4 && valid_rounds(31)? == 31
+    for rounds in [3u32, 32, 40] {
+        let result = try valid_rounds(rounds)
+        let .Err(error) = result else { fail std.NotFound {} }
+        assert error.describe() == "the application's password hashing is invalid: bcrypt's rounds must be between 4 and 31, not $rounds"
+    }
+}
+
+test "a login checks against the account's hash, or fails without one" {
+    let old = PasswordHash.new("$$2y$$04$$a00sXhTyLarJluVqJv6oIe39zZcRUDrmRAo3aeIuOn4SVlee0IjP2")
+    provide { Hasher.Bcrypt(6), std.sys.Random.Live } {
+        assert check_login("secret-password", .Some(old.clone()))
+        assert !check_login("secret-passwore", .Some(old.clone()))
+        assert !check_login("secret-password", .None)
+        assert !check_login("", .Some(PasswordHash.new("")))
+    }
+    provide { Hasher.Argon2id(SMALL), std.sys.Random.Live } {
+        assert check_login("secret-password", .Some(old.clone()))
+        assert check_login("secret-password", .Some(make("secret-password")?))
+        assert !check_login("secret-password", .None)
+    }
+}
+
+test "argon2id hashes, and replaces bcrypt hashes" {
+    provide { Hasher.Argon2id(SMALL), std.sys.Random.Live } {
+        let hash = make("secret-password")?
+        assert hash.text.starts_with("$$argon2id$$v=19$$m=64,t=1,p=1$$")
+        assert check("secret-password", hash.text)
+        assert !check("secret-passwore", hash.text)
+        assert !needs_rehash(hash.text)
+        let other = hash.text.replace("t=1", "t=2")
+        assert needs_rehash(other)
+        let bcrypt = "$$2y$$04$$a00sXhTyLarJluVqJv6oIe39zZcRUDrmRAo3aeIuOn4SVlee0IjP2"
+        assert check("secret-password", bcrypt)
+        assert needs_rehash(bcrypt)
+    }
+}
+
+@derive(std.Json, Show)
+priv struct Login { email: str, password: Password }
+
+test "passwords read from JSON and never show" {
+    let login = std.json.decode<Login>("{\"email\":\"taylor@example.com\",\"password\":\"secret\"}")?
+    assert login.password.text == "secret"
+    assert login.password.matches(Password.new("secret"))
+    assert !login.password.matches(Password.new("secrets"))
+    assert !"$login".contains("secret")
+    assert "${login.password}" == "Password([redacted])"
+    assert std.json.encode(login) == "{\"email\":\"taylor@example.com\",\"password\":\"[redacted]\"}"
+    assert (try std.json.decode<Login>("{\"email\":\"taylor@example.com\"}")).is_err()
+    assert "${PasswordHash.new("$$2y$$04$$abc")}" == "PasswordHash([redacted])"
+}

@@ -1,0 +1,72 @@
+/// Hashes from PHP 8's `password_hash` and `crypt`, and from the test list of Openwall's
+/// `crypt_blowfish`.
+namespace laravel.hash.bcrypt
+
+priv const PHP_2Y: str = "$$2y$$04$$a00sXhTyLarJluVqJv6oIe39zZcRUDrmRAo3aeIuOn4SVlee0IjP2"
+priv const PHP_2B: str = "$$2b$$04$$abcdefghijklmnopqrstuuq8DwlpszTVmH1ckl/VPV38Vwtq3col2"
+priv const PHP_LONG: str = "$$2y$$04$$3TvZ7w7aj8oYRam51lfLJuIPRKDdK87PweCFSEONM2VjNL9cLDrB."
+
+priv fn repeated(byte: u8, count: u64) -> Vec<u8> { [byte for _i in 0..count] }
+
+test "published vectors match" {
+    assert check("", "$$2a$$06$$DCq7YPn5Rq63x1Lad4cll.TV4S6ytwfsfvkgY8jIucDrjc8deX1s.")
+    assert check("U*U", "$$2a$$05$$CCCCCCCCCCCCCCCCCCCCC.E5YPO9kmyuRGyh0XouQYb4YMJKvyOeW")
+    assert check("U*U*", "$$2a$$05$$CCCCCCCCCCCCCCCCCCCCC.VGOzA784oUp/Z0DY336zx7pLYAy0lwK")
+    assert check("U*U*U", "$$2a$$05$$XXXXXXXXXXXXXXXXXXXXXOAcXxm9kjPGEMsLznoKqmqw7tc8WCx4a")
+    assert check("abcdefghijklmnopqrstuvwxyz", "$$2a$$06$$.rCVZVOThsIa97pEDOxvGuRRgzG64bvtJ0938xuqzv18d3ZpQhstC")
+    assert check(
+        "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789chars after 72 are ignored",
+        "$$2a$$05$$abcdefghijklmnopqrstuu5s2v8.iXieOjg/.AySBTTZIIVFJeBui",
+    )
+}
+
+test "hashing with a known salt writes PHP's hash" {
+    // The salt behind `abcdefghijklmnopqrstuu`.
+    let .Some((_, salt)) = parse(PHP_2B) else { fail std.NotFound {} }
+    assert hash("ünïcödé", 4, salt) == "$$2y$$04$$abcdefghijklmnopqrstuuqAy.C/g78STPh2nPJEnsp0R6yjS.PhK"
+    assert hash(repeated('a', 72), 4, salt) == "$$2y$$04$$abcdefghijklmnopqrstuuBzzIgyKkz7xMWYSzkIjUSnxEQFQ0WNe"
+}
+
+test "hashes from PHP verify" {
+    for hash in [PHP_2Y.clone(), PHP_2B.clone(), PHP_2B.replace("2b", "2a")] {
+        assert check("secret-password", hash)
+        assert !check("secret-passwore", hash)
+    }
+}
+
+test "long passwords are checked by their first 72 bytes" {
+    let tail = repeated('a', 72)
+    tail.push_bytes("TAIL-ONE")
+    assert check(tail, PHP_LONG)
+    let other = repeated('a', 72)
+    other.push_bytes("OTHER")
+    assert check(other, PHP_LONG)
+    assert !check(repeated('a', 71), PHP_LONG)
+}
+
+test "empty, malformed and other hashes never match" {
+    let bad = [
+        "",
+        "secret-password",
+        PHP_2Y[..59].clone(),
+        "$${PHP_2Y}x",
+        "$$argon2id$$v=19$$m=65536,t=4,p=1$$c29tZXNhbHQ$$RdescudvJCsgt3ub+b+dWRWJTmaaJObG",
+        PHP_2B.replace("$$2b$$", "$$2x$$"),
+        PHP_2Y.replace("$$04$$", "$$99$$"),
+        PHP_2Y.replace("$$04$$", "$$03$$"),
+        PHP_2Y.replace("$$04$$", "$$0x$$"),
+        PHP_2Y.replace("$$04$$", "$$04."),
+        PHP_2Y.replace("39z", "39*"),
+        // `Ie` ends the salt with bits that bcrypt always leaves zero.
+        PHP_2Y.replace("6oIe39", "6oIf39"),
+    ]
+    for hash in bad {
+        assert !check("secret-password", hash)
+        assert rounds(hash) == .None
+    }
+}
+
+test "the rounds are read from the hash" {
+    assert rounds(PHP_2Y) == .Some(4)
+    assert rounds("$$2a$$12$$EXRkfkdmXn2gzds2SSitu.MW9.gAVqa9eLS1//RYtYCmB1eLHg.9q") == .Some(12)
+}

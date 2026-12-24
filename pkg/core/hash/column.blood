@@ -1,0 +1,17 @@
+/// Password hashes as database columns: they bind and read as text.
+namespace laravel.hash
+
+impl sql.ToVal for PasswordHash {
+    fn to_val(v: Self) -> sql.Val fails { sql.Error } { .Text(v.text.clone()) }
+}
+
+impl sql.FromVal for PasswordHash {
+    fn from_val(v: sql.Val) -> Self fails { sql.Error } {
+        let text: str = sql.FromVal.from_val(v)?
+        PasswordHash { text }
+    }
+}
+
+impl sql.Param for PasswordHash {
+    fn write_sql(x: Self, mut b: sql.QueryBuilder) { b.push_to_val(x) }
+}
