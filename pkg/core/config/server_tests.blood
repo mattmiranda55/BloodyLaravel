@@ -1,0 +1,33 @@
+namespace laravel.config
+
+priv fn listens_on(vars: [(str, str)]) -> str {
+    let env = Env.from_pairs(vars)
+    let server = Server.from_env(mut env)
+    let valid = try { env.validate()?; "" } catch { InvalidEnv { .. } => " invalid" }
+    "${server.host} ${server.port}$valid"
+}
+
+test "the server's defaults are its documented ones" {
+    let env = Env.from_pairs([])
+    let server = Server.from_env(mut env)
+    assert server == Server {}
+    assert server.shutdown_timeout.as_seconds() == 20 && server.idle_timeout.as_seconds() == 75 && server.body_timeout.as_seconds() == 60
+    assert server.max_connections == 8192 && server.max_file_uploads == 20 && server.max_input_vars == 1000
+}
+
+test "laravel cloud defaults to its host and port" {
+    assert listens_on([("LARAVEL_CLOUD", "1"), ("PORT", "8080")]) == ":: 8080"
+    assert listens_on([("LARAVEL_CLOUD", "1")]) == ":: 8000"
+    assert listens_on([("LARAVEL_CLOUD", "true"), ("PORT", "http")]) == ":: 8000"
+    assert listens_on([("LARAVEL_CLOUD", "1"), ("PORT", "0")]) == ":: 8000"
+    assert listens_on([("LARAVEL_CLOUD", "1"), ("PORT", "8080"), ("SERVER_HOST", "0.0.0.0")]) == "0.0.0.0 8080"
+    assert listens_on([("LARAVEL_CLOUD", "1"), ("PORT", "8080"), ("SERVER_PORT", "9000")]) == ":: 9000"
+    assert listens_on([("LARAVEL_CLOUD", "1"), ("PORT", "8080"), ("SERVER_HOST", "127.0.0.1"), ("SERVER_PORT", "9000")]) == "127.0.0.1 9000"
+    assert listens_on([("LARAVEL_CLOUD", "0"), ("PORT", "8080")]) == "127.0.0.1 8000"
+    assert listens_on([("PORT", "8080")]) == "127.0.0.1 8000"
+    assert listens_on([("SERVER_HOST", "0.0.0.0"), ("SERVER_PORT", "9000")]) == "0.0.0.0 9000"
+}
+
+test "an invalid server port on cloud is still reported" {
+    assert listens_on([("LARAVEL_CLOUD", "1"), ("PORT", "8080"), ("SERVER_PORT", "eighty")]) == ":: 8000 invalid"
+}

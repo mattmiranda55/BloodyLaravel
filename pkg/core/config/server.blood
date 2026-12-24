@@ -1,0 +1,47 @@
+/// The `server` configuration section.
+namespace laravel.config
+
+/// The address the server listens on, its request limits, and how it shuts down.
+@derive(Eq, Section, Show)
+pub struct Server {
+    /// The address to listen on. Set it to `0.0.0.0` to listen on every interface. On Laravel
+    /// Cloud, the default is `::`.
+    @Section(env: "SERVER_HOST")
+    pub host: str = "127.0.0.1"
+    /// The port to listen on. On Laravel Cloud, the default is the port in `PORT`.
+    @Section(env: "SERVER_PORT")
+    pub port: u16 = 8000
+    /// How long requests in progress may take to finish once the server is told to stop.
+    @Section(env: "SERVER_SHUTDOWN_TIMEOUT", seconds: true)
+    pub shutdown_timeout: laravel.time.ExactDuration = laravel.time.ExactDuration.from_seconds(20)
+    /// How many connections the server holds open at once, or `0` for no limit.
+    @Section(env: "SERVER_MAX_CONNECTIONS")
+    pub max_connections: u64 = 8192
+    /// How long the server waits for a request before it closes the connection, or `0` to wait
+    /// without a limit.
+    @Section(env: "SERVER_IDLE_TIMEOUT", seconds: true)
+    pub idle_timeout: laravel.time.ExactDuration = laravel.time.ExactDuration.from_seconds(75)
+    /// How long the server waits, on average, for each 16 KB of a request's body, or `0` to wait
+    /// without a limit.
+    @Section(env: "SERVER_BODY_TIMEOUT", seconds: true)
+    pub body_timeout: laravel.time.ExactDuration = laravel.time.ExactDuration.from_seconds(60)
+    /// How many files one request may upload.
+    @Section(env: "SERVER_MAX_FILE_UPLOADS")
+    pub max_file_uploads: u64 = 20
+    /// How many fields, not counting files, one form may send.
+    @Section(env: "SERVER_MAX_INPUT_VARS")
+    pub max_input_vars: u64 = 1000
+}
+
+/// Reads the section from the environment, starting from its defaults.
+pub fn Server.from_env(mut env: Env) -> Server {
+    let server = Section.from_env<Server>(mut env)
+    if !(env.get_bool("LARAVEL_CLOUD") ?? false) { return server }
+    if env.get("SERVER_HOST") is .None { server.host = "::" }
+    // An invalid `PORT` is Cloud's to set, not the application's, so it keeps the default.
+    if env.get("SERVER_PORT") is .None && env.get("PORT") is .Some(text) {
+        let port = std.num.parse_u64(text) ?? 0
+        if port >= 1 && port <= 65535 { server.port = port.to_u16() }
+    }
+    server
+}

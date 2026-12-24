@@ -1,0 +1,165 @@
+/// The `logging` configuration section.
+namespace laravel.config
+
+/// The default log level and format, and the channels that receive each line.
+@derive(Eq, Section, Show)
+pub struct Logging {
+    /// What's logged, unless a channel sets its own level.
+    @Section(env: "RUST_LOG", fallback: "LOG_LEVEL")
+    pub level: Logging.Level = Logging.Level.info()
+    /// How lines are written, unless a channel sets its own format.
+    @Section(env: "LOG_FORMAT")
+    pub format: Logging.Format = .Text
+    /// Where lines are written, from `LOG_CHANNEL`. Every channel receives every line.
+    pub channels: Vec<Logging.Channel> = [Logging.Channel { destination: .Stderr }]
+    /// The directory where the `daily` channel writes its files.
+    pub path: str = "storage/logs"
+    /// How many days of files the `daily` channel keeps, or `0` to keep every file.
+    @Section(env: "LOG_DAILY_DAYS")
+    pub days: u64 = 14
+}
+
+/// Reads the section from the environment, starting from its defaults. Each channel reads a level
+/// of its own from `LOG_{CHANNEL}_LEVEL`, such as `LOG_DAILY_LEVEL`.
+pub fn Logging.from_env(mut env: Env) -> Logging {
+    let logging = Section.from_env<Logging>(mut env)
+    if env.get_as<Channels>("LOG_CHANNEL") is .Some(listed) { logging.channels = listed.channels.clone() }
+    let channels: Vec<Logging.Channel> = []
+    for channel in logging.channels {
+        let name = std.text.ascii_upper_str(channel.destination.name().replace("-", "_"))
+        channels.push(Logging.Channel { level: env.get_as<Logging.Level>("LOG_${name}_LEVEL"), ..channel.clone() })
+    }
+    logging.channels = channels
+    logging
+}
+
+/// What's logged, as a level such as `debug` or as a filter of levels per module, such as
+/// `info,my_app=debug`.
+@derive(Eq)
+pub struct Logging.Level { priv filter: str }
+
+priv const LEVELS: str = "trace, debug, info, warn, error, off"
+
+/// The `info` level.
+pub fn Logging.Level.info() -> Logging.Level { Logging.Level { filter: "info" } }
+
+/// The level or filter, as `trace`, `debug`, `info`, `warn`, `error` and `off` spell it.
+pub fn Logging.Level.text(level: Logging.Level) -> str { level.filter.clone() }
+
+/// Reads a level or a filter. The syslog names map to their closest level: `notice` to `info`,
+/// `warning` to `warn`, and `critical`, `alert` and `emergency` to `error`.
+pub fn Logging.Level.parse(filter: str) -> Logging.Level fails { Unreadable } {
+    let directives: Vec<str> = []
+    for directive in split_list(filter, ",") {
+        let target = ""
+        let level = directive.clone()
+        if (try directive.rfind("=")).ok() is .Some(at) {
+            target = directive[..at + 1].clone()
+            level = directive[at + 1..].clone()
+        }
+        level = level_name(level)
+        if !is_level(level) {
+            fail Unreadable { reason: if target.is_empty() { "`$directive` isn't one of: $LEVELS, or a filter such as `info,my_app=debug`" } else { "invalid filter directive" } }
+        }
+        directives.push("$target$level")
+    }
+    Logging.Level { filter: std.text.join(directives, ",") }
+}
+
+impl Value for Logging.Level {
+    fn from_env_text(raw: str) -> Logging.Level fails { Unreadable } { Logging.Level.parse(raw)? }
+}
+
+impl std.Show for Logging.Level {
+    fn show(level: Logging.Level, mut out: str) { out.push(level.filter) }
+}
+
+priv fn level_name(level: str) -> str {
+    match std.text.ascii_lower_str(level) {
+        "notice" => "info"
+        "warning" => "warn"
+        "critical" | "alert" | "emergency" => "error"
+        _ => level.clone()
+    }
+}
+
+priv fn is_level(level: str) -> bool {
+    match std.text.ascii_lower_str(level) {
+        "trace" | "debug" | "info" | "warn" | "error" | "off" => true
+        _ => false
+    }
+}
+
+/// How each log line is written.
+@derive(Copy, Eq, Show)
+pub enum Logging.Format {
+    /// One readable line per event, for people.
+    Text
+    /// One JSON object per line, for log aggregators.
+    Json
+}
+
+impl Value for Logging.Format {
+    fn from_env_text(raw: str) -> Logging.Format fails { Unreadable } {
+        match std.text.ascii_lower_str(raw) {
+            "text" => .Text
+            "json" => .Json
+            _ => fail unknown_value(raw, "text, json")
+        }
+    }
+}
+
+/// A destination for log lines, with its own level and format when they differ from the
+/// defaults.
+@derive(Eq, Show)
+pub struct Logging.Channel {
+    /// Where the channel writes.
+    pub destination: Logging.Destination
+    /// The channel's level, or `.None` to use the section's level.
+    pub level: Option<Logging.Level> = .None
+    /// The channel's format, or `.None` to use the section's format.
+    pub format: Option<Logging.Format> = .None
+}
+
+/// Where a channel writes.
+@derive(Copy, Eq, Show)
+pub enum Logging.Destination {
+    /// Standard error, where process managers and containers collect logs.
+    Stderr
+    /// Standard output.
+    Stdout
+    /// One file per day in the section's `path`, keeping its `days`.
+    Daily
+    /// Laravel Cloud's socket.
+    LaravelCloudSocket
+}
+
+/// The destination's name, as `LOG_CHANNEL` lists it.
+pub fn Logging.Destination.name(destination: Logging.Destination) -> str {
+    match destination {
+        .Stderr => "stderr"
+        .Stdout => "stdout"
+        .Daily => "daily"
+        .LaravelCloudSocket => "laravel-cloud-socket"
+    }
+}
+
+/// The channels that `LOG_CHANNEL` lists.
+priv struct Channels { channels: Vec<Logging.Channel> }
+
+impl Value for Channels {
+    fn from_env_text(raw: str) -> Channels fails { Unreadable } {
+        let channels: Vec<Logging.Channel> = []
+        for name in split_list(raw, ",") {
+            let destination: Logging.Destination = match std.text.ascii_lower_str(name) {
+                "stderr" => .Stderr
+                "stdout" => .Stdout
+                "daily" => .Daily
+                "laravel-cloud-socket" => .LaravelCloudSocket
+                _ => fail unknown_value(name, "stderr, stdout, daily, laravel-cloud-socket")
+            }
+            channels.push(Logging.Channel { destination })
+        }
+        Channels { channels }
+    }
+}

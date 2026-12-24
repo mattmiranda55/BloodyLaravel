@@ -1,0 +1,14 @@
+namespace laravel.config
+
+test "hashing reads a valid number of rounds" {
+    let env = Env.from_pairs([("BCRYPT_ROUNDS", "4")])
+    assert Hashing.from_env(mut env).rounds == 4
+    assert Hashing {}.rounds == 12
+}
+
+test "rounds that bcrypt doesn't accept are reported" {
+    let env = Env.from_pairs([("BCRYPT_ROUNDS", "3")])
+    assert Hashing.from_env(mut env).rounds == 12
+    let problems = try { env.validate()?; [] } catch { InvalidEnv { problems } => problems }
+    assert problems == ["`BCRYPT_ROUNDS` is set to `3`, which is invalid: bcrypt's rounds must be between 4 and 31, not 3"]
+}

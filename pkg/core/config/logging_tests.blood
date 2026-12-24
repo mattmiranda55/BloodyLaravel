@@ -1,0 +1,69 @@
+namespace laravel.config
+
+priv fn logging_from(vars: [(str, str)]) -> (Logging, Vec<str>) {
+    let env = Env.from_pairs(vars)
+    let logging = Logging.from_env(mut env)
+    (logging, try { env.validate()?; [] } catch { InvalidEnv { problems } => problems })
+}
+
+priv fn filter_of(text: str) -> str {
+    try { Logging.Level.parse(text)?.text() } catch { Unreadable { .. } => "invalid" }
+}
+
+test "logging writes readable info lines to standard error" {
+    let (logging, problems) = logging_from([])
+    assert logging.level.text() == "info"
+    assert logging.format == .Text
+    assert logging.channels == [Logging.Channel { destination: .Stderr }]
+    assert logging.path == "storage/logs" && logging.days == 14
+    assert problems.is_empty()
+}
+
+test "RUST_LOG wins over LOG_LEVEL" {
+    let (logging, _) = logging_from([("RUST_LOG", "debug"), ("LOG_LEVEL", "warn")])
+    assert logging.level.text() == "debug"
+}
+
+test "syslog levels map to their closest level" {
+    assert filter_of("notice") == "info"
+    assert filter_of("WARNING") == "warn"
+    assert filter_of("critical") == "error"
+    assert filter_of("emergency") == "error"
+    assert filter_of("warning,my_app=notice") == "warn,my_app=info"
+}
+
+test "filters may have spaces around their commas" {
+    for filter in ["info ,my_app=debug", "info, my_app=debug", " info , my_app=debug "] {
+        assert filter_of(filter) == "info,my_app=debug"
+    }
+}
+
+test "words and filters that aren't levels are invalid" {
+    for level in ["verbose", "info,verbose", "info,my_app=loud"] {
+        assert filter_of(level) == "invalid"
+    }
+}
+
+test "channels are listed" {
+    let (logging, _) = logging_from([("LOG_CHANNEL", "daily, stderr,")])
+    assert logging.channels == [Logging.Channel { destination: .Daily }, Logging.Channel { destination: .Stderr }]
+}
+
+test "unknown channels are invalid" {
+    let (_, problems) = logging_from([("LOG_CHANNEL", "daily, slack")])
+    assert problems[0].ends_with("which is invalid: `slack` isn't one of: stderr, stdout, daily, laravel-cloud-socket")
+}
+
+test "channels read levels of their own" {
+    let (logging, _) = logging_from([("LOG_CHANNEL", "stderr,daily,laravel-cloud-socket"), ("LOG_LEVEL", "debug"), ("LOG_DAILY_LEVEL", "warn"), ("LOG_LARAVEL_CLOUD_SOCKET_LEVEL", "debug")])
+    assert logging.channels == [
+        Logging.Channel { destination: .Stderr },
+        Logging.Channel { destination: .Daily, level: .Some(Logging.Level.parse("warn")?) },
+        Logging.Channel { destination: .LaravelCloudSocket, level: .Some(Logging.Level.parse("debug")?) },
+    ]
+}
+
+test "invalid channel levels are invalid" {
+    let (_, problems) = logging_from([("LOG_STDERR_LEVEL", "loud")])
+    assert problems.len() == 1
+}

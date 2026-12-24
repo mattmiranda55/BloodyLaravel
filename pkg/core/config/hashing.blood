@@ -1,0 +1,21 @@
+/// The `hashing` configuration section.
+namespace laravel.config
+
+/// The cost of password hashing.
+@derive(Copy, Eq, Show)
+pub struct Hashing {
+    /// The bcrypt cost, from `BCRYPT_ROUNDS`. Each extra round doubles the time a hash takes.
+    pub rounds: u32 = laravel.hash.DEFAULT_ROUNDS
+}
+
+/// Reads the section from the environment, starting from its defaults.
+pub fn Hashing.from_env(mut env: Env) -> Hashing {
+    let .Some(rounds) = env.get_u32("BCRYPT_ROUNDS") else { return Hashing {} }
+    let min = laravel.hash.bcrypt.MIN_ROUNDS
+    let max = laravel.hash.bcrypt.MAX_ROUNDS
+    if rounds < min || rounds > max {
+        env.record_invalid("BCRYPT_ROUNDS", "$rounds", "bcrypt's rounds must be between $min and $max, not $rounds")
+        return Hashing {}
+    }
+    Hashing { rounds }
+}
