@@ -1,0 +1,102 @@
+/// Random strings, passwords and identifiers.
+namespace laravel.str
+
+/// Letters and digits.
+priv const ALPHANUMERIC: str = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
+
+/// Bytes from the largest multiple of 62 up would favor the first characters, so they're skipped.
+priv const FAIR_BYTES: u8 = 248
+
+priv const LETTERS: str = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ"
+priv const DIGITS: str = "0123456789"
+priv const SYMBOLS: str = "~!#$$%^&*()-_.,<>?/\\{}[]|:;"
+
+/// A random string of `length` letters and digits. It fails when the operating system has no random
+/// bytes to give.
+pub fn random(length: u64) -> str needs { std.sys.Random } fails { laravel.Error } {
+    let request = length + length / 8 + 16
+    loop {
+        // Ask for more each time, so a test layer that repeats itself still gets to the end.
+        let out = ""
+        let count: u64 = 0
+        for b in random_bytes(request)? {
+            if count == length { break }
+            if b < FAIR_BYTES {
+                out.push(character(ALPHANUMERIC, (b % 62).to_u64()))
+                count += 1
+            }
+        }
+        if count == length { return out }
+        request *= 2
+    }
+}
+
+/// A random password of `length` letters, digits and symbols. When `length` is 3 or more, it has at
+/// least one of each.
+pub fn password(length: u64) -> str needs { std.sys.Random } fails { laravel.Error } {
+    let pools: Vec<str> = [LETTERS.clone(), DIGITS.clone(), SYMBOLS.clone()]
+    shuffle(mut pools)?
+    let characters: Vec<str> = []
+    for pool in pools {
+        if characters.len() < length { characters.push(pick(pool)?) }
+    }
+    let all = "$LETTERS$DIGITS$SYMBOLS"
+    while characters.len() < length { characters.push(pick(all)?) }
+    shuffle(mut characters)?
+    std.text.join(characters, "")
+}
+
+/// A random version 4 UUID.
+pub fn uuid() -> std.Uuid needs { std.sys.Random } fails { laravel.Error } {
+    std.Uuid.v4() catch { e => fail no_randomness(e) }
+}
+
+/// A version 7 UUID, which holds the time in milliseconds followed by random bits.
+///
+/// IDs sort by the millisecond they were created in. IDs from the same millisecond sort in random
+/// order.
+pub fn uuid7() -> std.Uuid needs { std.sys.Random, std.sys.Clock } fails { laravel.Error } {
+    std.Uuid.v7() catch { e => fail no_randomness(e) }
+}
+
+/// A ULID, a 26-character ID that holds the time in milliseconds followed by random bits. See
+/// [[Ulid]].
+pub fn ulid() -> Ulid needs { std.sys.Random, std.sys.Clock } fails { laravel.Error } {
+    let bytes = random_bytes(10)?
+    let high = bytes[0].to_u64() << 8 | bytes[1].to_u64()
+    let low: u64 = 0
+    for i in 2..10 { low = low << 8 | bytes[i].to_u64() }
+    let millis = laravel.now().millis()
+    let time: u64 = if millis < 0 { 0 } else { millis.to_u64() }
+    ulid_from(time, high, low)
+}
+
+/// Exactly `count` random bytes.
+priv fn random_bytes(count: u64) -> Vec<u8> needs { std.sys.Random } fails { laravel.Error } {
+    let bytes = std.sys.Random.bytes(count) catch { e => fail no_randomness(e) }
+    if bytes.len() < count { fail laravel.Error.msg("the operating system couldn't provide random bytes") }
+    bytes
+}
+
+priv fn random_below(count: u64) -> u64 needs { std.sys.Random } fails { laravel.Error } {
+    std.rand.below(std.rand.Bound(count)) catch { e => fail no_randomness(e) }
+}
+
+priv fn no_randomness(cause: std.os.Errno) -> laravel.Error {
+    laravel.Error.from_show(cause).context("the operating system couldn't provide random bytes")
+}
+
+priv fn character(alphabet: str, at: u64) -> str { alphabet[at..at + 1].clone() }
+
+priv fn pick(alphabet: str) -> str needs { std.sys.Random } fails { laravel.Error } {
+    character(alphabet, random_below(alphabet.len())?)
+}
+
+priv fn shuffle(mut items: Vec<str>) needs { std.sys.Random } fails { laravel.Error } {
+    let last = items.len()
+    while last > 1 {
+        let other = random_below(last)?
+        last -= 1
+        if other != last { items.swap(last, other) }
+    }
+}

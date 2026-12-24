@@ -1,0 +1,91 @@
+/// The ULID type.
+namespace laravel.str
+
+/// A 26-character ID that holds the time in milliseconds followed by random bits.
+///
+/// It's shown, sent as JSON and stored in lowercase. Parsing accepts either case, so rows written
+/// in uppercase still load. [[ulid]] makes one.
+@derive(Copy, Eq, Ord, Hash)
+pub struct Ulid {
+    /// The time, and the first 16 random bits.
+    priv high: u64
+    priv low: u64
+}
+
+/// The digits: no `i`, `l`, `o` or `u`.
+priv const CROCKFORD: str = "0123456789abcdefghjkmnpqrstvwxyz"
+
+/// The ULID for a time in milliseconds and 80 random bits: the first 16, and the other 64.
+priv fn ulid_from(millis: u64, first: u64, rest: u64) -> Ulid {
+    Ulid { high: (millis & 0xFFFF_FFFF_FFFF) << 16 | first & 0xFFFF, low: rest }
+}
+
+/// The time the ULID holds, in milliseconds since the Unix epoch.
+pub fn Ulid.timestamp_ms(id: Ulid) -> u64 { id.high >> 16 }
+
+/// Reads a ULID in either case, or fails with a 422.
+pub fn Ulid.parse(text: str) -> Ulid fails { laravel.Error } {
+    if text.len() != 26 { fail laravel.Error.new(422, "invalid ULID: invalid length") }
+    // 26 five-bit digits hold 130 bits, so a first digit above 7 doesn't fit.
+    if text.byte(0) < '0' || text.byte(0) > '7' { fail laravel.Error.new(422, "invalid ULID: invalid character") }
+    let id = Ulid { high: 0, low: 0 }
+    for i in 0..26 {
+        let .Some(digit) = crockford_digit(text.byte(i)) else {
+            fail laravel.Error.new(422, "invalid ULID: invalid character")
+        }
+        id.high = id.high << 5 | id.low >> 59
+        id.low = id.low << 5 | digit
+    }
+    id
+}
+
+priv fn crockford_digit(b: u8) -> Option<u64> {
+    let small = if b >= 'A' && b <= 'Z' { b + 32 } else { b }
+    for i in 0..32 { if CROCKFORD.byte(i) == small { return .Some(i) } }
+    .None
+}
+
+impl std.Show for Ulid {
+    fn show(id: Self, mut out: str) {
+        let rest = id
+        let text = ""
+        // Take digits from the end, and put each before the last.
+        for _ in 0..26 {
+            let digit = rest.low & 31
+            text = "${CROCKFORD[digit..digit + 1]}$text"
+            rest.low = rest.low >> 5 | rest.high << 59
+            rest.high = rest.high >> 5
+        }
+        out.push(text)
+    }
+}
+
+impl std.Json for Ulid {
+    fn to_json(id: Self, mut out: [u8], mut at: u64) { std.json.put_str(mut out, mut at, "$id") }
+    fn from_json(bytes: [u8], mut at: u64) -> Ulid fails { std.json.Bad } {
+        std.Json.from_json_at<Ulid>(bytes, mut at, 0)?
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, _depth: u64) -> Ulid fails { std.json.Bad } {
+        let start = at
+        let text = std.json.get_str(bytes, mut at)?
+        Ulid.parse(text) catch {
+            laravel.Error { .. } => fail std.json.Bad { at: start, field: .None, expected: "ULID", found: .Str }
+        }
+    }
+    fn absent() -> Ulid fails { std.json.Bad } {
+        fail std.json.Bad { at: 0, field: .None, expected: "ULID", found: .Missing }
+    }
+}
+
+impl sql.ToVal for Ulid {
+    fn to_val(id: Ulid) -> sql.Val fails { sql.Error } { .Text("$id") }
+}
+
+impl sql.FromVal for Ulid {
+    fn from_val(v: sql.Val) -> Ulid fails { sql.Error } {
+        match v {
+            .Text(text) => Ulid.parse(text) catch { laravel.Error { .. } => fail sql.Error.Decode }
+            _ => fail sql.Error.Decode
+        }
+    }
+}

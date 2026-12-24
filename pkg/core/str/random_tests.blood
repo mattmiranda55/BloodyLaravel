@@ -1,0 +1,87 @@
+namespace laravel.str
+
+test "ascii drops accents and spells out letters" {
+    assert ascii("Ünïcödé") == "Unicode"
+    assert ascii("Straße, Æsir & Łódź") == "Strasse, AEsir & Lodz"
+    assert ascii("Москва") == "Moskva"
+    assert ascii("Αθήνα") == "Athena"
+    assert ascii("“It’s” – 5 € …") == "\"It's\" - 5 EUR ..."
+    assert ascii("e\u{301}\u{a0}x") == "e x"
+    assert ascii("中") == "[?]"
+    assert slug(ascii("Ça va, Zoë?")) == "ca-va-zoe"
+}
+
+test "random strings use every letter and digit" {
+    provide { std.sys.Random.Live } {
+        let text = random(4000)?
+        assert text.len() == 4000
+        for i in 0..ALPHANUMERIC.len() { assert text.contains(character(ALPHANUMERIC, i)) }
+        for c in text.chars() { assert ALPHANUMERIC.contains(std.text.from_scalar(c)) }
+        assert random(40)? != random(40)?
+        assert random(0)? == ""
+    }
+}
+
+test "a repeating source still gives a whole string" {
+    provide { std.sys.Random.Fixed } {
+        assert random(1000)?.len() == 1000
+        assert random(16)? == random(16)?
+        assert password(20)?.len() == 20
+    }
+}
+
+priv fn has_any(text: str, alphabet: str) -> bool {
+    for c in text.chars() { if alphabet.contains(std.text.from_scalar(c)) { return true } }
+    false
+}
+
+test "passwords include each kind of character" {
+    provide { std.sys.Random.Live } {
+        for _ in 0..50 {
+            let text = password(3)?
+            assert length(text) == 3
+            assert has_any(text, LETTERS)
+            assert has_any(text, DIGITS)
+            assert has_any(text, SYMBOLS)
+        }
+        assert password(0)? == ""
+        assert length(password(1)?) == 1
+        assert length(password(32)?) == 32
+    }
+}
+
+test "identifiers carry their version and time" {
+    provide { std.sys.Random.Live, std.sys.Clock.Test, laravel.time.Travel.Clock } {
+        let time = laravel.time.Timestamp.from_millis(1709228861123)
+        laravel.time.travel_to(time)
+        assert uuid()?.version() == 4
+        assert uuid7()?.version() == 7
+        assert "${uuid7()?}".starts_with("018df5fa-a6c3-7")
+        assert ulid()?.timestamp_ms() == 1709228861123
+        assert uuid()? != uuid()?
+        let first = ulid()?
+        laravel.time.travel(laravel.time.milliseconds(1))
+        assert first < ulid()?
+    }
+}
+
+test "ulids are lowercase and parse in either case" {
+    let id = Ulid.parse("01ARZ3NDEKTSV4RRFFQ69G5FAV")?
+    assert "$id" == "01arz3ndektsv4rrffq69g5fav"
+    assert id.timestamp_ms() == 1469922850259
+    assert std.json.encode(id) == "\"01arz3ndektsv4rrffq69g5fav\""
+    assert std.json.decode<Ulid>("\"01arz3ndektsv4rrffq69g5fav\"")? == id
+    assert std.json.decode<Ulid>("\"01ARZ3NDEKTSV4RRFFQ69G5FAV\"")? == id
+    assert "${Ulid.parse("7ZZZZZZZZZZZZZZZZZZZZZZZZZ")?}" == "7zzzzzzzzzzzzzzzzzzzzzzzzz"
+    assert (try Ulid.parse("80000000000000000000000000")).is_err()
+    assert (try std.json.decode<Ulid>("\"80000000000000000000000000\"")).is_err()
+    assert (try Ulid.parse("not-a-ulid")).is_err()
+    assert (try Ulid.parse("01ARZ3NDEKTSV4RRFFQ69G5FAU")).is_err()
+}
+
+test "ulids are stored as text" {
+    let id = Ulid.parse("01ARZ3NDEKTSV4RRFFQ69G5FAV")?
+    assert sql.FromVal.from_val<Ulid>(sql.ToVal.to_val(id)?)? == id
+    assert sql.FromVal.from_val<Ulid>(sql.Val.Text("01ARZ3NDEKTSV4RRFFQ69G5FAV"))? == id
+    assert (try sql.FromVal.from_val<Ulid>(sql.Val.Int(1))).is_err()
+}
