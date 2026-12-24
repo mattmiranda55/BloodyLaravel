@@ -1,0 +1,33 @@
+/// The models and tables that the tests share.
+namespace laravel.model.tests
+
+pub const USERS: str = """
+create table users (
+    id integer primary key autoincrement, name text not null, email text not null unique, password text not null default 'x',
+    votes integer not null default 0, nickname text, created_at text not null, updated_at text not null
+);
+"""
+
+@derive(Eq, Show, laravel.model.Model)
+pub struct User {
+    pub id: i64
+    pub name: str
+    pub email: str
+    @laravel.model.Model(hidden: true, default: true) pub password: laravel.hash.PasswordHash
+    @laravel.model.Model(default: true) pub votes: i64
+    pub nickname: Option<str>
+    pub created_at: laravel.time.Timestamp
+    pub updated_at: laravel.time.Timestamp
+}
+
+/// Everything a test of models needs besides the database: no hooks, and a clock to travel with.
+pub bundle Testing = { laravel.time.Travel.Clock, laravel.model.Events.Fake, sql.sqlite.Memory }
+
+pub fn at(time: str) -> laravel.time.Timestamp fails { laravel.Error } { laravel.time.Timestamp.parse(time)? }
+
+pub fn register(name: str, email: str) -> User.New { User.New { name: name.clone(), email: email.clone() } }
+
+/// The error of something that has to fail.
+pub fn failure<T>(result: std.Result<T, laravel.Error>) -> laravel.Error {
+    match result { .Err(e) => e.clone(), .Ok(_) => laravel.Error.msg("it didn't fail") }
+}

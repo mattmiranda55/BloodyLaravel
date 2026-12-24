@@ -1,37 +1,108 @@
 /// Models: structs whose values are rows of a table.
 namespace laravel.model
 
-/// What `@laravel.model.Model(..)` accepts, on the struct and on its fields.
+/// What `@laravel.model.Model(..)` accepts. The first group goes on the struct, the rest on a field.
 pub struct Attrs {
-    /// On the struct: the table's name, when it isn't the struct's name in snake case and plural.
+    /// The table's name, when it isn't the struct's name in snake case and plural.
     pub table: str = ""
-    /// On a field: the column's name, when it isn't the field's.
+    /// The column a route finds the model by, when it isn't the key.
+    pub route_key: str = ""
+    /// The name a polymorphic relation stores for the model, when it isn't the struct's name in
+    /// snake case.
+    pub morph: str = ""
+
+    /// The column's name, when it isn't the field's.
     pub column: str = ""
-    /// On a field: the model's key, when it isn't `id`.
+    /// The model's key, when it isn't `id`.
     pub key: bool = false
-    /// On a field: the database has a default, so a create may leave the column out.
+    /// The database has a default, so a create may leave the column out.
     pub default: bool = false
+    /// Left out of the model's JSON.
+    pub hidden: bool = false
+    /// Marks the row as deleted instead of removing it. The field is an `Option` of a
+    /// `laravel.time.Timestamp`, usually called `deleted_at`.
+    pub soft_delete: bool = false
 }
 
-/// What the derive knows about a column.
+/// Where a create gets the key of a new row that doesn't set one.
+@derive(Copy, Eq, Show)
+pub enum KeySource {
+    /// The database numbers the rows.
+    Database
+    /// A new version 7 UUID, which sorts by when it was made.
+    Uuid
+    /// A new ULID.
+    Ulid
+    /// The create has to set it.
+    Input
+}
+
+/// A type that can be a model's key. Implement it for your own wrapper around one of these.
+pub trait Key {
+    fn source() -> KeySource
+}
+
+impl Key for i16 { fn source() -> KeySource { .Database } }
+impl Key for i32 { fn source() -> KeySource { .Database } }
+impl Key for i64 { fn source() -> KeySource { .Database } }
+impl Key for u16 { fn source() -> KeySource { .Database } }
+impl Key for u32 { fn source() -> KeySource { .Database } }
+impl Key for u64 { fn source() -> KeySource { .Database } }
+impl Key for std.Uuid { fn source() -> KeySource { .Uuid } }
+impl Key for laravel.str.Ulid { fn source() -> KeySource { .Ulid } }
+impl Key for str { fn source() -> KeySource { .Input } }
+
+/// A column of a [[Meta]].
 @derive(Eq, Show)
 pub struct Field {
     pub name: str
-    /// Whether a create has to give it a value.
-    pub required: bool
+    /// Whether a create has to give it a value: it isn't an `Option`, the key, a timestamp, or
+    /// marked `default`.
+    pub required: bool = false
+    pub hidden: bool = false
 }
 
-/// What the derive knows about a model.
+/// What a query needs to know about a model.
 @derive(Eq, Show)
 pub struct Meta {
-    /// The struct's name, which error messages use.
+    /// The struct's name, which error messages and [[Events]] use.
     pub name: str
     pub table: str
+    pub morph: str
     /// The key's column.
     pub key: str
+    pub key_source: KeySource
+    pub route_key: str
+    /// Whether creates and updates maintain `created_at` and `updated_at`.
+    pub created_at: bool
+    pub updated_at: bool
+    /// The column that marks a row as deleted, or empty.
+    pub deleted_at: str
     pub fields: Vec<Field>
 }
 
+/// A struct whose values are rows of a table. Derive it:
+///
+///     @derive(laravel.model.Model, Eq, Show)
+///     pub struct Post {
+///         pub id: i64
+///         pub title: str
+///         pub created_at: laravel.time.Timestamp
+///         pub updated_at: laravel.time.Timestamp
+///     }
+///
+/// The derive reads the table's name from the struct's, here `posts`, and makes:
+///
+/// - `Post.c()`, the columns, for conditions the compiler checks: `Post.c().title.eq("Hello")`.
+/// - `Post.New`, what a create takes. A column that needs a value is a required field of it.
+/// - Functions that read and write rows, such as `Post.find(1)` and `post.update { p => .. }`.
+///
+/// It also implements `std.Json`, which leaves out the fields marked `hidden`, so don't derive that
+/// too.
+///
+/// [[Attrs]] lists what `@laravel.model.Model(..)` changes.
+///
+/// Its functions are pure, because a trait's functions can't use a service.
 @deriver(
     laravel.model.derive_model,
     attrs: laravel.model.Attrs,
@@ -40,79 +111,102 @@ pub struct Meta {
         "struct {T}.Cols",
         "struct {T}.New",
         "fn {T}.c",
+        "fn {T}.query",
+        "fn {T}.all",
         "fn {T}.find",
+        "fn {T}.find_or_fail",
+        "fn {T}.find_many",
+        "fn {T}.create",
+        "fn {T}.create_many",
+        "fn {T}.insert",
+        "fn {T}.upsert",
+        "fn {T}.first_or_create",
+        "fn {T}.update_or_create",
+        "fn {T}.destroy",
         "fn {T}.update",
+        "fn {T}.save",
+        "fn {T}.delete",
+        "fn {T}.fresh",
+        "fn {T}.refresh",
+        "fn {T}.replicate",
+        "fn {T}.is",
         "impl laravel.db.FromRow for {T}",
         "impl laravel.model.Fill for {T}.New",
+        "impl std.Json for {T}",
     ],
     uses: [
         laravel.db.column,
+        laravel.db.Condition,
         laravel.db.FromRow,
+        laravel.db.Value,
         laravel.model.Column,
         laravel.model.Column.of,
-        laravel.model.Field,
-        laravel.model.Meta,
-        laravel.model.Fill,
         laravel.model.Draft,
+        laravel.model.Events,
+        laravel.model.Field,
+        laravel.model.Fill,
+        laravel.model.Key,
+        laravel.model.Meta,
+        laravel.model.Query,
+        laravel.model.all,
+        laravel.model.create,
+        laravel.model.create_many,
+        laravel.model.delete,
+        laravel.model.destroy,
+        laravel.model.find,
+        laravel.model.find_many,
+        laravel.model.find_or_fail,
+        laravel.model.first_or_create,
+        laravel.model.fresh,
+        laravel.model.insert,
+        laravel.model.internal.assign,
+        laravel.model.internal.absent_model,
+        laravel.model.internal.hidden_member,
+        laravel.model.internal.maybe_uuid_member,
+        laravel.model.internal.member,
+        laravel.model.internal.members,
+        laravel.model.internal.Members,
+        laravel.model.internal.put_maybe_uuid,
+        laravel.model.internal.put_member,
+        laravel.model.internal.put_uuid,
         laravel.model.internal.set,
         laravel.model.internal.set_some,
+        laravel.model.internal.uuid_member,
         laravel.model.internal.value_of,
-        laravel.model.internal.find,
-        laravel.model.internal.update,
+        laravel.model.is,
+        laravel.model.query,
+        laravel.model.refresh,
+        laravel.model.replicate,
+        laravel.model.save,
+        laravel.model.update,
+        laravel.model.update_or_create,
+        laravel.model.upsert,
         sql.Db,
         std.Option,
         std.Vec,
+        std.Json,
+        std.json.put,
+        std.sys.Clock,
+        std.sys.Random,
     ],
 )
 pub trait Model {
     fn meta() -> Meta
+    /// The model a row holds.
     fn read(columns: [str], cells: [sql.Val]) -> Self fails { laravel.Error }
+    /// The value of every column.
     fn values(model: Self) -> Draft
-    fn key(model: Self) -> laravel.db.Value
+    /// The value of one column, or `.Null` when the model has no such column.
+    fn get(model: Self, column: str) -> laravel.db.Value
+    /// Gives a column the value of a cell, and ignores a column the model doesn't have.
+    fn set(mut model: Self, column: str, cell: sql.Val) fails { laravel.Error }
 }
 
-/// Column values that are about to be written.
-pub struct Draft {
-    pub entries: Vec<(str, laravel.db.Value)> = []
-}
-
-/// Values for the columns of a model.
-pub trait Fill {
-    fn fill(values: Self) -> Draft
-}
-
-/// The value a column of type `T` binds.
-pub fn laravel.model.internal.value_of<T: laravel.db.IntoExpr>(value: T) -> laravel.db.Value {
-    match T.into_expr(value) {
-        .Value(v) => v
-        _ => .Null
+/// The error when no row has the key that a lookup needs, which responds with a 404.
+pub fn model_not_found(model: str, key: Option<str> = .None) -> laravel.Error {
+    let message = match key {
+        .Some(text) => "No query results for model `$model` with the key `$text`."
+        .None => "No query results for model `$model`."
     }
-}
-
-pub fn laravel.model.internal.set<T: laravel.db.IntoExpr>(mut draft: Draft, column: str, value: T) {
-    draft.entries.push((column.clone(), laravel.model.internal.value_of(value)))
-}
-
-pub fn laravel.model.internal.set_some<T: laravel.db.IntoExpr>(mut draft: Draft, column: str, value: Option<T>) {
-    if value is .Some(v) { laravel.model.internal.set(mut draft, column, v) }
-}
-
-pub fn laravel.model.internal.find<M: Model, K: laravel.db.IntoExpr>(key: K) -> Option<M> needs { sql.Db } fails { laravel.Error } {
-    let meta = M.meta()
-    let rows = laravel.db.table(meta.table).filter(laravel.db.col(meta.key).eq(key)).limit(1).to_sql(laravel.db.driver()?)?.rows()?
-    for row in rows.items { return .Some(M.read(rows.columns, row.vals)?) }
-    .None
-}
-
-pub fn laravel.model.internal.update<M: Model>(mut model: M, change: (mut M) -> ()) -> bool needs { sql.Db } fails { laravel.Error } {
-    let meta = M.meta()
-    let before = M.values(model)
-    change(mut model)
-    let after = M.values(model)
-    let set = laravel.db.values()
-    for i in 0..after.entries.len() {
-        if after.entries[i].1 != before.entries[i].1 { set = set.set(after.entries[i].0, after.entries[i].1) }
-    }
-    if set.is_empty() { return false }
-    laravel.db.table(meta.table).filter(laravel.db.col(meta.key).eq(M.key(model))).update(set)? > 0
+    laravel.Error.new(404, message).with_kind("ModelNotFound")
 }

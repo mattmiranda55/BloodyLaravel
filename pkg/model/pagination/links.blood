@@ -1,0 +1,107 @@
+/// How a paginator finds the current page and builds the URLs of the others.
+namespace laravel.pagination
+
+/// The address that page links start from: the request's. Provide [[Location.At]] around a handler
+/// that paginates. Without it, links start at `/` and every query is on its first page.
+pub shareable service Location default Location.Root {
+    /// The URL without its query string.
+    fn path() -> str
+    /// The query string, without its `?`.
+    fn query_string() -> str
+}
+
+/// The root of the application, without a query string.
+pub layer Location.Root: Location {
+    fn path() -> str { "/" }
+    fn query_string() -> str { "" }
+}
+
+/// The address of a request: `Location.At("${request.origin()}${request.path}", request.query_string)`.
+pub layer Location.At(url: str, query: str): Location {
+    fn path() -> str { url.clone() }
+    fn query_string() -> str { query.clone() }
+}
+
+/// The last page a paginator can hold. It keeps the offset of every page within what a database
+/// takes.
+priv const MAX_PAGE: u64 = 4294967295
+/// Databases take offsets and limits as signed 64-bit integers.
+priv const MAX_ROWS: u64 = 9223372036854775807
+
+/// The page that the request asks for in its `page` query parameter, for making a [[Paginator]]
+/// yourself. If it's missing, or isn't a whole number of at least 1, the page is 1. Pages stop at
+/// 4,294,967,295, so an offset such as `(page - 1) * 15` can't overflow.
+pub fn current_page(page_name: str = "page") -> u64 needs { Location } {
+    for (name, value) in pairs(Location.query_string()) { if name == page_name { return page_number(value) } }
+    1
+}
+
+priv fn page_number(text: str) -> u64 {
+    for byte in std.bytes.of_str(text) { if byte < '0' || byte > '9' { return 1 } }
+    std.num.clamp<u64>(std.num.parse_u64(text) ?? 1, 1, MAX_PAGE)
+}
+
+/// The decoded fields of a query string. It leaves out fields with a bad escape.
+priv fn pairs(query: str) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    let at = 0u64
+    while true {
+        let param: Option<std.url.Param> = try { .Some(std.url.next_param(query, mut at)?) } catch { NotFound { .. } => return out, std.Malformed { .. } => .None }
+        if param is .Some(found) { out.push((found.key, found.value)) }
+    }
+    out
+}
+
+/// Which page a paginator holds, and how it builds the URLs of the others: `path`, `query`, and the
+/// parameter `name` with a page number.
+priv struct Pages {
+    current: u64
+    per_page: u64
+    name: str
+    path: str
+    query: Vec<(str, str)> = []
+    request_query: Vec<(str, str)> = []
+}
+
+priv fn pages_at(page: u64, per_page: u64, name: str) -> Pages needs { Location } {
+    Pages {
+        current: std.num.clamp<u64>(page, 1, MAX_PAGE), per_page: std.num.max<u64>(per_page, 1), name: name.clone()
+        path: Location.path(), request_query: pairs(Location.query_string())
+    }
+}
+
+/// The 0-based index of the page's first item.
+priv fn offset_of(pages: Pages) -> u64 { (pages.current - 1).saturating_mul(pages.per_page) }
+
+/// The 1-based positions of the first and last items, when the page has `count` items.
+priv fn range_of(pages: Pages, count: u64) -> (Option<u64>, Option<u64>) {
+    if count == 0 { return (.None, .None) }
+    (.Some(offset_of(pages).saturating_add(1)), .Some(offset_of(pages).saturating_add(count)))
+}
+
+priv fn url_of(pages: Pages, page: u64) -> str {
+    let mark = std.text.find_byte_in(pages.path, 0, pages.path.len(), '#')
+    let url = pages.path[0..mark].clone()
+    let separator = if url.contains("?") { "&" } else { "?" }
+    for (name, value) in pages.query {
+        url.push(separator)
+        std.url.encode_component(mut url, name)
+        url.push("=")
+        std.url.encode_component(mut url, value)
+        separator = "&"
+    }
+    url.push(separator)
+    std.url.encode_component(mut url, pages.name)
+    "$url=${std.num.max<u64>(page, 1)}${pages.path[mark..]}"
+}
+
+/// Adds query parameters to the URLs. They replace what an earlier call set for their names, and a
+/// name may repeat among them, as in `tags[]=a&tags[]=b`.
+priv fn append_to(mut pages: Pages, added: Vec<(str, str)>) {
+    let query: Vec<(str, str)> = []
+    for (name, value) in pages.query {
+        if !added.any(|pair: (str, str)| -> bool { pair.0 == name }) { query.push((name.clone(), value.clone())) }
+    }
+    for (name, value) in added { if name != pages.name { query.push((name.clone(), value.clone())) } }
+    pages.query = query
+}

@@ -122,6 +122,9 @@ impl Decode for std.Uuid {
     }
 }
 
+impl Decode for laravel.str.Ulid { fn decode(cell: sql.Val) -> laravel.str.Ulid fails { laravel.Error } { laravel.str.Ulid.parse(Decode.decode<str>(cell)?)? } }
+impl Decode for laravel.hash.PasswordHash { fn decode(cell: sql.Val) -> laravel.hash.PasswordHash fails { laravel.Error } { laravel.hash.PasswordHash { text: Decode.decode<str>(cell)? } } }
+
 impl Decode for std.json.Value {
     fn decode(cell: sql.Val) -> std.json.Value fails { laravel.Error } { Decode.decode<Json<std.json.Value>>(cell)?.value }
 }

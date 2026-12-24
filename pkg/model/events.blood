@@ -1,0 +1,138 @@
+/// What runs around a model's writes.
+namespace laravel.model
+
+/// One column of [[Changes]], with its values as the database stores them.
+@derive(Eq, Show)
+pub struct Change {
+    pub column: str
+    pub old: laravel.db.Value
+    pub new: laravel.db.Value
+}
+
+/// The columns an update changes, in field order.
+@derive(Eq, Show)
+pub struct Changes {
+    pub items: Vec<Change> = []
+}
+
+/// Whether a column changed.
+pub fn Changes.has<T, V>(changes: Changes, column: Column<T, V>) -> bool { changes.find(column.name).is_some() }
+
+/// The names of the changed columns.
+pub fn Changes.columns(changes: Changes) -> Vec<str> {
+    let out: Vec<str> = []
+    for change in changes.items { out.push(change.column.clone()) }
+    out
+}
+
+priv fn Changes.find(changes: Changes, column: str) -> Option<Change> {
+    for change in changes.items { if change.column == column { return .Some(change.clone()) } }
+    .None
+}
+
+/// The value a changed column had, or `.None` when it didn't change.
+pub fn Changes.old<T, V: laravel.db.Decode>(changes: Changes, column: Column<T, V>) -> Option<V> fails { laravel.Error } {
+    let .Some(change) = changes.find(column.name) else { return .None }
+    .Some(V.decode(change.old.to_val(.Sqlite)?)?)
+}
+
+/// The value a changed column has now, or `.None` when it didn't change.
+pub fn Changes.new<T, V: laravel.db.Decode>(changes: Changes, column: Column<T, V>) -> Option<V> fails { laravel.Error } {
+    let .Some(change) = changes.find(column.name) else { return .None }
+    .Some(V.decode(change.new.to_val(.Sqlite)?)?)
+}
+
+/// A model of any type, as [[Events]] gets it. [[Snapshot.to]] reads it as its own type.
+@derive(Eq, Show)
+pub struct Snapshot {
+    /// The struct's name, such as `Post`.
+    pub model: str
+    pub values: Draft
+}
+
+/// The snapshot as a model: `post.to<Post>()?`. Its relations aren't loaded.
+pub fn Snapshot.to<M: Model>(snapshot: Snapshot) -> M fails { laravel.Error } {
+    let name = M.meta().name
+    if name != snapshot.model { fail laravel.Error.msg("this snapshot is a `${snapshot.model}`, not a `$name`") }
+    let columns: Vec<str> = []
+    let cells: Vec<sql.Val> = []
+    for (column, value) in snapshot.values.entries {
+        columns.push(column.clone())
+        cells.push(value.to_val(.Sqlite)?)
+    }
+    M.read(columns, cells)?
+}
+
+/// Hooks and events of every model. An application writes one layer and matches on the model's name:
+///
+///     pub layer Observers: laravel.model.Events {
+///         fn creating(model: str, mut draft: laravel.model.Draft) fails { laravel.Error } {
+///             match model {
+///                 "Post" => if draft.get(Post.c().title)? is .Some(title) { draft.set(Post.c().slug, laravel.str.slug(title)) }
+///                 _ => {}
+///             }
+///         }
+///     }
+///
+/// `creating`, `updating` and `deleting` run before a write, and a failure stops it. `created`,
+/// `updated` and `deleted` run after it. Writes of many rows through a query, `insert` and
+/// `upsert` run none of them. A service the layer uses goes in its `needs`.
+pub service Events {
+    /// The columns a create is about to insert. The key and the timestamps aren't there unless the
+    /// create set them.
+    fn creating(_model: str, mut _draft: Draft) fails { laravel.Error } {}
+    fn created(_model: Snapshot) fails { laravel.Error } {}
+    /// The columns that changed. What it puts in `extra` is written too.
+    fn updating(_model: Snapshot, _changes: Changes, mut _extra: Draft) fails { laravel.Error } {}
+    fn updated(_model: Snapshot, _changes: Changes) fails { laravel.Error } {}
+    fn deleting(_model: Snapshot) fails { laravel.Error } {}
+    fn deleted(_model: Snapshot) fails { laravel.Error } {}
+}
+
+/// For an application without hooks.
+pub layer Events.None: Events {}
+
+/// Runs the hooks under it but none of `created`, `updated` and `deleted`, like Laravel's
+/// `withoutEvents`: `provide { laravel.model.Events.Muted } { .. }` around the writes.
+pub layer Events.Muted: Events needs { Events } {
+    fn created(_model: Snapshot) {}
+    fn updated(_model: Snapshot, _changes: Changes) {}
+    fn deleted(_model: Snapshot) {}
+    ..
+}
+
+/// An event that [[Events.Fake]] kept.
+@derive(Eq, Show)
+pub enum Happened {
+    Created(Snapshot)
+    Updated { model: Snapshot, changes: Changes }
+    Deleted(Snapshot)
+}
+
+/// The events that [[Events.Fake]] kept.
+pub service Recorded {
+    fn events() -> Vec<Happened>
+}
+
+/// Keeps every event, for tests.
+pub layer Events.Fake: Events, Recorded {
+    let kept: Shared<Mutex<Vec<Happened>>> = Shared.new_mutex<Vec<Happened>>([])
+
+    fn creating(_model: str, mut _draft: Draft) {}
+    fn updating(_model: Snapshot, _changes: Changes, mut _extra: Draft) {}
+    fn deleting(_model: Snapshot) {}
+    fn created(model: Snapshot) { Shared.with_mutex(kept) { mut events => events.push(.Created(model.clone())) } }
+    fn updated(model: Snapshot, changes: Changes) { Shared.with_mutex(kept) { mut events => events.push(.Updated { model: model.clone(), changes: changes.clone() }) } }
+    fn deleted(model: Snapshot) { Shared.with_mutex(kept) { mut events => events.push(.Deleted(model.clone())) } }
+    fn events() -> Vec<Happened> { Shared.with_mutex(kept) { mut events => events.clone() } }
+}
+
+/// The names of the models that were created, in order, such as `["User", "Post"]`.
+pub fn created_models() -> Vec<str> needs { Recorded } {
+    let out: Vec<str> = []
+    for event in Recorded.events() { if event is .Created(model) { out.push(model.model.clone()) } }
+    out
+}
+
+/// What a model writes needs. Name it in a function's `needs` instead of the four services.
+pub bundle Writes = { sql.Db, Events, std.sys.Clock, std.sys.Random }

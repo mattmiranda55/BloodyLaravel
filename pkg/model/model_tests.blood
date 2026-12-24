@@ -7,15 +7,17 @@ priv struct Tag {
 }
 
 test "a two-field model" {
-    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Live, sql.sqlite.Memory, Events.None } {
         laravel.db.unprepared("create table tags (id integer primary key, name text not null)")?
-        let _ = laravel.db.table("tags").insert([laravel.db.values().set("name", "rust")])?
-        let .Some(tag) = Tag.find(1)? else { fail laravel.Error.msg("missing") }
+        let tag = Tag.create(Tag.New { name: "rust" })?
         assert tag == Tag { id: 1, name: "rust" }
         assert tag.update { t => t.name = "blood" }?
         assert !tag.update { t => t.name = "blood" }?
+        assert tag.name == "blood"
         assert Tag.find(1)? == .Some(Tag { id: 1, name: "blood" })
-        assert laravel.db.table("tags").filter(Tag.c().name.eq("blood")).get<Tag>()?.len() == 1
-        assert Fill.fill(Tag.New { name: "x" }).entries.len() == 1
+        assert Tag.query().filter(Tag.c().name.eq("blood")).get()? == [tag.clone()]
+        assert Tag.find(2)? == .None
+        tag.delete()?
+        assert Tag.all()?.is_empty()
     }
 }

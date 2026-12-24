@@ -1,0 +1,277 @@
+namespace laravel.model.tests
+
+@derive(Eq, Show, laravel.model.Model)
+@laravel.model.Model(table: "people", route_key: "slug")
+priv struct Person {
+    @laravel.model.Model(key: true) uuid: std.Uuid
+    slug: str
+    @laravel.model.Model(column: "is_admin") admin: bool
+}
+
+@derive(Eq, Show, laravel.model.Model)
+priv struct Order {
+    id: str
+    total: i64
+}
+
+test "the table, key and columns come from the struct" {
+    let meta = laravel.model.Model.meta<User>()
+    assert (meta.table, meta.key, meta.route_key, meta.morph) == ("users", "id", "id", "user")
+    assert meta.created_at && meta.updated_at
+    let person = laravel.model.Model.meta<Person>()
+    assert (person.table, person.key, person.route_key, person.morph) == ("people", "uuid", "slug", "person")
+    assert person.key_source == .Uuid && !person.created_at
+    assert person.fields[2] == laravel.model.Field { name: "is_admin", required: true }
+}
+
+test "create returns the stored row with its key, timestamps and defaults" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, Testing } {
+        laravel.db.unprepared(USERS)?
+        laravel.time.travel_to(at("2026-11-03T09:00:00Z")?)
+        let taylor = User.create(register("Taylor", "taylor@laravel.com"))?
+        let abigail = User.create(register("Abigail", "abigail@laravel.com"))?
+        assert (taylor.id, abigail.id) == (1, 2)
+        assert taylor.name == "Taylor" && taylor.votes == 0 && taylor.nickname == .None
+        assert taylor.created_at == at("2026-11-03T09:00:00Z")? && taylor.updated_at == at("2026-11-03T09:00:00Z")?
+        assert User.all()? == [taylor, abigail]
+    }
+}
+
+test "uuid keys, custom tables and columns" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, Testing } {
+        laravel.db.unprepared("create table people (uuid text primary key, slug text not null unique, is_admin integer not null)")?
+        let ada = Person.create(Person.New { slug: "ada", admin: true })?
+        assert ada.uuid.version() == 7
+        assert Person.find(ada.uuid)? == .Some(ada.clone())
+        let _ = ada.update { p => p.admin = false }?
+        assert Person.query().filter(Person.c().admin.eq(false)).count()? == 1
+        let copy = ada.replicate()
+        copy.set(Person.c().slug, "grace")
+        let grace: Person = laravel.model.create(copy)?
+        assert grace.uuid != ada.uuid && !grace.admin
+        assert ada.is(Person.find_or_fail(ada.uuid)?) && !ada.is(grace)
+    }
+}
+
+test "text keys are the application's" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, Testing } {
+        laravel.db.unprepared("create table orders (id text primary key, total integer not null)")?
+        assert Order.insert([Order.New { id: .Some("first"), total: 17 }, Order.New { id: .Some("second"), total: 29 }])? == 2
+        assert Order.find("second")? == .Some(Order { id: "second", total: 29 })
+        assert Order.find_many(["first", "second"])?.len() == 2
+        assert failure(try Order.create(Order.New { total: 1 })).message == "can't create a `Order` without `id`"
+        assert Order.destroy(["first", "second", "third"])? == 2
+        assert Order.all()?.is_empty()
+    }
+}
+
+test "find uses the key, and find_or_fail is a 404" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, Testing } {
+        laravel.db.unprepared(USERS)?
+        let taylor = User.create(register("Taylor", "taylor@laravel.com"))?
+        let abigail = User.create(register("Abigail", "abigail@laravel.com"))?
+        assert User.find(1)? == .Some(taylor.clone())
+        assert User.find(3)? == .None
+        assert User.find_or_fail(2)? == abigail
+        assert User.find_many([2, 1])?.len() == 2
+        assert User.query().filter(User.c().name.eq("Taylor")).sole()? == taylor
+
+        let missing = failure(try User.find_or_fail(3))
+        assert missing.status == 404 && missing.kind == "ModelNotFound"
+        assert missing.message == "No query results for model `User` with the key `3`."
+
+        let query = User.query().order_by(User.c().id.desc())
+        assert query.first_or_fail()? == abigail
+        let missing = failure(try query.filter(User.c().votes.gt(0)).first_or_fail())
+        assert missing.status == 404 && missing.message == "No query results for model `User`."
+        assert failure(try User.query().sole()).message == laravel.db.multiple_records_found().message
+    }
+}
+
+test "conditions group, pluck and compare columns" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, Testing } {
+        laravel.db.unprepared(USERS)?
+        laravel.time.travel_to(at("2026-11-03T09:00:00Z")?)
+        for (name, email, votes, nickname) in [
+            ("Taylor", "taylor@laravel.com", 150i64, Option.Some("otwell"))
+            ("Abigail", "abigail@example.com", 200, .Some("abby"))
+            ("James", "james@laravel.com", 50, .None)
+            ("Jess", "jess@laravel.com", 20, .Some("jess"))
+        ] {
+            let _ = User.create(User.New { name: name.clone(), email: email.clone(), votes: .Some(votes), nickname: nickname.clone() })?
+        }
+        laravel.time.travel_to(at("2026-11-03T10:00:00Z")?)
+        assert User.query().filter(User.c().name.eq("Jess")).update(laravel.db.values().set("nickname", "jessarcher"))? == 1
+
+        let popular = User.c().votes.gt(100).and(User.c().email.ends_with("@laravel.com")).or(User.c().nickname.is_null())
+        assert User.query().filter(popular).order_by(User.c().name.desc()).pluck(User.c().name)? == ["Taylor", "James"]
+        let names = User.query().filter(User.c().votes.gt(100).or(User.c().nickname.is_null())).filter(User.c().id.is_in([2, 3])).order_by(User.c().id)
+        assert names.pluck(User.c().name)? == ["Abigail", "James"]
+        assert User.query().filter(User.c().updated_at.expr().gt(User.c().created_at)).pluck(User.c().name)? == ["Jess"]
+        assert User.query().order_by(User.c().id.desc()).value(User.c().name)? == .Some("Jess")
+        assert User.query().filter(User.c().id.eq(3)).value(User.c().nickname)? == .Some(.None)
+        assert User.query().filter(User.c().votes.between(20, 150)).count()? == 3
+        assert User.query().filter(User.c().name.eq_if_some(.None)).count()? == 4
+        assert User.query().filter(User.c().name.contains("J%")).doesnt_exist()?
+    }
+}
+
+test "update writes only the changed columns and updated_at" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, Testing } {
+        laravel.db.unprepared(USERS)?
+        laravel.time.travel_to(at("2026-11-03T09:00:00Z")?)
+        let user = User.create(register("Taylor", "taylor@laravel.com"))?
+        let _ = laravel.db.table("users").update(laravel.db.values().set("email", "otwell@laravel.com"))?
+        laravel.time.travel_to(at("2026-11-03T10:00:00Z")?)
+        assert user.update { u => u.name = "Taylor Otwell"; u.nickname = .Some("taylor") }?
+        assert user.updated_at == at("2026-11-03T10:00:00Z")? && user.created_at == at("2026-11-03T09:00:00Z")?
+        let stored = User.find_or_fail(user.id)?
+        assert stored.name == "Taylor Otwell" && stored.nickname == .Some("taylor") && stored.updated_at == user.updated_at
+        // The update leaves the email that another write changed...
+        assert stored.email == "otwell@laravel.com" && user.email == "taylor@laravel.com"
+
+        user.refresh()?
+        laravel.time.travel_to(at("2026-11-03T11:00:00Z")?)
+        assert !user.update { u => u.name = "Taylor Otwell" }?
+        assert User.find_or_fail(user.id)?.updated_at == at("2026-11-03T10:00:00Z")?
+        assert user.update { u => u.nickname = .None }?
+        assert User.find_or_fail(user.id)? == user && user.nickname == .None
+
+        // An `updated_at` that the code sets stays...
+        let imported = at("2020-01-01T00:00:00Z")?
+        assert user.update { u => u.name = "T"; u.updated_at = imported }?
+        assert user.updated_at == imported && user.fresh()?.unwrap_or(user.clone()).updated_at == imported
+    }
+}
+
+test "save writes the fields that differ from the row" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, Testing } {
+        laravel.db.unprepared(USERS)?
+        let user = User.create(register("Taylor", "taylor@laravel.com"))?
+        user.name = "Otwell"
+        user.votes = 3
+        assert user.save()?
+        assert !user.save()?
+        assert User.find_or_fail(user.id)? == user && user.votes == 3
+        let gone = user.clone()
+        user.delete()?
+        gone.name = "Gone"
+        assert failure(try gone.save()).status == 404
+        assert gone.name == "Gone"
+    }
+}
+
+test "increment adds in the database and on the model" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, Testing } {
+        laravel.db.unprepared(USERS)?
+        laravel.time.travel_to(at("2026-11-03T09:00:00Z")?)
+        let user = User.create(register("Taylor", "taylor@laravel.com"))?
+        let stale = user.clone()
+        laravel.time.travel_to(at("2026-11-03T09:05:00Z")?)
+        laravel.model.increment(mut user, User.c().votes, 5)?
+        assert user.votes == 5 && user.updated_at == at("2026-11-03T09:05:00Z")?
+        laravel.model.decrement(mut stale, User.c().votes, 2)?
+        // The stale copy subtracts from the value it read, and the database from the one it holds...
+        assert stale.votes == -2
+        assert User.find_or_fail(user.id)?.votes == 3
+        assert User.query().increment(User.c().votes, 4)? == 1
+        assert User.query().decrement(User.c().votes, 1)? == 1
+        assert User.find_or_fail(user.id)?.votes == 6
+    }
+}
+
+test "delete, destroy, fresh and refresh" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, Testing } {
+        laravel.db.unprepared(USERS)?
+        let users = User.create_many([register("Taylor", "t@l.com"), register("Abigail", "a@l.com"), register("James", "j@l.com"), register("Jess", "s@l.com")])?
+        assert users.len() == 4
+        let _ = laravel.db.table("users").filter(laravel.db.col("id").eq(2i64)).update(laravel.db.values().set("votes", 7i64))?
+        let abigail = users[1].clone()
+        abigail.refresh()?
+        assert abigail.votes == 7
+        let taylor = users[0].clone()
+        taylor.delete()?
+        assert User.find(1)? == .None
+        assert User.destroy([3, 4, 99])? == 2
+        assert User.all()? == [abigail.clone()]
+        let copy = abigail.clone()
+        copy.delete()?
+        assert abigail.fresh()? == .None
+        assert failure(try abigail.refresh()).status == 404
+    }
+}
+
+test "first_or_create, update_or_create, upsert and insert" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, Testing } {
+        laravel.db.unprepared(USERS)?
+        let taylor = User.first_or_create(User.c().email.eq("taylor@laravel.com"), register("Taylor", "taylor@laravel.com"))?
+        assert User.first_or_create(User.c().email.eq("taylor@laravel.com"), register("Someone else", "taylor@laravel.com"))? == taylor
+        let updated = User.update_or_create(User.c().email.eq("taylor@laravel.com"), register("Taylor Otwell", "taylor@laravel.com"))?
+        assert (updated.id, updated.name) == (taylor.id, "Taylor Otwell")
+        assert User.update_or_create(User.c().email.eq("jess@laravel.com"), register("Jess", "jess@laravel.com"))?.id == 2
+
+        assert User.upsert([register("Jess Archer", "jess@laravel.com"), register("James", "james@laravel.com")], ["email"], ["name"])? == 2
+        assert User.query().order_by(User.c().id).pluck(User.c().name)? == ["Taylor Otwell", "Jess Archer", "James"]
+        assert User.insert([register("Nuno", "nuno@laravel.com"), register("Abigail", "abigail@laravel.com")])? == 2
+        assert User.insert([])? == 0
+        assert User.query().count()? == 5
+    }
+}
+
+test "find-or-create functions create from the condition's equalities and the values" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, Testing } {
+        laravel.db.unprepared(USERS)?
+        let name = laravel.model.Draft {}
+        name.set(User.c().name, "Jess")
+        let on = User.c().email.eq("jess@laravel.com").and(User.c().name.eq("From the condition")).and(User.c().votes.gt(5))
+        let jess: User = laravel.model.first_or_create(on, name)?
+        assert (jess.email, jess.name, jess.votes) == ("jess@laravel.com", "Jess", 0)
+
+        let either = User.c().email.eq("a@laravel.com").or(User.c().email.eq("b@laravel.com"))
+        assert failure(try laravel.model.first_or_create<User, laravel.model.Draft>(either, name)).message == "can't create a `User` without `email`"
+        assert failure(try laravel.model.create<User, laravel.model.Draft>(laravel.model.Draft {})).message == "can't create a `User` without `name` and `email`"
+        name.put("nmae", .Text("typo"))
+        assert failure(try laravel.model.create<User, laravel.model.Draft>(name)).message == "`User` has no column `nmae`"
+        assert User.query().count()? == 1
+    }
+}
+
+test "query writes set updated_at" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, Testing } {
+        laravel.db.unprepared(USERS)?
+        laravel.time.travel_to(at("2026-11-03T09:00:00Z")?)
+        let user = User.create(register("Taylor", "taylor@laravel.com"))?
+        laravel.time.travel_to(at("2026-11-03T10:00:00.5Z")?)
+        let taylor = User.query().filter(User.c().id.eq(user.id))
+        assert taylor.update(laravel.db.values().set("name", "Taylor Otwell"))? == 1
+        assert taylor.value(User.c().updated_at)? == .Some(at("2026-11-03T10:00:00.5Z")?)
+        let imported = at("2020-01-01T00:00:00Z")?
+        assert taylor.update(laravel.db.values().set("updated_at", imported))? == 1
+        assert taylor.value(User.c().updated_at)? == .Some(imported)
+        assert taylor.update(laravel.db.values())? == 0
+
+        laravel.time.travel_to(at("2026-11-03T11:00:00Z")?)
+        let _ = User.upsert([register("Taylor", "taylor@laravel.com"), register("Jess", "jess@laravel.com")], ["email"], ["name"])?
+        assert taylor.value(User.c().updated_at)? == .Some(at("2026-11-03T11:00:00Z")?)
+        assert taylor.value(User.c().created_at)? == .Some(at("2026-11-03T09:00:00Z")?)
+        // An ordered and limited query changes only the rows it selects...
+        assert User.query().order_by(User.c().id.desc()).limit(1).update(laravel.db.values().set("votes", 9i64))? == 1
+        assert User.query().order_by(User.c().id).pluck(User.c().votes)? == [0, 9]
+        assert User.query().order_by(User.c().id).limit(1).delete()? == 1
+        assert User.query().pluck(User.c().name)? == ["Jess"]
+    }
+}
+
+test "a model's JSON leaves out its hidden columns" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, Testing } {
+        laravel.db.unprepared(USERS)?
+        laravel.time.travel_to(at("2026-11-03T09:00:00Z")?)
+        let user = User.create(register("Taylor", "taylor@laravel.com"))?
+        assert std.json.encode(user) == "{\"id\":1,\"name\":\"Taylor\",\"email\":\"taylor@laravel.com\",\"votes\":0,\"nickname\":null,\"created_at\":\"2026-11-03T09:00:00Z\",\"updated_at\":\"2026-11-03T09:00:00Z\"}"
+        assert (try std.json.decode<User>(std.json.encode(user))).is_err()
+        let order = Order { id: "a\"b", total: 5 }
+        assert (try std.json.decode<Order>(std.json.encode(order))).ok() == .Some(order)
+        assert (std.json.decode<Vec<Order>>(" [ { \"total\" : 1, \"extra\": {\"x\": []}, \"id\": \"z\" } ] ") ?? []) == [Order { id: "z", total: 1 }]
+        assert (try std.json.decode<Order>("{\"id\":\"a\"}")).is_err()
+    }
+}

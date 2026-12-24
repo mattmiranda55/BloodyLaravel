@@ -1,0 +1,74 @@
+/// The JSON of paginators, which is Laravel's.
+namespace laravel.pagination
+
+impl std.Json for Link {
+    fn to_json(x: Link, mut out: [u8], mut at: u64) {
+        let first = true
+        std.json.put(mut out, mut at, "{")
+        member("url", x.url, mut first, mut out, mut at)
+        member("label", x.label, mut first, mut out, mut at)
+        // Laravel gives the entries for left out pages no page number at all.
+        if x.label != "..." { member("page", x.page, mut first, mut out, mut at) }
+        member("active", x.active, mut first, mut out, mut at)
+        std.json.put(mut out, mut at, "}")
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> Link fails { std.json.Bad } { written(bytes, at)? }
+    fn from_json_at(bytes: [u8], mut at: u64, _depth: u64) -> Link fails { std.json.Bad } { written(bytes, at)? }
+    fn absent() -> Link fails { std.json.Bad } { written([], 0)? }
+}
+
+impl<T: std.Json> std.Json for Paginator<T> {
+    fn to_json(x: Paginator<T>, mut out: [u8], mut at: u64) {
+        let (from, to) = range_of(x.pages, x.items.len())
+        let first = true
+        std.json.put(mut out, mut at, "{")
+        member("current_page", x.current_page(), mut first, mut out, mut at)
+        member("data", x.items, mut first, mut out, mut at)
+        member("first_page_url", x.url(1), mut first, mut out, mut at)
+        member("from", from, mut first, mut out, mut at)
+        member("last_page", x.last_page(), mut first, mut out, mut at)
+        member("last_page_url", x.url(x.last_page()), mut first, mut out, mut at)
+        member("links", x.links(), mut first, mut out, mut at)
+        member("next_page_url", x.next_page_url(), mut first, mut out, mut at)
+        member("path", x.pages.path, mut first, mut out, mut at)
+        member("per_page", x.per_page(), mut first, mut out, mut at)
+        member("prev_page_url", x.previous_page_url(), mut first, mut out, mut at)
+        member("to", to, mut first, mut out, mut at)
+        member("total", x.total, mut first, mut out, mut at)
+        std.json.put(mut out, mut at, "}")
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> Paginator<T> fails { std.json.Bad } { written(bytes, at)? }
+    fn from_json_at(bytes: [u8], mut at: u64, _depth: u64) -> Paginator<T> fails { std.json.Bad } { written(bytes, at)? }
+    fn absent() -> Paginator<T> fails { std.json.Bad } { written([], 0)? }
+}
+
+impl<T: std.Json> std.Json for SimplePaginator<T> {
+    fn to_json(x: SimplePaginator<T>, mut out: [u8], mut at: u64) {
+        let (from, to) = range_of(x.pages, x.items.len())
+        let first = true
+        std.json.put(mut out, mut at, "{")
+        member("current_page", x.current_page(), mut first, mut out, mut at)
+        member("current_page_url", x.url(x.current_page()), mut first, mut out, mut at)
+        member("data", x.items, mut first, mut out, mut at)
+        member("first_page_url", x.url(1), mut first, mut out, mut at)
+        member("from", from, mut first, mut out, mut at)
+        member("next_page_url", x.next_page_url(), mut first, mut out, mut at)
+        member("path", x.pages.path, mut first, mut out, mut at)
+        member("per_page", x.per_page(), mut first, mut out, mut at)
+        member("prev_page_url", x.previous_page_url(), mut first, mut out, mut at)
+        member("to", to, mut first, mut out, mut at)
+        std.json.put(mut out, mut at, "}")
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> SimplePaginator<T> fails { std.json.Bad } { written(bytes, at)? }
+    fn from_json_at(bytes: [u8], mut at: u64, _depth: u64) -> SimplePaginator<T> fails { std.json.Bad } { written(bytes, at)? }
+    fn absent() -> SimplePaginator<T> fails { std.json.Bad } { written([], 0)? }
+}
+
+priv fn member<V: std.Json>(name: str, value: V, mut first: bool, mut out: [u8], mut at: u64) {
+    laravel.model.internal.put_member(name, value, mut first, mut out, mut at)
+}
+
+/// Paginators are only for output.
+priv fn written<T>(_bytes: [u8], at: u64) -> T fails { std.json.Bad } {
+    fail std.json.Bad { at, field: .None, expected: "a value that can be read; paginators are only written", found: .Other }
+}

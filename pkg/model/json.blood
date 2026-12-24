@@ -1,0 +1,127 @@
+/// How a derived model reads and writes JSON. The code a derive makes calls these.
+namespace laravel.model
+
+/// Starts a member of an object: a comma unless it's the first, its name, and a colon.
+priv fn put_name(name: str, mut first: bool, mut out: [u8], mut at: u64) {
+    if !first { std.json.put(mut out, mut at, ",") }
+    first = false
+    std.Json.to_json(name, mut out, mut at)
+    std.json.put(mut out, mut at, ":")
+}
+
+/// Writes a column.
+pub fn laravel.model.internal.put_member<T: std.Json>(name: str, value: T, mut first: bool, mut out: [u8], mut at: u64) {
+    put_name(name, mut first, mut out, mut at)
+    T.to_json(value, mut out, mut at)
+}
+
+/// Where the value of each member of a JSON object starts.
+pub struct laravel.model.internal.Members {
+    items: Vec<(str, u64)> = []
+    start: u64 = 0
+    depth: u64 = 0
+}
+
+priv fn laravel.model.internal.Members.has(members: laravel.model.internal.Members, name: str) -> bool {
+    for (found, _) in members.items { if found == name { return true } }
+    false
+}
+
+priv fn expected(at: u64, what: str, bytes: [u8]) -> std.json.Bad {
+    let p = at
+    std.json.Bad { at, field: .None, expected: what.clone(), found: std.json.lex(bytes, mut p) }
+}
+
+/// Reads past an object at `at`, noting its members.
+pub fn laravel.model.internal.members(bytes: [u8], mut at: u64, depth: u64) -> laravel.model.internal.Members fails { std.json.Bad } {
+    let start = std.json.skip_ws(bytes, at)
+    let out = laravel.model.internal.Members { start, depth: depth + 1 }
+    if start >= bytes.len || bytes[start] != '{' { fail expected(start, "an object", bytes) }
+    let p = std.json.skip_ws(bytes, start + 1)
+    if p < bytes.len && bytes[p] == '}' {
+        at = p + 1
+        return out
+    }
+    while true {
+        p = std.json.skip_ws(bytes, p)
+        let name = std.json.get_str(bytes, mut p)?
+        p = std.json.skip_ws(bytes, p)
+        if p >= bytes.len || bytes[p] != ':' { fail expected(p, "`:`", bytes) }
+        p = std.json.skip_ws(bytes, p + 1)
+        for (seen, _) in out.items { if seen == name { fail std.json.Bad { at: p, field: .Some(name), expected: "one value", found: .Other } } }
+        out.items.push((name, p))
+        std.json.skip_value_at(bytes, mut p, depth + 1)?
+        p = std.json.skip_ws(bytes, p)
+        if p >= bytes.len { fail expected(p, "`,` or `}`", bytes) }
+        if bytes[p] == '}' {
+            at = p + 1
+            return out
+        }
+        if bytes[p] != ',' { fail expected(p, "`,` or `}`", bytes) }
+        p += 1
+    }
+    out
+}
+
+/// Reads a column. One that may be `NULL` may be missing too.
+pub fn laravel.model.internal.member<T: std.Json>(bytes: [u8], members: laravel.model.internal.Members, name: str, optional: bool) -> T fails { std.json.Bad } {
+    for (found, at) in members.items {
+        if found == name {
+            let p = at
+            return T.from_json_at(bytes, mut p, members.depth)?
+        }
+    }
+    if !optional { fail std.json.Bad { at: members.start, field: .Some(name.clone()), expected: "a value", found: .Missing } }
+    T.absent()?
+}
+
+/// A hidden column isn't in the JSON, so a model that has one can't be read back.
+pub fn laravel.model.internal.hidden_member<T>(members: laravel.model.internal.Members, name: str) -> T fails { std.json.Bad } {
+    fail std.json.Bad { at: members.start, field: .Some(name.clone()), expected: "a model without hidden columns", found: .Missing }
+}
+
+/// Fails, because a model is never left out.
+pub fn laravel.model.internal.absent_model<T>() -> T fails { std.json.Bad } {
+    fail std.json.Bad { at: 0, field: .None, expected: "an object", found: .Missing }
+}
+
+/// A UUID in JSON, as its text. `std.Uuid` doesn't implement `std.Json`, and only its own package can
+/// add that.
+@derive(Copy)
+pub struct laravel.model.internal.UuidText { pub id: std.Uuid }
+
+impl std.Json for laravel.model.internal.UuidText {
+    fn to_json(x: laravel.model.internal.UuidText, mut out: [u8], mut at: u64) { std.Json.to_json(x.id.text(), mut out, mut at) }
+    fn from_json(bytes: [u8], mut at: u64) -> laravel.model.internal.UuidText fails { std.json.Bad } { std.Json.from_json_at(bytes, mut at, 0)? }
+    fn from_json_at(bytes: [u8], mut at: u64, _depth: u64) -> laravel.model.internal.UuidText fails { std.json.Bad } {
+        let start = at
+        let text = std.json.get_str(bytes, mut at)?
+        let id = std.Uuid.parse(text) catch { _ => fail std.json.Bad { at: start, field: .None, expected: "a UUID", found: .Str } }
+        laravel.model.internal.UuidText { id }
+    }
+    fn absent() -> laravel.model.internal.UuidText fails { std.json.Bad } { fail std.json.Bad { at: 0, field: .None, expected: "a UUID", found: .Missing } }
+}
+
+/// Writes a column that holds a UUID.
+pub fn laravel.model.internal.put_uuid(name: str, value: std.Uuid, mut first: bool, mut out: [u8], mut at: u64) {
+    laravel.model.internal.put_member(name, laravel.model.internal.UuidText { id: value }, mut first, mut out, mut at)
+}
+
+/// Writes a column that may hold a UUID.
+pub fn laravel.model.internal.put_maybe_uuid(name: str, value: Option<std.Uuid>, mut first: bool, mut out: [u8], mut at: u64) {
+    let text: Option<str> = match value { .Some(id) => .Some(id.text()), .None => .None }
+    laravel.model.internal.put_member(name, text, mut first, mut out, mut at)
+}
+
+/// Reads a column that holds a UUID.
+pub fn laravel.model.internal.uuid_member(bytes: [u8], members: laravel.model.internal.Members, name: str) -> std.Uuid fails { std.json.Bad } {
+    laravel.model.internal.member<laravel.model.internal.UuidText>(bytes, members, name, false)?.id
+}
+
+/// Reads a column that may hold a UUID.
+pub fn laravel.model.internal.maybe_uuid_member(bytes: [u8], members: laravel.model.internal.Members, name: str) -> Option<std.Uuid> fails { std.json.Bad } {
+    match laravel.model.internal.member<Option<laravel.model.internal.UuidText>>(bytes, members, name, true)? {
+        .Some(found) => .Some(found.id)
+        .None => .None
+    }
+}

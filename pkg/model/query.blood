@@ -1,0 +1,201 @@
+/// Queries for models.
+namespace laravel.model
+
+/// Which rows a query of a model with a `soft_delete` column sees.
+@derive(Copy, Eq, Show)
+pub enum Trashed { Without, With, Only }
+
+/// A query whose rows are models. Like the query builder's own, it's an ordinary value.
+pub struct Query<M> {
+    pub base: laravel.db.Query
+    pub trashed: Trashed = .Without
+}
+
+/// Starts a query for the rows of `M`: `Post.query()`.
+pub fn query<M: Model>() -> Query<M> { Query { base: laravel.db.table(M.meta().table) } }
+
+/// Applies a function to the query, so a scope reads like a method:
+/// `Post.query().scope(published)`, where `published` takes and returns a `Query<Post>`.
+pub fn Query.scope<M>(move q: Query<M>, apply: (move Query<M>) -> Query<M>) -> Query<M> { apply(move q) }
+
+/// Changes the query builder's query under this one, for the clauses this type has no method for.
+pub fn Query.tap<M>(move q: Query<M>, change: (move laravel.db.Query) -> laravel.db.Query) -> Query<M> {
+    q.base = change(q.base.clone())
+    q
+}
+
+/// Keeps the rows that meet a condition. A `.None` condition changes nothing.
+pub fn Query.filter<M, C: laravel.db.IntoCondition>(move q: Query<M>, condition: C) -> Query<M> { q.base = q.base.filter(condition); q }
+pub fn Query.join<M, S: laravel.db.IntoSource, C: laravel.db.IntoCondition>(move q: Query<M>, source: S, on: C) -> Query<M> { q.base = q.base.join(source, on); q }
+pub fn Query.left_join<M, S: laravel.db.IntoSource, C: laravel.db.IntoCondition>(move q: Query<M>, source: S, on: C) -> Query<M> { q.base = q.base.left_join(source, on); q }
+pub fn Query.order_by<M, O: laravel.db.IntoOrder>(move q: Query<M>, order: O) -> Query<M> { q.base = q.base.order_by(order); q }
+/// Newest first, by a column such as `Post.c().created_at`.
+pub fn Query.latest<M, C: laravel.db.IntoColumn>(move q: Query<M>, column: C) -> Query<M> { q.base = q.base.latest(column); q }
+/// Oldest first.
+pub fn Query.oldest<M, C: laravel.db.IntoColumn>(move q: Query<M>, column: C) -> Query<M> { q.base = q.base.oldest(column); q }
+pub fn Query.unordered<M>(move q: Query<M>) -> Query<M> { q.base = q.base.unordered(); q }
+pub fn Query.limit<M>(move q: Query<M>, limit: u64) -> Query<M> { q.base = q.base.limit(limit); q }
+pub fn Query.offset<M>(move q: Query<M>, offset: u64) -> Query<M> { q.base = q.base.offset(offset); q }
+
+/// Includes the rows that are marked as deleted.
+pub fn Query.with_trashed<M>(move q: Query<M>) -> Query<M> { q.trashed = .With; q }
+/// Only the rows that are marked as deleted.
+pub fn Query.only_trashed<M>(move q: Query<M>) -> Query<M> { q.trashed = .Only; q }
+
+/// The same query with other clauses, such as another limit.
+pub fn Query.on<M>(q: Query<M>, move base: laravel.db.Query) -> Query<M> {
+    let out = q.clone()
+    out.base = base
+    out
+}
+
+/// The query as the query builder runs it, with the condition on deleted rows and only the model's
+/// columns.
+pub fn Query.to_base<M: Model>(q: Query<M>) -> laravel.db.Query {
+    let meta = M.meta()
+    let out = q.base.clone()
+    if meta.deleted_at != "" {
+        let deleted = laravel.db.column_of(meta.table, meta.deleted_at)
+        match q.trashed {
+            .Without => { out = out.filter(deleted.is_null()) }
+            .Only => { out = out.filter(deleted.is_not_null()) }
+            .With => {}
+        }
+    }
+    if out.columns.is_empty() && !out.joins.is_empty() { out = out.select([laravel.db.column_of(meta.table, "*")]) }
+    out
+}
+
+/// The rows a query returned, as models.
+priv fn hydrate<M: Model>(rows: sql.Rows) -> Vec<M> fails { laravel.Error } {
+    let out: Vec<M> = []
+    for row in rows.items { out.push(M.read(rows.columns, row.vals)?) }
+    out
+}
+
+/// Every model that matches.
+pub fn Query.get<M: Model>(q: Query<M>) -> Vec<M> needs { sql.Db } fails { laravel.Error } {
+    hydrate<M>(q.to_base().to_sql(laravel.db.driver()?)?.rows()?)?
+}
+
+/// The first model that matches.
+pub fn Query.first<M: Model>(q: Query<M>) -> Option<M> needs { sql.Db } fails { laravel.Error } {
+    let models = q.clone().limit(1).get()?
+    (try models.pop()).ok()
+}
+
+/// The first model that matches, or a 404.
+pub fn Query.first_or_fail<M: Model>(q: Query<M>) -> M needs { sql.Db } fails { laravel.Error } {
+    q.first()? ?? fail model_not_found(M.meta().name)
+}
+
+/// The model with this key among those that match.
+pub fn Query.find<M: Model, K: laravel.db.IntoExpr>(q: Query<M>, key: K) -> Option<M> needs { sql.Db } fails { laravel.Error } {
+    q.clone().filter(key_column<M>().eq(key)).first()?
+}
+
+/// The model with this key among those that match, or a 404.
+pub fn Query.find_or_fail<M: Model, K: laravel.db.IntoExpr>(q: Query<M>, key: K) -> M needs { sql.Db } fails { laravel.Error } {
+    q.find(key)? ?? fail model_not_found(M.meta().name, .Some(key_text(laravel.model.internal.value_of(key))))
+}
+
+/// The models with these keys among those that match, in no particular order.
+pub fn Query.find_many<M: Model, K: laravel.db.IntoExpr>(q: Query<M>, keys: [K]) -> Vec<M> needs { sql.Db } fails { laravel.Error } {
+    if keys.len == 0 { return [] }
+    q.clone().filter(key_column<M>().is_in(keys)).get()?
+}
+
+/// The only model that matches. Fails when there is none, or more than one.
+pub fn Query.sole<M: Model>(q: Query<M>) -> M needs { sql.Db } fails { laravel.Error } {
+    let models = q.clone().limit(2).get()?
+    if models.len() > 1 { fail laravel.db.multiple_records_found() }
+    models.pop() ?? fail model_not_found(M.meta().name)
+}
+
+pub fn Query.count<M: Model>(q: Query<M>) -> u64 needs { sql.Db } fails { laravel.Error } { q.to_base().count()? }
+pub fn Query.exists<M: Model>(q: Query<M>) -> bool needs { sql.Db } fails { laravel.Error } { q.to_base().exists()? }
+pub fn Query.doesnt_exist<M: Model>(q: Query<M>) -> bool needs { sql.Db } fails { laravel.Error } { !q.exists()? }
+
+/// The values of one column.
+pub fn Query.pluck<M: Model, T, V: laravel.db.Decode>(q: Query<M>, column: Column<T, V>) -> Vec<V> needs { sql.Db } fails { laravel.Error } {
+    q.to_base().select([column.expr().alias(column.name)]).pluck<V>(column.name)?
+}
+
+/// One column of the first row.
+pub fn Query.value<M: Model, T, V: laravel.db.Decode>(q: Query<M>, column: Column<T, V>) -> Option<V> needs { sql.Db } fails { laravel.Error } {
+    let values = q.clone().limit(1).pluck(column)?
+    (try values.pop()).ok()
+}
+
+/// The key's column, qualified with its table.
+priv fn key_column<M: Model>() -> laravel.db.Expr {
+    let meta = M.meta()
+    laravel.db.column_of(meta.table, meta.key)
+}
+
+/// A key as text, for messages and for matching rows of two tables whose key columns differ in type.
+priv fn key_text(key: laravel.db.Value) -> str {
+    match key {
+        .Text(text) => text.clone()
+        .Integer(n) => "$n"
+        .Unsigned(n) => "$n"
+        .Uuid(id) => id.text()
+        _ => key.to_json()
+    }
+}
+
+/// The query for the rows that an update or a delete changes. A query with joins, an order or a limit
+/// becomes one for the keys it selects, read through a derived table because MySQL can't change a
+/// table that a subquery reads directly.
+priv fn Query.writable<M: Model>(q: Query<M>) -> laravel.db.Query {
+    let base = q.to_base()
+    let plain = base.joins.is_empty() && base.orders.is_empty() && base.row_limit.is_none() && base.row_offset.is_none()
+    if plain { return base }
+    let keys = laravel.db.table(laravel.db.sub(base.select([key_column<M>().alias("laravel_key")]), "laravel_keys")).select(["laravel_key"])
+    laravel.db.table(M.meta().table).filter(key_column<M>().is_in_query(keys))
+}
+
+/// Updates every row that matches without reading it, and returns how many it changed. It also sets
+/// `updated_at`, and runs no [[Events]]. Without values it runs no query.
+///
+///     Post.query().filter(Post.c().votes.gt(100)).update(laravel.db.values().set("featured", true))?
+pub fn Query.update<M: Model>(q: Query<M>, move set: laravel.db.Values) -> u64 needs { sql.Db, std.sys.Clock } fails { laravel.Error } {
+    if set.is_empty() { return 0 }
+    if M.meta().updated_at && set.get("updated_at").is_none() { set = set.set("updated_at", laravel.now()) }
+    q.writable().update(set)?
+}
+
+/// Adds `amount` to a column of every row that matches.
+pub fn Query.increment<M: Model, T: laravel.db.IntoExpr, V>(q: Query<M>, column: Column<T, V>, amount: T) -> u64 needs { sql.Db, std.sys.Clock } fails { laravel.Error } {
+    q.update(laravel.db.values().set(column.name, laravel.db.col(column.name).plus(amount)))?
+}
+
+/// Subtracts `amount` from a column of every row that matches.
+pub fn Query.decrement<M: Model, T: laravel.db.IntoExpr, V>(q: Query<M>, column: Column<T, V>, amount: T) -> u64 needs { sql.Db, std.sys.Clock } fails { laravel.Error } {
+    q.update(laravel.db.values().set(column.name, laravel.db.col(column.name).minus(amount)))?
+}
+
+/// Deletes every row that matches without reading it, and returns how many. It runs no [[Events]]. A
+/// model with a `soft_delete` column marks the rows instead.
+pub fn Query.delete<M: Model>(q: Query<M>) -> u64 needs { sql.Db, std.sys.Clock } fails { laravel.Error } {
+    let deleted_at = M.meta().deleted_at
+    if deleted_at != "" { return q.update(laravel.db.values().set(deleted_at, laravel.now()))? }
+    q.writable().delete()?
+}
+
+/// Removes every row that matches, also those of a model with a `soft_delete` column.
+pub fn Query.force_delete<M: Model>(q: Query<M>) -> u64 needs { sql.Db } fails { laravel.Error } { q.writable().delete()? }
+
+/// Brings back every row that matches and is marked as deleted.
+pub fn Query.restore<M: Model>(q: Query<M>) -> u64 needs { sql.Db, std.sys.Clock } fails { laravel.Error } {
+    let deleted_at = soft_delete_column<M>()?
+    let trashed = q.clone()
+    trashed.trashed = .Only
+    trashed.update(laravel.db.values().set(deleted_at, laravel.db.Value.Null))?
+}
+
+priv fn soft_delete_column<M: Model>() -> str fails { laravel.Error } {
+    let meta = M.meta()
+    if meta.deleted_at == "" { fail laravel.Error.msg("`${meta.name}` has no field marked `@laravel.model.Model(soft_delete: true)`") }
+    meta.deleted_at
+}

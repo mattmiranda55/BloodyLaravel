@@ -1,0 +1,84 @@
+/// The values a create or an update is about to write.
+namespace laravel.model
+
+/// Column values that are about to be written, by column. [[Events.creating]] can change them.
+@derive(Eq, Show)
+pub struct Draft {
+    pub entries: Vec<(str, laravel.db.Value)> = []
+}
+
+/// Something that gives values to a model's columns: a model's `New`, a [[Draft]], or an input struct
+/// that derives it.
+pub trait Fill {
+    fn fill(values: Self) -> Draft
+}
+
+impl Fill for Draft { fn fill(values: Draft) -> Draft { values.clone() } }
+
+/// The value of `column`, or `.None` when the draft doesn't set it.
+pub fn Draft.value(draft: Draft, column: str) -> Option<laravel.db.Value> {
+    for (name, value) in draft.entries { if name == column { return .Some(value.clone()) } }
+    .None
+}
+
+/// The value of a typed column, or `.None` when the draft doesn't set it or sets it to `NULL`.
+pub fn Draft.get<T: laravel.db.Decode, V>(draft: Draft, column: Column<T, V>) -> Option<T> fails { laravel.Error } {
+    match draft.value(column.name) {
+        .Some(value) => {
+            let cell = value.to_val(.Sqlite)?
+            laravel.db.Decode.decode<Option<T>>(cell)?
+        }
+        .None => .None
+    }
+}
+
+/// Gives a typed column a value, replacing the one it has.
+pub fn Draft.set<T, V: laravel.db.IntoExpr>(mut draft: Draft, column: Column<T, V>, value: V) {
+    draft.put(column.name, laravel.model.internal.value_of(value))
+}
+
+/// Gives the column called `name` a value, replacing the one it has.
+pub fn Draft.put(mut draft: Draft, name: str, move value: laravel.db.Value) {
+    for i in 0..draft.entries.len() {
+        if draft.entries[i].0 == name {
+            draft.entries[i].1 = value
+            return
+        }
+    }
+    draft.entries.push((name.clone(), value))
+}
+
+/// Adds the values of `other`, which win.
+pub fn Draft.merge(mut draft: Draft, other: Draft) {
+    for (name, value) in other.entries { draft.put(name, value.clone()) }
+}
+
+/// The draft as a row for the query builder.
+pub fn Draft.to_values(draft: Draft) -> laravel.db.Values {
+    let out = laravel.db.values()
+    for (name, value) in draft.entries { out.put(.Column(laravel.db.ColumnRef { qualifiers: [], name: name.clone() }), .Value(value.clone())) }
+    out
+}
+
+/// The value a column of type `T` binds. Only a type whose expression isn't a value gives `NULL`.
+pub fn laravel.model.internal.value_of<T: laravel.db.IntoExpr>(value: T) -> laravel.db.Value {
+    match T.into_expr(value) {
+        .Value(v) => v
+        _ => .Null
+    }
+}
+
+/// Adds a column to a draft that doesn't have it yet.
+pub fn laravel.model.internal.set<T: laravel.db.IntoExpr>(mut draft: Draft, column: str, value: T) {
+    draft.entries.push((column.clone(), laravel.model.internal.value_of(value)))
+}
+
+/// Adds a column that has a value.
+pub fn laravel.model.internal.set_some<T: laravel.db.IntoExpr>(mut draft: Draft, column: str, value: Option<T>) {
+    if value is .Some(v) { laravel.model.internal.set(mut draft, column, v) }
+}
+
+/// Gives a field the value of a cell.
+pub fn laravel.model.internal.assign<T: laravel.db.Decode>(mut field: T, cell: sql.Val) fails { laravel.Error } {
+    field = T.decode(cell)?
+}

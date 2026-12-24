@@ -1,0 +1,191 @@
+namespace laravel.model.tests
+
+priv const ARTICLES: str = """
+create table articles (id integer primary key, user_id integer not null, title text not null, slug text not null, locked integer not null default 0, archived integer not null default 0);
+"""
+
+@derive(Eq, Show, laravel.model.Model)
+priv struct Article {
+    id: i64
+    user_id: i64
+    title: str
+    @laravel.model.Model(default: true) slug: str
+    @laravel.model.Model(default: true) locked: bool
+    @laravel.model.Model(default: true) archived: bool
+}
+
+priv service Log {
+    fn note(line: str)
+    fn lines() -> Vec<str>
+}
+
+priv layer Log.Memory: Log {
+    let kept: Shared<Mutex<Vec<str>>> = Shared.new_mutex<Vec<str>>([])
+
+    fn note(line: str) { Shared.with_mutex(kept) { mut lines => lines.push(line.clone()) } }
+    /// The lines since the last call.
+    fn lines() -> Vec<str> {
+        Shared.with_mutex(kept) { mut lines => {
+            let out = lines.clone()
+            lines.clear()
+            out
+        } }
+    }
+}
+
+priv fn slug(author: i64, title: str) -> str fails { laravel.Error } {
+    if title == "Forbidden" { fail laravel.abort_with(422, "That title is forbidden.") }
+    "$author-${laravel.str.slug(title)}"
+}
+
+/// The hooks and listeners of these tests.
+priv layer Observers: laravel.model.Events needs { Log } {
+    fn creating(model: str, mut draft: laravel.model.Draft) fails { laravel.Error } {
+        if model != "Article" { return }
+        Log.note("create")
+        let title = draft.get(Article.c().title)? ?? ""
+        let author = draft.get(Article.c().user_id)? ?? 0
+        draft.set(Article.c().slug, slug(author, title)?)
+    }
+    fn updating(model: laravel.model.Snapshot, changes: laravel.model.Changes, mut extra: laravel.model.Draft) fails { laravel.Error } {
+        match model.model {
+            "Article" => {
+                Log.note("update ${std.text.join(changes.columns(), ", ")}")
+                let article: Article = model.to()?
+                if changes.has(Article.c().locked) && !article.locked { extra.set(Article.c().locked, true) }
+                if changes.has(Article.c().title) {
+                    extra.set(Article.c().title, article.title.trim())
+                    extra.set(Article.c().slug, slug(article.user_id, article.title.trim())?)
+                }
+            }
+            "User" => {
+                if model.to<User>()?.votes > 1000 { extra.set(User.c().votes, 1000) }
+            }
+            _ => {}
+        }
+    }
+    fn deleting(model: laravel.model.Snapshot) fails { laravel.Error } {
+        if model.model == "Article" && model.to<Article>()?.locked { fail laravel.abort(409) }
+    }
+    fn created(model: laravel.model.Snapshot) fails { laravel.Error } { Log.note("created ${named(model)?}") }
+    fn updated(model: laravel.model.Snapshot, changes: laravel.model.Changes) fails { laravel.Error } {
+        Log.note("updated ${named(model)?} ${std.text.join(changes.columns(), ", ")}")
+        if model.model == "User" && model.to<User>()?.name == "Listener fails" { fail laravel.abort(503) }
+    }
+    fn deleted(model: laravel.model.Snapshot) fails { laravel.Error } { Log.note("deleted ${named(model)?}") }
+}
+
+priv fn named(model: laravel.model.Snapshot) -> str fails { laravel.Error } {
+    if model.model == "User" { model.to<User>()?.name } else { model.to<Article>()?.slug }
+}
+
+priv bundle Hooked = { laravel.time.Travel.Clock, Log.Memory, Observers, sql.sqlite.Memory }
+
+test "each write tells its event once with the model" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, Hooked } {
+        laravel.db.unprepared(USERS)?
+        laravel.time.travel_to(at("2026-11-03T09:00:00Z")?)
+        let taylor = User.create(register("Taylor", "taylor@laravel.com"))?
+        assert Log.lines() == ["created Taylor"]
+        laravel.time.travel_to(at("2026-11-03T10:00:00Z")?)
+        let _ = taylor.update { u => u.name = "Otwell" }?
+        assert Log.lines() == ["updated Otwell name, updated_at"]
+        let _ = taylor.update { u => u.name = "Otwell" }?
+        assert Log.lines().is_empty()
+        laravel.model.increment(mut taylor, User.c().votes, 5)?
+        assert Log.lines() == ["updated Otwell votes"]
+        // The `updating` hook's value replaces the increment...
+        laravel.model.increment(mut taylor, User.c().votes, 5000)?
+        assert taylor.votes == 1000 && User.find_or_fail(taylor.id)?.votes == 1000
+        let _ = Log.lines()
+        taylor.delete()?
+        assert Log.lines() == ["deleted Otwell"]
+        let _ = User.create_many([register("Abigail", "a@l.com"), register("James", "j@l.com")])?
+        let _ = Log.lines()
+        assert User.destroy([2, 3, 4])? == 2
+        assert Log.lines() == ["deleted Abigail", "deleted James"]
+    }
+}
+
+test "creating and updating set columns that the write stores" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, Hooked } {
+        laravel.db.unprepared(ARTICLES)?
+        let article = Article.create(Article.New { user_id: 1, title: "Hello World" })?
+        assert article.slug == "1-hello-world" && Article.find_or_fail(article.id)? == article
+        assert Log.lines() == ["create", "created 1-hello-world"]
+        let _ = article.update { a => a.title = "  Second Draft " }?
+        assert article.title == "Second Draft" && article.slug == "1-second-draft"
+        assert Article.find_or_fail(article.id)? == article
+        assert Log.lines() == ["update title", "updated 1-second-draft title, slug"]
+        let _ = article.update { a => a.locked = true }?
+        // The hook sets the column back, so nothing changed...
+        assert !article.update { a => a.locked = false }?
+        assert article.locked
+        assert Log.lines() == ["update locked", "updated 1-second-draft locked", "update locked"]
+    }
+}
+
+test "a hook's failure stops the write and reaches the caller" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, Hooked } {
+        laravel.db.unprepared(ARTICLES)?
+        let error = failure(try Article.create(Article.New { user_id: 1, title: "Forbidden" }))
+        assert (error.status, error.message) == (422, "That title is forbidden.")
+        assert Article.query().count()? == 0
+        let article = Article.create(Article.New { user_id: 1, title: "Hello", locked: .Some(true) })?
+        assert failure(try article.update { a => a.title = "Forbidden" }).status == 422
+        assert article.title == "Hello" && Article.find_or_fail(article.id)? == article
+        assert (try article.delete()) is .Err(e) && e.status == 409
+        assert failure(try Article.destroy([article.id])).status == 409
+        assert Article.find(article.id)? is .Some(_)
+    }
+}
+
+test "a failed update can be tried again, and a failed listener keeps the values" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, Hooked } {
+        laravel.db.unprepared(USERS)?
+        let alice = User.create(register("Alice", "alice@laravel.com"))?
+        let bob = User.create(register("Bob", "bob@laravel.com"))?
+        assert laravel.db.is_unique_violation(failure(try alice.update { u => u.email = "bob@laravel.com" }))
+        assert alice.email == "alice@laravel.com"
+        bob.delete()?
+        assert alice.update { u => u.email = "bob@laravel.com" }?
+        assert User.find_or_fail(alice.id)?.email == "bob@laravel.com"
+        assert failure(try alice.update { u => u.name = "Listener fails" }).status == 503
+        assert alice.name == "Listener fails" && User.find_or_fail(alice.id)?.name == "Listener fails"
+    }
+}
+
+test "muting events still runs the hooks, and query writes tell none" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, Hooked } {
+        laravel.db.unprepared(USERS)?
+        laravel.db.unprepared(ARTICLES)?
+        provide { laravel.model.Events.Muted } {
+            let article = Article.create(Article.New { user_id: 1, title: "Muted" })?
+            assert article.slug == "1-muted"
+            let _ = article.update { a => a.title = "Quiet" }?
+            article.delete()?
+        }
+        assert Log.lines() == ["create", "update title"]
+        let _ = User.insert([register("Taylor", "taylor@laravel.com")])?
+        let _ = User.upsert([register("Abigail", "a@l.com"), register("Taylor", "taylor@laravel.com")], ["email"], ["name"])?
+        let _ = User.query().increment(User.c().votes, 1)?
+        let _ = User.query().filter(User.c().name.eq("Abigail")).delete()?
+        assert Log.lines().is_empty() && User.query().count()? == 1
+    }
+}
+
+test "changes read typed values from before and after the update" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, Testing } {
+        laravel.db.unprepared(USERS)?
+        let user = User.create(register("Taylor", "taylor@laravel.com"))?
+        let _ = user.update { u => u.nickname = .Some("otwell"); u.votes = 3 }?
+        let events = laravel.model.Recorded.events()
+        assert laravel.model.created_models() == ["User"]
+        let .Updated { model, changes } = events[1] else { fail laravel.Error.msg("not an update") }
+        assert model.to<User>()? == user
+        assert changes.old(User.c().nickname)? == .Some(.None) && changes.new(User.c().nickname)? == .Some(.Some("otwell"))
+        assert changes.old(User.c().votes)? == .Some(0) && changes.new(User.c().votes)? == .Some(3)
+        assert !changes.has(User.c().name) && changes.old(User.c().name)? == .None
+        assert (try model.to<Article>()) is .Err(e) && e.message == "this snapshot is a `User`, not a `Article`"
+    }
+}

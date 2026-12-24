@@ -1,0 +1,359 @@
+/// Reading and writing one model. The functions a derive makes, such as `Post.find`, call these.
+namespace laravel.model
+
+/// Every row of the table.
+pub fn all<M: Model>() -> Vec<M> needs { sql.Db } fails { laravel.Error } { query<M>().get()? }
+
+/// The model with this key.
+pub fn find<M: Model, K: laravel.db.IntoExpr>(key: K) -> Option<M> needs { sql.Db } fails { laravel.Error } { query<M>().find(key)? }
+
+/// The model with this key, or a 404.
+pub fn find_or_fail<M: Model, K: laravel.db.IntoExpr>(key: K) -> M needs { sql.Db } fails { laravel.Error } { query<M>().find_or_fail(key)? }
+
+/// The models with these keys, in no particular order.
+pub fn find_many<M: Model, K: laravel.db.IntoExpr>(keys: [K]) -> Vec<M> needs { sql.Db } fails { laravel.Error } { query<M>().find_many(keys)? }
+
+/// Joins names into `a`, `a and b`, or `a, b, and c`.
+priv fn listed(names: Vec<str>) -> str {
+    let n = names.len()
+    let out = ""
+    for i in 0..n {
+        if i > 0 { out.push(if n == 2 { " and " } else if i + 1 == n { ", and " } else { ", " }) }
+        out.push("`${names[i]}`")
+    }
+    out
+}
+
+/// Fails unless the draft has every column a create needs, and only columns of the model.
+priv fn check(meta: Meta, draft: Draft) fails { laravel.Error } {
+    for (name, _) in draft.entries {
+        let known = false
+        for field in meta.fields { if field.name == name { known = true } }
+        if !known { fail laravel.Error.msg("`${meta.name}` has no column `$name`") }
+    }
+    let missing: Vec<str> = []
+    for field in meta.fields {
+        let required = field.required || (field.name == meta.key && meta.key_source == .Input)
+        if required && draft.value(field.name).is_none() { missing.push(field.name.clone()) }
+    }
+    if !missing.is_empty() { fail laravel.Error.msg("can't create a `${meta.name}` without ${listed(missing)}") }
+}
+
+/// Gives a new row its key and timestamps, unless the draft sets them.
+priv fn complete(meta: Meta, mut draft: Draft) needs { std.sys.Clock, std.sys.Random } fails { laravel.Error } {
+    check(meta, draft)?
+    if draft.value(meta.key).is_none() {
+        match meta.key_source {
+            .Uuid => draft.put(meta.key, .Uuid(laravel.str.uuid7()?))
+            .Ulid => draft.put(meta.key, .Text("${laravel.str.ulid()?}"))
+            .Database | .Input => {}
+        }
+    }
+    let now = laravel.now()
+    if meta.created_at && draft.value("created_at").is_none() { draft.put("created_at", .Timestamp(now)) }
+    if meta.updated_at && draft.value("updated_at").is_none() { draft.put("updated_at", .Timestamp(now)) }
+}
+
+/// Inserts a row and returns the model as the database stored it. `values` is the model's `New`, a
+/// [[Draft]], or an input struct that derives [[Fill]].
+pub fn create<M: Model, F: Fill>(values: F) -> M needs { sql.Db, Events, std.sys.Clock, std.sys.Random } fails { laravel.Error } {
+    let meta = Model.meta<M>()
+    let draft = Fill.fill<F>(values)
+    Events.creating(meta.name, mut draft)?
+    complete(meta, mut draft)?
+    let row = laravel.db.table(meta.table).insert_returning<laravel.db.Row>(draft.to_values())?
+    let model = Model.read<M>(row.columns, row.cells)?
+    Events.created(snapshot(model))?
+    model
+}
+
+/// Creates a model for each of `rows`, with its [[Events]]. Without rows it runs no query.
+pub fn create_many<M: Model, F: Fill>(rows: [F]) -> Vec<M> needs { sql.Db, Events, std.sys.Clock, std.sys.Random } fails { laravel.Error } {
+    let out: Vec<M> = []
+    for row in rows { out.push(create<M, F>(row)?) }
+    out
+}
+
+/// Inserts rows with one query per 500, without reading them back and without [[Events]], and returns
+/// how many. They get keys and timestamps like those of [[create]].
+pub fn insert<M: Model, F: Fill>(rows: [F]) -> u64 needs { sql.Db, std.sys.Clock, std.sys.Random } fails { laravel.Error } {
+    let inserted = 0u64
+    for values in prepared<M, F>(rows)? { inserted += laravel.db.table(Model.meta<M>().table).insert(values)? }
+    inserted
+}
+
+/// The rows to insert, in groups that stay under a database's limit of placeholders and whose rows
+/// set the same columns.
+priv fn prepared<M: Model, F: Fill>(rows: [F]) -> Vec<Vec<laravel.db.Values>> needs { std.sys.Clock, std.sys.Random } fails { laravel.Error } {
+    let meta = Model.meta<M>()
+    let out: Vec<Vec<laravel.db.Values>> = []
+    for row in rows {
+        let draft = Fill.fill<F>(row)
+        complete(meta, mut draft)?
+        let values = draft.to_values()
+        let last = out.len()
+        let fits = last > 0 && out[last - 1].len() < 500 && out[last - 1][0].same_columns(values)
+        if fits { out[last - 1].push(values) } else { out.push([values]) }
+    }
+    out
+}
+
+/// Inserts rows, or updates the columns named in `updates` of those whose `unique_by` columns a row
+/// already has. It runs no [[Events]], and also updates `updated_at`.
+pub fn upsert<M: Model, F: Fill>(rows: [F], unique_by: [str], updates: [str]) -> u64 needs { sql.Db, std.sys.Clock, std.sys.Random } fails { laravel.Error } {
+    let meta = Model.meta<M>()
+    let columns: Vec<str> = []
+    for column in updates { columns.push(column.clone()) }
+    if meta.updated_at && !columns.is_empty() && !columns.contains("updated_at") { columns.push("updated_at") }
+    let changed = 0u64
+    for values in prepared<M, F>(rows)? { changed += laravel.db.table(meta.table).upsert(values, unique_by, columns)? }
+    changed
+}
+
+/// The first model that meets a condition, or a new one with the values its `eq`s compare and those of
+/// `values`. When another request inserts the row first, it returns that row.
+pub fn first_or_create<M: Model, F: Fill>(condition: laravel.db.Condition, values: F) -> M needs { sql.Db, Events, std.sys.Clock, std.sys.Random } fails { laravel.Error } {
+    found_or_created<M, F>(condition, values)?.0
+}
+
+/// [[first_or_create]], and whether it created the model.
+pub fn found_or_created<M: Model, F: Fill>(condition: laravel.db.Condition, values: F) -> (M, bool) needs { sql.Db, Events, std.sys.Clock, std.sys.Random } fails { laravel.Error } {
+    let existing = query<M>().filter(condition).first()?
+    if existing is .Some(model) { return (model, false) }
+    insert_or_first<M, F>(condition, values)?
+}
+
+/// Creates the model, or finds the row that a unique index says is there. The second value tells
+/// whether it was created.
+priv fn insert_or_first<M: Model, F: Fill>(condition: laravel.db.Condition, values: F) -> (M, bool) needs { sql.Db, Events, std.sys.Clock, std.sys.Random } fails { laravel.Error } {
+    let draft = Draft {}
+    for (column, value) in condition.equalities() { draft.put(column.name, value.clone()) }
+    draft.merge(Fill.fill<F>(values))
+    try { (create<M, Draft>(draft)?, true) } catch {
+        e => {
+            if !laravel.db.is_unique_violation(e) { fail e }
+            let found = query<M>().filter(condition).first()?
+            match found {
+                .Some(model) => (model, false)
+                .None => fail e
+            }
+        }
+    }
+}
+
+/// Updates the first model that meets a condition with `values`, or creates one like
+/// [[first_or_create]].
+pub fn update_or_create<M: Model + std.Clone, F: Fill>(condition: laravel.db.Condition, values: F) -> M needs { sql.Db, Events, std.sys.Clock, std.sys.Random } fails { laravel.Error } {
+    let model = match query<M>().filter(condition).first()? {
+        .Some(model) => model
+        .None => {
+            let (model, created) = insert_or_first<M, F>(condition, values)?
+            if created { return model }
+            model
+        }
+    }
+    let _ = fill<M, F>(mut model, values)?
+    model
+}
+
+/// The model as [[Events]] gets it.
+pub fn snapshot<M: Model>(model: M) -> Snapshot { Snapshot { model: Model.meta<M>().name, values: Model.values<M>(model) } }
+
+/// The columns whose values differ.
+priv fn changes_between(before: Draft, after: Draft) -> Changes {
+    let out = Changes {}
+    for i in 0..std.num.min<u64>(before.entries.len(), after.entries.len()) {
+        if before.entries[i].1 != after.entries[i].1 {
+            out.items.push(Change { column: after.entries[i].0.clone(), old: before.entries[i].1.clone(), new: after.entries[i].1.clone() })
+        }
+    }
+    out
+}
+
+/// Changes a model and its row: `post.update { p => p.title = "Hello" }?`. It writes only the columns
+/// whose values changed, and `updated_at`. When none did, it runs no query and no [[Events]], and
+/// returns `false`. The model keeps its old values when the update fails.
+pub fn update<M: Model + std.Clone>(mut model: M, change: (mut M) -> ()) -> bool needs { sql.Db, Events, std.sys.Clock } fails { laravel.Error } {
+    let after = model.clone()
+    change(mut after)
+    let before = Model.values<M>(model)
+    write_changes(mut model, after, before)?
+}
+
+/// Gives a model and its row the columns that `values` sets, like [[update]].
+pub fn fill<M: Model + std.Clone, F: Fill>(mut model: M, values: F) -> bool needs { sql.Db, Events, std.sys.Clock } fails { laravel.Error } {
+    let after = model.clone()
+    apply(mut after, Fill.fill<F>(values))?
+    let before = Model.values<M>(model)
+    write_changes(mut model, after, before)?
+}
+
+/// Gives the model's fields the values of a draft.
+priv fn apply<M: Model>(mut model: M, draft: Draft) fails { laravel.Error } {
+    for (column, value) in draft.entries { Model.set<M>(mut model, column, value.to_val(.Sqlite)?)? }
+}
+
+/// A column that the database adds to, so that two requests that do it at once both count.
+priv struct Step {
+    column: str
+    /// What the model holds afterwards, when no [[Events]] changes it.
+    value: laravel.db.Value
+    expr: laravel.db.Expr
+}
+
+/// Writes the difference between `before` and `after`, and then gives `model` those values.
+priv fn write_changes<M: Model>(mut model: M, move after: M, before: Draft, step: Option<Step> = .None) -> bool needs { sql.Db, Events, std.sys.Clock } fails { laravel.Error } {
+    let changes = changes_between(before, Model.values<M>(after))
+    if changes.items.is_empty() { return false }
+    let extra = Draft {}
+    Events.updating(snapshot(after), changes, mut extra)?
+    apply(mut after, extra)?
+    let changes = changes_between(before, Model.values<M>(after))
+    if changes.items.is_empty() { return false }
+    let meta = Model.meta<M>()
+    let set = Draft {}
+    if meta.updated_at && !changes.columns().contains("updated_at") {
+        let now = laravel.db.Value.Timestamp(laravel.now())
+        Model.set<M>(mut after, "updated_at", now.to_val(.Sqlite)?)?
+        // It's written even when the clock hasn't moved.
+        set.put("updated_at", now)
+    }
+    let changes = changes_between(before, Model.values<M>(after))
+    for change in changes.items { set.put(change.column, change.new.clone()) }
+    let row = set.to_values()
+    if step is .Some(by) && set.value(by.column) == .Some(by.value.clone()) { row = row.set(by.column, by.expr) }
+    let key = before.value(meta.key) ?? key_of(model)
+    let _ = laravel.db.table(meta.table).filter(key_column<M>().eq(key)).update(row)?
+    model = after
+    Events.updated(snapshot(model), changes)?
+    true
+}
+
+/// The query for the model's own row, also when it's marked as deleted.
+priv fn row_of<M: Model>(model: M) -> laravel.db.Query {
+    laravel.db.table(Model.meta<M>().table).filter(key_column<M>().eq(key_of(model)))
+}
+
+priv fn key_of<M: Model>(model: M) -> laravel.db.Value { Model.get<M>(model, Model.meta<M>().key) }
+
+/// Writes the fields that differ from the model's row, like [[update]], after code changed them one by
+/// one. It reads the row first; `update` doesn't have to.
+pub fn save<M: Model + std.Clone>(mut model: M) -> bool needs { sql.Db, Events, std.sys.Clock } fails { laravel.Error } {
+    let stored = fresh(model)? ?? fail model_not_found(Model.meta<M>().name, .Some(key_text(key_of(model))))
+    let after = model.clone()
+    write_changes(mut model, after, Model.values<M>(stored))?
+}
+
+/// Adds `amount` to a column of the model and, as `column = column + amount`, to its row. Two requests
+/// that do it at once both count.
+pub fn increment<M: Model + std.Clone, T: laravel.db.IntoExpr, V>(mut model: M, column: Column<T, V>, amount: T) needs { sql.Db, Events, std.sys.Clock } fails { laravel.Error } {
+    let by = laravel.model.internal.value_of(amount)
+    arithmetic(mut model, column.name, laravel.db.col(column.name).plus(amount), by, false)?
+}
+
+/// Subtracts `amount` from a column of the model and of its row, like [[increment]].
+pub fn decrement<M: Model + std.Clone, T: laravel.db.IntoExpr, V>(mut model: M, column: Column<T, V>, amount: T) needs { sql.Db, Events, std.sys.Clock } fails { laravel.Error } {
+    let by = laravel.model.internal.value_of(amount)
+    arithmetic(mut model, column.name, laravel.db.col(column.name).minus(amount), by, true)?
+}
+
+priv fn arithmetic<M: Model + std.Clone>(mut model: M, column: str, expr: laravel.db.Expr, by: laravel.db.Value, subtract: bool) needs { sql.Db, Events, std.sys.Clock } fails { laravel.Error } {
+    let value = moved(Model.get<M>(model, column), by, subtract) ?? fail laravel.Error.msg("can't add to the column `$column` of a `${Model.meta<M>().name}`")
+    let after = model.clone()
+    Model.set<M>(mut after, column, value.to_val(.Sqlite)?)?
+    let before = Model.values<M>(model)
+    let _ = write_changes(mut model, after, before, .Some(Step { column: column.clone(), value, expr: expr.clone() }))?
+}
+
+/// `value + by` or `value - by`, or `.None` when they aren't numbers of one type or the result
+/// doesn't fit.
+priv fn moved(value: laravel.db.Value, by: laravel.db.Value, subtract: bool) -> Option<laravel.db.Value> {
+    match (value.clone(), by.clone()) {
+        (.Integer(a), .Integer(b)) => {
+            let sum = if subtract { try a.checked_sub(b) } else { try a.checked_add(b) }
+            match sum.ok() { .Some(n) => .Some(.Integer(n)), .None => .None }
+        }
+        (.Double(a), .Double(b)) => .Some(.Double(if subtract { a - b } else { a + b }))
+        (.Decimal(a), .Decimal(b)) => {
+            let sum = if subtract { try a.checked_sub(b) } else { try a.checked_add(b) }
+            match sum.ok() { .Some(n) => .Some(.Decimal(n)), .None => .None }
+        }
+        _ => .None
+    }
+}
+
+/// Deletes the model's row. A model with a `soft_delete` column marks it instead.
+pub fn delete<M: Model>(mut model: M) needs { sql.Db, Events, std.sys.Clock } fails { laravel.Error } {
+    let _ = delete_row(mut model, false)?
+}
+
+/// Removes the model's row, also when the model has a `soft_delete` column.
+pub fn force_delete<M: Model>(mut model: M) needs { sql.Db, Events, std.sys.Clock } fails { laravel.Error } {
+    let _ = delete_row(mut model, true)?
+}
+
+priv fn delete_row<M: Model>(mut model: M, force: bool) -> u64 needs { sql.Db, Events, std.sys.Clock } fails { laravel.Error } {
+    let meta = Model.meta<M>()
+    Events.deleting(snapshot(model))?
+    let deleted = if force || meta.deleted_at == "" {
+        row_of(model).delete()?
+    } else {
+        let now = laravel.db.Value.Timestamp(laravel.now())
+        let set = Draft {}
+        set.put(meta.deleted_at, now.clone())
+        if meta.updated_at { set.put("updated_at", now) }
+        let marked = row_of(model).update(set.to_values())?
+        apply(mut model, set)?
+        marked
+    }
+    Events.deleted(snapshot(model))?
+    deleted
+}
+
+/// Brings back a model that is marked as deleted.
+pub fn restore<M: Model + std.Clone>(mut model: M) -> bool needs { sql.Db, Events, std.sys.Clock } fails { laravel.Error } {
+    let set = Draft {}
+    set.put(soft_delete_column<M>()?, .Null)
+    fill(mut model, set)?
+}
+
+/// Whether the model is marked as deleted.
+pub fn trashed<M: Model>(model: M) -> bool {
+    let column = Model.meta<M>().deleted_at
+    column != "" && !(Model.get<M>(model, column) is .Null)
+}
+
+/// Deletes the models with these keys one at a time, each with its [[Events]], and returns how many
+/// there were.
+pub fn destroy<M: Model, K: laravel.db.IntoExpr>(keys: [K]) -> u64 needs { sql.Db, Events, std.sys.Clock } fails { laravel.Error } {
+    let deleted = 0u64
+    let models = find_many<M, K>(keys)?
+    for model in mut models { deleted += delete_row(mut model, false)? }
+    deleted
+}
+
+/// The model as its row is now, or `.None` when the row is gone. The model doesn't change.
+pub fn fresh<M: Model>(model: M) -> Option<M> needs { sql.Db } fails { laravel.Error } {
+    query<M>().with_trashed().find(key_of(model))?
+}
+
+/// Reads the model's columns from its row again, or fails with a 404 when the row is gone.
+pub fn refresh<M: Model>(mut model: M) needs { sql.Db } fails { laravel.Error } {
+    let stored = query<M>().with_trashed().find_or_fail(key_of(model))?
+    for (column, value) in Model.values<M>(stored).entries { Model.set<M>(mut model, column, value.to_val(.Sqlite)?)? }
+}
+
+/// The values of a copy of the model, without its key and timestamps. Change what differs and give it
+/// to `laravel.model.create<Post, laravel.model.Draft>`.
+pub fn replicate<M: Model>(model: M) -> Draft {
+    let meta = Model.meta<M>()
+    let out = Draft {}
+    for (column, value) in Model.values<M>(model).entries {
+        let skipped = column == meta.key || column == "created_at" || column == "updated_at" || column == meta.deleted_at
+        if !skipped { out.put(column, value.clone()) }
+    }
+    out
+}
+
+/// Whether two models are the same row.
+pub fn is<M: Model>(model: M, other: M) -> bool { key_of(model) == key_of(other) }

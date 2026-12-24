@@ -1,0 +1,104 @@
+namespace laravel.pagination.tests
+
+@derive(Eq, Show, laravel.model.Model)
+priv struct Book {
+    id: i64
+    title: str
+}
+
+@derive(Eq, Show, laravel.db.FromRow, std.Json)
+priv struct Title { title: str }
+
+/// Seven books, A to G.
+priv fn seed() needs { sql.Db, std.sys.Clock, std.sys.Random } fails { laravel.Error } {
+    laravel.db.unprepared("create table books (id integer primary key, title text not null)")?
+    let _ = Book.insert([Book.New { title: "A" }, Book.New { title: "B" }, Book.New { title: "C" }, Book.New { title: "D" }, Book.New { title: "E" }, Book.New { title: "F" }, Book.New { title: "G" }])?
+}
+
+priv fn titles(page: laravel.pagination.Paginator<Book>) -> str {
+    let out = ""
+    for book in page.items { out.push(book.title) }
+    out
+}
+
+test "a query reads its page from the request and links every page" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Live, laravel.context.Context.Scoped(laravel.context.Values {}), laravel.lang.Translator.English, laravel.pagination.Location.Root, sql.sqlite.Memory } {
+        seed()?
+        provide { laravel.pagination.Location.At("http://localhost/books", "page=2&sort=title") } {
+            let page = laravel.pagination.paginate<Title>(laravel.db.table("books").select(["title"]).order_by("title"), 3)?
+            assert std.json.encode(page) == "{\"current_page\":2,\"data\":[{\"title\":\"D\"},{\"title\":\"E\"},{\"title\":\"F\"}],\"first_page_url\":\"http://localhost/books?page=1\",\"from\":4,\"last_page\":3,\"last_page_url\":\"http://localhost/books?page=3\",\"links\":[{\"url\":\"http://localhost/books?page=1\",\"label\":\"&laquo; Previous\",\"page\":1,\"active\":false},{\"url\":\"http://localhost/books?page=1\",\"label\":\"1\",\"page\":1,\"active\":false},{\"url\":\"http://localhost/books?page=2\",\"label\":\"2\",\"page\":2,\"active\":true},{\"url\":\"http://localhost/books?page=3\",\"label\":\"3\",\"page\":3,\"active\":false},{\"url\":\"http://localhost/books?page=3\",\"label\":\"Next &raquo;\",\"page\":3,\"active\":false}],\"next_page_url\":\"http://localhost/books?page=3\",\"path\":\"http://localhost/books\",\"per_page\":3,\"prev_page_url\":\"http://localhost/books?page=1\",\"to\":6,\"total\":7}"
+        }
+    }
+}
+
+test "the last page holds the remaining rows, and later pages are empty" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Live, laravel.context.Context.Scoped(laravel.context.Values {}), laravel.lang.Translator.English, laravel.pagination.Location.Root, sql.sqlite.Memory } {
+        seed()?
+        let last = Book.query().order_by(Book.c().id).paginate(3, .Some(3))?
+        assert titles(last) == "G" && last.next_page_url() == .None && !last.has_more_pages()
+        assert last.links()[4] == laravel.pagination.Link { url: .None, label: "Next &raquo;", page: .None, active: false }
+        for page in [9u64, 4000000000000000000] {
+            let past = Book.query().order_by(Book.c().id).paginate(3, .Some(page))?
+            assert past.items.is_empty() && past.total == 7
+        }
+        assert Book.query().paginate(3, .Some(9))?.previous_page_url() == .Some("/?page=8")
+        assert Book.query().paginate(18446744073709551615)?.items.len() == 7
+        assert Book.query().paginate(18446744073709551615, .Some(2))?.items.is_empty()
+        // The count ignores the query's own limit...
+        assert Book.query().limit(2).paginate(3)?.total == 7
+        assert Book.query().filter(Book.c().id.gt(100)).paginate(3)?.last_page() == 1
+    }
+}
+
+test "a page that isn't a whole number of at least one is the first page" {
+    for (query, page) in [("page=0", 1u64), ("page=-2", 1), ("page=two", 1), ("page=2.5", 1), ("page=", 1), ("", 1), ("page=3", 3), ("page=9223372036854775807", 4294967295), ("page=18446744073709551615", 4294967295)] {
+        provide { laravel.pagination.Location.At("/books", query) } { assert laravel.pagination.current_page() == page }
+    }
+}
+
+test "page urls keep the query string when asked" {
+    provide { laravel.context.Context.Scoped(laravel.context.Values {}), laravel.lang.Translator.English, laravel.pagination.Location.At("/books", "filter%5Bauthor%5D=Ursula%20K&page=2&view=table") } {
+        let page = laravel.pagination.Paginator.new<i64>([1], 9, 3, 2)
+        assert page.next_page_url() == .Some("/books?page=3")
+        let kept = page.with_query_string().appends([("view", "grid list")])
+        assert kept.next_page_url() == .Some("/books?filter%5Bauthor%5D=Ursula%20K&view=grid%20list&page=3")
+    }
+    provide { laravel.context.Context.Scoped(laravel.context.Values {}), laravel.lang.Translator.English, laravel.pagination.Location.Root } {
+        let page = laravel.pagination.Paginator.new<i64>([1], 2, 1, 1).with_path("/users#list?details")
+        assert page.next_page_url() == .Some("/users?page=2#list?details")
+        let page = page.with_path("/users?sort=name#list").appends([("role", "admin")])
+        assert page.next_page_url() == .Some("/users?sort=name&role=admin&page=2#list")
+    }
+}
+
+test "a simple page knows whether another page follows" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Live, laravel.context.Context.Scoped(laravel.context.Values {}), laravel.lang.Translator.English, laravel.pagination.Location.Root, sql.sqlite.Memory } {
+        seed()?
+        let books = Book.query().order_by(Book.c().id).limit(6)
+        let first = Book.query().filter(Book.c().id.le(6)).order_by(Book.c().id).simple_paginate(3)?
+        assert std.json.encode(first) == "{\"current_page\":1,\"current_page_url\":\"/?page=1\",\"data\":[{\"id\":1,\"title\":\"A\"},{\"id\":2,\"title\":\"B\"},{\"id\":3,\"title\":\"C\"}],\"first_page_url\":\"/?page=1\",\"from\":1,\"next_page_url\":\"/?page=2\",\"path\":\"/\",\"per_page\":3,\"prev_page_url\":null,\"to\":3}"
+        let last = Book.query().filter(Book.c().id.le(6)).order_by(Book.c().id).simple_paginate(3, .Some(2))?
+        assert last.items.len() == 3 && !last.has_more_pages() && last.next_page_url() == .None
+        assert last.previous_page_url() == .Some("/?page=1")
+        assert books.simple_paginate(2, .Some(2))?.map { book => book.title.clone() }.items == ["C", "D"]
+    }
+}
+
+priv fn labels(page: laravel.pagination.Paginator<i64>) -> str {
+    let out: Vec<str> = []
+    for link in page.links() { out.push(link.label.replace(" &raquo;", "").replace("&laquo; ", "")) }
+    std.text.join(out, " ")
+}
+
+test "links leave out the pages far from the current page" {
+    provide { laravel.context.Context.Scoped(laravel.context.Values {}), laravel.lang.Translator.English, laravel.pagination.Location.Root } {
+        assert labels(laravel.pagination.Paginator.new<i64>([], 200, 10, 10)) == "Previous 1 2 ... 7 8 9 10 11 12 13 ... 19 20 Next"
+        assert labels(laravel.pagination.Paginator.new<i64>([], 200, 10, 7)) == "Previous 1 2 3 4 5 6 7 8 9 10 ... 19 20 Next"
+        assert labels(laravel.pagination.Paginator.new<i64>([], 200, 10, 8)) == "Previous 1 2 ... 5 6 7 8 9 10 11 ... 19 20 Next"
+        assert labels(laravel.pagination.Paginator.new<i64>([], 200, 10, 14)) == "Previous 1 2 ... 11 12 13 14 15 16 17 18 19 20 Next"
+        assert labels(laravel.pagination.Paginator.new<i64>([], 200, 10, 10).on_each_side(1)) == "Previous 1 2 ... 9 10 11 ... 19 20 Next"
+        assert labels(laravel.pagination.Paginator.new<i64>([], 130, 10, 1)) == "Previous 1 2 3 4 5 6 7 8 9 10 11 12 13 Next"
+        let gap = laravel.pagination.Paginator.new<i64>([], 200, 10, 10).links()[3]
+        assert std.json.encode(gap) == "{\"url\":null,\"label\":\"...\",\"active\":false}"
+    }
+}

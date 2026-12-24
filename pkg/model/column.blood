@@ -25,7 +25,40 @@ impl<T, V> laravel.db.IntoSelection for Column<T, V> {
 
 /// `=`
 pub fn Column.eq<T: laravel.db.IntoExpr, V>(c: Column<T, V>, value: T) -> laravel.db.Condition { c.expr().eq(value) }
+/// `<>`
+pub fn Column.ne<T: laravel.db.IntoExpr, V>(c: Column<T, V>, value: T) -> laravel.db.Condition { c.expr().ne(value) }
+/// `<`
+pub fn Column.lt<T: laravel.db.IntoExpr, V>(c: Column<T, V>, value: T) -> laravel.db.Condition { c.expr().lt(value) }
+/// `<=`
+pub fn Column.le<T: laravel.db.IntoExpr, V>(c: Column<T, V>, value: T) -> laravel.db.Condition { c.expr().le(value) }
+/// `>`
+pub fn Column.gt<T: laravel.db.IntoExpr, V>(c: Column<T, V>, value: T) -> laravel.db.Condition { c.expr().gt(value) }
+/// `>=`
+pub fn Column.ge<T: laravel.db.IntoExpr, V>(c: Column<T, V>, value: T) -> laravel.db.Condition { c.expr().ge(value) }
 /// `=` when there is a value, and no condition when there is none, such as for an optional filter.
 pub fn Column.eq_if_some<T: laravel.db.IntoExpr, V>(c: Column<T, V>, value: Option<T>) -> Option<laravel.db.Condition> { c.expr().eq_if_some(value) }
-/// Whether the column of a nullable foreign key is `NULL`.
+/// Equal to another column of the same type, such as in a join.
+pub fn Column.eq_column<T, V, W>(c: Column<T, V>, other: Column<T, W>) -> laravel.db.Condition { c.expr().eq(other.expr()) }
+/// One of `values`.
+pub fn Column.is_in<T: laravel.db.IntoExpr, V>(c: Column<T, V>, values: [T]) -> laravel.db.Condition { c.expr().is_in(values) }
+/// None of `values`.
+pub fn Column.is_not_in<T: laravel.db.IntoExpr, V>(c: Column<T, V>, values: [T]) -> laravel.db.Condition { c.expr().is_not_in(values) }
+/// One of the values another query selects.
+pub fn Column.is_in_query<T, V>(c: Column<T, V>, query: laravel.db.Query) -> laravel.db.Condition { c.expr().is_in_query(query) }
+/// From `low` to `high`, both included.
+pub fn Column.between<T: laravel.db.IntoExpr, V>(c: Column<T, V>, low: T, high: T) -> laravel.db.Condition { c.expr().between(low, high) }
+/// `IS NULL`, for a column that may be.
 pub fn Column.is_null<T>(c: Column<T, Option<T>>) -> laravel.db.Condition { c.expr().is_null() }
+/// `IS NOT NULL`, for a column that may be null.
+pub fn Column.is_not_null<T>(c: Column<T, Option<T>>) -> laravel.db.Condition { c.expr().is_not_null() }
+/// Text that contains `text`, in any case. `%` and `_` in it match themselves.
+pub fn Column.contains<V>(c: Column<str, V>, text: str) -> laravel.db.Condition { c.expr().contains(text) }
+/// [[Column.contains]] when there is a text.
+pub fn Column.contains_if_some<V>(c: Column<str, V>, text: Option<str>) -> Option<laravel.db.Condition> { c.expr().contains_if_some(text) }
+pub fn Column.starts_with<V>(c: Column<str, V>, text: str) -> laravel.db.Condition { c.expr().starts_with(text) }
+pub fn Column.ends_with<V>(c: Column<str, V>, text: str) -> laravel.db.Condition { c.expr().ends_with(text) }
+/// Text that matches a `LIKE` pattern, in any case.
+pub fn Column.like<V>(c: Column<str, V>, pattern: str) -> laravel.db.Condition { c.expr().like(pattern) }
+
+pub fn Column.asc<T, V>(c: Column<T, V>) -> laravel.db.Order { c.expr().asc() }
+pub fn Column.desc<T, V>(c: Column<T, V>) -> laravel.db.Order { c.expr().desc() }

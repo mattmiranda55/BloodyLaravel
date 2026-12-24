@@ -26,6 +26,8 @@ impl IntoExpr for f64 { fn into_expr(v: f64) -> Expr { .Value(.Double(v)) } }
 impl IntoExpr for str { fn into_expr(v: str) -> Expr { .Value(.Text(v.clone())) } }
 impl IntoExpr for Vec<u8> { fn into_expr(v: Vec<u8>) -> Expr { .Value(.Binary(v.clone())) } }
 impl IntoExpr for std.Uuid { fn into_expr(v: std.Uuid) -> Expr { .Value(.Uuid(v)) } }
+impl IntoExpr for laravel.str.Ulid { fn into_expr(v: laravel.str.Ulid) -> Expr { .Value(.Text("$v")) } }
+impl IntoExpr for laravel.hash.PasswordHash { fn into_expr(v: laravel.hash.PasswordHash) -> Expr { .Value(.Text(v.text.clone())) } }
 impl IntoExpr for std.json.Value { fn into_expr(v: std.json.Value) -> Expr { .Value(json(v)) } }
 impl IntoExpr for decimal.Decimal { fn into_expr(v: decimal.Decimal) -> Expr { .Value(.Decimal(v)) } }
 impl IntoExpr for laravel.time.Date { fn into_expr(v: laravel.time.Date) -> Expr { .Value(.Date(v)) } }
