@@ -1,0 +1,58 @@
+/// What a context carries: the values that log lines show, the hidden ones, and the language.
+namespace laravel.context
+
+/// The values of a context, as a queued job's payload stores them, so that the job starts with the
+/// values of the code that dispatched it.
+@derive(Eq, Show, std.Json)
+pub struct Values {
+    /// The values that log lines carry, from [[add]].
+    pub logged: Map<str, std.json.Value> = Map.new<str, std.json.Value>()
+    /// The values that only the application's own code reads, from [[add_hidden]].
+    pub hidden: Map<str, std.json.Value> = Map.new<str, std.json.Value>()
+    /// The language that [[set_locale]] chose, if it chose one.
+    pub locale: Option<str> = .None
+}
+
+/// Adds a value to the context, such as the tenant that a request is for.
+///
+/// Every log line written in the context from then on carries it. Adding a key again replaces its
+/// value.
+pub fn add<T: std.Json>(key: str, value: T) needs { Context } { put(key, value, false) }
+
+/// Adds a value that log lines don't carry, such as a token that only your own code reads.
+/// Read it with [[get_hidden]].
+pub fn add_hidden<T: std.Json>(key: str, value: T) needs { Context } { put(key, value, true) }
+
+/// The value [[add]] stored for `key`. There's none when it isn't a `T`.
+pub fn get<T: std.Json>(key: str) -> Option<T> needs { Context } { read<T>(Context.find(key, false)?) }
+
+/// The value [[add_hidden]] stored for `key`. There's none when it isn't a `T`.
+pub fn get_hidden<T: std.Json>(key: str) -> Option<T> needs { Context } { read<T>(Context.find(key, true)?) }
+
+/// Whether [[add]] stored a value for `key`. Hidden values don't count.
+pub fn has(key: str) -> bool needs { Context } { Context.find(key, false) is .Some(_) }
+
+/// Removes the value that [[add]] stored for `key`, so later log lines don't carry it.
+pub fn forget(key: str) needs { Context } { Context.remove(key, false) }
+
+/// Removes the value that [[add_hidden]] stored for `key`.
+pub fn forget_hidden(key: str) needs { Context } { Context.remove(key, true) }
+
+/// Every value that [[add]] stored, without the hidden ones.
+pub fn all() -> Map<str, std.json.Value> needs { Context } { Context.values().logged }
+
+/// Everything the context carries, to hand to a queued job.
+pub fn values() -> Values needs { Context } { Context.values() }
+
+/// The language that [[set_locale]] chose for this context.
+pub fn locale() -> Option<str> needs { Context } { Context.values().locale }
+
+/// Chooses the language for the rest of this context, such as `pt_BR`.
+pub fn set_locale(locale: str) needs { Context } { Context.set_locale(locale) }
+
+priv fn put<T: std.Json>(key: str, value: T, hidden: bool) needs { Context } {
+    // What Blood encodes, it parses. A type that writes its own JSON badly stores nothing...
+    if (try std.json.Value.parse(std.json.encode(value))) is .Ok(json) { Context.put(key, json, hidden) }
+}
+
+priv fn read<T: std.Json>(value: std.json.Value) -> Option<T> { (try std.json.decode<T>(value.encode())).ok() }

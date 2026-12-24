@@ -1,0 +1,99 @@
+/// The state of one request, console command, queued job or test: the values its log lines carry,
+/// the results it memoizes, and what runs when it finishes.
+namespace laravel.context
+
+/// One unit of work's own state. Tasks forked in the work share it.
+///
+/// Call the functions of `laravel.context`, such as [[add]] and [[once]], rather than these.
+pub shareable service Context {
+    fn put(key: str, value: std.json.Value, hidden: bool)
+    fn find(key: str, hidden: bool) -> Option<std.json.Value> from {}
+    fn remove(key: str, hidden: bool)
+    fn values() -> Values from {}
+    fn set_locale(locale: str)
+    /// The JSON that `compute` returned for `key`, running it only if no call has yet.
+    fn memo(key: str, compute: || -> Result<str, laravel.Error>) -> Result<str, laravel.Error> from {}
+    /// Queues a callback. Answers false when the work has finished already.
+    fn push_callback(callback: Callback) -> bool
+    /// The next callback to run. Once there's none, the queue is closed.
+    fn next_callback() -> Option<Callback> from {}
+}
+
+priv struct State {
+    values: Values
+    memos: Map<str, Result<str, laravel.Error>> = Map.new<str, Result<str, laravel.Error>>()
+    callbacks: Vec<Callback> = []
+    finished: bool = false
+}
+
+/// A context that starts with `values`: none for a request, and the dispatching code's for a
+/// queued job. Provide a new one for each unit of work.
+pub layer Context.Scoped(values: Values): Context {
+    let state: std.sync.Shared<std.sync.Mutex<State>> = starting(values)
+    let flights: std.sync.SingleFlight<str, str, laravel.Error> = no_flights()
+    defer end_flights(move flights)
+
+    fn put(key: str, value: std.json.Value, hidden: bool) {
+        std.sync.Shared.with_mutex(state) { mut st =>
+            if hidden { st.values.hidden.insert(key.clone(), value.clone()) } else { st.values.logged.insert(key.clone(), value.clone()) }
+        }
+    }
+    fn find(key: str, hidden: bool) -> Option<std.json.Value> {
+        std.sync.Shared.with_mutex(state) { mut st =>
+            if hidden { st.values.hidden.get_cloned(key) } else { st.values.logged.get_cloned(key) }
+        }
+    }
+    fn remove(key: str, hidden: bool) {
+        std.sync.Shared.with_mutex(state) { mut st =>
+            let _ = if hidden { st.values.hidden.remove(key) } else { st.values.logged.remove(key) }
+        }
+    }
+    fn values() -> Values { std.sync.Shared.with_mutex(state) { mut st => st.values.clone() } }
+    fn set_locale(locale: str) {
+        std.sync.Shared.with_mutex(state) { mut st => st.values.locale = .Some(locale.clone()) }
+    }
+    fn memo(key: str, compute: || -> Result<str, laravel.Error>) -> Result<str, laravel.Error> {
+        if remembered(state, key) is .Some(result) { return result }
+        let ran = try std.sync.SingleFlight.run_cloned(flights, key.clone()) {
+            // Another caller may have finished between the look above and this run...
+            match remembered(state, key) {
+                .Some(result) => result
+                .None => {
+                    let result = compute()
+                    std.sync.Shared.with_mutex(state) { mut st => st.memos.insert(key.clone(), result.clone()) }
+                    result
+                }
+            }
+        }
+        match ran {
+            .Ok(result) => result
+            .Err(_) => .Err(cancelled())
+        }
+    }
+    fn push_callback(callback: Callback) -> bool {
+        std.sync.Shared.with_mutex(state) { mut st =>
+            if st.finished { return false }
+            queue(mut st.callbacks, callback)
+            true
+        }
+    }
+    fn next_callback() -> Option<Callback> {
+        std.sync.Shared.with_mutex(state) { mut st =>
+            let next = (try st.callbacks.remove(0)).ok()
+            st.finished = next is .None
+            next
+        }
+    }
+}
+
+priv fn starting(values: Values) -> std.sync.Shared<std.sync.Mutex<State>> {
+    std.sync.Shared.new_mutex<State>(State { values: values.clone() })
+}
+
+priv fn no_flights() -> std.sync.SingleFlight<str, str, laravel.Error> { std.sync.SingleFlight.new<str, str, laravel.Error>() }
+
+priv fn end_flights(move flights: std.sync.SingleFlight<str, str, laravel.Error>) { std.sync.SingleFlight.release(move flights) }
+
+priv fn remembered(state: std.sync.Shared<std.sync.Mutex<State>>, key: str) -> Option<Result<str, laravel.Error>> {
+    std.sync.Shared.with_mutex(state) { mut st => st.memos.get_cloned(key) }
+}

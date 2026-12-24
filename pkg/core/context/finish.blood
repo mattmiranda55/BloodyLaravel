@@ -1,0 +1,78 @@
+/// Work to run when a request, command or job finishes.
+namespace laravel.context
+
+/// Work to run at the end, by its name and what it needs, since Blood can't store a closure.
+@derive(Eq, Show)
+pub struct Callback {
+    /// Set by [[on_finish_for]]: the queue holds one callback for each key.
+    pub key: Option<str> = .None
+    pub name: str
+    /// The input as JSON. Read it with [[Callback.input]].
+    pub payload: str
+}
+
+/// The callback's input.
+pub fn Callback.input<T: std.Json>(c: Callback) -> T fails { laravel.Error } {
+    try { std.json.decode<T>(c.payload)? } catch { e => fail laravel.Error.msg("the input of the finish callback `${c.name}` can't be read: $e") }
+}
+
+/// Runs finish callbacks. An application that registers any provides a layer that matches on
+/// `callback.name`.
+pub service FinishCallbacks default FinishCallbacks.None {
+    fn call(callback: Callback) fails { laravel.Error }
+}
+
+/// For an application without finish callbacks: each one fails.
+pub layer FinishCallbacks.None: FinishCallbacks {
+    fn call(callback: Callback) fails { laravel.Error } {
+        fail laravel.Error.msg("no `laravel.context.FinishCallbacks` layer runs the finish callback `${callback.name}`")
+    }
+}
+
+/// Runs the callback `name` with `input` when the current request, command or job finishes, even if
+/// it fails. Callbacks run in the order they were registered.
+///
+/// Fails once the context has finished.
+pub fn on_finish<T: std.Json>(name: str, input: T) needs { Context } fails { laravel.Error } {
+    register(Callback { name: name.clone(), payload: std.json.encode(input) })?
+}
+
+/// As [[on_finish]], but keeps one pending callback for `key`: registering it again replaces the
+/// earlier one in place. Once that one runs, the key can be registered again.
+pub fn on_finish_for<T: std.Json>(key: str, name: str, input: T) needs { Context } fails { laravel.Error } {
+    register(Callback { key: .Some(key.clone()), name: name.clone(), payload: std.json.encode(input) })?
+}
+
+/// Runs `work` as one unit of work, and then the finish callbacks, even if `work` fails.
+///
+/// A callback that fails is reported, and doesn't change the result or stop the ones after it.
+pub fn run<T>(work: || -> T from { work } fails E) -> T needs { Context, FinishCallbacks, laravel.errors.Reporter } fails E {
+    defer finish()
+    work()?
+}
+
+/// Runs the callbacks registered so far and the ones they register, and closes the queue.
+pub fn finish() needs { Context, FinishCallbacks, laravel.errors.Reporter } {
+    while Context.next_callback() is .Some(callback) {
+        if (try FinishCallbacks.call(callback)) is .Err(e) { let _ = laravel.errors.report(e) }
+    }
+}
+
+priv fn register(callback: Callback) needs { Context } fails { laravel.Error } {
+    if !Context.push_callback(callback) {
+        fail laravel.Error.msg("the finish callback `${callback.name}` can't be registered after its context has already finished")
+    }
+}
+
+/// Adds `callback`, in the place of the one with its key if there is one.
+priv fn queue(mut callbacks: Vec<Callback>, callback: Callback) {
+    if callback.key is .Some(_) {
+        for i in 0..callbacks.len() {
+            if callbacks[i].key == callback.key {
+                callbacks[i] = callback.clone()
+                return
+            }
+        }
+    }
+    callbacks.push(callback.clone())
+}

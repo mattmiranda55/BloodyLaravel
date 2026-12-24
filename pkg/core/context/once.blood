@@ -1,0 +1,46 @@
+/// Memoizing a result for the rest of a context.
+namespace laravel.context
+
+/// Computes a value once per context, and returns the first result to later calls.
+///
+/// `compute` answers a `Result`, so put a `try` before a call that can fail:
+/// `once("users.count") { try User.count() }`. `key` names the value for the whole context, so give each one its own, such as
+/// `"users.count"`. A failure is remembered like any other result. Calls for the same key that run
+/// at the same time share one computation.
+///
+/// The context keeps the value as JSON, so `T` needs `std.Json`. A value can't depend on itself: if
+/// `compute` asks for the same key again, it waits forever.
+pub fn once<T: std.Json>(key: str, compute: || -> Result<T, laravel.Error>) -> T needs { Context } fails { laravel.Error } {
+    remember<T>(key, Context.memo(key) {
+        match compute() {
+            .Ok(value) => .Ok(std.json.encode(value))
+            .Err(e) => .Err(e)
+        }
+    })?
+}
+
+/// Computes a value once per context for each `input`: `once_for("user", id) { try User.find(id) }`.
+///
+/// `input` holds everything the value depends on besides the context.
+pub fn once_for<K: std.Json, T: std.Json>(name: str, input: K, compute: || -> Result<T, laravel.Error>) -> T needs { Context } fails { laravel.Error } {
+    // No name can hold the separator and end up as another name's key...
+    let key = "${std.json.encode(name)}:${std.json.encode(input)}"
+    remember<T>(key, Context.memo(key) {
+        match compute() {
+            .Ok(value) => .Ok(std.json.encode(value))
+            .Err(e) => .Err(e)
+        }
+    })?
+}
+
+priv fn remember<T: std.Json>(key: str, result: Result<str, laravel.Error>) -> T fails { laravel.Error } {
+    match result {
+        .Ok(json) => try { std.json.decode<T>(json)? } catch { e => fail laravel.Error.msg("the memoized value `$key` isn't the type asked for: $e") }
+        .Err(e) => fail e.clone()
+    }
+}
+
+/// What a caller gets whose task was cancelled while it waited for another's computation.
+priv fn cancelled() -> laravel.Error {
+    laravel.Error.msg("the task was cancelled while it waited for a memoized value").with_kind("Cancelled")
+}

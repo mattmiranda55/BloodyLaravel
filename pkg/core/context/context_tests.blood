@@ -1,0 +1,154 @@
+namespace laravel.context
+
+test "values are added, read and forgotten" {
+    provide { Context.Scoped(Values {}) } {
+        add("user_id", 42u64)
+        add_hidden("token", "secret")
+        assert get<u64>("user_id") == .Some(42)
+        assert get<str>("user_id") == .None
+        assert get<str>("token") == .None
+        assert get_hidden<str>("token") == .Some("secret")
+        assert has("user_id") && !has("token")
+        assert std.json.encode(all()) == "{\"user_id\":42}"
+        add("user_id", 43u64)
+        assert get<u64>("user_id") == .Some(43)
+        forget("user_id")
+        forget_hidden("token")
+        assert !has("user_id")
+        assert get_hidden<str>("token") == .None
+    }
+}
+
+test "a job starts with the values of the code that dispatched it" {
+    let payload = provide { Context.Scoped(Values {}) } {
+        add("tenant", "acme")
+        add_hidden("plan", "pro")
+        set_locale("nl")
+        std.json.encode(values())
+    }
+    assert payload == "{\"logged\":{\"tenant\":\"acme\"},\"hidden\":{\"plan\":\"pro\"},\"locale\":\"nl\"}"
+    provide { Context.Scoped(std.json.decode<Values>(payload)?) } {
+        assert get<str>("tenant") == .Some("acme")
+        assert get_hidden<str>("plan") == .Some("pro")
+        assert locale() == .Some("nl")
+        add("tenant", "other")
+    }
+    provide { Context.Scoped(std.json.decode<Values>("{}")?) } {
+        assert !has("tenant") && locale() == .None
+    }
+}
+
+test "once computes a value once per context and key" {
+    let lookups: u64 = 0
+    for _ in 0..2 {
+        provide { Context.Scoped(Values {}) } {
+            for _ in 0..3 { assert once<str>("team") { lookups += 1; .Ok("Team 1") }? == "Team 1" }
+            for id in [2u64, 3, 2] { assert once_for<u64, str>("team", id) { lookups += 1; .Ok("Team $id") }? == "Team $id" }
+        }
+    }
+    assert lookups == 6
+}
+
+priv fn missing() -> u64 fails { laravel.Error } { fail laravel.abort(404).context("team 9").with_header("x-team", "9") }
+
+test "once remembers a failure" {
+    let attempts: u64 = 0
+    provide { Context.Scoped(Values {}) } {
+        for _ in 0..2 {
+            let found = try once<u64>("missing") { attempts += 1; try missing() }
+            assert found == .Err(laravel.abort(404).context("team 9").with_header("x-team", "9"))
+        }
+        assert attempts == 1
+        once<u64>("count") { .Ok(1) }?
+        assert (try once<str>("count") { .Ok("x") }) is .Err(_)
+    }
+}
+
+priv fn slow_team(runs: std.sync.Atomic<u64>) -> str needs { Context, std.tasks.Tasks } fails { laravel.Error } {
+    once<str>("slow") {
+        (try std.tasks.sleep(std.time.millis(20))).ok() ?? ()
+        .Ok("${get<str>("tenant") ?? "none"} ${runs.fetch_add(1, std.sync.Ordering.SeqCst) + 1}")
+    }?
+}
+
+test "forked tasks share the context and one computation" {
+    let runs = std.sync.Atomic.new<u64>(0)
+    provide { std.tasks.PoolTasks, Context.Scoped(Values {}) } {
+        add("tenant", "acme")
+        let answers = std.tasks.par_map<u64, str>([1, 2, 3, 4]) { _ => slow_team(runs) ?? "failed" }
+        assert answers == ["acme 1", "acme 1", "acme 1", "acme 1"]
+    }
+    assert runs.load(std.sync.Ordering.SeqCst) == 1
+}
+
+/// Runs a test's callbacks: each adds its input to the context's `ran` value.
+priv layer FinishCallbacks.Test: FinishCallbacks needs { Context } {
+    fn call(callback: Callback) fails { laravel.Error } {
+        let ran = get<Vec<str>>("ran") ?? []
+        ran.push(callback.input<str>()?)
+        add("ran", ran)
+        match callback.name {
+            "again" => on_finish("log", "nested")?
+            "again-keyed" => on_finish_for("a", "log", "a3")?
+            "fail" => fail laravel.Error.msg("flush failed")
+            _ => {}
+        }
+    }
+}
+
+priv fn ran() -> Vec<str> needs { Context } { get<Vec<str>>("ran") ?? [] }
+
+test "finish callbacks run in order, with the ones they register" {
+    provide { laravel.errors.Reporter.Fake, Context.Scoped(Values {}), FinishCallbacks.Test } {
+        let saved = run<str>() {
+            on_finish("again", "first")?
+            on_finish("log", "second")?
+            assert ran() == []
+            "saved"
+        }?
+        assert saved == "saved"
+        assert ran() == ["first", "second", "nested"]
+        laravel.errors.assert_nothing_reported()
+    }
+}
+
+test "a keyed callback is replaced in place, and can be registered again while it runs" {
+    provide { laravel.errors.Reporter.Fake, Context.Scoped(Values {}), FinishCallbacks.Test } {
+        on_finish_for("a", "log", "a1")?
+        on_finish("log", "b")?
+        on_finish_for("a", "again-keyed", "a2")?
+        finish()
+        assert ran() == ["a2", "b", "a3"]
+    }
+}
+
+priv fn import() -> u64 needs { Context } fails { laravel.Error } {
+    on_finish("fail", "one")?
+    on_finish("log", "two")?
+    fail laravel.Error.msg("import failed")
+}
+
+test "callbacks run after a failure, and one that fails is reported without stopping the next" {
+    provide { laravel.errors.Reporter.Fake, Context.Scoped(Values {}), FinishCallbacks.Test } {
+        assert (try run<u64>() { import()? }) == .Err(laravel.Error.msg("import failed"))
+        assert ran() == ["one", "two"]
+        laravel.errors.assert_reported("flush failed")
+        assert laravel.errors.reported().len() == 1
+    }
+}
+
+test "a finished context takes no callbacks" {
+    provide { laravel.errors.Reporter.Fake, Context.Scoped(Values {}), FinishCallbacks.Test } {
+        finish()
+        let .Err(late) = try on_finish("log", "late") else { fail std.NotFound {} }
+        assert late.message == "the finish callback `log` can't be registered after its context has already finished"
+    }
+}
+
+test "without a layer for callbacks, each is reported" {
+    provide { laravel.errors.Reporter.Fake, Context.Scoped(Values {}), FinishCallbacks.None } {
+        on_finish("cleanup", 1u64)?
+        finish()
+        laravel.errors.assert_reported("no `laravel.context.FinishCallbacks` layer runs the finish callback `cleanup`")
+    }
+}
