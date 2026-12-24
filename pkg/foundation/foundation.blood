@@ -1,0 +1,2 @@
+/// Application, kernel, providers and built-in commands.
+namespace laravel.foundation

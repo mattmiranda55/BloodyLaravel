@@ -1,0 +1,8 @@
+/// Errors, configuration, strings, time, hashing, encryption, context, logging and processes.
+Package {
+    name: "laravel.core"
+    deps: [
+        Dep { name: "regex", source: .Blood }
+        Dep { name: "time", source: .Blood, caps: [.Fs] }
+    ]
+}

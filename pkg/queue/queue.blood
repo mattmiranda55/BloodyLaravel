@@ -1,0 +1,2 @@
+/// Jobs, queue drivers, workers, chains and batches.
+namespace laravel.queue

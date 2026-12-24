@@ -1,0 +1,2 @@
+/// Console commands: arguments, options, output and prompts.
+namespace laravel.console

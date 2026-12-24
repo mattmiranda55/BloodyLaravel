@@ -1,0 +1,2 @@
+/// Durable workflows.
+namespace laravel.workflow

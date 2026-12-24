@@ -1,0 +1,2 @@
+/// HTTP client with fakes, retries and pools.
+namespace laravel.client

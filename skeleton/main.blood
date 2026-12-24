@@ -1,0 +1,4 @@
+/// The starter application.
+namespace app
+
+pub fn main() {}

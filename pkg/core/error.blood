@@ -1,0 +1,98 @@
+/// The framework's error: an HTTP status, a message, and the causes that led to it.
+namespace laravel
+
+/// A failure that a request, command, or job can end with.
+///
+/// Every framework function that can fail declares `fails { laravel.Error }`, or a narrower error
+/// that converts to one with [[Error.from_show]].
+@derive(Eq, Show)
+pub struct Error {
+    pub status: u16 = 500
+    /// Shown to the client when `status` is below 500, and logged otherwise.
+    pub message: str = ""
+    /// What the program was doing, outermost first.
+    pub causes: Vec<str> = []
+    /// Response headers the error page sends, such as `Retry-After`.
+    pub headers: Vec<(str, str)> = []
+}
+
+/// An internal error with status 500.
+pub fn Error.msg(message: str) -> Error { Error { message: message.clone() } }
+
+/// An error that answers with `status`.
+pub fn Error.new(status: u16, message: str) -> Error { Error { status, message: message.clone() } }
+
+/// An internal error that describes `cause`.
+pub fn Error.from_show<E: Show>(cause: E) -> Error { Error { message: "$cause" } }
+
+/// Adds what the program was doing when the error happened.
+pub fn Error.context(move e: Error, doing: str) -> Error {
+    e.causes.insert(0, doing.clone()) ?? ()
+    e
+}
+
+/// Adds a response header.
+pub fn Error.with_header(move e: Error, name: str, value: str) -> Error {
+    e.headers.push((name.clone(), value.clone()))
+    e
+}
+
+/// The contexts and the message, joined with `: `.
+pub fn Error.describe(e: Error) -> str {
+    let out = ""
+    for cause in e.causes {
+        out.push(cause)
+        out.push(": ")
+    }
+    out.push(if e.message.is_empty() { reason(e.status) } else { e.message })
+    out
+}
+
+/// The standard phrase for `status`, such as `Not Found`.
+pub fn reason(status: u16) -> str {
+    match status {
+        400 => "Bad Request"
+        401 => "Unauthorized"
+        402 => "Payment Required"
+        403 => "Forbidden"
+        404 => "Not Found"
+        405 => "Method Not Allowed"
+        408 => "Request Timeout"
+        409 => "Conflict"
+        410 => "Gone"
+        413 => "Content Too Large"
+        415 => "Unsupported Media Type"
+        419 => "Page Expired"
+        422 => "Unprocessable Content"
+        429 => "Too Many Requests"
+        500 => "Internal Server Error"
+        502 => "Bad Gateway"
+        503 => "Service Unavailable"
+        504 => "Gateway Timeout"
+        _ => if status < 500 { "Client Error" } else { "Server Error" }
+    }
+}
+
+/// Ends the request with `status`: `fail laravel.abort(404)`.
+pub fn abort(status: u16) -> Error { Error { status, message: reason(status) } }
+
+/// Ends the request with `status` and a message for the client.
+pub fn abort_with(status: u16, message: str) -> Error { Error.new(status, message) }
+
+/// Fails with `status` when `condition` holds.
+pub fn abort_if(condition: bool, status: u16) fails { Error } {
+    if condition { fail abort(status) }
+}
+
+/// Fails with `status` unless `condition` holds.
+pub fn abort_unless(condition: bool, status: u16) fails { Error } {
+    if !condition { fail abort(status) }
+}
+
+/// The value, or a failure with `status` when there is none.
+pub fn or_abort<T>(move value: Option<T>, status: u16) -> T fails { Error } {
+    match move value {
+        .Some(v) => v
+        .None => fail abort(status)
+    }
+}

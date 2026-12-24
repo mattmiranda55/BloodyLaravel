@@ -1,0 +1,7 @@
+/// Jinja-style templates and document head tags.
+Package {
+    name: "laravel.view"
+    deps: [
+        Dep { name: "laravel.core", caps: [.Fs] }
+    ]
+}

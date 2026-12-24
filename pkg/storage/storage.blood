@@ -1,0 +1,2 @@
+/// Local, in-memory and S3 file storage.
+namespace laravel.storage

@@ -1,0 +1,5 @@
+.blood/
+*.o
+/storage/
+.env
+node_modules/

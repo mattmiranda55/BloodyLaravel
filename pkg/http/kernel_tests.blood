@@ -1,0 +1,34 @@
+namespace laravel.http
+
+priv layer Web: Routes {
+    fn map(mut route: Router) {
+        route.get("/", "home")
+        route.get("/missing", "missing")
+    }
+}
+
+priv layer Pages: Handlers {
+    fn call(action: str, mut request: http.Request) -> http.Response fails { laravel.Error } {
+        match action {
+            "home" => http.Response.text(200, "Welcome")
+            _ => fail laravel.abort(404)
+        }
+    }
+}
+
+priv layer Stamp: Kernel needs { Kernel } {
+    fn handle(route: Route, mut request: http.Request) -> http.Response {
+        Kernel.handle(route, mut request).with_added_header("x-action", route.action)
+    }
+}
+
+test "a request runs through middleware to its handler" {
+    provide { Web, Pages, Kernel.Dispatch, Stamp, App } {
+        let ok = http.call_req(http.TestReq.get("/"))
+        assert ok.status == 200
+        assert ok.body_text()? == "Welcome"
+        assert (ok.header("x-action") ?? "") == "home"
+        assert http.call(.Get, "/missing").status == 404
+        assert http.call(.Get, "/nowhere").status == 404
+    }
+}

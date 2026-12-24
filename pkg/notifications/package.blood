@@ -1,0 +1,13 @@
+/// Mail, SMS, Slack and notifications.
+Package {
+    name: "laravel.notifications"
+    deps: [
+        Dep { name: "laravel.core", caps: [.Fs] }
+        Dep { name: "laravel.client", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "laravel.http", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }
+        Dep { name: "laravel.queue", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }
+        Dep { name: "laravel.view", caps: [.Fs] }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "md", source: .Blood }
+    ]
+}

@@ -1,0 +1,10 @@
+/// Cache stores, locks, Redis connections and rate limiting.
+Package {
+    name: "laravel.cache"
+    deps: [
+        Dep { name: "laravel.core", caps: [.Fs] }
+        Dep { name: "laravel.database", caps: [.Clock, .Fs, .Net, .Random, .Stdio] }
+        Dep { name: "redis", source: .Blood, caps: [.Clock, .Fs, .Net, .Random] }
+        Dep { name: "sql", source: .Blood, caps: [.Clock] }
+    ]
+}

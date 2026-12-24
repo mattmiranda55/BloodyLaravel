@@ -1,0 +1,15 @@
+/// Session and token authentication, authorization, passwords, two-factor and social login.
+Package {
+    name: "laravel.auth"
+    deps: [
+        Dep { name: "laravel.core", caps: [.Fs] }
+        Dep { name: "laravel.cache", caps: [.Clock, .Fs, .Net, .Random, .Stdio] }
+        Dep { name: "laravel.client", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "laravel.database", caps: [.Clock, .Fs, .Net, .Random, .Stdio] }
+        Dep { name: "laravel.http", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }
+        Dep { name: "laravel.model", caps: [.Clock, .Fs, .Net, .Random, .Stdio] }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "jwt", source: .Blood }
+        Dep { name: "sql", source: .Blood, caps: [.Clock] }
+    ]
+}

@@ -1,0 +1,10 @@
+/// Local, in-memory and S3 file storage.
+Package {
+    name: "laravel.storage"
+    deps: [
+        Dep { name: "laravel.core", caps: [.Fs] }
+        Dep { name: "laravel.client", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "laravel.http", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+    ]
+}

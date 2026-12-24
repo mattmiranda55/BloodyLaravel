@@ -1,0 +1,72 @@
+/// The request pipeline: routes name an action, middleware wraps the kernel, handlers answer.
+///
+/// Laravel for Rust stores handler closures in its router. Blood can't store a function that
+/// `needs` services, so a route holds the name of its action and the application's [[Handlers]]
+/// layer matches on it. Middleware is a layer that wraps [[Kernel]].
+namespace laravel.http
+
+/// One registered route.
+@derive(Eq, Show)
+pub struct Route {
+    pub method: http.Method
+    pub uri: str
+    /// What [[Handlers.call]] matches on, such as `"users.show"`.
+    pub action: str
+    pub name: str = ""
+    pub middleware: Vec<str> = []
+}
+
+/// Collects an application's routes.
+pub struct Router { pub routes: Vec<Route> = [] }
+
+/// Registers `action` for `GET uri`.
+pub fn Router.get(mut router: Router, uri: str, action: str) {
+    router.routes.push(Route { method: .Get, uri: uri.clone(), action: action.clone(), name: action.clone() })
+}
+
+/// The application's routes.
+pub service Routes {
+    fn map(mut route: Router)
+}
+
+/// The application's handlers, matched by a route's action.
+pub service Handlers {
+    fn call(action: str, mut request: http.Request) -> http.Response fails { laravel.Error }
+}
+
+/// Handles a request. Each middleware is a layer that `needs { Kernel }` and wraps it.
+pub service Kernel {
+    fn handle(route: Route, mut request: http.Request) -> http.Response
+}
+
+/// The innermost kernel: calls the route's handler and turns a failure into a response.
+pub layer Kernel.Dispatch: Kernel needs { Handlers } {
+    fn handle(route: Route, mut request: http.Request) -> http.Response {
+        try { Handlers.call(route.action, mut request)? } catch {
+            e => http.Response.text(e.status, if e.status < 500 { e.message.clone() } else { laravel.reason(e.status) })
+        }
+    }
+}
+
+/// Serves [[Routes]] through the [[Kernel]] as a Blood `http.App`.
+pub layer App: http.App needs { Routes, Kernel } {
+    let table: Router = mapped()
+
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        for i in 0..table.routes.len() {
+            let route = table.routes[i].clone()
+            b.add(route.method, route.uri, i.to_u32())?
+        }
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        if http.unmatched_response(req) is .Some(answer) { return answer }
+        Kernel.handle(table.routes[req.route_id().to_u64()], mut req)
+    }
+}
+
+priv fn mapped() -> Router needs { Routes } {
+    let router = Router {}
+    Routes.map(mut router)
+    router
+}

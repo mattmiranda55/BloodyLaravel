@@ -1,0 +1,13 @@
+/// Full-text search over models.
+Package {
+    name: "laravel.search"
+    deps: [
+        Dep { name: "laravel.core", caps: [.Fs] }
+        Dep { name: "laravel.client", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "laravel.console", caps: [.Fs] }
+        Dep { name: "laravel.database", caps: [.Clock, .Fs, .Net, .Random, .Stdio] }
+        Dep { name: "laravel.model", caps: [.Clock, .Fs, .Net, .Random, .Stdio] }
+        Dep { name: "laravel.queue", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }
+        Dep { name: "sql", source: .Blood, caps: [.Clock] }
+    ]
+}

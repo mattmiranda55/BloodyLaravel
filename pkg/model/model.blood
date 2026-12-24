@@ -1,0 +1,2 @@
+/// Models, relationships, pagination and factories.
+namespace laravel.model

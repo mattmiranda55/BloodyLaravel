@@ -1,0 +1,2 @@
+/// Session and token authentication, authorization, passwords, two-factor and social login.
+namespace laravel.auth

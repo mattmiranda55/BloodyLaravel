@@ -1,0 +1,7 @@
+/// Console commands: arguments, options, output and prompts.
+Package {
+    name: "laravel.console"
+    deps: [
+        Dep { name: "laravel.core", caps: [.Fs] }
+    ]
+}

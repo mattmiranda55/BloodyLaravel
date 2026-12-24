@@ -1,0 +1,24 @@
+namespace laravel
+
+test "an aborted request carries its status and phrase" {
+    let e = abort(404)
+    assert e.status == 404
+    assert e.message == "Not Found"
+}
+
+test "contexts read outermost first" {
+    let e = Error.msg("disk full").context("writing the log").context("handling the job")
+    assert e.describe() == "handling the job: writing the log: disk full"
+}
+
+test "or_abort unwraps a value and fails without one" {
+    assert or_abort<u64>(.Some(3), 404)? == 3
+    let status = try { or_abort<u64>(.None, 404)?.to_u16() } catch { e => e.status }
+    assert status == 404
+}
+
+test "abort_if fails only when the condition holds" {
+    abort_if(false, 403)?
+    let failed = try { abort_if(true, 403)?; false } catch { e => e.status == 403 }
+    assert failed
+}
