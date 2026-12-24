@@ -1,0 +1,204 @@
+/// Escaping text for HTML, and reading tags and character references back.
+namespace laravel.html
+
+/// Text escaped for HTML content and quoted attributes.
+pub fn escape(text: str) -> str {
+    let out = ""
+    escape_into(text, mut out)
+    out
+}
+
+/// Escapes text onto the end of some markup, such as a template's output.
+pub fn escape_into(text: str, mut markup: str) {
+    let start: u64 = 0
+    for at in 0..text.len() {
+        let entity = match text.byte(at) {
+            '&' => "&amp;"
+            '<' => "&lt;"
+            '>' => "&gt;"
+            '"' => "&quot;"
+            '\'' => "&#039;"
+            _ => continue
+        }
+        markup.push(text[start..at])
+        markup.push(entity)
+        start = at + 1
+    }
+    markup.push(text[start..])
+}
+
+/// An element's start tag.
+@derive(Eq, Show)
+pub struct StartTag {
+    /// In lowercase.
+    pub name: str
+    /// Names in lowercase, and decoded values. An attribute without a value has an empty one.
+    pub attributes: Vec<(str, str)> = []
+    /// Whether the tag ends with `/>`.
+    pub self_closed: bool = false
+}
+
+/// Reads a start tag from `markup`, where `at` is just after its `<`, and moves `at` past it.
+pub fn start_tag(markup: str, mut at: u64) -> StartTag {
+    let tag = StartTag { name: read_name(markup, mut at, false) }
+    loop {
+        skip_spaces(markup, mut at)
+        if at >= markup.len() { return tag }
+        if std.text.matches_at(markup, at, "/>") {
+            tag.self_closed = true
+            at += 2
+            return tag
+        }
+        let b = markup.byte(at)
+        if b == '>' {
+            at += 1
+            return tag
+        }
+        if b == '/' {
+            at += 1
+            continue
+        }
+        let name = read_name(markup, mut at, true)
+        skip_spaces(markup, mut at)
+        let value = if at < markup.len() && markup.byte(at) == '=' { read_value(markup, mut at) } else { "" }
+        if !name.is_empty() { tag.attributes.push((name, value)) }
+    }
+}
+
+/// Reads up to a space, `>` or `/`, and up to `=` in an attribute's name.
+priv fn read_name(markup: str, mut at: u64, attribute: bool) -> str {
+    let start = at
+    while at < markup.len() {
+        let c = std.text.decode_char(markup, at)
+        if c.c == '>' || c.c == '/' || attribute && c.c == '=' || std.text.is_whitespace(c.c) { break }
+        at += c.len
+    }
+    let name = ""
+    for c in markup[start..at].chars() { std.text.push_scalar(mut name, if c >= 'A' && c <= 'Z' { c + 32 } else { c }) }
+    name
+}
+
+/// Reads an attribute's value from its `=`.
+priv fn read_value(markup: str, mut at: u64) -> str {
+    at += 1
+    skip_spaces(markup, mut at)
+    if at >= markup.len() { return "" }
+    let quote = markup.byte(at)
+    if quote == '"' || quote == '\'' {
+        at += 1
+        let start = at
+        while at < markup.len() && markup.byte(at) != quote { at += 1 }
+        let value = decode(markup[start..at])
+        if at < markup.len() { at += 1 }
+        return value
+    }
+    let start = at
+    while at < markup.len() {
+        let c = std.text.decode_char(markup, at)
+        if c.c == '>' || std.text.is_whitespace(c.c) { break }
+        at += c.len
+    }
+    decode(markup[start..at])
+}
+
+priv fn skip_spaces(markup: str, mut at: u64) {
+    while at < markup.len() {
+        let c = std.text.decode_char(markup, at)
+        if !std.text.is_whitespace(c.c) { return }
+        at += c.len
+    }
+}
+
+/// The longest character reference that [[decode]] looks for, between `&` and `;`.
+priv const REFERENCE_BYTES: u64 = 10
+
+/// Decodes character references: numeric ones, and the named ones that email markup uses.
+pub fn decode(text: str) -> str {
+    let out = ""
+    let start: u64 = 0
+    let at: u64 = 0
+    while at < text.len() {
+        if text.byte(at) == '&' {
+            let end = at + 1
+            while end < text.len() && end <= at + REFERENCE_BYTES && text.byte(end) != ';' { end += 1 }
+            if end < text.len() && text.byte(end) == ';' {
+                if character(text[at + 1..end]) is .Some(found) {
+                    out.push(text[start..at])
+                    out.push(found)
+                    start = end + 1
+                    at = start
+                    continue
+                }
+            }
+        }
+        at += 1
+    }
+    out.push(text[start..])
+    out
+}
+
+priv fn character(name: str) -> Option<str> {
+    if name.starts_with("#") { return numbered(name[1..]) }
+    let found = match name {
+        "amp" => "&"
+        "lt" => "<"
+        "gt" => ">"
+        "quot" => "\""
+        "apos" => "'"
+        "nbsp" => " "
+        "copy" => "©"
+        "reg" => "®"
+        "trade" => "™"
+        "mdash" => "—"
+        "ndash" => "–"
+        "hellip" => "…"
+        "lsquo" => "‘"
+        "rsquo" => "’"
+        "ldquo" => "“"
+        "rdquo" => "”"
+        "laquo" => "«"
+        "raquo" => "»"
+        "bull" => "•"
+        "middot" => "·"
+        "euro" => "€"
+        "pound" => "£"
+        _ => return .None
+    }
+    .Some(found)
+}
+
+/// The character for a decimal number, or for `x` and a hexadecimal one.
+priv fn numbered(number: str) -> Option<str> {
+    let hex = number.starts_with("x") || number.starts_with("X")
+    let digits = if hex { number[1..] } else { number }
+    if digits.is_empty() { return .None }
+    // A reference has at most ten characters, so the number can't overflow.
+    let code: u64 = 0
+    for i in 0..digits.len() {
+        let b = digits.byte(i)
+        let digit = if b >= '0' && b <= '9' {
+            b - '0'
+        } else if hex && b >= 'a' && b <= 'f' {
+            b - 'a' + 10
+        } else if hex && b >= 'A' && b <= 'F' {
+            b - 'A' + 10
+        } else {
+            return .None
+        }
+        code = code * (if hex { 16 } else { 10 }) + digit.to_u64()
+    }
+    if code > 0x10FFFF || code >= 0xD800 && code < 0xE000 { return .None }
+    .Some(std.text.from_scalar(code.to_u32()))
+}
+
+/// Whether HTML allows `name` as an attribute's name. It may hold anything except controls, spaces,
+/// quotes, `>`, `/`, `=` and noncharacters.
+pub fn is_attribute_name(name: str) -> bool {
+    for c in name.chars() {
+        let control = c < 0x20 || c >= 0x7F && c < 0xA0
+        let mark = c == ' ' || c == '"' || c == '\'' || c == '>' || c == '/' || c == '='
+        let noncharacter = c >= 0xFDD0 && c <= 0xFDEF || c & 0xFFFE == 0xFFFE
+        if control || mark || noncharacter { return false }
+    }
+    !name.is_empty()
+}

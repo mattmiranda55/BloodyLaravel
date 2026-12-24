@@ -1,0 +1,63 @@
+namespace laravel.html
+
+test "escape replaces markup and quotes" {
+    assert escape("<a href=\"x\">Tom & Jerry's</a>") == "&lt;a href=&quot;x&quot;&gt;Tom &amp; Jerry&#039;s&lt;/a&gt;"
+    assert escape("Crème brûlée") == "Crème brûlée"
+    assert escape("") == ""
+}
+
+test "escape_into adds to the markup" {
+    let markup = "<p>"
+    escape_into("Crème & <brûlée>", mut markup)
+    escape_into("", mut markup)
+    assert markup == "<p>Crème &amp; &lt;brûlée&gt;"
+}
+
+test "start tags hold their names, attributes and end" {
+    let markup = "<A HREF=\"/a?b=1&amp;c=2\" data-x = 'it' disabled title=plain/x>text"
+    let at: u64 = 1
+    let tag = start_tag(markup, mut at)
+    assert tag.name == "a"
+    assert !tag.self_closed
+    assert tag.attributes == [("href", "/a?b=1&c=2"), ("data-x", "it"), ("disabled", ""), ("title", "plain/x")]
+    assert markup[at..] == "text"
+
+    at = 0
+    assert start_tag("br/>", mut at) == StartTag { name: "br", self_closed: true }
+    assert at == 4
+    at = 0
+    assert start_tag("img / alt=\"é\" />x", mut at) == StartTag { name: "img", attributes: [("alt", "é")], self_closed: true }
+}
+
+test "unfinished tags read to the end" {
+    for markup in ["a href=\"x", "a href='x", "a href=x", "a href=x "] {
+        let at: u64 = 0
+        assert start_tag(markup, mut at) == StartTag { name: "a", attributes: [("href", "x")] }
+        assert at == markup.len()
+    }
+    let at: u64 = 0
+    assert start_tag("a href=", mut at).attributes == [("href", "")]
+    at = 0
+    assert start_tag("", mut at).name == ""
+}
+
+test "decode reads named and numeric references" {
+    assert decode("Tom &amp; Jerry&#039;s &lt;b&gt; &quot;x&quot;") == "Tom & Jerry's <b> \"x\""
+    assert decode("&#x2014;&#X41;&#8364;&euro;&hellip;") == "—A€€…"
+    assert decode("&amp;lt;") == "&lt;"
+    assert decode("a & b; &unknown; &#xD800; &#x110000; &#; &#x; &;") == "a & b; &unknown; &#xD800; &#x110000; &#; &#x; &;"
+    assert decode("&&amp;") == "&&"
+    assert decode("&") == "&"
+    assert decode("é&nbsp;é") == "é é"
+}
+
+test "escaped text decodes to itself" {
+    for text in ["", "<>&\"'", "&amp;", "a&b;c", "日本語 & <x>"] { assert decode(escape(text)) == text }
+}
+
+test "attribute names follow the html standard" {
+    for name in ["href", "data-x", "@click", ":class", "é", "x.y"] { assert is_attribute_name(name) }
+    for name in ["", "a b", "a\"", "a'", "a>", "a/", "a=", "a\n", "a\u{7f}", "a\u{85}", "\u{fdd0}", "\u{ffff}"] {
+        assert !is_attribute_name(name)
+    }
+}
