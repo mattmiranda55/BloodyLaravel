@@ -1,0 +1,84 @@
+/// The answers a test gives to a command's prompts.
+namespace laravel.console
+
+@derive(Copy, Eq, Show)
+pub enum PromptKind { Text, Password, Confirmation, Choice, Multiselect, Search }
+
+pub fn PromptKind.name(kind: PromptKind) -> str {
+    match kind {
+        .Text => "Text"
+        .Password => "Password"
+        .Confirmation => "Confirmation"
+        .Choice => "Choice"
+        .Multiselect => "Multiselect"
+        .Search => "Search"
+    }
+}
+
+/// An answer. A menu's options are compared by how their values print.
+@derive(Eq)
+pub enum Answer {
+    Text { value: str }
+    Secret { value: str }
+    Confirmed { yes: bool }
+    Choice { value: str }
+    Multiple { values: Vec<str> }
+    Search { query: str, value: str }
+}
+
+pub fn Answer.kind(answer: Answer) -> PromptKind {
+    match answer {
+        .Text { .. } => .Text
+        .Secret { .. } => .Password
+        .Confirmed { .. } => .Confirmation
+        .Choice { .. } => .Choice
+        .Multiple { .. } => .Multiselect
+        .Search { .. } => .Search
+    }
+}
+
+/// A prompt that a test expects, and what to answer.
+@derive(Eq)
+pub struct Expected {
+    pub question: str
+    pub answer: Answer
+}
+
+/// Answers the [[ask]] prompt with this question.
+pub fn expect_question(question: str, answer: str) -> Expected {
+    Expected { question: question.clone(), answer: Answer.Text { value: answer.clone() } }
+}
+
+/// Answers the [[password]] prompt with this question.
+pub fn expect_password(question: str, answer: str) -> Expected {
+    Expected { question: question.clone(), answer: Answer.Secret { value: answer.clone() } }
+}
+
+/// Answers the [[confirm]] prompt with this question.
+pub fn expect_confirmation(question: str, yes: bool) -> Expected {
+    Expected { question: question.clone(), answer: Answer.Confirmed { yes } }
+}
+
+/// Picks the option with this value, not its label, from the [[choice]] with this question.
+pub fn expect_choice<T: Show>(question: str, value: T) -> Expected {
+    Expected { question: question.clone(), answer: Answer.Choice { value: "$value" } }
+}
+
+/// Picks the options with these values from the [[multiselect]] with this question.
+pub fn expect_multiselect<T: Show>(question: str, values: [T]) -> Expected {
+    let picked: Vec<str> = []
+    for value in values { picked.push("$value") }
+    Expected { question: question.clone(), answer: Answer.Multiple { values: picked } }
+}
+
+/// Searches for `query` in the [[search]] with this question, and picks the result with this value.
+pub fn expect_search<T: Show>(question: str, query: str, value: T) -> Expected {
+    Expected { question: question.clone(), answer: Answer.Search { query: query.clone(), value: "$value" } }
+}
+
+/// The question and its kind. It leaves out the answer, which may be a password.
+priv fn describe_expected(expected: Expected) -> str {
+    "${quoted(expected.question)} (${expected.answer.kind().name()})"
+}
+
+priv fn quoted(text: str) -> str { std.json.encode(text) }

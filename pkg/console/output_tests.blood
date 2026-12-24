@@ -1,0 +1,169 @@
+/// What commands print, at each level and on each kind of stream.
+namespace laravel.console
+
+/// A terminal of 40 columns whose mode can't change.
+priv layer Tty40: std.sys.Tty {
+    fn winsize(fd: std.os.Fd) -> std.sys.Winsize fails { std.sys.IoError } {
+        std.sys.Winsize { rows: 24, cols: 40, x_pixels: 0, y_pixels: 0 }
+    }
+    fn raw_mode(fd: std.os.Fd) -> std.sys.TtyMode fails { std.sys.IoError } {
+        std.sys.TtyMode { words: [0; 9] }
+    }
+    fn restore(fd: std.os.Fd, mode: std.sys.TtyMode) fails { std.sys.IoError } {}
+}
+
+priv fn write_everything() needs { Console } {
+    line("result")
+    markup("<fg=sky-400>markup result</>")
+    new_line()
+    info("info\ncontinued")
+    warn("warning")
+    error("visible error")
+    success("success")
+    step("step")
+    note("Note", "Details")
+    verbose("verbose detail")
+    very_verbose("very verbose detail")
+    debug("debug detail")
+}
+
+priv fn everything_at(verbosity: Verbosity) -> (str, str) {
+    provide { Console.Fake([]) } {
+        Console.set_options(Options { verbosity })
+        write_everything()
+        (Transcript.stdout(), Transcript.stderr())
+    }
+}
+
+test "levels add their own lines" {
+    let ordinary = "info\ncontinued\nwarning\nvisible error\nsuccess\nstep\nNote\nDetails\n"
+    let (out, err) = everything_at(.Normal)
+    assert out == "result\nmarkup result\n\n"
+    assert err == ordinary
+    assert everything_at(.Verbose).1 == "${ordinary}verbose detail\n"
+    assert everything_at(.VeryVerbose).1 == "${ordinary}verbose detail\nvery verbose detail\n"
+    assert everything_at(.Debug).1 == "${ordinary}verbose detail\nvery verbose detail\ndebug detail\n"
+}
+
+test "quiet keeps only errors" {
+    let (out, err) = everything_at(.Quiet)
+    assert out == ""
+    assert err == "visible error\n"
+}
+
+test "flags choose the level" {
+    assert Verbosity.of(true, 0) == Verbosity.Quiet
+    let levels: Vec<Verbosity> = [.Normal, .Verbose, .VeryVerbose, .Debug, .Debug]
+    for count in 0..5 { assert Verbosity.of(false, count) == levels[count] }
+    provide { Console.Fake([]) } {
+        Console.set_options(Options { verbosity: Verbosity.VeryVerbose })
+        assert is_verbose() && is_very_verbose() && !is_debug() && !is_quiet()
+    }
+}
+
+test "a table has borders and a header" {
+    provide { Console.Fake([]) } {
+        table(["Name", "Queue"], [["Taylor Otwell", "high"], ["Jess", "low\nlater"]])
+        assert Transcript.stdout() == "┌───────────────┬───────┐
+│ Name          ┆ Queue │
+╞═══════════════╪═══════╡
+│ Taylor Otwell ┆ high  │
+│ Jess          ┆ low   │
+│               ┆ later │
+└───────────────┴───────┘
+"
+    }
+}
+
+test "a narrow table wraps its widest columns between words" {
+    let shown = render_table(["Id", "Title"], [["7", "The quick brown fox"], ["8", "Incomprehensibly"]], .Some(20))
+    for row in std.text.lines(shown) { assert std.text.str_width(row) <= 20 }
+    assert shown == "┌────┬─────────────┐
+│ Id ┆ Title       │
+╞════╪═════════════╡
+│ 7  ┆ The quick   │
+│    ┆ brown fox   │
+│ 8  ┆ Incomprehen │
+│    ┆ sibly       │
+└────┴─────────────┘"
+}
+
+test "a listing pads its columns and leaves no trailing spaces" {
+    let rows: Vec<Vec<Cell>> = [
+        [Cell.toned("GET", .Accent), Cell.plain("/"), Cell.plain("home")],
+        [Cell.plain("DELETE"), Cell.plain("/posts"), Cell.plain("")],
+    ]
+    let plain = render_listing(["Method", "URI", "Name"], rows, .None, .Plain)
+    assert plain == "Method  URI     Name\nGET     /       home\nDELETE  /posts"
+    let colored = render_listing(["Method", "URI", "Name"], rows, .None, .Ansi)
+    assert std.text.split(colored, "\n")[1] == "\x1b[36mGET\x1b[0m     /       home"
+}
+
+test "a narrow listing keeps its first column" {
+    let rows: Vec<Vec<Cell>> = [[Cell.plain("reports:refresh"), Cell.plain("one two three four")]]
+    let shown = render_listing(["Command", "About"], rows, .Some(28), .Plain)
+    assert shown == "Command          About\nreports:refresh  one two\n                 three\n                 four"
+}
+
+test "a terminal shows markers in color and wraps tables" {
+    provide { std.sys.Stdio.Capture, std.sys.Env.Test, Tty40 } {
+        std.sys.Env.Test.set("TERM", "xterm")
+        std.sys.Stdio.Capture.set_tty(true)
+        provide { Console.Terminal } {
+            info("Importing\nusers")
+            error("Failed.")
+            table(["Text"], [["one two three four five six seven eight nine ten"]])
+        }
+        assert std.sys.Stdio.Capture.stderr_text()? == "\x1b[34m●\x1b[0m Importing\n  users\n\x1b[31m■\x1b[0m Failed.\n"
+        for row in std.text.lines(std.sys.Stdio.Capture.stdout_text()?) { assert std.text.str_width(row) == 40 }
+    }
+}
+
+test "redirected and dumb terminals get plain messages" {
+    provide { std.sys.Stdio.Capture, std.sys.Env.Test, Tty40 } {
+        provide { Console.Terminal } { success("Done.") }
+        std.sys.Stdio.Capture.set_tty(true)
+        std.sys.Env.Test.set("TERM", "dumb")
+        provide { Console.Terminal } { success("Done.") }
+        std.sys.Env.Test.set("TERM", "xterm")
+        std.sys.Env.Test.set("NO_COLOR", "1")
+        provide { Console.Terminal } { success("Done.") }
+        assert std.sys.Stdio.Capture.stderr_text()? == "Done.\nDone.\n◆ Done.\n"
+    }
+}
+
+/// Stdout that nothing reads, and a stderr that still works.
+priv layer ClosedStdout: std.sys.Stdio needs { std.sys.Stdio } {
+    fn read_in(mut into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } { std.sys.Stdio.read_in(mut into)? }
+    fn write_out(bytes: [u8]) fails { std.sys.IoError } { fail std.sys.io(.BrokenPipe, "<stdout>") }
+    fn write_err_bytes(bytes: [u8]) fails { std.sys.IoError } { std.sys.Stdio.write_err_bytes(bytes)? }
+    fn eprintln(s: str) { std.sys.Stdio.eprintln(s) }
+    fn is_tty(fd: i32) -> bool { false }
+}
+
+test "a closed stdout fails once and leaves stderr writable" {
+    provide { std.sys.Stdio.Capture, std.sys.Env.Test, Tty40 } {
+        provide { ClosedStdout } {
+            provide { Console.Terminal } {
+                line("first")
+                line("second")
+                warn("Skipped a row.")
+                let closed = try { ensure_written()?; false } catch { e => is_output_closed(e) }
+                assert closed
+                ensure_written()?
+            }
+        }
+        assert std.sys.Stdio.Capture.stderr_text()? == "Skipped a row.\n"
+    }
+}
+
+test "keys are decoded from what a terminal sends" {
+    let input = std.bytes.Bytes.new()
+    input.push_str("a雪\r\x7f\x1b[A\x1b[1;5C\x1bOH\x1b[3~\x17\x03\x1b")
+    let keys: Vec<Key> = []
+    while take_key(mut input) is .Some(key) { keys.push(key) }
+    assert keys == [
+        Key.Text { value: "a" }, Key.Text { value: "雪" }, Key.Enter, Key.Backspace, Key.Up, Key.WordRight,
+        Key.Home, Key.Delete, Key.DeleteWord, Key.Interrupt, Key.Escape,
+    ]
+}

@@ -1,0 +1,87 @@
+/// A console kept in memory, for tests and for commands whose output another program reads.
+namespace laravel.console
+
+/// What a [[Console.Fake]] saw.
+pub service Transcript {
+    fn stdout() -> str
+    fn stderr() -> str
+    /// The questions that were asked, in order.
+    fn questions() -> Vec<str>
+    /// The scripted prompts that went wrong or weren't asked.
+    fn unmet() -> Vec<str>
+}
+
+priv struct Recording {
+    options: Options = Options {}
+    stdout: str = ""
+    stderr: str = ""
+    questions: Vec<str> = []
+    script: Vec<Expected> = []
+    scripted: bool = false
+    /// How many scripted answers were used.
+    used: u64 = 0
+    failures: Vec<str> = []
+}
+
+priv fn new_recording(script: Vec<Expected>) -> std.sync.Shared<std.sync.Mutex<Recording>> {
+    std.sync.Shared.new_mutex<Recording>(Recording { script: script.clone(), scripted: !script.is_empty() })
+}
+
+/// Captures output, plain and unwrapped, and answers prompts from a script.
+///
+/// With a script, a prompt that isn't the next one expected fails. Without one, every prompt takes
+/// its default, or fails when it has none.
+pub layer Console.Fake(script: Vec<Expected>): Console, Transcript {
+    let state: std.sync.Shared<std.sync.Mutex<Recording>> = new_recording(script)
+
+    fn options() -> Options { std.sync.Shared.with_mutex(state) { mut seen => seen.options } }
+    fn set_options(options: Options) { std.sync.Shared.with_mutex(state) { mut seen => seen.options = options } }
+    fn surface(stream: Stream) -> Surface { Surface {} }
+    fn write(stream: Stream, text: str) {
+        std.sync.Shared.with_mutex(state) { mut seen =>
+            if stream is .Stdout { seen.stdout.push(text) } else { seen.stderr.push(text) }
+        }
+    }
+    fn take_failure() -> Option<laravel.Error> { .None }
+    fn interactive() -> bool { false }
+    fn asked(question: str) { std.sync.Shared.with_mutex(state) { mut seen => seen.questions.push(question.clone()) } }
+    fn scripted(question: str, kind: PromptKind) -> Option<Answer> fails { laravel.Error } {
+        let next = std.sync.Shared.with_mutex(state) { mut seen => next_answer(mut seen, question, kind) }
+        match next {
+            .Ok(answer) => answer
+            .Err(message) => fail laravel.Error.msg(message).with_kind("UnexpectedPrompt")
+        }
+    }
+    fn prompt_failed(message: str) {
+        std.sync.Shared.with_mutex(state) { mut seen => if seen.scripted { seen.failures.push(message.clone()) } }
+    }
+    fn begin_keys() fails { laravel.Error } { fail laravel.Error.msg("a captured console has no keyboard") }
+    fn read_key() -> Key fails { laravel.Error } { fail laravel.Error.msg("a captured console has no keyboard") }
+    fn end_keys(answered: bool) {}
+
+    fn stdout() -> str { std.sync.Shared.with_mutex(state) { mut seen => seen.stdout.clone() } }
+    fn stderr() -> str { std.sync.Shared.with_mutex(state) { mut seen => seen.stderr.clone() } }
+    fn questions() -> Vec<str> { std.sync.Shared.with_mutex(state) { mut seen => seen.questions.clone() } }
+    fn unmet() -> Vec<str> { std.sync.Shared.with_mutex(state) { mut seen => unmet_prompts(seen) } }
+}
+
+priv fn next_answer(mut seen: Recording, question: str, kind: PromptKind) -> Result<Option<Answer>, str> {
+    if !seen.scripted { return .Ok(.None) }
+    let next: Option<Expected> = if seen.used < seen.script.len() { .Some(seen.script[seen.used].clone()) } else { .None }
+    if next is .Some(expected) && expected.question == question && expected.answer.kind() == kind {
+        seen.used += 1
+        return .Ok(.Some(expected.answer.clone()))
+    }
+    let wanted = next.map { move expected => describe_expected(expected) } ?? "none"
+    .Err("unexpected prompt ${quoted(question)} (${kind.name()}); next expectation: $wanted")
+}
+
+priv fn unmet_prompts(seen: Recording) -> Vec<str> {
+    let unmet = seen.failures.clone()
+    if seen.used < seen.script.len() {
+        let left: Vec<str> = []
+        for expected in seen.script[seen.used..] { left.push(describe_expected(expected)) }
+        unmet.push("the command didn't ask these expected prompts: ${std.text.join(left, ", ")}")
+    }
+    unmet
+}

@@ -1,0 +1,205 @@
+/// Tables, with and without borders.
+namespace laravel.console
+
+/// A cell of a [[listing]].
+@derive(Eq, Show)
+pub struct Cell {
+    pub text: str
+    pub tone: Option<Tone> = .None
+}
+
+pub fn Cell.plain(text: str) -> Cell { Cell { text: text.clone() } }
+
+pub fn Cell.toned(text: str, tone: Tone) -> Cell { Cell { text: text.clone(), tone: .Some(tone) } }
+
+/// A bordered table. With a width, the widest columns wrap until the table fits.
+pub fn render_table(headers: [str], rows: [Vec<str>], width: Option<u64>) -> str {
+    let columns = headers.len()
+    if columns == 0 { return "" }
+    let titles: Vec<str> = []
+    for title in headers { titles.push(title.clone()) }
+    let all: Vec<Vec<str>> = [titles]
+    for row in rows { all.push(row.clone()) }
+    let widths = natural_widths(columns, all)
+    if width is .Some(limit) { widths = fit(widths, limit.saturating_sub(columns * 3 + 1), 0) }
+    let out = ruler(widths, Rule { left: "┌", dash: "─", cross: "┬", right: "┐\n" })
+    let first = true
+    for row in all {
+        for cells in wrap_row(row, widths) {
+            out.push("│")
+            for index in 0..columns {
+                out.push(if index == 0 { " " } else { "┆ " })
+                push_padded(mut out, cells[index], widths[index])
+                out.push(" ")
+            }
+            out.push("│\n")
+        }
+        if first { out.push(ruler(widths, Rule { left: "╞", dash: "═", cross: "╪", right: "╡\n" })) }
+        first = false
+    }
+    out.push(ruler(widths, Rule { left: "└", dash: "─", cross: "┴", right: "┘" }))
+    out
+}
+
+/// A table without borders: muted headers, columns two spaces apart, and no trailing spaces. The
+/// first column identifies each row, so a narrow width wraps the others instead.
+pub fn render_listing(headers: [str], rows: [Vec<Cell>], width: Option<u64>, colors: Colors) -> str {
+    let columns = headers.len()
+    if columns == 0 { return "" }
+    let header: Vec<Cell> = []
+    for title in headers { header.push(Cell.toned(title, .Muted)) }
+    let all: Vec<Vec<Cell>> = [header]
+    for row in rows { all.push(row.clone()) }
+    let texts: Vec<Vec<str>> = []
+    for row in all { texts.push(row.map { cell => cell.text.clone() }) }
+    let widths = natural_widths(columns, texts)
+    if width is .Some(limit) { widths = fit(widths, limit.saturating_sub(columns * 2), 1) }
+    let out = ""
+    for index in 0..all.len() {
+        for cells in wrap_row(texts[index], widths) {
+            if !out.is_empty() { out.push("\n") }
+            // Holds back the padding, so that a line never ends with spaces.
+            let gap: u64 = 0
+            for column in 0..columns {
+                let text = cells[column]
+                if !text.is_empty() {
+                    for _ in 0..gap { out.push(" ") }
+                    gap = 0
+                    out.push(match tone_of(all[index], column) {
+                        .Some(tone) => tone.paint(text, colors)
+                        .None => text
+                    })
+                }
+                gap += widths[column] + 2 - std.text.str_width(text)
+            }
+        }
+    }
+    out
+}
+
+priv fn tone_of(row: [Cell], column: u64) -> Option<Tone> {
+    if column < row.len() { row[column].tone } else { .None }
+}
+
+/// The width of each column's longest line.
+priv fn natural_widths(columns: u64, rows: [Vec<str>]) -> Vec<u64> {
+    let widths: Vec<u64> = []
+    for column in 0..columns {
+        let widest: u64 = 0
+        for row in rows {
+            if column >= row.len() { continue }
+            for line in std.text.lines(row[column]) { widest = std.num.max(widest, std.text.str_width(line)) }
+        }
+        widths.push(widest)
+    }
+    widths
+}
+
+/// Narrows the widest columns until their sum is at most `room`. The first `kept` columns keep
+/// their width, and every column keeps at least one cell.
+priv fn fit(natural: [u64], room: u64, kept: u64) -> Vec<u64> {
+    let widths: Vec<u64> = []
+    for size in natural { widths.push(size) }
+    let open: Vec<u64> = []
+    let left = room
+    for index in 0..widths.len() {
+        if index < kept { left = left.saturating_sub(widths[index]) } else { open.push(index) }
+    }
+    // Columns at or under an even share keep their width, which leaves more for the others.
+    loop {
+        if open.is_empty() { return widths }
+        let share = left / open.len()
+        let over: Vec<u64> = []
+        let settled: u64 = 0
+        for index in open {
+            if widths[index] > share { over.push(index) } else { settled += widths[index] }
+        }
+        if over.len() == open.len() {
+            let extra = left % open.len()
+            for index in open {
+                widths[index] = std.num.max(share + if extra > 0 { 1 } else { 0 }, 1)
+                extra = extra.saturating_sub(1)
+            }
+            return widths
+        }
+        left = left - settled
+        open = over
+    }
+}
+
+/// The glyphs of a horizontal border.
+priv struct Rule { left: str, dash: str, cross: str, right: str }
+
+priv fn ruler(widths: [u64], rule: Rule) -> str {
+    let out = rule.left.clone()
+    for index in 0..widths.len() {
+        if index > 0 { out.push(rule.cross) }
+        for _ in 0..widths[index] + 2 { out.push(rule.dash) }
+    }
+    out.push(rule.right)
+    out
+}
+
+priv fn push_padded(mut out: str, text: str, width: u64) {
+    out.push(text)
+    for _ in 0..width.saturating_sub(std.text.str_width(text)) { out.push(" ") }
+}
+
+/// A row as the lines it takes up, each with every column's text.
+priv fn wrap_row(row: [str], widths: [u64]) -> Vec<Vec<str>> {
+    let cells: Vec<Vec<str>> = []
+    let height: u64 = 1
+    for index in 0..widths.len() {
+        let wrapped = if index < row.len() { wrap_text(row[index], widths[index]) } else { [] }
+        height = std.num.max(height, wrapped.len())
+        cells.push(wrapped)
+    }
+    let out: Vec<Vec<str>> = []
+    for at in 0..height {
+        let line: Vec<str> = []
+        for cell in cells { line.push(if at < cell.len() { cell[at].clone() } else { "" }) }
+        out.push(line)
+    }
+    out
+}
+
+/// `text` in lines of at most `width` cells, broken between words, or inside one that's too long.
+priv fn wrap_text(text: str, width: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    for source in std.text.lines(text) {
+        if std.text.str_width(source) <= width {
+            out.push(source.clone())
+            continue
+        }
+        let line = ""
+        let used: u64 = 0
+        for word in std.text.split(source, " ") {
+            let size = std.text.str_width(word)
+            if !line.is_empty() && used + 1 + size <= width {
+                line.push(" ")
+                line.push(word)
+                used += 1 + size
+                continue
+            }
+            if !line.is_empty() { out.push(line) }
+            line = ""
+            used = 0
+            let at: u64 = 0
+            while at < word.len() {
+                let next = std.text.next_grapheme(word, at)
+                let grapheme = word[at..next]
+                at = next
+                let cells = std.text.str_width(grapheme)
+                if used > 0 && used + cells > width {
+                    out.push(line)
+                    line = ""
+                    used = 0
+                }
+                line.push(grapheme)
+                used += cells
+            }
+        }
+        out.push(line)
+    }
+    out
+}

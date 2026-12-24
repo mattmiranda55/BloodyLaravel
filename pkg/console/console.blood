@@ -1,2 +1,150 @@
 /// Console commands: arguments, options, output and prompts.
+///
+/// Status messages, prompts and progress go to stderr, and [[line]], [[markup]] and [[table]] to
+/// stdout, so that piped output stays clean. All of them write to the [[Console]] in scope:
+/// [[Console.Terminal]] in a program, [[Console.Fake]] in a test.
 namespace laravel.console
+
+@derive(Copy, Eq, Show)
+pub enum Stream { Stdout, Stderr }
+
+/// What the global `-q`, `-v` and `-n` flags chose.
+@derive(Copy, Eq, Show)
+pub struct Options {
+    pub verbosity: Verbosity = Verbosity.Normal
+    /// Whether prompts take their defaults without asking.
+    pub no_interaction: bool = false
+}
+
+/// What a stream can show.
+@derive(Copy, Eq, Show)
+pub struct Surface {
+    pub colors: Colors = Colors.Plain
+    /// Whether messages have markers such as `●`. `NO_COLOR` keeps them, without their colors.
+    pub markers: bool = false
+    /// The terminal's width in cells, or `None` when output isn't wrapped.
+    pub width: Option<u64> = .None
+    /// The terminal's height in rows.
+    pub height: u64 = 24
+}
+
+/// Where a command writes, and where its answers come from.
+pub service Console {
+    fn options() -> Options
+    fn set_options(options: Options)
+    fn surface(stream: Stream) -> Surface
+    /// Writes text as given. A stream that fails to write is closed: later writes to it do nothing,
+    /// and [[Console.take_failure]] returns the first error.
+    fn write(stream: Stream, text: str)
+    fn take_failure() -> Option<laravel.Error>
+    /// Whether someone can answer prompts: stdin and stderr are terminals and nothing is captured.
+    fn interactive() -> bool
+    /// Remembers that a question was asked.
+    fn asked(question: str)
+    /// The scripted answer to a question, or `None` when there's no script.
+    fn scripted(question: str, kind: PromptKind) -> Option<Answer> fails { laravel.Error }
+    /// Records a prompt that went wrong, so that a scripted test fails.
+    fn prompt_failed(message: str)
+    /// Starts reading single keys, until [[Console.end_keys]].
+    fn begin_keys() fails { laravel.Error }
+    /// Waits for a key.
+    fn read_key() -> Key fails { laravel.Error }
+    /// Returns the terminal to normal. The next output starts after a blank line when `answered`.
+    fn end_keys(answered: bool)
+}
+
+/// The output level chosen by the global `-q` and `-v` flags.
+pub fn verbosity() -> Verbosity needs { Console } { Console.options().verbosity }
+
+/// Whether `-q` or `--quiet` suppresses everything except errors.
+pub fn is_quiet() -> bool needs { Console } { verbosity() is .Quiet }
+
+/// Whether verbose details are on, with `-v`, `-vv` or `-vvv`.
+pub fn is_verbose() -> bool needs { Console } { verbosity().allows(.Verbose) }
+
+/// Whether very verbose details are on, with `-vv` or `-vvv`.
+pub fn is_very_verbose() -> bool needs { Console } { verbosity().allows(.VeryVerbose) }
+
+/// Whether debugging details are on, with `-vvv` or more.
+pub fn is_debug() -> bool needs { Console } { verbosity().allows(.Debug) }
+
+/// Whether an interactive terminal is available and `--no-interaction` isn't set.
+pub fn is_interactive() -> bool needs { Console } { !Console.options().no_interaction && Console.interactive() }
+
+/// Writes a line to stdout as given, without adding styling or removing escape sequences.
+pub fn line(message: str) needs { Console } { write_line(.Stdout, message, .Normal) }
+
+/// Writes a blank line to stdout.
+pub fn new_line() needs { Console } { line("") }
+
+/// Writes inline styled text to stdout, followed by a newline: `<fg=emerald-400;options=bold>Ready</>`.
+/// Pass text from users through [[escape_markup]].
+pub fn markup(message: str) needs { Console } { line(render_markup(message, Console.surface(.Stdout).colors)) }
+
+/// Writes an informational message to stderr, marked with a blue dot on a terminal.
+pub fn info(message: str) needs { Console } { status_line(.Info, message) }
+
+/// Writes a success message to stderr, marked with a green solid diamond on a terminal.
+pub fn success(message: str) needs { Console } { status_line(.Success, message) }
+
+/// Writes a step of a longer task to stderr, marked with a green hollow diamond on a terminal.
+pub fn step(message: str) needs { Console } { status_line(.Step, message) }
+
+/// Writes a warning to stderr, marked with an amber triangle on a terminal.
+pub fn warn(message: str) needs { Console } { status_line(.Warning, message) }
+
+/// Writes an error to stderr, marked with a rose square on a terminal, even with `-q`.
+pub fn error(message: str) needs { Console } { status_line(.Error, message) }
+
+/// Writes a note to stderr, with the title on one line and the message below it.
+pub fn note(title: str, message: str) needs { Console } { info("$title\n$message") }
+
+/// Writes a plain line to stderr with `-v` or more.
+pub fn verbose(message: str) needs { Console } { write_line(.Stderr, message, .Verbose) }
+
+/// Writes a plain line to stderr with `-vv` or more.
+pub fn very_verbose(message: str) needs { Console } { write_line(.Stderr, message, .VeryVerbose) }
+
+/// Writes a plain line to stderr with `-vvv` or more.
+pub fn debug(message: str) needs { Console } { write_line(.Stderr, message, .Debug) }
+
+/// `text` in the muted tone when stderr shows colors, such as a duration after a message.
+pub fn muted(text: str) -> str needs { Console } { Tone.Muted.paint(text, Console.surface(.Stderr).colors) }
+
+/// Writes a table with headers and rows to stdout, wrapped to the terminal's width.
+pub fn table(headers: [str], rows: [Vec<str>]) needs { Console } {
+    line(render_table(headers, rows, Console.surface(.Stdout).width))
+}
+
+/// Writes a table without borders to stdout, for listings such as `route:list`.
+pub fn listing(headers: [str], rows: [Vec<Cell>]) needs { Console } {
+    let surface = Console.surface(.Stdout)
+    line(render_listing(headers, rows, surface.width, surface.colors))
+}
+
+/// Fails with the first write that failed, such as a broken pipe once nothing reads stdout.
+/// [[is_output_closed]] recognizes that one.
+pub fn ensure_written() needs { Console } fails { laravel.Error } {
+    if Console.take_failure() is .Some(failure) { fail failure }
+}
+
+/// Whether an error is a write to a stream that nothing reads any more.
+pub fn is_output_closed(e: laravel.Error) -> bool { e.kind == "OutputClosed" }
+
+priv fn output_closed() -> laravel.Error {
+    laravel.Error.msg("the console's output was closed").with_kind("OutputClosed")
+}
+
+priv fn write_line(stream: Stream, message: str, minimum: Verbosity) needs { Console } {
+    if verbosity().allows(minimum) { Console.write(stream, "$message\n") }
+}
+
+priv fn status_line(status: Status, message: str) needs { Console } {
+    let minimum: Verbosity = if status is .Error { .Quiet } else { .Normal }
+    let surface = Console.surface(.Stderr)
+    if surface.markers {
+        write_line(.Stderr, marked(status.paint(surface.colors), message), minimum)
+    } else {
+        write_line(.Stderr, message, minimum)
+    }
+}

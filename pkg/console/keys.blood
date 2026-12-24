@@ -1,0 +1,93 @@
+/// Single keys from a terminal in raw mode.
+namespace laravel.console
+
+@derive(Eq, Show)
+pub enum Key {
+    /// Typed text: one character.
+    Text { value: str }
+    Enter
+    Tab
+    /// Ctrl+C.
+    Interrupt
+    Escape
+    Backspace
+    Delete
+    DeleteWord
+    Up
+    Down
+    Left
+    Right
+    WordLeft
+    WordRight
+    Home
+    End
+    /// A key that prompts don't use.
+    Other
+}
+
+/// Takes the first key off what the terminal sent, or `None` while there isn't a whole one.
+///
+/// A terminal sends an escape sequence in one piece, so an escape with nothing after it is the
+/// Escape key.
+pub fn take_key(mut input: std.bytes.Bytes) -> Option<Key> {
+    if input.len() == 0 { return .None }
+    let (key, used) = decode_key(input.view_of())
+    if used == 0 { return .None }
+    input.consume(used)
+    .Some(key)
+}
+
+priv fn decode_key(bytes: [u8]) -> (Key, u64) {
+    let first = bytes[0]
+    if first == 0x1b { return decode_escape(bytes) }
+    if first < 0x20 || first == 0x7f {
+        let key: Key = match first {
+            0x01 => .Home
+            0x03 => .Interrupt
+            0x05 => .End
+            0x08 | 0x7f => .Backspace
+            0x09 => .Tab
+            0x0a | 0x0d => .Enter
+            0x0e => .Down
+            0x10 => .Up
+            0x17 => .DeleteWord
+            _ => .Other
+        }
+        return (key, 1)
+    }
+    let size: u64 = if first < 0x80 { 1 } else if first < 0xe0 { 2 } else if first < 0xf0 { 3 } else { 4 }
+    if bytes.len() < size { return (.Other, 0) }
+    try { (Key.Text { value: std.text.from_utf8_slice(bytes[..size])? }, size) } catch { Malformed { .. } => (.Other, 1) }
+}
+
+/// `ESC [ .. final`, `ESC O final`, or Alt with a key.
+priv fn decode_escape(bytes: [u8]) -> (Key, u64) {
+    if bytes.len() == 1 { return (.Escape, 1) }
+    let second = bytes[1]
+    if second == 0x7f { return (.DeleteWord, 2) }
+    if second == 'b' { return (.WordLeft, 2) }
+    if second == 'f' { return (.WordRight, 2) }
+    if second == 0x1b { return (.Escape, 1) }
+    if second != '[' && second != 'O' { return (.Other, 2) }
+    let end: u64 = 2
+    while end < bytes.len() && !(bytes[end] >= 0x40 && bytes[end] <= 0x7e) { end += 1 }
+    if end >= bytes.len() { return (.Other, bytes.len()) }
+    let params = std.text.from_utf8_lossy(bytes[2..end])
+    let modified = params.ends_with(";3") || params.ends_with(";5")
+    let key: Key = match bytes[end] {
+        'A' => .Up
+        'B' => .Down
+        'C' => if modified { .WordRight } else { .Right }
+        'D' => if modified { .WordLeft } else { .Left }
+        'H' => .Home
+        'F' => .End
+        '~' => match params {
+            "1" | "7" => .Home
+            "3" => .Delete
+            "4" | "8" => .End
+            _ => .Other
+        }
+        _ => .Other
+    }
+    (key, end + 1)
+}
