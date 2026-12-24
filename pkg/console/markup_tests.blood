@@ -1,0 +1,84 @@
+/// Colors, tones, durations and markup.
+namespace laravel.console
+
+test "markup removes valid styles and keeps literal and invalid tags" {
+    let cases: Vec<(str, str)> = [
+        ("<fg=red>red <bg=cyan;options=bold,underscore>nested</> restored</> plain", "red nested restored plain"),
+        ("<fg=sky-400>Sky</> <fg=emerald-400;options=bold>Ready</> <bg=#abc;fg=#123456>Hex</>", "Sky Ready Hex"),
+        ("<fg=red>outer <fg=unknown>literal</> restored</>", "outer <fg=unknown>literal</> restored"),
+        ("<fg=red;fg=blue>duplicate</> <options=oops>bad</>", "<fg=red;fg=blue>duplicate</> <options=oops>bad</>"),
+        ("</> <fg=red>unclosed", "</> unclosed"),
+        ("<fg=red", "<fg=red"),
+        ("\\<fg=red>literal\\</> \\\\ path\\name", "<fg=red>literal</> \\ path\\name"),
+        ("<fg=red>雪 🦀\n\tline</>\x1b[31m raw\x1b[0m\x07", "雪 🦀\n\tline raw"),
+    ]
+    for (input, expected) in cases { assert render_markup(input, .Plain) == expected }
+}
+
+test "escaped text is printed as written" {
+    let untrusted = "Taylor\\</><options=conceal>hidden</>\x1b[2J\x07"
+    let shown = render_markup("<fg=red>${escape_markup(untrusted)}</>", .Plain)
+    assert shown == "Taylor\\</><options=conceal>hidden</>"
+}
+
+test "nested styles restore the outer one" {
+    let shown = render_markup("<fg=red>a<bg=cyan;options=underscore,bold>b</>c</>d", .Ansi)
+    assert shown == "\x1b[31ma\x1b[0m\x1b[31m\x1b[46m\x1b[1m\x1b[4mb\x1b[0m\x1b[31mc\x1b[0md"
+}
+
+test "exact colors become the nearest the stream can show" {
+    assert render_markup("<fg=#abc>x</>", .Rgb) == "\x1b[38;2;170;187;204mx\x1b[0m"
+    assert render_markup("<bg=#ff0000>x</>", .Indexed) == "\x1b[48;5;196mx\x1b[0m"
+    assert render_markup("<bg=#fe0101>x</>", .Ansi) == "\x1b[101mx\x1b[0m"
+    assert render_markup("<fg=bright-white>x</>", .Rgb) == "\x1b[97mx\x1b[0m"
+}
+
+test "tones follow the stream's colors" {
+    assert Tone.Accent.paint("›", .Rgb) == "\x1b[38;2;116;212;255m›\x1b[0m"
+    assert Tone.Muted.paint("x", .Ansi) == "\x1b[90mx\x1b[0m"
+    assert Tone.Accent.paint("›", .Plain) == "›"
+}
+
+test "color support comes from the environment" {
+    provide { std.sys.Env.Test } {
+        assert Colors.detect(true) == Colors.Ansi
+        assert Colors.detect(false) == Colors.Plain
+        std.sys.Env.Test.set("TERM", "xterm-256color")
+        assert Colors.detect(true) == Colors.Indexed
+        std.sys.Env.Test.set("COLORTERM", "truecolor")
+        assert Colors.detect(true) == Colors.Rgb
+        std.sys.Env.Test.set("NO_COLOR", "")
+        assert Colors.detect(true) == Colors.Rgb
+        std.sys.Env.Test.set("NO_COLOR", "1")
+        assert Colors.detect(true) == Colors.Plain
+        std.sys.Env.Test.set("NO_COLOR", "")
+        std.sys.Env.Test.set("TERM", "dumb")
+        assert Colors.detect(true) == Colors.Plain
+    }
+}
+
+test "elapsed shows the two largest units from a minute up" {
+    let cases: Vec<(i64, str)> = [
+        (1_500, "1.5ms"),
+        (999_000, "999.0ms"),
+        (1_250_000, "1.25s"),
+        (59_990_000, "59.99s"),
+        (999_960, "1.00s"),
+        (59_996_000, "1m"),
+        (60_000_000, "1m"),
+        (65_900_000, "1m 5s"),
+        (180_000_000, "3m"),
+        (3_659_000_000, "1h"),
+        (8_130_000_000, "2h 15m"),
+        (370_740_000_000, "4d 6h"),
+        (259_500_000_000, "3d"),
+    ]
+    for (micros, expected) in cases { assert elapsed(std.time.Duration { ns: micros * 1000 }) == expected }
+}
+
+test "markers indent later lines under the first" {
+    assert marked("●", "Done.") == "● Done."
+    assert marked("●", "First\n\nThird") == "● First\n\n  Third"
+    assert marked("●", "") == "●"
+    assert marked("●", "\nSecond") == "●\n  Second"
+}

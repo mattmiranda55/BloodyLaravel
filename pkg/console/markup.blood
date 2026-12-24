@@ -1,0 +1,181 @@
+/// Inline styled text: `<fg=green;options=bold>Done</>`.
+namespace laravel.console
+
+/// Escapes literal text, so it can go inside [[markup]] without being read as a tag.
+pub fn escape_markup(text: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for byte in std.bytes.of_str(clean(text)) {
+        if byte == '\\' || byte == '<' { out.push_byte('\\') }
+        out.push_byte(byte)
+    }
+    out.into_str_lossy()
+}
+
+/// `text` without escape sequences, and without control characters except newlines and tabs.
+pub fn clean(text: str) -> str {
+    let stripped = std.bytes.Bytes.new()
+    let pending = ansi.Pending.None
+    ansi.strip_into(std.bytes.of_str(text), mut pending, .All, mut stripped)
+    let out = ""
+    for c in stripped.into_str_lossy().chars() {
+        let control = c < 0x20 || (c >= 0x7f && c < 0xa0)
+        if !control || c == '\n' || c == '\t' { std.text.push_char(mut out, std.text.Char(c)) }
+    }
+    out
+}
+
+/// A color in a tag, before the stream's color support is known.
+@derive(Copy, Eq, Show)
+priv enum Ink {
+    Unset
+    Named { index: u8 }
+    Exact { rgb: Rgb }
+}
+
+@derive(Copy, Eq, Show)
+priv struct Style {
+    foreground: Ink = Ink.Unset
+    background: Ink = Ink.Unset
+    /// The SGR codes of the `options` attribute, each as the bit `1 << code`.
+    options: u64 = 0
+}
+
+/// `text` with its tags turned into escape sequences, or removed when `colors` is plain.
+///
+/// A tag holds `fg`, `bg` and `options` (`bold`, `underscore`, `blink`, `reverse`, `conceal`),
+/// separated by `;`, and `</>` closes the innermost one. A color is an ANSI name, a hex value or a
+/// Tailwind shade such as `emerald-400`. Text that isn't a tag, such as `<html>`, stays as written.
+pub fn render_markup(text: str, colors: Colors) -> str {
+    let source = clean(text)
+    let bytes = std.bytes.of_str(source)
+    let out = std.bytes.Bytes.new()
+    let literal = std.bytes.Bytes.new()
+    let style = Style {}
+    let stack: Vec<Option<Style>> = []
+    let at: u64 = 0
+    while at < bytes.len() {
+        let byte = bytes[at]
+        if byte == '\\' && at + 1 < bytes.len() && (bytes[at + 1] == '\\' || bytes[at + 1] == '<') {
+            literal.push_byte(bytes[at + 1])
+            at += 2
+            continue
+        }
+        if byte != '<' {
+            literal.push_byte(byte)
+            at += 1
+            continue
+        }
+        let end = try { std.text.find_from(source, ">", at)? } catch {
+            NotFound => {
+                literal.push_str(source[at..])
+                break
+            }
+        }
+        write_styled(mut out, style, literal, colors)
+        literal.clear()
+        let tag = source[at + 1..end]
+        if tag == "/" {
+            match stack.pop() ?? .None {
+                .Some(outer) => { style = outer }
+                .None => literal.push_str("</>")
+            }
+        } else if with_tag(style, tag) is .Some(inner) {
+            stack.push(.Some(style))
+            style = inner
+        } else {
+            stack.push(.None)
+            literal.push_str(source[at..end + 1])
+        }
+        at = end + 1
+    }
+    write_styled(mut out, style, literal, colors)
+    out.into_str_lossy()
+}
+
+/// `style` changed by a tag's attributes, or `None` when it isn't a valid tag.
+priv fn with_tag(style: Style, tag: str) -> Option<Style> {
+    let next = style
+    let seen: Set<str> = Set.new()
+    for attribute in std.text.split(tag, ";") {
+        let pair = std.text.split_once(attribute, "=") ?? return .None
+        match pair.before {
+            "fg" => { next.foreground = ink(pair.after) ?? return .None }
+            "bg" => { next.background = ink(pair.after) ?? return .None }
+            "options" => {
+                for option in std.text.split(pair.after, ",") {
+                    next.options = next.options | (1 << (option_code(option) ?? return .None))
+                }
+            }
+            _ => return .None
+        }
+        if !seen.insert(pair.before) { return .None }
+    }
+    .Some(next)
+}
+
+priv fn option_code(name: str) -> Option<u64> {
+    match name {
+        "bold" => .Some(1)
+        "underscore" => .Some(4)
+        "blink" => .Some(5)
+        "reverse" => .Some(7)
+        "conceal" => .Some(8)
+        _ => .None
+    }
+}
+
+priv const NAMES: [str; 16] = [
+    "black", "red", "green", "yellow", "blue", "magenta", "cyan", "white", "gray", "bright-red", "bright-green",
+    "bright-yellow", "bright-blue", "bright-magenta", "bright-cyan", "bright-white",
+]
+
+priv fn ink(value: str) -> Option<Ink> {
+    for index in 0..16 {
+        if NAMES[index] == value { return .Some(Ink.Named { index: index.to_u8() }) }
+    }
+    if value.starts_with("#") { return .Some(Ink.Exact { rgb: hex_color(value[1..])? }) }
+    .Some(Ink.Exact { rgb: tailwind(value)? })
+}
+
+/// The color of three or six hex digits.
+priv fn hex_color(digits: str) -> Option<Rgb> {
+    let short = digits.len() == 3
+    if !short && digits.len() != 6 { return .None }
+    let value: u32 = 0
+    for byte in std.bytes.of_str(digits) {
+        let digit: u32 = if byte >= '0' && byte <= '9' {
+            (byte - '0').to_u32()
+        } else if byte >= 'a' && byte <= 'f' {
+            (byte - 'a').to_u32() + 10
+        } else if byte >= 'A' && byte <= 'F' {
+            (byte - 'A').to_u32() + 10
+        } else {
+            return .None
+        }
+        value = if short { (value << 8) | (digit * 17) } else { (value << 4) | digit }
+    }
+    .Some(Rgb.of(value))
+}
+
+priv fn write_styled(mut out: std.bytes.Bytes, style: Style, text: std.bytes.Bytes, colors: Colors) {
+    if text.len() == 0 { return }
+    if colors is .Plain || style == (Style {}) {
+        out.push_bytes(text.view_of())
+        return
+    }
+    write_ink(mut out, style.foreground, false, colors)
+    write_ink(mut out, style.background, true, colors)
+    for code in 1..9 {
+        if style.options & (1 << code) != 0 { out.push_str("\x1b[${code}m") }
+    }
+    out.push_bytes(text.view_of())
+    out.push_str("\x1b[0m")
+}
+
+priv fn write_ink(mut out: std.bytes.Bytes, ink: Ink, background: bool, colors: Colors) {
+    match ink {
+        .Unset => ()
+        .Named { index } => out.push_str(Code.Basic { index }.sgr(background))
+        .Exact { rgb } => out.push_str(Code.nearest(rgb, colors).sgr(background))
+    }
+}

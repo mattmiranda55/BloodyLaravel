@@ -1,0 +1,40 @@
+/// How much a command writes, chosen by the global `-q` and `-v` flags.
+namespace laravel.console
+
+@derive(Copy, Eq, Ord, Show)
+pub enum Verbosity {
+    /// Only errors, with `-q` or `--quiet`.
+    Quiet
+    /// Normal output. This is the default level.
+    Normal
+    /// Normal output and [[verbose]] lines, with `-v`.
+    Verbose
+    /// Everything `Verbose` writes, and [[very_verbose]] lines, with `-vv`.
+    VeryVerbose
+    /// Everything `VeryVerbose` writes, and [[debug]] lines, with `-vvv` or more.
+    Debug
+}
+
+/// The level for `-q` and this many `-v` flags.
+pub fn Verbosity.of(quiet: bool, verbose: u64) -> Verbosity {
+    if quiet { return .Quiet }
+    match verbose {
+        0 => .Normal
+        1 => .Verbose
+        2 => .VeryVerbose
+        _ => .Debug
+    }
+}
+
+/// Whether output that needs at least `minimum` is written at this level.
+pub fn Verbosity.allows(level: Verbosity, minimum: Verbosity) -> bool { rank(level) >= rank(minimum) }
+
+priv fn rank(level: Verbosity) -> u64 {
+    match level {
+        .Quiet => 0
+        .Normal => 1
+        .Verbose => 2
+        .VeryVerbose => 3
+        .Debug => 4
+    }
+}

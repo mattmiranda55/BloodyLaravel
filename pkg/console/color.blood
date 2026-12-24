@@ -1,0 +1,110 @@
+/// Which colors a stream can show, and how a color reaches it.
+namespace laravel.console
+
+/// The colors a stream can show. Captured, redirected, `NO_COLOR`, and `TERM=dumb` output is plain.
+@derive(Copy, Eq, Show)
+pub enum Colors {
+    Plain
+    /// The 16 ANSI colors.
+    Ansi
+    /// The 256 color palette.
+    Indexed
+    /// 24-bit color.
+    Rgb
+}
+
+/// A 24-bit color.
+@derive(Copy, Eq, Show)
+pub struct Rgb { pub red: u8, pub green: u8, pub blue: u8 }
+
+/// The color written as `0xrrggbb`.
+pub fn Rgb.of(hex: u32) -> Rgb {
+    Rgb { red: ((hex >> 16) & 0xff).to_u8(), green: ((hex >> 8) & 0xff).to_u8(), blue: (hex & 0xff).to_u8() }
+}
+
+/// How a terminal receives one color.
+@derive(Copy, Eq, Show)
+pub enum Code {
+    True { rgb: Rgb }
+    /// An index into the 256 color palette.
+    Index { index: u8 }
+    /// One of the 16 ANSI colors.
+    Basic { index: u8 }
+}
+
+/// `rgb` as a stream with these colors receives it: the nearest color it can show.
+pub fn Code.nearest(rgb: Rgb, colors: Colors) -> Code {
+    match colors {
+        .Rgb => Code.True { rgb }
+        .Indexed => Code.Index { index: nearest(rgb, 16, 255) }
+        .Ansi | .Plain => Code.Basic { index: nearest(rgb, 0, 15) }
+    }
+}
+
+/// The escape sequence that selects this color for the text, or for its background.
+pub fn Code.sgr(code: Code, background: bool) -> str {
+    let layer: u64 = if background { 48 } else { 38 }
+    match code {
+        .True { rgb } => "\x1b[$layer;2;${rgb.red};${rgb.green};${rgb.blue}m"
+        .Index { index } => "\x1b[$layer;5;${index}m"
+        .Basic { index } => {
+            let base: u64 = if index < 8 { 30 + index.to_u64() } else { 82 + index.to_u64() }
+            "\x1b[${if background { base + 10 } else { base }}m"
+        }
+    }
+}
+
+/// The colors a stream supports, given whether it's a terminal.
+///
+/// `NO_COLOR` with any value and `TERM=dumb` turn color off. `COLORTERM` names 24-bit color.
+pub fn Colors.detect(terminal: bool) -> Colors needs { std.sys.Env } {
+    if !terminal || !variable("NO_COLOR").is_empty() { return .Plain }
+    let term = variable("TERM")
+    let depth = variable("COLORTERM")
+    if term == "dumb" { return .Plain }
+    if depth == "truecolor" || depth == "24bit" { return .Rgb }
+    if term.contains("256color") { .Indexed } else { .Ansi }
+}
+
+/// An environment variable, or nothing when it isn't set or isn't text.
+priv fn variable(name: str) -> str needs { std.sys.Env } {
+    std.sys.Env.var(name) ?? ""
+}
+
+/// The first color of the xterm palette between `from` and `to` that is closest to `rgb`.
+priv fn nearest(rgb: Rgb, from: u64, to: u64) -> u8 {
+    let best = from
+    let best_distance: i64 = std.i64.MAX
+    for index in from..to + 1 {
+        let candidate = xterm(index)
+        let distance = square(candidate.red, rgb.red) + square(candidate.green, rgb.green) + square(candidate.blue, rgb.blue)
+        if distance < best_distance {
+            best = index
+            best_distance = distance
+        }
+    }
+    best.to_u8()
+}
+
+priv fn square(left: u8, right: u8) -> i64 {
+    let difference = left.to_i64() - right.to_i64()
+    difference * difference
+}
+
+priv const ANSI: [u32; 16] = [
+    0x000000, 0x800000, 0x008000, 0x808000, 0x000080, 0x800080, 0x008080, 0xc0c0c0,
+    0x808080, 0xff0000, 0x00ff00, 0xffff00, 0x0000ff, 0xff00ff, 0x00ffff, 0xffffff,
+]
+
+priv const LEVELS: [u8; 6] = [0, 95, 135, 175, 215, 255]
+
+/// A color of the xterm palette.
+priv fn xterm(index: u64) -> Rgb {
+    if index < 16 { return Rgb.of(ANSI[index]) }
+    if index < 232 {
+        let cube = index - 16
+        return Rgb { red: LEVELS[cube / 36], green: LEVELS[cube / 6 % 6], blue: LEVELS[cube % 6] }
+    }
+    let gray = (8 + (index - 232) * 10).to_u8()
+    Rgb { red: gray, green: gray, blue: gray }
+}

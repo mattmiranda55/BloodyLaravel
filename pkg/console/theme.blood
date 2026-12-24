@@ -1,0 +1,142 @@
+/// The console's palette and markers. Messages, prompts, progress, help and listings take their
+/// colors from here.
+namespace laravel.console
+
+/// A role in console output. Each role has one Tailwind shade.
+@derive(Copy, Eq, Show)
+pub enum Tone {
+    /// Neutral status, such as `●` messages and 3xx statuses.
+    Info
+    /// Completed work, such as `◆` and `◇` markers and 2xx statuses.
+    Success
+    /// Warnings, retries, and 4xx statuses.
+    Warning
+    /// Failures and 5xx statuses.
+    Error
+    /// Names the reader acts on, such as command names, options and HTTP methods.
+    Accent
+    /// Supporting detail, such as headers, durations and hints.
+    Muted
+}
+
+/// The tone's Tailwind shade.
+pub fn Tone.shade(tone: Tone) -> str {
+    match tone {
+        .Info => "blue-400"
+        .Success => "emerald-400"
+        .Warning => "amber-400"
+        .Error => "rose-400"
+        .Accent => "sky-300"
+        .Muted => "zinc-500"
+    }
+}
+
+/// The nearest of the 16 ANSI colors, for terminals without 256 colors.
+priv fn basic(tone: Tone) -> u8 {
+    match tone {
+        .Info => 4
+        .Success => 2
+        .Warning => 3
+        .Error => 1
+        .Accent => 6
+        .Muted => 8
+    }
+}
+
+/// How a stream with these colors receives the tone.
+pub fn Tone.code(tone: Tone, colors: Colors) -> Code {
+    match colors {
+        .Plain | .Ansi => Code.Basic { index: basic(tone) }
+        .Indexed | .Rgb => match tailwind(tone.shade()) {
+            .Some(rgb) => Code.nearest(rgb, colors)
+            .None => Code.Basic { index: basic(tone) }
+        }
+    }
+}
+
+/// `text` in this tone, or `text` unchanged when `colors` is plain.
+pub fn Tone.paint(tone: Tone, text: str, colors: Colors) -> str {
+    if colors is .Plain { return text.clone() }
+    "${tone.code(colors).sgr(false)}$text\x1b[0m"
+}
+
+/// A message's kind, which picks its marker and tone.
+@derive(Copy, Eq, Show)
+pub enum Status {
+    Info
+    Success
+    /// One step of a longer task.
+    Step
+    Warning
+    Error
+}
+
+/// The symbol in front of a message on a terminal.
+pub fn Status.marker(status: Status) -> str {
+    match status {
+        .Info => "●"
+        .Success => "◆"
+        .Step => "◇"
+        .Warning => "▲"
+        .Error => "■"
+    }
+}
+
+pub fn Status.tone(status: Status) -> Tone {
+    match status {
+        .Info => Tone.Info
+        .Success | .Step => Tone.Success
+        .Warning => Tone.Warning
+        .Error => Tone.Error
+    }
+}
+
+/// The status's marker, in its tone.
+pub fn Status.paint(status: Status, colors: Colors) -> str { status.tone().paint(status.marker(), colors) }
+
+/// `message` behind `marker`, with its later lines indented under the first.
+priv fn marked(marker: str, message: str) -> str {
+    let out = marker.clone()
+    let index: u64 = 0
+    for line in std.text.lines(message) {
+        if index > 0 { out.push("\n") }
+        if !line.is_empty() {
+            out.push(if index == 0 { " " } else { "  " })
+            out.push(line)
+        }
+        index += 1
+    }
+    out
+}
+
+/// A type's name for display, without its `app.` prefix.
+pub fn type_label(name: str) -> str { (try std.text.strip_prefix(name, "app.")).ok() ?? name.clone() }
+
+/// How long something took, as `12.3ms` or `1.25s`, and from a minute up as its two largest whole
+/// units, such as `2h 15m`.
+pub fn elapsed(duration: std.time.Duration) -> str {
+    let ns: u64 = if duration.ns < 0 { 0 } else { duration.ns.to_u64() }
+    // Rounds before comparing, so 999.96ms doesn't show as `1000.0ms`, or 59.996s as `60.00s`.
+    let tenths = (ns + 50_000) / 100_000
+    if tenths < 10_000 { return "${tenths / 10}.${tenths % 10}ms" }
+    let hundredths = (ns + 5_000_000) / 10_000_000
+    if hundredths < 6_000 {
+        let rest = hundredths % 100
+        return "${hundredths / 100}.${if rest < 10 { "0" } else { "" }}${rest}s"
+    }
+    let whole = ns / 1_000_000_000
+    let seconds: u64 = if whole < 60 { 60 } else { whole }
+    let units: [(u64, str); 4] = [
+        (seconds / 86_400, "d"),
+        (seconds / 3_600 % 24, "h"),
+        (seconds / 60 % 60, "m"),
+        (seconds % 60, "s"),
+    ]
+    for index in 0..3 {
+        let (count, unit) = units[index]
+        if count == 0 { continue }
+        let (next, next_unit) = units[index + 1]
+        return if next == 0 { "$count$unit" } else { "$count$unit $next$next_unit" }
+    }
+    ""
+}
