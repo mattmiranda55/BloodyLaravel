@@ -1,0 +1,292 @@
+/// Spinners and progress bars on stderr.
+///
+/// On a terminal a display is redrawn in place. Captured output, `--no-interaction` and terminals
+/// without color get two plain lines instead: the first message and the last one.
+///
+/// Finish any prompts before a display starts, and write no other output until it ends.
+namespace laravel.console
+
+/// A bar or spinner, as it's drawn.
+priv struct Bar {
+    message: str
+    hint: str = ""
+    /// The total, or `None` for a spinner.
+    length: Option<u64>
+    position: u64 = 0
+    /// How it ended, once it has.
+    end: Option<End> = .None
+}
+
+/// How a display ended. A group ends as the worst of its children.
+@derive(Eq, Copy)
+priv enum End { Success, Cancelled, Failed }
+
+/// A progress bar or spinner that is running, from [[progress]] or [[spinner]].
+pub struct Progress {
+    bar: Bar
+    canvas: Canvas
+}
+
+/// What was drawn, so that the next frame can replace it.
+priv struct Canvas {
+    /// `None` when only plain lines are written.
+    pen: Option<Pen>
+    last: str = ""
+    turns: u64 = 0
+}
+
+/// Starts a progress bar that counts up to `total`.
+pub fn progress(total: u64, message: str) -> Progress needs { Console } { start(.Some(total), message) }
+
+/// Starts a spinner, for work whose length is unknown.
+pub fn spinner(message: str) -> Progress needs { Console } { start(.None, message) }
+
+priv fn start(length: Option<u64>, message: str) -> Progress needs { Console } {
+    let shown = Progress { bar: Bar { message: message.clone(), length }, canvas: new_canvas() }
+    if shown.canvas.pen is .None { info(message) }
+    shown.redraw()
+    shown
+}
+
+/// Adds to the bar's count, up to its total. Does nothing for a spinner.
+pub fn Progress.advance(mut p: Progress, amount: u64) needs { Console } {
+    step_bar(mut p.bar, amount)
+    p.redraw()
+}
+
+/// Changes the label next to the bar or spinner.
+pub fn Progress.message(mut p: Progress, message: str) needs { Console } {
+    p.bar.message = message.clone()
+    p.redraw()
+}
+
+/// Shows a muted hint below the bar or spinner. An empty one clears it.
+pub fn Progress.hint(mut p: Progress, hint: str) needs { Console } {
+    p.bar.hint = hint.clone()
+    p.redraw()
+}
+
+/// The count so far, or zero for a spinner.
+pub fn Progress.position(p: Progress) -> u64 { p.bar.position }
+
+/// The total, or `None` for a spinner.
+pub fn Progress.length(p: Progress) -> Option<u64> { p.bar.length }
+
+/// Ends the display as a success.
+pub fn Progress.finish(move p: Progress, message: str) needs { Console } { end_progress(move p, message, .Success) }
+
+/// Ends the display as cancelled. End it this way, or with [[Progress.fail]], before returning early.
+pub fn Progress.cancel(move p: Progress, message: str) needs { Console } { end_progress(move p, message, .Cancelled) }
+
+/// Ends the display as failed.
+pub fn Progress.fail(move p: Progress, message: str) needs { Console } { end_progress(move p, message, .Failed) }
+
+priv fn end_progress(move p: Progress, message: str, end: End) needs { Console } {
+    if p.canvas.pen is .None { info(message) }
+    p.bar.message = message.clone()
+    p.bar.end = .Some(end)
+    p.redraw()
+}
+
+priv fn Progress.redraw(mut p: Progress) needs { Console } {
+    let pen = p.canvas.pen ?? return
+    p.canvas.turns += 1
+    draw(pen, mut p.canvas.last, bar_frame(pen, p.bar, p.canvas.turns))
+}
+
+/// Shows a spinner while `work` runs, and returns its result: `spin("Loading users") { try load_users() }?`.
+pub fn spin<T>(message: str, work: || -> Result<T, laravel.Error>) -> T needs { Console } fails { laravel.Error } {
+    let shown = spinner(message)
+    match work() {
+        .Ok(value) => {
+            shown.finish(message)
+            value
+        }
+        .Err(e) => {
+            end_with_error(move shown, e)
+            fail e
+        }
+    }
+}
+
+/// Runs `work` for each item in turn, and advances a progress bar after each success.
+///
+/// Returns the results in order, and stops at the first error. `work` gets the bar too, to change
+/// its label or hint: `progress_each("Deleting drafts", drafts) { mut bar, draft => try delete(draft) }`.
+pub fn progress_each<I, T>(message: str, items: [I], work: |mut Progress, I| -> Result<T, laravel.Error>) -> Vec<T> needs { Console } fails { laravel.Error } {
+    let shown = progress(items.len(), message)
+    let results: Vec<T> = []
+    for item in items {
+        match work(mut shown, item) {
+            .Ok(value) => {
+                shown.advance(1)
+                results.push(value)
+            }
+            .Err(e) => {
+                end_with_error(move shown, e)
+                fail e
+            }
+        }
+    }
+    shown.finish(message)
+    results
+}
+
+priv fn end_with_error(move p: Progress, e: laravel.Error) needs { Console } {
+    let message = p.bar.message.clone()
+    if is_cancelled(e) { p.cancel("Cancelled: $message") } else { p.fail("Failed: $message") }
+}
+
+/// Bars and spinners shown together under one heading, from [[progress_group]].
+///
+/// Each one is addressed by the number that [[ProgressGroup.spinner]] or [[ProgressGroup.progress]] returned.
+pub struct ProgressGroup {
+    heading: str
+    bars: Vec<Bar> = []
+    outcome: End = .Success
+    ended: bool = false
+    canvas: Canvas
+}
+
+/// Starts a group of bars and spinners.
+pub fn progress_group(message: str) -> ProgressGroup needs { Console } {
+    let group = ProgressGroup { heading: message.clone(), canvas: new_canvas() }
+    if group.canvas.pen is .None { info(message) }
+    group.redraw()
+    group
+}
+
+/// Adds a spinner to the group, and returns its number.
+pub fn ProgressGroup.spinner(mut group: ProgressGroup, message: str) -> u64 needs { Console } { add_bar(mut group, .None, message) }
+
+/// Adds a progress bar that counts up to `total` to the group, and returns its number.
+pub fn ProgressGroup.progress(mut group: ProgressGroup, total: u64, message: str) -> u64 needs { Console } {
+    add_bar(mut group, .Some(total), message)
+}
+
+priv fn add_bar(mut group: ProgressGroup, length: Option<u64>, message: str) -> u64 needs { Console } {
+    group.bars.push(Bar { message: message.clone(), length })
+    if group.canvas.pen is .None { info(message) }
+    group.redraw()
+    group.bars.len() - 1
+}
+
+/// Adds to a bar's count, up to its total.
+pub fn ProgressGroup.advance(mut group: ProgressGroup, id: u64, amount: u64) needs { Console } {
+    if group.is_running(id) { step_bar(mut group.bars[id], amount) }
+    group.redraw()
+}
+
+/// Changes the label of a bar or spinner.
+pub fn ProgressGroup.message(mut group: ProgressGroup, id: u64, message: str) needs { Console } {
+    if group.is_running(id) { group.bars[id].message = message.clone() }
+    group.redraw()
+}
+
+/// Shows a muted hint below a bar or spinner. An empty one clears it.
+pub fn ProgressGroup.hint(mut group: ProgressGroup, id: u64, hint: str) needs { Console } {
+    if group.is_running(id) { group.bars[id].hint = hint.clone() }
+    group.redraw()
+}
+
+/// A bar's count so far, or zero for a spinner and for a number that isn't in the group.
+pub fn ProgressGroup.position(group: ProgressGroup, id: u64) -> u64 { if id < group.bars.len() { group.bars[id].position } else { 0 } }
+
+/// Ends one bar or spinner as a success.
+pub fn ProgressGroup.finish_one(mut group: ProgressGroup, id: u64, message: str) needs { Console } { end_one(mut group, id, message, .Success) }
+
+/// Ends one bar or spinner as cancelled.
+pub fn ProgressGroup.cancel_one(mut group: ProgressGroup, id: u64, message: str) needs { Console } { end_one(mut group, id, message, .Cancelled) }
+
+/// Ends one bar or spinner as failed.
+pub fn ProgressGroup.fail_one(mut group: ProgressGroup, id: u64, message: str) needs { Console } { end_one(mut group, id, message, .Failed) }
+
+priv fn end_one(mut group: ProgressGroup, id: u64, message: str, end: End) needs { Console } {
+    if !group.is_running(id) { return }
+    group.bars[id].message = message.clone()
+    group.bars[id].end = .Some(end)
+    group.outcome = worst(group.outcome, end)
+    if group.canvas.pen is .None { info(message) }
+    group.redraw()
+}
+
+/// Ends the group as a success, or as cancelled or failed when one of its children was.
+pub fn ProgressGroup.finish(move group: ProgressGroup, message: str) needs { Console } { end_group(move group, message, .Success) }
+
+/// Ends the group as cancelled, or as failed when one of its children was.
+pub fn ProgressGroup.cancel(move group: ProgressGroup, message: str) needs { Console } { end_group(move group, message, .Cancelled) }
+
+/// Ends the group as failed.
+pub fn ProgressGroup.fail(move group: ProgressGroup, message: str) needs { Console } { end_group(move group, message, .Failed) }
+
+/// Ends the group, after marking what is still running as cancelled.
+priv fn end_group(move group: ProgressGroup, message: str, end: End) needs { Console } {
+    for id in 0..group.bars.len() {
+        let left = "Cancelled: ${group.bars[id].message}"
+        end_one(mut group, id, left, .Cancelled)
+    }
+    group.outcome = worst(group.outcome, end)
+    group.ended = true
+    match group.outcome {
+        .Success => if group.canvas.pen is .Some(_) { success(message) } else { info(message) }
+        .Cancelled => if group.canvas.pen is .Some(_) { warn(message) } else { info(message) }
+        .Failed => match group.canvas.pen {
+            .Some(pen) => Console.write(.Stderr, "${marked(Status.Error.paint(pen.colors), message)}\n")
+            .None => info(message)
+        }
+    }
+}
+
+priv fn ProgressGroup.is_running(group: ProgressGroup, id: u64) -> bool { id < group.bars.len() && group.bars[id].end is .None }
+
+priv fn ProgressGroup.redraw(mut group: ProgressGroup) needs { Console } {
+    let pen = group.canvas.pen ?? return
+    group.canvas.turns += 1
+    let frame = "${Tone.Accent.paint("›", pen.colors)} ${group.heading}\n"
+    for bar in group.bars { frame.push(bar_frame(pen, bar, group.canvas.turns)) }
+    draw(pen, mut group.canvas.last, frame)
+}
+
+priv fn worst(a: End, b: End) -> End {
+    if a is .Failed || b is .Failed { .Failed } else if a is .Cancelled || b is .Cancelled { .Cancelled } else { .Success }
+}
+
+priv fn step_bar(mut bar: Bar, amount: u64) {
+    if bar.length is .Some(total) { bar.position = std.num.min(bar.position.saturating_add(amount), total) }
+}
+
+/// Displays are drawn at a terminal with color, unless the command is quiet or isn't interactive.
+priv fn new_canvas() -> Canvas needs { Console } {
+    let pen = new_pen()
+    let options = Console.options()
+    let animated = Console.interactive() && !options.no_interaction && options.verbosity.allows(.Normal) && !(pen.colors is .Plain)
+    Canvas { pen: if animated { .Some(pen) } else { .None } }
+}
+
+/// How many characters wide a bar is.
+priv const BAR: u64 = 24
+
+priv fn bar_frame(pen: Pen, bar: Bar, turns: u64) -> str {
+    let out = if bar.end is .Some(end) {
+        let status: Status = match end {
+            .Success => .Success
+            .Cancelled => .Warning
+            .Failed => .Error
+        }
+        return "${marked(status.paint(pen.colors), bar.message)}\n"
+    } else {
+        let glyphs = ["◒", "◐", "◓", "◑"]
+        "${Tone.Accent.paint(glyphs[turns % 4], pen.colors)} ${bar.message}"
+    }
+    if bar.length is .Some(total) {
+        let filled = if bar.position >= total { BAR } else { bar.position.saturating_mul(BAR) / total }
+        let done = std.text.repeat("━", filled)
+        let left = std.text.repeat("━", BAR - filled)
+        out.push("  ${Tone.Accent.paint(done, pen.colors)}${Tone.Muted.paint(left, pen.colors)}  ${bar.position}/$total")
+    }
+    out.push("\n")
+    if !bar.hint.is_empty() {
+        for row in std.text.lines(bar.hint) { out.push("  ${dim(pen, row)}\n") }
+    }
+    out
+}

@@ -1,0 +1,151 @@
+/// Spinners, progress bars and groups.
+namespace laravel.console
+
+/// What ends a display.
+priv fn run_progress(spinning: bool, ending: str) -> str {
+    provide { Console.Fake([]) } {
+        let bar = if spinning { spinner("Starting...") } else { progress(3, "Starting...") }
+        bar.advance(1)
+        bar.advance(std.u32.MAX_U64)
+        assert bar.length() == (if spinning { .None } else { .Some(3) })
+        assert bar.position() == (if spinning { 0 } else { 3 })
+        bar.message("Working...")
+        bar.hint("A temporary hint")
+        bar.hint("")
+        match ending {
+            "finish" => bar.finish("Done.")
+            "cancel" => bar.cancel("Cancelled explicitly.")
+            _ => bar.fail("Failed explicitly.")
+        }
+        assert Transcript.stdout() == ""
+        Transcript.stderr()
+    }
+}
+
+test "captured progress only writes its first and last messages to stderr" {
+    for spinning in [true, false] {
+        assert run_progress(spinning, "finish") == "Starting...\nDone.\n"
+        assert run_progress(spinning, "cancel") == "Starting...\nCancelled explicitly.\n"
+        assert run_progress(spinning, "fail") == "Starting...\nFailed explicitly.\n"
+    }
+}
+
+test "spin returns the value or the original error" {
+    provide { Console.Fake([]) } {
+        assert spin("Preparing...") { .Ok(42u64) }? == 42
+        assert Transcript.stderr() == "Preparing...\nPreparing...\n"
+    }
+    provide { Console.Fake([]) } {
+        let failed: Result<u64, laravel.Error> = try spin("Preparing...") { .Err(laravel.Error.msg("Build failed.")) }
+        assert failed is .Err(e) && e.message == "Build failed."
+        assert Transcript.stderr() == "Preparing...\nFailed: Preparing...\n"
+    }
+    provide { Console.Fake([]) } {
+        let stopped: Result<u64, laravel.Error> = try spin("Preparing...") { .Err(cancelled()) }
+        assert stopped is .Err(e) && is_cancelled(e)
+        assert Transcript.stderr() == "Preparing...\nCancelled: Preparing...\n"
+    }
+}
+
+test "progress_each maps in order and advances only after success" {
+    provide { Console.Fake([]) } {
+        let values: Vec<u64> = progress_each("Updating users", [0u64, 1, 2]) { mut bar, item =>
+            assert bar.length() == .Some(3)
+            assert bar.position() == item
+            bar.message("Updating user $item")
+            bar.hint("Saving {profile}")
+            .Ok(item * 10)
+        }?
+        assert values == [0, 10, 20]
+        assert Transcript.stderr() == "Updating users\nUpdating users\n"
+    }
+}
+
+test "progress_each stops at the first error and returns it" {
+    for (stop, expected) in [(false, "Failed: Updating user 1\n"), (true, "Cancelled: Updating user 1\n")] {
+        provide { Console.Fake([]) } {
+            let seen: Vec<u64> = []
+            let result: Result<Vec<u64>, laravel.Error> = try progress_each("Updating users", [0u64, 1, 2]) { mut bar, item =>
+                seen.push(item)
+                bar.message("Updating user $item")
+                if item < 1 { .Ok(item) } else if stop { .Err(cancelled()) } else { .Err(laravel.Error.msg("User update failed.")) }
+            }
+            assert result is .Err(e) && is_cancelled(e) == stop
+            assert seen == [0, 1]
+            assert Transcript.stderr() == "Updating users\n$expected"
+        }
+    }
+}
+
+test "groups write their children's messages" {
+    for (outcome, last) in [("success", "Ready."), ("cancel", "Preparation cancelled."), ("fail", "Preparation failed.")] {
+        provide { Console.Fake([]) } {
+            let group = progress_group("Preparing...")
+            let assets = group.spinner("Assets...")
+            let records = group.progress(2, "Records...")
+            group.advance(records, std.u32.MAX_U64)
+            assert group.position(records) == 2
+            group.message(records, "Importing...")
+            group.hint(records, "Saving {records}")
+            group.finish_one(records, "Records imported.")
+            match outcome {
+                "success" => {
+                    group.finish_one(assets, "Assets built.")
+                    group.finish(last)
+                }
+                "cancel" => {
+                    group.cancel_one(assets, "Assets cancelled.")
+                    group.cancel(last)
+                }
+                _ => {
+                    group.fail_one(assets, "Assets failed.")
+                    group.fail(last)
+                }
+            }
+            let written = Transcript.stderr()
+            assert written.starts_with("Preparing...\nAssets...\nRecords...\nRecords imported.\nAssets ")
+            assert written.ends_with("$last\n")
+            assert !written.contains("\x1b")
+        }
+    }
+}
+
+test "ending a group cancels what is still running" {
+    provide { Console.Fake([]) } {
+        let group = progress_group("Preparing...")
+        let _ = group.spinner("Assets...")
+        group.cancel("Cancelled: Preparing...")
+        assert Transcript.stderr() == "Preparing...\nAssets...\nCancelled: Assets...\nCancelled: Preparing...\n"
+    }
+}
+
+test "quiet hides progress but does the work" {
+    provide { Console.Fake([]) } {
+        Console.set_options(Options { verbosity: .Quiet })
+        assert spin("spin") { .Ok(42u64) }? == 42
+        let bar = progress(1, "manual start")
+        bar.advance(1)
+        bar.finish("manual end")
+        progress_group("group start").finish("group end")
+        assert Transcript.stderr() == ""
+    }
+}
+
+test "a bar is redrawn in place on a terminal with color" {
+    provide { std.sys.Stdio.Capture, std.sys.Env.Test, Tty40, Console.Terminal } {
+        type_keys("")
+        std.sys.Env.Test.set("NO_COLOR", "")
+        std.sys.Env.Test.set("COLORTERM", "truecolor")
+        let bar = progress(4, "Importing")
+        bar.advance(1)
+        bar.hint("Saving")
+        bar.finish("Imported.")
+        let plain = clean(shown())
+        assert plain.contains("Importing  ${std.text.repeat("━", 24)}  0/4")
+        assert plain.contains("Importing  ${std.text.repeat("━", 24)}  1/4\n  Saving\n")
+        // The frame with the hint is wider than 40 columns, so it wraps onto a second row.
+        assert shown().contains("\x1b[2A\x1b[J")
+        assert shown().contains("\x1b[3A\x1b[J")
+        assert plain.ends_with("◆ Imported.\n")
+    }
+}
