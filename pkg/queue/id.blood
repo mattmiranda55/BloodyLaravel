@@ -1,0 +1,52 @@
+/// The IDs of jobs and batches.
+namespace laravel.queue
+
+/// A dispatched job's unique ID, which is a time-ordered UUID.
+@derive(Copy, Eq, Ord, Hash)
+pub struct JobId { pub uuid: std.Uuid }
+
+/// A batch's unique ID, which is a time-ordered UUID.
+@derive(Copy, Eq, Ord, Hash)
+pub struct BatchId { pub uuid: std.Uuid }
+
+/// A new job ID.
+pub fn JobId.generate() -> JobId needs { std.sys.Random, std.sys.Clock } fails { laravel.Error } { JobId { uuid: laravel.str.uuid7()? } }
+
+/// A new batch ID.
+pub fn BatchId.generate() -> BatchId needs { std.sys.Random, std.sys.Clock } fails { laravel.Error } { BatchId { uuid: laravel.str.uuid7()? } }
+
+/// Reads a job ID from text such as `019b0a5e-8f5c-7b3e-9d43-0d4c2a5b6e7f`.
+pub fn JobId.parse(text: str) -> JobId fails { laravel.Error } { JobId { uuid: parse_uuid(text)? } }
+
+/// Reads a batch ID from text such as `019b0a5e-8f5c-7b3e-9d43-0d4c2a5b6e7f`.
+pub fn BatchId.parse(text: str) -> BatchId fails { laravel.Error } { BatchId { uuid: parse_uuid(text)? } }
+
+priv fn parse_uuid(text: str) -> std.Uuid fails { laravel.Error } {
+    std.Uuid.parse(text) catch { _ => fail laravel.Error.msg("the ID isn't a UUID") }
+}
+
+impl Show for JobId { fn show(id: JobId, mut out: str) { out.push(id.uuid.text()) } }
+
+impl Show for BatchId { fn show(id: BatchId, mut out: str) { out.push(id.uuid.text()) } }
+
+priv fn read_uuid(bytes: [u8], mut at: u64, depth: u64) -> std.Uuid fails { std.json.Bad } {
+    let start = at
+    let text = std.Json.from_json_at<str>(bytes, mut at, depth)?
+    std.Uuid.parse(text) catch { _ => fail std.json.Bad { at: start, field: .None, expected: "UUID", found: .Str } }
+}
+
+priv fn missing_uuid() -> std.json.Bad { std.json.Bad { at: 0, field: .None, expected: "UUID", found: .Missing } }
+
+impl std.Json for JobId {
+    fn to_json(id: Self, mut out: [u8], mut at: u64) { std.Json.to_json(id.uuid.text(), mut out, mut at) }
+    fn from_json(bytes: [u8], mut at: u64) -> JobId fails { std.json.Bad } { JobId { uuid: read_uuid(bytes, mut at, 0)? } }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> JobId fails { std.json.Bad } { JobId { uuid: read_uuid(bytes, mut at, depth)? } }
+    fn absent() -> JobId fails { std.json.Bad } { fail missing_uuid() }
+}
+
+impl std.Json for BatchId {
+    fn to_json(id: Self, mut out: [u8], mut at: u64) { std.Json.to_json(id.uuid.text(), mut out, mut at) }
+    fn from_json(bytes: [u8], mut at: u64) -> BatchId fails { std.json.Bad } { BatchId { uuid: read_uuid(bytes, mut at, 0)? } }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> BatchId fails { std.json.Bad } { BatchId { uuid: read_uuid(bytes, mut at, depth)? } }
+    fn absent() -> BatchId fails { std.json.Bad } { fail missing_uuid() }
+}

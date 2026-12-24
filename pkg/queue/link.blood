@@ -1,0 +1,136 @@
+/// What waits in a chain or a batch, as the queue stores it.
+namespace laravel.queue
+
+/// A job's unique lock.
+@derive(Eq, Show, std.Json)
+pub struct Unique {
+    /// What separates unique dispatches of the same job.
+    pub id: str
+    /// How long the lock holds.
+    pub ttl: laravel.time.ExactDuration
+    /// The lock's owner, once a dispatch has it.
+    pub owner: Option<str> = .None
+}
+
+/// How often one dispatch is tried and how long it waits before each retry, in place of the `tries`
+/// and `backoff` of the job's [[JobOptions]].
+@derive(Eq, Show, std.Json)
+pub struct Retries {
+    pub tries: u32
+    pub backoff: Vec<laravel.time.ExactDuration>
+}
+
+/// A job that waits in a chain or a batch. It has its ID before it's dispatched.
+@derive(Eq, Show, std.Json)
+pub struct EncodedJob {
+    pub id: JobId
+    /// The job's name.
+    pub job: str
+    pub data: std.json.Value
+    @std.Json(omit_empty: true)
+    pub debounce_id: Option<str> = .None
+    @std.Json(omit_empty: true)
+    pub unique: Option<Unique> = .None
+}
+
+/// A callback that waits for a chain or a batch, with the data it runs with.
+@derive(Eq, Show, std.Json)
+pub struct EncodedCallback {
+    /// The callback's name.
+    pub callback: str
+    pub data: std.json.Value
+}
+
+/// A step that waits in a chain for its turn: a job, or a batch that the chain continues after once
+/// all of its jobs have run.
+@derive(Eq, Show)
+pub enum Link {
+    Job(EncodedJob)
+    Batch(Box<BatchSpec>)
+}
+
+/// How a batch waits in a chain: `{"batch": ..}`, where a job is written as itself.
+@derive(std.Json)
+priv struct WaitingBatch { batch: BatchSpec }
+
+impl std.Json for Link {
+    fn to_json(link: Self, mut out: [u8], mut at: u64) {
+        match link {
+            .Job(job) => std.Json.to_json(job, mut out, mut at)
+            .Batch(batch) => std.Json.to_json(WaitingBatch { batch: batch.get().clone() }, mut out, mut at)
+        }
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> Link fails { std.json.Bad } { std.Json.from_json_at<Link>(bytes, mut at, 0)? }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Link fails { std.json.Bad } {
+        let start = at
+        if (try std.Json.from_json_at<EncodedJob>(bytes, mut at, depth)) is .Ok(job) { return .Job(job.clone()) }
+        at = start
+        let WaitingBatch { batch } = std.Json.from_json_at<WaitingBatch>(bytes, mut at, depth)?
+        .Batch(Box.new(batch))
+    }
+    fn absent() -> Link fails { std.json.Bad } {
+        fail std.json.Bad { at: 0, field: .None, expected: "job or batch", found: .Missing }
+    }
+}
+
+/// The jobs that run after a job, and where they go.
+@derive(Eq, Show, std.Json)
+pub struct Chain {
+    @std.Json(omit_empty: true)
+    pub jobs: Vec<Link> = []
+    /// The connection of the jobs that don't name their own.
+    @std.Json(omit_empty: true)
+    pub connection: Option<str> = .None
+    /// The queue of the jobs that don't name their own.
+    @std.Json(omit_empty: true)
+    pub queue: Option<str> = .None
+    /// The callbacks to run when a job in the chain fails for good.
+    @std.Json(omit_empty: true, rename: "catch")
+    pub catch_callbacks: Vec<EncodedCallback> = []
+}
+
+/// Where a batch's jobs go, and the callbacks that wait for them.
+@derive(Eq, Show, std.Json)
+pub struct BatchOptions {
+    @std.Json(omit_empty: true)
+    pub connection: Option<str> = .None
+    @std.Json(omit_empty: true)
+    pub queue: Option<str> = .None
+    /// `.Some(true)` when the batch carries on after one of its jobs fails.
+    @std.Json(omit_empty: true)
+    pub allow_failures: Option<bool> = .None
+    /// The callbacks to run once every job has succeeded.
+    @std.Json(omit_empty: true)
+    pub then: Vec<EncodedCallback> = []
+    /// The callbacks to run when the first job fails.
+    @std.Json(omit_empty: true, rename: "catch")
+    pub catch_callbacks: Vec<EncodedCallback> = []
+    /// The callbacks to run once every job has ended.
+    @std.Json(omit_empty: true)
+    pub finally: Vec<EncodedCallback> = []
+    /// The chain that continues after the batch.
+    @std.Json(omit_empty: true)
+    pub continuation: Option<Continuation> = .None
+}
+
+/// The chain that continues after a batch.
+@derive(Eq, Show, std.Json)
+pub struct Continuation {
+    pub chain: Chain
+    /// The batch that the chain itself is part of.
+    @std.Json(omit_empty: true)
+    pub member_of: Option<BatchId> = .None
+}
+
+/// A batch waiting to be dispatched. Each of its jobs is a chain, which most often has a single job.
+@derive(Eq, Show, std.Json)
+pub struct BatchSpec {
+    pub id: BatchId
+    @std.Json(omit_empty: true)
+    pub name: Option<str> = .None
+    pub jobs: Vec<Chain>
+    @std.Json(default: true)
+    pub options: BatchOptions
+}
+
+impl Default for BatchOptions { fn default() -> BatchOptions { BatchOptions {} } }

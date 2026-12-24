@@ -1,0 +1,60 @@
+namespace laravel.queue
+
+priv const ID: str = "019b0a5e-8f5c-7b3e-9d43-0d4c2a5b6e7f"
+priv const BATCH: str = "019b0a5e-8f5c-7b3e-9d43-0d4c2a5b6e80"
+
+priv fn encoded(name: str) -> EncodedJob fails { laravel.Error } {
+    EncodedJob { id: JobId.parse(ID)?, job: name.clone(), data: std.json.Value.parse("[1,2]") ?? .Null }
+}
+
+/// The payload reads and writes back as exactly `text`.
+priv fn assert_same(text: str) fails { laravel.Error } { assert Payload.decode(text)?.encode() == text }
+
+test "a plain job's payload has only what it needs" {
+    provide { std.sys.Clock.Fixed } {
+        let payload = Payload.new(encoded("podcasts.process")?, laravel.context.Values {})
+        payload.dispatched_at = 1_700_000_000
+        assert payload.encode() == r#"{"version":1,"id":"019b0a5e-8f5c-7b3e-9d43-0d4c2a5b6e7f","job":"podcasts.process","data":[1,2],"dispatched_at":1700000000}"#
+        assert payload.name() == "podcasts.process"
+    }
+}
+
+test "payloads that the Rust framework writes are read and written unchanged" {
+    assert_same(r#"{"version":1,"id":"019b0a5e-8f5c-7b3e-9d43-0d4c2a5b6e7f","job":"app::Ship","display_name":"Ship it","data":{"order":7,"rate":1.50},"context":{"tenant":"acme"},"hidden_context":{"plan":null},"dispatched_at":1700000000,"locale":"nl","group":"orders","deduplication_id":"d","debounce_id":"","retries":{"tries":3,"backoff":[{"secs":10,"nanos":0},{"secs":60,"nanos":500000000}]},"unique":{"id":"7","ttl":{"secs":300,"nanos":0},"owner":null}}"#)?
+    assert_same(r#"{"version":1,"id":"019b0a5e-8f5c-7b3e-9d43-0d4c2a5b6e7f","job":"a","data":null,"dispatched_at":0,"chain":{"jobs":[{"id":"019b0a5e-8f5c-7b3e-9d43-0d4c2a5b6e7f","job":"b","data":{},"debounce_id":"x","unique":{"id":"","ttl":{"secs":5,"nanos":0},"owner":"me"}},{"batch":{"id":"019b0a5e-8f5c-7b3e-9d43-0d4c2a5b6e80","name":"Import","jobs":[{"jobs":[{"id":"019b0a5e-8f5c-7b3e-9d43-0d4c2a5b6e7f","job":"c","data":1}]}],"options":{"connection":"redis","queue":"low","allow_failures":true,"then":[{"callback":"done","data":null}],"catch":[{"callback":"oops","data":1}],"finally":[{"callback":"end","data":[]}],"continuation":{"chain":{"queue":"q"},"member_of":"019b0a5e-8f5c-7b3e-9d43-0d4c2a5b6e80"}}}}],"connection":"database","queue":"high","catch":[{"callback":"failed","data":"x"}]},"batch":"019b0a5e-8f5c-7b3e-9d43-0d4c2a5b6e80"}"#)?
+}
+
+test "a payload carries the dispatching context's values" {
+    let values = std.json.decode<laravel.context.Values>(r#"{"logged":{"tenant":"acme"},"hidden":{"plan":"pro"},"locale":"nl"}"#)?
+    provide { std.sys.Clock.Fixed } {
+        let payload = Payload.new(encoded("a")?, values)
+        assert payload.values() == values
+        assert payload.dispatched_at == laravel.now().seconds()
+        assert payload.with_chain(Chain {}).chain is .None
+    }
+}
+
+test "payloads that can't be read say why" {
+    let missing = try Payload.decode("{}")
+    assert missing is .Err(e) && e.message.starts_with("a queued job couldn't be read: field `version`: ")
+    let bad_id = try Payload.decode(r#"{"version":1,"id":"seven","job":"a","data":null,"dispatched_at":0}"#)
+    assert bad_id is .Err(e) && e.message.contains("expected UUID")
+    let later = Payload.decode(r#"{"version":2,"id":"019b0a5e-8f5c-7b3e-9d43-0d4c2a5b6e7f","job":"a","data":null,"dispatched_at":0}"#)?
+    let refused = try later.check_version()
+    assert refused is .Err(e) && e.message == "the job `a` was queued in payload format 2, which this application can't read"
+}
+
+test "job data is encoded as JSON" {
+    assert encode_data("a")? == .Str { value: "a" }
+    assert encode_data<Vec<u8>>([1, 2])?.encode() == "[1,2]"
+}
+
+test "ids are UUIDs" {
+    assert "${JobId.parse(ID)?}" == ID && "${BatchId.parse(BATCH)?}" == BATCH
+    assert (try JobId.parse("not-an-id")) is .Err(e) && e.message == "the ID isn't a UUID"
+    assert (try BatchId.parse("not-an-id")) is .Err(_)
+    provide { std.sys.Clock.Test, std.sys.Random.Live } {
+        let id = JobId.generate()?
+        assert id != JobId.generate()? && id.uuid.version() == 7
+    }
+}
