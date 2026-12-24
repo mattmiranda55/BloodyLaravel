@@ -1,0 +1,10 @@
+/// The application's clock.
+namespace laravel
+
+/// The current time.
+///
+/// Read the time here, so that a test can choose it by providing another `std.sys.Clock`. To show
+/// a user their own time of day, convert it with [[laravel.time.Timestamp.in_tz]].
+pub fn now() -> laravel.time.Timestamp needs { std.sys.Clock } {
+    laravel.time.Timestamp.from_std(std.sys.Clock.wall())
+}

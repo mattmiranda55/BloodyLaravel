@@ -2,6 +2,6 @@
 Package {
     name: "laravel.console"
     deps: [
-        Dep { name: "laravel.core", caps: [.Fs] }
+        Dep { name: "laravel.core", caps: [.Clock, .Fs] }
     ]
 }

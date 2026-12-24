@@ -4,6 +4,6 @@ Package {
     entry: "app.main"
     deps: [
         Dep { name: "laravel.foundation", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }
-        Dep { name: "laravel.core", caps: [.Fs] }
+        Dep { name: "laravel.core", caps: [.Clock, .Fs] }
     ]
 }

@@ -1,0 +1,149 @@
+/// Lengths of time: spans that follow the calendar, and exact durations.
+namespace laravel.time
+
+/// A length of time in calendar and clock units, such as `days(7)` or `hours(2).minutes(30)`.
+///
+/// Months and days follow the calendar: a month after January 31 is the end of February, and a day
+/// keeps the time of day across a daylight saving change. Hours and shorter units are exact.
+@derive(Copy, Eq, Hash)
+pub struct Span {
+    /// Whole months. A year is 12 of them.
+    pub calendar_months: i64 = 0
+    /// Whole days. A week is 7 of them.
+    pub calendar_days: i64 = 0
+    /// Exact time on top of the calendar units.
+    pub micros: i64 = 0
+}
+
+pub fn years(n: i64) -> Span { Span {}.years(n) }
+pub fn months(n: i64) -> Span { Span {}.months(n) }
+pub fn weeks(n: i64) -> Span { Span {}.weeks(n) }
+pub fn days(n: i64) -> Span { Span {}.days(n) }
+pub fn hours(n: i64) -> Span { Span {}.hours(n) }
+pub fn minutes(n: i64) -> Span { Span {}.minutes(n) }
+pub fn seconds(n: i64) -> Span { Span {}.seconds(n) }
+pub fn milliseconds(n: i64) -> Span { Span {}.milliseconds(n) }
+pub fn microseconds(n: i64) -> Span { Span {}.microseconds(n) }
+
+/// The span with `n` more years.
+pub fn Span.years(s: Span, n: i64) -> Span { s.months(scaled(n, 12)) }
+
+/// The span with `n` more months.
+pub fn Span.months(s: Span, n: i64) -> Span { Span { calendar_months: sum(s.calendar_months, n), ..s } }
+
+/// The span with `n` more weeks.
+pub fn Span.weeks(s: Span, n: i64) -> Span { s.days(scaled(n, 7)) }
+
+/// The span with `n` more days.
+pub fn Span.days(s: Span, n: i64) -> Span { Span { calendar_days: sum(s.calendar_days, n), ..s } }
+
+/// The span with `n` more hours.
+pub fn Span.hours(s: Span, n: i64) -> Span { s.microseconds(scaled(n, 3600000000)) }
+
+/// The span with `n` more minutes.
+pub fn Span.minutes(s: Span, n: i64) -> Span { s.microseconds(scaled(n, 60000000)) }
+
+/// The span with `n` more seconds.
+pub fn Span.seconds(s: Span, n: i64) -> Span { s.microseconds(scaled(n, SECOND)) }
+
+/// The span with `n` more milliseconds.
+pub fn Span.milliseconds(s: Span, n: i64) -> Span { s.microseconds(scaled(n, 1000)) }
+
+/// The span with `n` more microseconds.
+pub fn Span.microseconds(s: Span, n: i64) -> Span { Span { micros: sum(s.micros, n), ..s } }
+
+/// The same length in the other direction.
+pub fn Span.negate(s: Span) -> Span {
+    Span {
+        calendar_months: scaled(s.calendar_months, -1)
+        calendar_days: scaled(s.calendar_days, -1)
+        micros: scaled(s.micros, -1)
+    }
+}
+
+/// How long the span is when it starts at `from`, counting calendar units in UTC. A negative span
+/// is zero.
+pub fn Span.exact_from(s: Span, from: Timestamp) -> ExactDuration {
+    ExactDuration.from_micros(from.micros_until(from.plus(s)))
+}
+
+/// How long the span is when it starts now. A negative span is zero.
+pub fn Span.exact(s: Span) -> ExactDuration needs { std.sys.Clock } { s.exact_from(laravel.now()) }
+
+/// The instant a span later: calendar units first, in UTC, then the exact time.
+///
+/// The result is held between [[MIN]] and [[MAX]]. For a span from user input, use
+/// [[Timestamp.checked_add]], which fails instead.
+pub fn Timestamp.plus(t: Timestamp, span: Span) -> Timestamp {
+    match t.moved(span) {
+        .Some(moved) => moved
+        .None => if span.calendar_months < 0 || span.calendar_days < 0 || span.micros < 0 { MIN } else { MAX }
+    }
+}
+
+/// The instant a span earlier, held between [[MIN]] and [[MAX]].
+pub fn Timestamp.minus(t: Timestamp, span: Span) -> Timestamp { t.plus(span.negate()) }
+
+/// The instant a span later, or a failure when it's outside the years -9999 to 9999.
+pub fn Timestamp.checked_add(t: Timestamp, span: Span) -> Timestamp fails { laravel.Error } {
+    match t.moved(span) {
+        .Some(moved) => moved
+        .None => fail laravel.Error.new(422, "the date $t can't be moved that far")
+    }
+}
+
+/// The instant a span earlier, or a failure when it's outside the years -9999 to 9999.
+pub fn Timestamp.checked_sub(t: Timestamp, span: Span) -> Timestamp fails { laravel.Error } {
+    t.checked_add(span.negate())?
+}
+
+priv fn Timestamp.moved(t: Timestamp, span: Span) -> Option<Timestamp> {
+    let start = t.micros
+    if span.calendar_months != 0 || span.calendar_days != 0 {
+        let when = t.utc()
+        let date = date_plus(when.date, span)?
+        start = epoch_micros(std.time.DateTime { date, time: when.time })
+    }
+    let micros = (try start.checked_add(span.micros)).ok()?
+    if micros < MIN.micros || micros > MAX.micros { .None } else { .Some(Timestamp { micros }) }
+}
+
+/// `date` moved by the span's months, then its days, within the years -9999 to 9999.
+priv fn date_plus(date: std.time.Date, span: Span) -> Option<std.time.Date> {
+    let month = std.time.add_months_checked(date, span.calendar_months)?
+    let moved = std.time.add_days_checked(month, span.calendar_days)?
+    if moved.year < -9999 || moved.year > 9999 { .None } else { .Some(moved) }
+}
+
+/// `a + b`, or the nearest number that fits.
+priv fn sum(a: i64, b: i64) -> i64 {
+    a.checked_add(b) catch {
+        std.Overflow { .. } => if b < 0 { std.i64.MIN } else { std.i64.MAX }
+    }
+}
+
+/// Jiff's friendly format: `1y 2mo 3d 4h 5m`, with ` ago` after a negative span, and `0s` for none.
+impl Show for Span {
+    fn show(s: Span, mut out: str) {
+        let negative = s.calendar_months < 0 || s.calendar_days < 0 || s.micros < 0
+        let parts: Vec<str> = []
+        push_part(mut parts, s.calendar_months.unsigned_abs() / 12, "y")
+        push_part(mut parts, s.calendar_months.unsigned_abs() % 12, "mo")
+        push_part(mut parts, s.calendar_days.unsigned_abs(), "d")
+        push_clock_parts(mut parts, s.micros.unsigned_abs())
+        out.push(if parts.is_empty() { "0s" } else { std.text.join(parts, " ") })
+        if negative { out.push(" ago") }
+    }
+}
+
+priv fn push_part(mut parts: Vec<str>, count: u64, unit: str) {
+    if count > 0 { parts.push("$count$unit") }
+}
+
+priv fn push_clock_parts(mut parts: Vec<str>, micros: u64) {
+    push_part(mut parts, micros / 3600000000, "h")
+    push_part(mut parts, micros / 60000000 % 60, "m")
+    push_part(mut parts, micros / 1000000 % 60, "s")
+    push_part(mut parts, micros / 1000 % 1000, "ms")
+    push_part(mut parts, micros % 1000, "µs")
+}

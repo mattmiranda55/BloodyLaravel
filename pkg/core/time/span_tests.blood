@@ -1,0 +1,60 @@
+namespace laravel.time
+
+
+test "plus and minus follow the calendar" {
+    assert at("2026-01-31T09:00:00Z").plus(months(1)) == at("2026-02-28T09:00:00Z")
+    assert at("2024-02-29T09:00:00Z").plus(years(1)) == at("2025-02-28T09:00:00Z")
+    assert at("2026-03-01T09:00:00Z").minus(days(1).hours(2)) == at("2026-02-28T07:00:00Z")
+    assert at("2026-03-01T09:00:00Z").plus(weeks(2)) == at("2026-03-15T09:00:00Z")
+    assert at("2026-03-01T09:00:00Z").plus(minutes(90).milliseconds(5)) == at("2026-03-01T10:30:00.005Z")
+}
+
+test "a date that can't move that far stays at the calendar's end or fails" {
+    assert MAX.plus(days(1)) == MAX
+    assert MIN.minus(years(1)) == MIN
+    assert UNIX_EPOCH.plus(years(std.i64.MAX)) == MAX
+    let message = try { "${MAX.checked_add(days(1))?}" } catch { e => e.message }
+    assert message == "the date 9999-12-30T22:00:00.999999Z can't be moved that far"
+    assert UNIX_EPOCH.checked_sub(seconds(1))? == at("1969-12-31T23:59:59Z")
+}
+
+test "spans print in the friendly format" {
+    assert "${minutes(5)}" == "5m"
+    assert "${years(1).months(2).days(3).hours(4)}" == "1y 2mo 3d 4h"
+    assert "${days(-2)}" == "2d ago"
+    assert "${Span {}}" == "0s"
+}
+
+test "exact durations compare, add and print" {
+    let timeout = ExactDuration.from_seconds(300)
+    assert timeout == minutes(5).exact_from(UNIX_EPOCH)
+    assert timeout > seconds(100).exact_from(UNIX_EPOCH)
+    assert timeout.as_seconds() == 300
+    assert timeout.add(ExactDuration.from_seconds(60)).as_millis() == 360000
+    assert "$timeout" == "5m"
+    assert "${ExactDuration.from_millis(5400250)}" == "1h 30m 250ms"
+    assert ExactDuration.from_seconds(-5) == ExactDuration {}
+    assert FOREVER.add(timeout) == FOREVER
+}
+
+test "a month is as long as the one it starts in" {
+    assert months(1).exact_from(at("2026-02-01T00:00:00Z")).as_seconds() == 28 * 86400
+    assert months(-1).exact_from(at("2026-02-01T00:00:00Z")).as_seconds() == 0
+}
+
+test "an exact duration's JSON has seconds and nanoseconds" {
+    let json = std.json.encode(ExactDuration.from_millis(1500))
+    assert json == r#"{"secs":1,"nanos":500000000}"#
+    assert std.json.decode<ExactDuration>(json)? == ExactDuration.from_millis(1500)
+}
+
+test "a moment is a span from now or a time" {
+    provide { std.sys.Clock.Test } {
+        std.sys.Clock.Test.advance(std.time.seconds(100))
+        assert Moment.After(seconds(50)).time() == Timestamp.from_seconds(150)
+        assert Moment.After(seconds(-50)).time() == Timestamp.from_seconds(100)
+        assert Moment.At(Timestamp.from_seconds(130)).remaining().as_seconds() == 30
+        assert Moment.At(Timestamp.from_seconds(30)).remaining().as_seconds() == 0
+        assert Moment.After(minutes(1)).remaining().as_seconds() == 60
+    }
+}

@@ -1,0 +1,249 @@
+/// Reads and writes a [[Timestamp]] as text: SQL, RFC 3339 and HTTP dates.
+namespace laravel.time
+
+impl Show for Timestamp {
+    fn show(t: Timestamp, mut s: str) { s.push(t.to_rfc3339()) }
+}
+
+/// RFC 3339 text in UTC with only the fraction it needs: `2026-10-05T19:30:00Z` or
+/// `2026-10-05T19:30:00.25Z`.
+pub fn Timestamp.to_rfc3339(t: Timestamp) -> str {
+    let when = t.utc()
+    let out = civil_text(when)
+    let micros = when.time.nano / 1000
+    if micros > 0 {
+        let digits = padded(micros.to_u64(), 6)
+        out.push(".")
+        out.push(digits[0..std.text.rskip_bytes(digits, digits.len(), { b => b == '0' })])
+    }
+    out.push("Z")
+    out
+}
+
+/// The text SQLite stores, which PostgreSQL and MySQL also read: `2024-02-29T17:47:41+00:00`, with
+/// a fraction of 3 or 6 digits when there is one.
+///
+/// `precision` is how many digits the connection keeps, `DB_TIME_PRECISION`. Without it, there are
+/// 6. The rest is cut off, never rounded up into the future.
+pub fn Timestamp.to_sql(t: Timestamp, precision: u8 = 6) -> str {
+    let when = t.truncate(precision).utc()
+    let out = civil_text(when)
+    push_fraction(mut out, when.time.nano / 1000)
+    out.push("+00:00")
+    out
+}
+
+/// An HTTP date, such as `Mon, 05 Oct 2026 19:30:00 GMT`.
+pub fn Timestamp.to_http_date(t: Timestamp) -> str {
+    std.time.format_civil(t.utc(), "%a, %d %b %Y %T GMT")
+}
+
+/// The instant in RFC 3339 text, such as `2026-10-05T14:30:00-05:00`. The offset is required.
+pub fn Timestamp.parse(text: str) -> Timestamp fails { laravel.Error } {
+    match read_instant(text) {
+        .Some((time, true)) => time
+        _ => fail invalid("timestamp", text)
+    }
+}
+
+/// The instant a database column holds.
+///
+/// The date and time have a `T` or a space between them. The seconds, their fraction and the
+/// offset are optional, and a time without an offset is in UTC.
+pub fn Timestamp.parse_sql(text: str) -> Timestamp fails { laravel.Error } {
+    match read_instant(text) {
+        .Some((time, _)) => time
+        .None => fail invalid("timestamp", text)
+    }
+}
+
+/// The instant in an HTTP header such as `If-Modified-Since`, in any of the three forms RFC 9110
+/// allows: `Sun, 06 Nov 1994 08:49:37 GMT`, `Sunday, 06-Nov-94 08:49:37 GMT` and
+/// `Sun Nov  6 08:49:37 1994`.
+pub fn Timestamp.parse_http_date(text: str) -> Timestamp fails { laravel.Error } {
+    match read_http_date(text) {
+        .Some(time) => time
+        .None => fail invalid("HTTP date", text)
+    }
+}
+
+/// A 422 failure that names the text that isn't a `kind`.
+priv fn invalid(kind: str, text: str) -> laravel.Error {
+    laravel.Error.new(422, "invalid $kind: $text")
+}
+
+/// `2024-02-29T17:47:41`.
+priv fn civil_text(when: std.time.DateTime) -> str {
+    let out = std.time.format_date(when.date)
+    out.push("T")
+    std.time.push_time(mut out, when.time)
+    out
+}
+
+/// Adds `.123` or `.123456`, or nothing for a whole second.
+priv fn push_fraction(mut out: str, micros: u32) {
+    if micros == 0 { return }
+    out.push(".")
+    out.push(if micros % 1000 == 0 { padded(micros.to_u64() / 1000, 3) } else { padded(micros.to_u64(), 6) })
+}
+
+/// `value` with zeros in front of it, up to `width` digits.
+priv fn padded(value: u64, width: u64) -> str {
+    let digits = "$value"
+    if digits.len() >= width { return digits }
+    let out = std.text.repeat("0", width - digits.len())
+    out.push(digits)
+    out
+}
+
+/// A date, a time, and whether the text names its offset.
+priv fn read_instant(text: str) -> Option<(Timestamp, bool)> {
+    let at: u64 = 0
+    let date = read_date(text, mut at)?
+    if !take(text, mut at, 'T') && !take(text, mut at, 't') && !take(text, mut at, ' ') { return .None }
+    let time = read_time(text, mut at)?
+    let when = Timestamp.from_utc(std.time.DateTime { date, time })
+    if at == text.len() { return .Some((when, false)) }
+    let offset = read_offset(text, mut at)?
+    if at < text.len() { return .None }
+    .Some((when.shift(-offset * SECOND), true))
+}
+
+/// `2024-02-29`, with an optional sign and up to 5 digits of year.
+priv fn read_date(text: str, mut at: u64) -> Option<std.time.Date> {
+    let negative = take(text, mut at, '-')
+    if !negative { let _ = take(text, mut at, '+') }
+    let year = read_number(text, mut at, 1, 5)?
+    if year > 9999 || !take(text, mut at, '-') { return .None }
+    let month = read_number(text, mut at, 1, 2)?
+    if !take(text, mut at, '-') { return .None }
+    let day = read_number(text, mut at, 1, 2)?
+    date_of(if negative { -year } else { year }, month, day)
+}
+
+/// The date, when the calendar has it.
+priv fn date_of(year: i64, month: i64, day: i64) -> Option<std.time.Date> {
+    let m = std.time.Month.check(month.to_u8())?
+    let d = std.time.Day.check(day.to_u8())?
+    (try std.time.date(year.to_i32(), m, d)).ok()
+}
+
+/// `17:47`, `17:47:41` or `17:47:41.123456`.
+priv fn read_time(text: str, mut at: u64) -> Option<std.time.TimeOfDay> {
+    let hour = read_number(text, mut at, 1, 2)?
+    if !take(text, mut at, ':') { return .None }
+    let minute = read_number(text, mut at, 1, 2)?
+    let second: i64 = 0
+    let nano: i64 = 0
+    if take(text, mut at, ':') {
+        second = read_number(text, mut at, 1, 2)?
+        if take(text, mut at, '.') { nano = read_fraction(text, mut at)? }
+    }
+    .Some(std.time.TimeOfDay {
+        hour: std.time.Hour.check(hour.to_u8())?
+        minute: std.time.Minute.check(minute.to_u8())?
+        second: std.time.Second.check(second.to_u8())?
+        nano: std.time.Nano.check(nano.to_u32())?
+    })
+}
+
+/// The digits of a fraction as nanoseconds. Digits after the ninth are dropped.
+priv fn read_fraction(text: str, mut at: u64) -> Option<i64> {
+    let nano: i64 = 0
+    let count: u64 = 0
+    while at < text.len() && is_digit(text.byte(at)) {
+        if count < 9 { nano = nano * 10 + (text.byte(at) - '0').to_i64() }
+        count += 1
+        at += 1
+    }
+    if count == 0 { return .None }
+    for _ in count..9 { nano *= 10 }
+    .Some(nano)
+}
+
+/// `Z`, `+05`, `+0530`, `+05:30` or `+05:30:00`, in seconds east of UTC.
+priv fn read_offset(text: str, mut at: u64) -> Option<i64> {
+    if take(text, mut at, 'Z') || take(text, mut at, 'z') { return .Some(0) }
+    let west = take(text, mut at, '-')
+    if !west && !take(text, mut at, '+') { return .None }
+    let seconds = read_number(text, mut at, 2, 2)? * 3600
+    if seconds >= 86400 { return .None }
+    let scale: i64 = 60
+    while at < text.len() && scale > 0 {
+        let _ = take(text, mut at, ':')
+        let part = read_number(text, mut at, 2, 2)?
+        if part > 59 { return .None }
+        seconds += part * scale
+        scale = if scale == 60 { 1 } else { 0 }
+    }
+    .Some(if west { -seconds } else { seconds })
+}
+
+/// A number of `least` to `most` digits.
+priv fn read_number(text: str, mut at: u64, least: u64, most: u64) -> Option<i64> {
+    let value: i64 = 0
+    let count: u64 = 0
+    while count < most && at < text.len() && is_digit(text.byte(at)) {
+        value = value * 10 + (text.byte(at) - '0').to_i64()
+        count += 1
+        at += 1
+    }
+    if count < least { .None } else { .Some(value) }
+}
+
+/// Moves past `wanted` when it's next.
+priv fn take(text: str, mut at: u64, wanted: u8) -> bool {
+    if at < text.len() && text.byte(at) == wanted {
+        at += 1
+        true
+    } else {
+        false
+    }
+}
+
+priv fn is_digit(b: u8) -> bool { b >= '0' && b <= '9' }
+
+priv const MONTHS: [str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
+
+/// The month an HTTP date names, from 1 to 12.
+priv fn month_number(name: str) -> Option<i64> {
+    for i in 0..12 {
+        if MONTHS[i] == name { return .Some(i.to_i64() + 1) }
+    }
+    .None
+}
+
+/// The words of an HTTP date that name the instant.
+priv struct HttpDate { year: str, month: str, day: str, time: str }
+
+priv fn read_http_date(text: str) -> Option<Timestamp> {
+    let parts: Vec<str> = []
+    for part in text.trim().replace("-", " ").split(" ") {
+        if !part.is_empty() { parts.push(part.clone()) }
+    }
+    if parts.len() == 5 {
+        // Sun Nov  6 08:49:37 1994
+        return HttpDate { year: parts[4].clone(), month: parts[1].clone(), day: parts[2].clone(), time: parts[3].clone() }.instant()
+    }
+    if parts.len() != 6 || parts[5] != "GMT" || !parts[0].ends_with(",") { return .None }
+    HttpDate { year: parts[3].clone(), month: parts[2].clone(), day: parts[1].clone(), time: parts[4].clone() }.instant()
+}
+
+/// The instant the words name. A year of two digits, as in RFC 850 dates, is from 1970 to 2069.
+priv fn HttpDate.instant(d: HttpDate) -> Option<Timestamp> {
+    let year = whole_number(d.year, 4)?
+    if d.year.len() == 2 { year += if year >= 70 { 1900 } else { 2000 } } else if d.year.len() != 4 { return .None }
+    let date = date_of(year, month_number(d.month)?, whole_number(d.day, 2)?)?
+    if d.time.len() != 8 { return .None }
+    let at: u64 = 0
+    let time = read_time(d.time, mut at)?
+    if at != d.time.len() { return .None }
+    .Some(Timestamp.from_utc(std.time.DateTime { date, time }))
+}
+
+/// All of `text` as a number of at most `most` digits.
+priv fn whole_number(text: str, most: u64) -> Option<i64> {
+    let at: u64 = 0
+    let value = read_number(text, mut at, 1, most)?
+    if at == text.len() { .Some(value) } else { .None }
+}

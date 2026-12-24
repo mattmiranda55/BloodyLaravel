@@ -3,6 +3,7 @@ Package {
     name: "laravel.core"
     deps: [
         Dep { name: "regex", source: .Blood }
+        Dep { name: "sql", source: .Blood, caps: [.Clock] }
         Dep { name: "time", source: .Blood, caps: [.Fs] }
     ]
 }

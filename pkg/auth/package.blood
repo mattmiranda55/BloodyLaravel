@@ -2,7 +2,7 @@
 Package {
     name: "laravel.auth"
     deps: [
-        Dep { name: "laravel.core", caps: [.Fs] }
+        Dep { name: "laravel.core", caps: [.Clock, .Fs] }
         Dep { name: "laravel.cache", caps: [.Clock, .Fs, .Net, .Random, .Stdio] }
         Dep { name: "laravel.client", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "laravel.database", caps: [.Clock, .Fs, .Net, .Random, .Stdio] }

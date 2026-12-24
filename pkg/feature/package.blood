@@ -2,7 +2,7 @@
 Package {
     name: "laravel.feature"
     deps: [
-        Dep { name: "laravel.core", caps: [.Fs] }
+        Dep { name: "laravel.core", caps: [.Clock, .Fs] }
         Dep { name: "laravel.cache", caps: [.Clock, .Fs, .Net, .Random, .Stdio] }
         Dep { name: "laravel.database", caps: [.Clock, .Fs, .Net, .Random, .Stdio] }
         Dep { name: "sql", source: .Blood, caps: [.Clock] }

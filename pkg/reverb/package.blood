@@ -2,8 +2,8 @@
 Package {
     name: "laravel.reverb"
     deps: [
-        Dep { name: "laravel.core", caps: [.Fs] }
-        Dep { name: "laravel.console", caps: [.Fs] }
+        Dep { name: "laravel.core", caps: [.Clock, .Fs] }
+        Dep { name: "laravel.console", caps: [.Clock, .Fs] }
         Dep { name: "laravel.events", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }
         Dep { name: "laravel.http", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }
         Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }

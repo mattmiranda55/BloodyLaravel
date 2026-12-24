@@ -1,0 +1,103 @@
+/// Exact lengths of time, and points in time given as a span or an instant.
+namespace laravel.time
+
+/// An exact length of time, such as a queued job's delay, a process's timeout or a session's
+/// lifetime. It's never negative.
+///
+/// It prints in Jiff's friendly format, such as `5m` or `1h 30m`.
+@derive(Copy, Eq, Ord, Hash)
+pub struct ExactDuration { priv micros: u64 = 0 }
+
+/// The longest duration.
+pub const FOREVER: ExactDuration = ExactDuration { micros: 9223372036854775807 }
+
+/// `micros` microseconds, or none when it's negative.
+pub fn ExactDuration.from_micros(micros: i64) -> ExactDuration {
+    ExactDuration { micros: std.num.max(micros, 0).to_u64() }
+}
+
+/// `millis` milliseconds, or none when it's negative.
+pub fn ExactDuration.from_millis(millis: i64) -> ExactDuration { ExactDuration.from_micros(scaled(millis, 1000)) }
+
+/// `seconds` seconds, or none when it's negative.
+pub fn ExactDuration.from_seconds(seconds: i64) -> ExactDuration { ExactDuration.from_micros(scaled(seconds, SECOND)) }
+
+/// Whole seconds.
+pub fn ExactDuration.as_seconds(d: ExactDuration) -> u64 { d.micros / 1000000 }
+
+/// Whole milliseconds.
+pub fn ExactDuration.as_millis(d: ExactDuration) -> u64 { d.micros / 1000 }
+
+/// Microseconds.
+pub fn ExactDuration.as_micros(d: ExactDuration) -> u64 { d.micros }
+
+/// The duration as `std.sys.Clock.sleep` and Blood's own packages take it, at most 292 years.
+pub fn ExactDuration.to_std(d: ExactDuration) -> std.time.Duration {
+    std.time.Duration { ns: scaled(d.micros.to_i64(), 1000) }
+}
+
+/// The duration as a span, to add to a [[Timestamp]].
+pub fn ExactDuration.span(d: ExactDuration) -> Span { microseconds(d.micros.to_i64()) }
+
+/// Both durations together.
+pub fn ExactDuration.add(d: ExactDuration, other: ExactDuration) -> ExactDuration {
+    ExactDuration.from_micros(sum(d.micros.to_i64(), other.micros.to_i64()))
+}
+
+impl Show for ExactDuration {
+    fn show(d: ExactDuration, mut out: str) {
+        let parts: Vec<str> = []
+        push_clock_parts(mut parts, d.micros)
+        out.push(if parts.is_empty() { "0s" } else { std.text.join(parts, " ") })
+    }
+}
+
+/// How Rust writes a `Duration`: `{"secs":300,"nanos":0}`.
+@derive(Copy, std.Json)
+priv struct Wire { secs: u64, nanos: u32 }
+
+impl std.Json for ExactDuration {
+    fn to_json(d: Self, mut out: [u8], mut at: u64) {
+        std.Json.to_json(Wire { secs: d.as_seconds(), nanos: (d.micros % 1000000 * 1000).to_u32() }, mut out, mut at)
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> ExactDuration fails { std.json.Bad } {
+        std.Json.from_json_at<ExactDuration>(bytes, mut at, 0)?
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> ExactDuration fails { std.json.Bad } {
+        let wire = std.Json.from_json_at<Wire>(bytes, mut at, depth)?
+        ExactDuration.from_micros(sum(scaled(std.num.min(wire.secs, FOREVER.micros).to_i64(), SECOND), wire.nanos.to_i64() / 1000))
+    }
+    fn absent() -> ExactDuration fails { std.json.Bad } {
+        fail std.json.Bad { at: 0, field: .None, expected: "duration", found: .Missing }
+    }
+}
+
+/// A point in time, given as a span from now or as the time itself, such as a job's delay or a
+/// temporary URL's expiration.
+///
+/// A span counts from when the framework uses it, such as when a job is pushed, and a negative one
+/// counts as zero.
+@derive(Copy, Eq, Show)
+pub enum Moment {
+    After(Span)
+    At(Timestamp)
+}
+
+/// The instant of the moment.
+pub fn Moment.time(m: Moment) -> Timestamp needs { std.sys.Clock } {
+    match m {
+        .After(span) => {
+            let now = laravel.now()
+            now.shift(span.exact_from(now).micros.to_i64())
+        }
+        .At(time) => time
+    }
+}
+
+/// How long until the moment, or zero once it has passed.
+pub fn Moment.remaining(m: Moment) -> ExactDuration needs { std.sys.Clock } {
+    match m {
+        .After(span) => span.exact()
+        .At(time) => ExactDuration.from_micros(laravel.now().micros_until(time))
+    }
+}

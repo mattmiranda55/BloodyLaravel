@@ -2,10 +2,10 @@
 Package {
     name: "laravel.inertia"
     deps: [
-        Dep { name: "laravel.core", caps: [.Fs] }
+        Dep { name: "laravel.core", caps: [.Clock, .Fs] }
         Dep { name: "laravel.client", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "laravel.http", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }
-        Dep { name: "laravel.view", caps: [.Fs] }
+        Dep { name: "laravel.view", caps: [.Clock, .Fs] }
         Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
     ]
 }

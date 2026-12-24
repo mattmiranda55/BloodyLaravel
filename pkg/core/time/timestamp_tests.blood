@@ -1,0 +1,89 @@
+namespace laravel.time
+
+priv fn at(text: str) -> Timestamp { Timestamp.parse(text) ?? MIN }
+
+test "a timestamp prints as RFC 3339 text in UTC" {
+    assert "$UNIX_EPOCH" == "1970-01-01T00:00:00Z"
+    assert "${Timestamp.from_micros(1791228600250000)}" == "2026-10-05T19:30:00.25Z"
+    assert "${Timestamp.from_micros(1791228600000001)}" == "2026-10-05T19:30:00.000001Z"
+    assert "${Timestamp.from_micros(-1)}" == "1969-12-31T23:59:59.999999Z"
+}
+
+test "RFC 3339 text parses with its offset and needs one" {
+    assert Timestamp.parse("2026-10-05T14:30:00-05:00")? == at("2026-10-05T19:30:00Z")
+    assert Timestamp.parse("2026-10-05T19:30:00.1234567Z")?.micros % 1000000 == 123456
+    assert Timestamp.parse("9998-02-28t00:00:00z")?.to_rfc3339() == "9998-02-28T00:00:00Z"
+    for text in ["2026-10-05T19:30:00", "2026-02-30T00:00:00Z", "2026-10-05", "2026-10-05T24:00:00Z", "2026-10-05T19:30:00Zz", "2026-13-01T00:00:00Z", "2026-01-01T00:00:00+24:00", "", "2026-01-01T00:00:00.Z"] {
+        let message = try { "${Timestamp.parse(text)?}" } catch { e => e.message }
+        assert message == "invalid timestamp: $text"
+    }
+}
+
+test "SQL text keeps 3 or 6 digits and cuts the rest off" {
+    let time = at("2024-02-29T17:47:41.123456Z")
+    assert time.to_sql() == "2024-02-29T17:47:41.123456+00:00"
+    assert time.to_sql(3) == "2024-02-29T17:47:41.123+00:00"
+    assert time.to_sql(1) == "2024-02-29T17:47:41.100+00:00"
+    assert time.to_sql(0) == "2024-02-29T17:47:41+00:00"
+    assert at("1969-12-31T23:59:59.9Z").truncate(0) == Timestamp.from_seconds(-1)
+}
+
+test "SQL text reads back in every form a database writes" {
+    let time = at("2024-02-29T17:47:41Z")
+    for text in ["2024-02-29T17:47:41+00:00", "2024-02-29 17:47:41", "2024-02-29 17:47:41+00", "2024-02-29 12:47:41.000-05", "2024-02-29T23:17:41+0530"] {
+        assert Timestamp.parse_sql(text)? == time
+    }
+    assert Timestamp.parse_sql("2024-02-29 17:47")? == at("2024-02-29T17:47:00Z")
+    let failed = try { Timestamp.parse_sql("yesterday")?; false } catch { e => e.message == "invalid timestamp: yesterday" }
+    assert failed
+}
+
+test "HTTP dates print in one form and read in three" {
+    let time = at("1994-11-06T08:49:37Z")
+    assert time.to_http_date() == "Sun, 06 Nov 1994 08:49:37 GMT"
+    assert Timestamp.parse_http_date("Sun, 06 Nov 1994 08:49:37 GMT")? == time
+    assert Timestamp.parse_http_date("Sunday, 06-Nov-94 08:49:37 GMT")? == time
+    assert Timestamp.parse_http_date("Sun Nov  6 08:49:37 1994")? == time
+    let failed = try { Timestamp.parse_http_date("Sun, 06 Nov 1994")?; false } catch { e => e.message == "invalid HTTP date: Sun, 06 Nov 1994" }
+    assert failed
+}
+
+@derive(Copy, std.Json, Eq, Show)
+priv struct Post { created_at: Timestamp, deleted_at: Option<Timestamp> }
+
+test "JSON holds RFC 3339 text" {
+    let post = Post { created_at: at("2026-10-05T19:30:00Z"), deleted_at: .None }
+    let json = std.json.encode(post)
+    assert json == r#"{"created_at":"2026-10-05T19:30:00Z","deleted_at":null}"#
+    assert std.json.decode<Post>(json)? == post
+    assert (try std.json.decode<Post>(r#"{"created_at":"soon"}"#)).is_err()
+    assert (try std.json.decode<Post>("{}")).is_err()
+}
+
+test "SQL values convert both ways" {
+    let time = at("2026-10-05T19:30:00.000123Z")
+    assert sql.FromVal.from_val<Timestamp>(sql.ToVal.to_val(time)?)? == time
+    assert sql.FromVal.from_val<Timestamp>(.Int(5))? == Timestamp.from_seconds(5)
+    let binary: Vec<u8> = b"\x00\x00\x00\x00\x00\x0F\x42\x40"
+    let value: sql.Val = .Ext { dialect: .Postgres, tag: 1184, binary: true, bytes: binary }
+    assert sql.FromVal.from_val<Timestamp>(value)? == at("2000-01-01T00:00:01Z")
+    assert (try sql.FromVal.from_val<Timestamp>(.Null)).is_err()
+}
+
+test "arithmetic past the calendar stops at its ends" {
+    assert MAX.shift(1) == MAX
+    assert MIN.shift(-1) == MIN
+    assert UNIX_EPOCH.shift(std.i64.MAX) == MAX
+    assert MIN.shift(std.i64.MIN) == MIN
+    assert "$MAX" == "9999-12-30T22:00:00.999999Z"
+    assert "$MIN" == "-9999-01-02T01:59:59Z"
+    assert Timestamp.from_seconds(std.i64.MAX) == MAX
+    assert UNIX_EPOCH.micros_until(Timestamp { micros: 7 }) == 7
+}
+
+test "now reads the provided clock" {
+    provide { std.sys.Clock.Test } {
+        std.sys.Clock.Test.advance(std.time.seconds(90))
+        assert "${laravel.now()}" == "1970-01-01T00:01:30Z"
+    }
+}

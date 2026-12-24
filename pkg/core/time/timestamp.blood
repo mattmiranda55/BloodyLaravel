@@ -1,0 +1,135 @@
+/// Instants: a count of microseconds, and the texts that databases, JSON and HTTP write for it.
+///
+/// Laravel for Rust keeps its clock, database and queues in UTC, and so does this package. A
+/// [[Timestamp]] has no timezone; [[Zoned]] gives it one to show a user their local time.
+namespace laravel.time
+
+/// An instant, to the microsecond, which is as precisely as PostgreSQL and MySQL store one.
+///
+/// It prints as RFC 3339 text in UTC, such as `2026-10-05T19:30:00Z`, and its JSON is that text.
+@derive(Copy, Eq, Ord, Hash)
+pub struct Timestamp {
+    /// Microseconds since 1970-01-01T00:00:00Z, negative before it.
+    pub micros: i64
+}
+
+/// 1970-01-01T00:00:00Z.
+pub const UNIX_EPOCH: Timestamp = Timestamp { micros: 0 }
+
+/// The earliest time the calendar functions answer, 9999 BC.
+pub const MIN: Timestamp = Timestamp { micros: -377705023201000000 }
+
+/// The latest time the calendar functions answer, in the last days of the year 9999.
+pub const MAX: Timestamp = Timestamp { micros: 253402207200999999 }
+
+priv const SECOND: i64 = 1000000
+priv const DAY: i64 = 86400000000
+
+/// The instant `micros` microseconds after the Unix epoch, held between [[MIN]] and [[MAX]].
+pub fn Timestamp.from_micros(micros: i64) -> Timestamp {
+    Timestamp { micros: std.num.clamp(micros, MIN.micros, MAX.micros) }
+}
+
+/// The instant `seconds` after the Unix epoch, held between [[MIN]] and [[MAX]].
+pub fn Timestamp.from_seconds(seconds: i64) -> Timestamp {
+    Timestamp.from_micros(scaled(seconds, SECOND))
+}
+
+/// The instant `millis` milliseconds after the Unix epoch, held between [[MIN]] and [[MAX]].
+pub fn Timestamp.from_millis(millis: i64) -> Timestamp {
+    Timestamp.from_micros(scaled(millis, 1000))
+}
+
+/// The instant a Blood clock read, without its nanoseconds.
+pub fn Timestamp.from_std(time: std.time.Timestamp) -> Timestamp {
+    Timestamp { micros: std.i64.div_floor(time.ns, 1000) }
+}
+
+/// The instant as Blood's own packages take it. They count nanoseconds, so years before 1678 and
+/// after 2261 become the first or last instant they have.
+pub fn Timestamp.to_std(t: Timestamp) -> std.time.Timestamp {
+    std.time.Timestamp { ns: scaled(t.micros, 1000) }
+}
+
+/// Whole seconds since the Unix epoch, rounded down.
+pub fn Timestamp.seconds(t: Timestamp) -> i64 { std.i64.div_floor(t.micros, SECOND) }
+
+/// Whole milliseconds since the Unix epoch, rounded down.
+pub fn Timestamp.millis(t: Timestamp) -> i64 { std.i64.div_floor(t.micros, 1000) }
+
+/// The date and time of day in UTC.
+pub fn Timestamp.utc(t: Timestamp) -> std.time.DateTime {
+    let held = Timestamp.from_micros(t.micros)
+    let days = std.i64.div_floor(held.micros, DAY)
+    std.time.DateTime {
+        date: std.time.civil_from_days(days)
+        time: time_of_day(held.micros - days * DAY)
+    }
+}
+
+/// The instant when a UTC clock shows `when`, without its nanoseconds.
+pub fn Timestamp.from_utc(when: std.time.DateTime) -> Timestamp {
+    Timestamp.from_micros(epoch_micros(when))
+}
+
+/// Microseconds from the Unix epoch to `when` in UTC, which may be past [[MIN]] or [[MAX]].
+priv fn epoch_micros(when: std.time.DateTime) -> i64 {
+    let days = std.time.days_from_civil(when.date)
+    sum(scaled(days, DAY), micros_of_day(when.time))
+}
+
+/// The instant with only `precision` digits of its second's fraction, from 0 to 6.
+///
+/// Like a database connection's time precision, it rounds down, so a time never moves into the
+/// future.
+pub fn Timestamp.truncate(t: Timestamp, precision: u8) -> Timestamp {
+    let step: i64 = match precision {
+        0 => 1000000
+        1 => 100000
+        2 => 10000
+        3 => 1000
+        4 => 100
+        5 => 10
+        _ => 1
+    }
+    Timestamp { micros: std.i64.div_floor(t.micros, step) * step }
+}
+
+/// The instant `micros` later, or earlier when it's negative, held between [[MIN]] and [[MAX]].
+pub fn Timestamp.shift(t: Timestamp, micros: i64) -> Timestamp {
+    let moved = t.micros.checked_add(micros) catch {
+        std.Overflow { .. } => if micros < 0 { std.i64.MIN } else { std.i64.MAX }
+    }
+    Timestamp.from_micros(moved)
+}
+
+/// Microseconds from `t` to `other`, negative when `other` is earlier.
+pub fn Timestamp.micros_until(t: Timestamp, other: Timestamp) -> i64 {
+    other.micros.checked_sub(t.micros) catch {
+        std.Overflow { .. } => if other.micros < t.micros { std.i64.MIN } else { std.i64.MAX }
+    }
+}
+
+/// `value * factor`, or the nearest number that fits.
+priv fn scaled(value: i64, factor: i64) -> i64 {
+    value.checked_mul(factor) catch {
+        std.Overflow { .. } => if value < 0 { std.i64.MIN } else { std.i64.MAX }
+    }
+}
+
+/// The time of day `micros` microseconds after midnight.
+priv fn time_of_day(micros: i64) -> std.time.TimeOfDay {
+    let seconds = micros / SECOND
+    std.time.TimeOfDay {
+        hour: std.time.Hour((seconds / 3600).to_u8())
+        minute: std.time.Minute((seconds / 60 % 60).to_u8())
+        second: std.time.Second((seconds % 60).to_u8())
+        nano: std.time.Nano((micros % SECOND * 1000).to_u32())
+    }
+}
+
+/// Microseconds from midnight to `time`.
+priv fn micros_of_day(time: std.time.TimeOfDay) -> i64 {
+    let minutes = time.hour.to_i64() * 60 + time.minute.to_i64()
+    (minutes * 60 + time.second.to_i64()) * SECOND + time.nano.to_i64() / 1000
+}
