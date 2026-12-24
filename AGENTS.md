@@ -14,7 +14,7 @@ The framework lives in `pkg/<name>`, namespace `laravel.<name>` (`pkg/core` is p
 | Middleware | A layer that wraps the service: `layer Csrf: Kernel needs { Kernel }` |
 | Derive and attribute macros | A trait with `@deriver` over `std.meta`. See `pkg/sql/derive` in the Blood repository |
 | `Arc<Mutex<T>>`, task locals | `Shared<Mutex<T>>` inside a layer |
-| Config sections | A plain struct with defaults and a `from_env(env: laravel.Env)` companion |
+| Config sections | A plain struct with defaults and a `from_env(mut env: laravel.config.Env)` companion, in `pkg/core/config` |
 
 ## Rules
 
