@@ -1,0 +1,375 @@
+/// Prompts for text, passwords and confirmation.
+///
+/// On a terminal a refused answer is asked for again. With `--no-interaction`, or without a
+/// terminal, a prompt takes its default, and fails when it has none.
+namespace laravel.console
+
+/// Whether an error is someone pressing Ctrl+C or Escape at a prompt. The command then exits with
+/// status 130, and nothing is reported.
+pub fn is_cancelled(e: laravel.Error) -> bool { e.kind == "PromptCancelled" }
+
+priv fn cancelled() -> laravel.Error { laravel.Error.msg("prompt cancelled").with_kind("PromptCancelled") }
+
+priv fn non_interactive(question: str) -> laravel.Error {
+    let message = "can't ask `$question` without an interactive terminal; supply a default or command-line input"
+    laravel.Error.msg(message).with_kind("NonInteractive")
+}
+
+priv fn invalid_choice(question: str, reason: str) -> laravel.Error {
+    laravel.Error.msg("invalid choice for `$question`: $reason").with_kind("InvalidChoice")
+}
+
+priv fn invalid_answer(question: str, reason: str) -> laravel.Error {
+    laravel.Error.msg("invalid answer for `$question`: $reason").with_kind("InvalidAnswer")
+}
+
+priv fn invalid_prompt(question: str, reason: str) -> laravel.Error {
+    laravel.Error.msg("invalid prompt `$question`: $reason").with_kind("InvalidPrompt")
+}
+
+/// A prompt for text, from [[ask]].
+@derive(Eq)
+pub struct Ask {
+    question: str
+    default: Option<str> = .None
+    required: bool = false
+    placeholder: str = ""
+    suggestions: Vec<str> = []
+    multiline: bool = false
+}
+
+/// Asks for a line of text: `laravel.console.ask("Which queue?").default("default").answer()?`.
+pub fn ask(question: str) -> Ask { Ask { question: question.clone() } }
+
+/// Uses this answer when someone presses Enter without typing, or when nobody can answer.
+pub fn Ask.default(move prompt: Ask, value: str) -> Ask {
+    prompt.default = .Some(value.clone())
+    prompt
+}
+
+/// Refuses blank text.
+pub fn Ask.required(move prompt: Ask) -> Ask {
+    prompt.required = true
+    prompt
+}
+
+/// Shows a hint in the input while it's empty. It isn't a default answer.
+pub fn Ask.placeholder(move prompt: Ask, text: str) -> Ask {
+    prompt.placeholder = text.clone()
+    prompt
+}
+
+/// Suggests the values that contain what was typed. They don't limit the answer.
+pub fn Ask.autocomplete(move prompt: Ask, values: [str]) -> Ask {
+    prompt.suggestions = []
+    for value in values { prompt.suggestions.push(value.clone()) }
+    prompt
+}
+
+/// Accepts several lines. Enter starts a new line, and Escape then Enter submits.
+pub fn Ask.multiline(move prompt: Ask) -> Ask {
+    prompt.multiline = true
+    prompt
+}
+
+/// Asks, and returns the answer.
+pub fn Ask.answer(prompt: Ask) -> str needs { Console } fails { laravel.Error } { prompt.validate { _ => .None }? }
+
+/// Asks until `check` accepts the answer by returning `None` instead of why it's wrong.
+pub fn Ask.validate(prompt: Ask, check: |str| -> Option<str>) -> str needs { Console } fails { laravel.Error } {
+    let values = prompt.suggestions.clone()
+    prompt.complete({ input => matching(values, input) }, check)?
+}
+
+/// Asks, with suggestions computed from what was typed. `suggest` runs on every key.
+pub fn Ask.complete(prompt: Ask, suggest: |str| -> Vec<str>, check: |str| -> Option<str>) -> str needs { Console } fails { laravel.Error } {
+    Console.asked(prompt.question)
+    if prompt.multiline && !prompt.suggestions.is_empty() {
+        fail failed(invalid_prompt(prompt.question, "multiline input can't use autocomplete"))
+    }
+    let field = Field { prompt: prompt.clone(), kind: .Text }
+    try { answer_text(field, suggest, check)? } catch { e => fail failed(e) }
+}
+
+/// A prompt for masked text, from [[password]].
+@derive(Eq)
+pub struct Password {
+    question: str
+    default: Option<str> = .None
+    required: bool = false
+}
+
+/// Asks for a password or another secret, masked as it's typed.
+pub fn password(question: str) -> Password { Password { question: question.clone() } }
+
+/// Uses this password when someone presses Enter without typing, or when nobody can answer.
+pub fn Password.default(move prompt: Password, value: str) -> Password {
+    prompt.default = .Some(value.clone())
+    prompt
+}
+
+/// Refuses a blank password.
+pub fn Password.required(move prompt: Password) -> Password {
+    prompt.required = true
+    prompt
+}
+
+/// Asks, and returns the password.
+pub fn Password.answer(prompt: Password) -> str needs { Console } fails { laravel.Error } {
+    prompt.validate { _ => .None }?
+}
+
+/// Asks until `check` accepts the password by returning `None` instead of why it's wrong.
+pub fn Password.validate(prompt: Password, check: |str| -> Option<str>) -> str needs { Console } fails { laravel.Error } {
+    Console.asked(prompt.question)
+    let ask = Ask { question: prompt.question.clone(), default: prompt.default.clone(), required: prompt.required }
+    let field = Field { prompt: ask, kind: .Password }
+    try { answer_text(field, { _ => [] }, check)? } catch { e => fail failed(e) }
+}
+
+/// A yes or no question, from [[confirm]].
+@derive(Eq)
+pub struct Confirm {
+    question: str
+    default: Option<bool> = .None
+    required: bool = false
+}
+
+/// Asks a yes or no question.
+pub fn confirm(question: str) -> Confirm { Confirm { question: question.clone() } }
+
+/// Uses this answer when someone presses Enter, or when nobody can answer.
+pub fn Confirm.default(move prompt: Confirm, yes: bool) -> Confirm {
+    prompt.default = .Some(yes)
+    prompt
+}
+
+/// Refuses "No".
+pub fn Confirm.required(move prompt: Confirm) -> Confirm {
+    prompt.required = true
+    prompt
+}
+
+/// Asks, and returns whether the answer was "Yes".
+pub fn Confirm.answer(prompt: Confirm) -> bool needs { Console } fails { laravel.Error } {
+    Console.asked(prompt.question)
+    try { answer_confirm(prompt)? } catch { e => fail failed(e) }
+}
+
+/// Asks for confirmation before a destructive command runs in production.
+///
+/// Returns `true` with `--force`, and outside production. Otherwise it warns and asks, with a
+/// default of no, so an unattended run needs `--force`.
+pub fn confirm_to_proceed(force: bool) -> bool needs { Console, laravel.config.Settings } fails { laravel.Error } {
+    if force || !laravel.config.current().app.env.is_production() { return true }
+    warn("The application is in production.")
+    let confirmed = confirm("Are you sure you want to run this command?").default(false).answer()?
+    if !confirmed { info("Command cancelled.") }
+    confirmed
+}
+
+/// Records a failed prompt, so that a scripted test fails even when the command handles the error.
+priv fn failed(move e: laravel.Error) -> laravel.Error needs { Console } {
+    if !Console.options().no_interaction && e.kind != "PromptSearch" { Console.prompt_failed(e.message) }
+    e
+}
+
+priv fn matching(values: [str], input: str) -> Vec<str> {
+    let wanted = std.text.lower(input)
+    let found: Vec<str> = []
+    for value in values {
+        if std.text.lower(value).contains(wanted) { found.push(value.clone()) }
+    }
+    found
+}
+
+/// A text prompt, masked or not.
+priv struct Field { prompt: Ask, kind: PromptKind }
+
+/// Why a text answer is refused, if it is.
+priv fn refusal(required: bool, value: str, check: |str| -> Option<str>) -> Option<str> {
+    if required && value.trim().is_empty() { .Some("input required") } else { check(value) }
+}
+
+priv fn answer_text(field: Field, suggest: |str| -> Vec<str>, check: |str| -> Option<str>) -> str needs { Console } fails { laravel.Error } {
+    let prompt = field.prompt
+    let answer = prompt.default.clone()
+    if !Console.options().no_interaction {
+        match Console.scripted(prompt.question, field.kind)? {
+            // An empty answer takes the default, as Enter does.
+            .Some(.Text { value }) | .Some(.Secret { value }) => {
+                if !value.is_empty() || answer is .None { answer = .Some(value.clone()) }
+            }
+            .Some(_) => ()
+            .None => if Console.interactive() { return ask_text(field, suggest, check)? }
+        }
+    }
+    let value = answer ?? fail non_interactive(prompt.question)
+    if refusal(prompt.required, value, check) is .Some(reason) { fail invalid_answer(prompt.question, reason) }
+    value
+}
+
+priv fn answer_confirm(prompt: Confirm) -> bool needs { Console } fails { laravel.Error } {
+    let answer = prompt.default
+    if !Console.options().no_interaction {
+        match Console.scripted(prompt.question, .Confirmation)? {
+            .Some(.Confirmed { yes }) => { answer = .Some(yes) }
+            .Some(_) => ()
+            .None => if Console.interactive() { return ask_confirm(prompt)? }
+        }
+    }
+    let yes = answer ?? fail non_interactive(prompt.question)
+    if prompt.required && !yes { fail invalid_answer(prompt.question, "input required") }
+    yes
+}
+
+/// Reads single keys from the terminal, with its cursor hidden, until [[close_keys]].
+priv fn open_keys() needs { Console } fails { laravel.Error } {
+    Console.begin_keys()?
+    Console.write(.Stderr, "\x1b[?25l")
+}
+
+priv fn close_keys(answered: bool) needs { Console } {
+    Console.write(.Stderr, "\x1b[?25h")
+    Console.end_keys(answered)
+}
+
+priv fn ask_text(field: Field, suggest: |str| -> Vec<str>, check: |str| -> Option<str>) -> str needs { Console } fails { laravel.Error } {
+    open_keys()?
+    let answer = try ask_text_loop(field, suggest, check)
+    close_keys(answer.is_ok())
+    answer?
+}
+
+priv fn ask_text_loop(field: Field, suggest: |str| -> Vec<str>, check: |str| -> Option<str>) -> str needs { Console } fails { laravel.Error } {
+    let prompt = field.prompt
+    let pen = new_pen()
+    let fallback = prompt.default.clone() ?? ""
+    let placeholder = if prompt.placeholder.is_empty() && field.kind is .Text { fallback.clone() } else { prompt.placeholder.clone() }
+    let editor = Editor {}
+    let stage = Stage.Active
+    let last = ""
+    // The highlighted suggestion, and whether several lines are ready to submit.
+    let picked: Option<u64> = .None
+    let ready = false
+    loop {
+        let shown = if field.kind is .Password { masked(editor) } else { editor.clone() }
+        let offered = if editor.text.is_empty() || is_finished(stage) { [] } else { suggest(editor.text) }
+        let frame = header(pen, stage, prompt.question)
+        if is_finished(stage) {
+            let value = if field.kind is .Text { text_or(editor.text, fallback) } else { shown.text.clone() }
+            frame.push(settled(pen, stage, value))
+        } else {
+            frame.push(if ready { settled(pen, stage, shown.text) } else { editing(pen, shown, placeholder) })
+            for index in 0..std.num.min(offered.len(), pen.height) {
+                let name = offered[index]
+                frame.push("  ${if picked == .Some(index) { name.clone() } else { dim(pen, name) }}\n")
+            }
+        }
+        let hint = if !prompt.multiline { "" } else if ready { "Enter to submit" } else { "Esc, then Enter to submit" }
+        frame.push(footer(pen, stage, hint))
+        draw(pen, mut last, frame)
+        if stage is .Submitted { return text_or(editor.text, fallback) }
+        if stage is .Cancelled { fail cancelled() }
+        stage = .Active
+        let key = Console.read_key()?
+        match key {
+            .Interrupt => { stage = .Cancelled }
+            .Escape => {
+                if prompt.multiline && !ready { ready = true } else if !prompt.multiline { stage = .Cancelled } else { ready = false }
+            }
+            .Enter => {
+                if picked is .Some(index) && index < offered.len() {
+                    editor = Editor { text: offered[index].clone(), cursor: offered[index].len() }
+                    picked = .None
+                    continue
+                }
+                if prompt.multiline && !ready {
+                    let _ = edit(mut editor, Key.Text { value: "\n" })
+                    continue
+                }
+                let value = text_or(editor.text, fallback)
+                ready = false
+                stage = match refusal(prompt.required, value, check) {
+                    .Some(reason) => Stage.Refused { reason }
+                    .None => Stage.Submitted
+                }
+            }
+            .Down | .Tab => if !offered.is_empty() {
+                picked = .Some(match picked {
+                    .Some(index) => (index + 1) % offered.len()
+                    .None => 0
+                })
+            }
+            .Up => if picked is .Some(index) { picked = if index == 0 { .None } else { .Some(index - 1) } }
+            _ => {
+                ready = false
+                if edit(mut editor, key) { picked = .None }
+            }
+        }
+    }
+}
+
+priv fn text_or(text: str, fallback: str) -> str { if text.is_empty() { fallback.clone() } else { text.clone() } }
+
+/// The same text with every character masked.
+priv fn masked(editor: Editor) -> Editor {
+    let text = ""
+    for _ in 0..std.text.grapheme_count(editor.text) { text.push("▪") }
+    let cursor = std.text.grapheme_count(editor.text[..editor.cursor]) * "▪".len()
+    Editor { text, cursor }
+}
+
+priv fn ask_confirm(prompt: Confirm) -> bool needs { Console } fails { laravel.Error } {
+    open_keys()?
+    let answer = try ask_confirm_loop(prompt)
+    close_keys(answer.is_ok())
+    answer?
+}
+
+priv fn ask_confirm_loop(prompt: Confirm) -> bool needs { Console } fails { laravel.Error } {
+    let pen = new_pen()
+    let yes = prompt.default ?? true
+    let stage = Stage.Active
+    let last = ""
+    loop {
+        let frame = header(pen, stage, prompt.question)
+        if is_finished(stage) {
+            frame.push(settled(pen, stage, if yes { "Yes" } else { "No" }))
+        } else {
+            let divider = Tone.Muted.paint(" / ", pen.colors)
+            frame.push("  ${radio(pen, yes, "Yes")}$divider${radio(pen, !yes, "No")}\n")
+        }
+        frame.push(footer(pen, stage, ""))
+        draw(pen, mut last, frame)
+        if stage is .Submitted { return yes }
+        if stage is .Cancelled { fail cancelled() }
+        stage = .Active
+        match Console.read_key()? {
+            .Interrupt | .Escape => { stage = .Cancelled }
+            .Left | .Right | .Up | .Down | .Tab => { yes = !yes }
+            .Text { value } => match value {
+                "y" | "Y" => {
+                    yes = true
+                    stage = submitted(prompt.required, true)
+                }
+                "n" | "N" => {
+                    yes = false
+                    stage = submitted(prompt.required, false)
+                }
+                _ => ()
+            }
+            .Enter => { stage = submitted(prompt.required, yes) }
+            _ => ()
+        }
+    }
+}
+
+priv fn submitted(required: bool, yes: bool) -> Stage {
+    if required && !yes { Stage.Refused { reason: "input required" } } else { Stage.Submitted }
+}
+
+/// A round option, filled in when it's the selected one.
+priv fn radio(pen: Pen, selected: bool, label: str) -> str {
+    if selected { "${Tone.Accent.paint("●", pen.colors)} $label" } else { "${Tone.Muted.paint("○", pen.colors)} $label" }
+}

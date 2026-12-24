@@ -1,0 +1,24 @@
+/// What the console's tests share: a terminal whose keys are typed ahead.
+namespace laravel.console
+
+/// A terminal of 40 columns whose mode can't change.
+priv layer Tty40: std.sys.Tty {
+    fn winsize(fd: std.os.Fd) -> std.sys.Winsize fails { std.sys.IoError } {
+        std.sys.Winsize { rows: 24, cols: 40, x_pixels: 0, y_pixels: 0 }
+    }
+    fn raw_mode(fd: std.os.Fd) -> std.sys.TtyMode fails { std.sys.IoError } {
+        std.sys.TtyMode { words: [0; 9] }
+    }
+    fn restore(fd: std.os.Fd, mode: std.sys.TtyMode) fails { std.sys.IoError } {}
+}
+
+/// Types these keys ahead on that terminal, without color.
+priv fn type_keys(keys: str) needs { std.sys.Env.TestControl, std.sys.Stdio.CaptureControl } {
+    std.sys.Env.Test.set("TERM", "xterm")
+    std.sys.Env.Test.set("NO_COLOR", "1")
+    std.sys.Stdio.Capture.set_tty(true)
+    std.sys.Stdio.Capture.feed_text(keys)
+}
+
+/// What the terminal was sent on stderr.
+priv fn shown() -> str needs { std.sys.Stdio.CaptureControl } { std.sys.Stdio.Capture.stderr_text() ?? "" }

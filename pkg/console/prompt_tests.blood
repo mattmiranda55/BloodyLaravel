@@ -1,0 +1,199 @@
+/// Text, password and confirmation prompts.
+namespace laravel.console
+
+/// The message of the failure, or `ok` with the answer.
+priv fn outcome(answer: Result<str, laravel.Error>) -> str {
+    match answer {
+        .Ok(value) => "ok $value"
+        .Err(e) => e.message.clone()
+    }
+}
+
+priv fn value_prompt(move default: Option<str>, required: bool) -> Ask {
+    Ask { question: "Value?", default, required }
+}
+
+priv fn reject_invalid(value: str) -> Option<str> { if value == "invalid" { .Some("Value was rejected.") } else { .None } }
+
+/// Asks without anyone to answer.
+priv fn unattended(prompt: Ask) -> str {
+    provide { Console.Fake([]) } {
+        Console.set_options(Options { no_interaction: true })
+        outcome(try prompt.validate { value => reject_invalid(value) })
+    }
+}
+
+/// Asks with a scripted answer, and returns the outcome and what the script reported.
+priv fn scripted(prompt: Ask, answer: str) -> (str, Vec<str>) {
+    provide { Console.Fake([expect_question("Value?", answer)]) } {
+        (outcome(try prompt.validate { value => reject_invalid(value) }), Transcript.unmet())
+    }
+}
+
+test "unattended prompts use their default or fail without waiting" {
+    assert unattended(value_prompt(.Some("valid"), false)) == "ok valid"
+    let unanswered = "can't ask `Value?` without an interactive terminal; supply a default or command-line input"
+    assert unattended(value_prompt(.None, false)) == unanswered
+    provide { Console.Fake([]) } {
+        assert outcome(try ask("Value?").answer()) == unanswered
+        assert outcome(try password("Value?").default("default-secret").answer()) == "ok default-secret"
+        assert confirm("Send?").default(false).answer()? == false
+        assert Transcript.questions() == ["Value?", "Value?", "Send?"]
+        assert Transcript.unmet() == []
+        assert Transcript.stderr() == ""
+    }
+}
+
+test "blank text can be allowed or refused" {
+    assert unattended(value_prompt(.Some(""), false)) == "ok "
+    for blank in ["", "   "] {
+        assert unattended(value_prompt(.Some(blank.clone()), true)) == "invalid answer for `Value?`: input required"
+    }
+    provide { Console.Fake([]) } {
+        assert outcome(try password("Value?").default("").required().answer()) == "invalid answer for `Value?`: input required"
+    }
+}
+
+test "defaults must pass validation" {
+    assert unattended(value_prompt(.Some("invalid"), false)) == "invalid answer for `Value?`: Value was rejected."
+    provide { Console.Fake([]) } {
+        let refused = try password("Value?").default("invalid").validate { value => reject_invalid(value) }
+        assert outcome(refused) == "invalid answer for `Value?`: Value was rejected."
+    }
+}
+
+test "several lines can't be autocompleted" {
+    let prompt = ask("Value?").default("valid").multiline().autocomplete(["valid"])
+    assert unattended(prompt) == "invalid prompt `Value?`: multiline input can't use autocomplete"
+}
+
+test "empty scripted answers use the default as enter does" {
+    assert scripted(value_prompt(.Some("fallback"), true), "").0 == "ok fallback"
+    assert scripted(value_prompt(.None, false), "").0 == "ok "
+    provide { Console.Fake([expect_password("Value?", "")]) } {
+        assert outcome(try password("Value?").default("fallback").required().answer()) == "ok fallback"
+    }
+}
+
+test "a refused scripted answer fails the test even when the command handles it" {
+    let (answer, unmet) = scripted(value_prompt(.None, false), "invalid")
+    assert answer == "invalid answer for `Value?`: Value was rejected."
+    assert unmet == [answer]
+}
+
+test "scripted answers must match the next question and its kind" {
+    provide { Console.Fake([expect_confirmation("Name?", true), expect_password("Password?", "never-print-this")]) } {
+        let asked = outcome(try ask("Name?").answer())
+        assert asked == "unexpected prompt \"Name?\" (Text); next expectation: \"Name?\" (Confirmation)"
+        let left = "the command didn't ask these expected prompts: \"Name?\" (Confirmation), \"Password?\" (Password)"
+        assert Transcript.unmet() == [asked, left]
+    }
+}
+
+test "required confirmations must be accepted" {
+    provide { Console.Fake([]) } {
+        let refused = try confirm("Accept?").default(false).required().answer()
+        assert refused is .Err(e) && e.message == "invalid answer for `Accept?`: input required"
+    }
+    provide { Console.Fake([expect_confirmation("Accept?", true), expect_confirmation("Accept?", false)]) } {
+        assert confirm("Accept?").required().answer()?
+        assert (try confirm("Accept?").required().answer()) is .Err(_)
+        assert Transcript.unmet() == ["invalid answer for `Accept?`: input required"]
+    }
+}
+
+priv fn proceed(move environment: laravel.config.Environment, force: bool, script: Vec<Expected>) -> (bool, str) fails { laravel.Error } {
+    let config = laravel.config.Config { app: laravel.config.App { env: environment } }
+    provide { Console.Fake(script), laravel.config.Settings.Of(config) } { (confirm_to_proceed(force)?, Transcript.stderr()) }
+}
+
+test "destructive commands ask before running in production" {
+    let warning = "The application is in production.\n"
+    let question = "Are you sure you want to run this command?"
+    assert proceed(.Local, false, [])? == (true, "")
+    assert proceed(.Production, false, [expect_confirmation(question, false)])? == (false, "${warning}Command cancelled.\n")
+    assert proceed(.Production, false, [])? == (false, "${warning}Command cancelled.\n")
+    assert proceed(.Production, false, [expect_confirmation(question, true)])? == (true, warning)
+    assert proceed(.Production, true, [])? == (true, "")
+}
+
+test "text is typed and edited on a terminal" {
+    provide { std.sys.Stdio.Capture, std.sys.Env.Test, Tty40, Console.Terminal } {
+        type_keys("Tayor\x1b[D\x1b[Dl\r")
+        assert ask("Name?").answer()? == "Taylor"
+        assert shown().ends_with("› Name?\r\n  Taylor\r\n\x1b[?25h")
+        type_keys("one two\x17three\x01zero \x05!\r")
+        assert ask("Words?").answer()? == "zero one three!"
+    }
+}
+
+test "enter takes the default on a terminal" {
+    provide { std.sys.Stdio.Capture, std.sys.Env.Test, Tty40, Console.Terminal } {
+        type_keys("\r")
+        assert ask("Queue?").default("high").answer()? == "high"
+        assert shown().ends_with("› Queue?\r\n  high\r\n\x1b[?25h")
+    }
+}
+
+test "a refused answer is asked for again" {
+    provide { std.sys.Stdio.Capture, std.sys.Env.Test, Tty40, Console.Terminal } {
+        type_keys("invalid\r\x7f\x7f\r")
+        assert ask("Value?").validate { value => reject_invalid(value) }? == "inval"
+        assert shown().contains("  ▲ Value was rejected.\r\n")
+    }
+}
+
+test "passwords are masked" {
+    provide { std.sys.Stdio.Capture, std.sys.Env.Test, Tty40, Console.Terminal } {
+        type_keys("never-print-this\r")
+        assert password("Password?").answer()? == "never-print-this"
+        assert !shown().contains("n")
+        assert shown().ends_with("  ▪▪▪▪▪▪▪▪▪▪▪▪▪▪▪▪\r\n\x1b[?25h")
+    }
+}
+
+test "suggestions complete the input without limiting it" {
+    provide { std.sys.Stdio.Capture, std.sys.Env.Test, Tty40, Console.Terminal } {
+        type_keys("t\x1b[B\r\r")
+        assert ask("Language?").autocomplete(["Go", "Rust", "TypeScript"]).answer()? == "Rust"
+        type_keys("Zig\r")
+        assert ask("Language?").autocomplete(["Go"]).answer()? == "Zig"
+    }
+}
+
+test "several lines end with escape and enter" {
+    provide { std.sys.Stdio.Capture, std.sys.Env.Test, Tty40, Console.Terminal } {
+        type_keys("one\rtwo\x1b\r")
+        assert ask("Text?").multiline().answer()? == "one\ntwo"
+    }
+}
+
+test "confirmation answers to letters and arrows" {
+    provide { std.sys.Stdio.Capture, std.sys.Env.Test, Tty40, Console.Terminal } {
+        for (keys, expected) in [("y", true), ("n", false), ("\r", true), ("\x1b[C\r", false)] {
+            type_keys(keys)
+            assert confirm("Send?").answer()? == expected
+        }
+    }
+}
+
+test "interrupting a prompt cancels it and restores the terminal" {
+    provide { std.sys.Stdio.Capture, std.sys.Env.Test, Tty40, Console.Terminal } {
+        type_keys("Tay\x03")
+        match try ask("Name?").answer() {
+            .Ok(_) => assert false
+            .Err(e) => assert is_cancelled(e) && e.message == "prompt cancelled"
+        }
+        assert shown().ends_with("\x1b[?25h")
+    }
+}
+
+test "output after an answer starts after a blank line" {
+    provide { std.sys.Stdio.Capture, std.sys.Env.Test, Tty40, Console.Terminal } {
+        type_keys("y")
+        assert confirm("Send?").answer()?
+        info("Sent.")
+        info("Done.")
+        assert shown().ends_with("\x1b[?25h\n● Sent.\n● Done.\n")
+    }
+}

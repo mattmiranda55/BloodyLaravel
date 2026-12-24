@@ -1,0 +1,184 @@
+/// Editing the text of a prompt, and drawing prompts over their last frame.
+namespace laravel.console
+
+/// Text being typed, and the cursor's place in it.
+priv struct Editor {
+    text: str = ""
+    /// A byte offset, always between two characters.
+    cursor: u64 = 0
+}
+
+/// Applies an editing key, and says whether the text changed.
+priv fn edit(mut editor: Editor, key: Key) -> bool {
+    let end = editor.text.len()
+    match key {
+        .Text { value } => {
+            replace_range(mut editor, editor.cursor, editor.cursor, value)
+            true
+        }
+        .Backspace => remove_range(mut editor, before(editor), editor.cursor)
+        .Delete => remove_range(mut editor, editor.cursor, after(editor))
+        .DeleteWord => remove_range(mut editor, word_before(editor), editor.cursor)
+        .Left => {
+            editor.cursor = before(editor)
+            false
+        }
+        .Right => {
+            editor.cursor = after(editor)
+            false
+        }
+        .WordLeft => {
+            editor.cursor = word_before(editor)
+            false
+        }
+        .WordRight => {
+            editor.cursor = word_after(editor)
+            false
+        }
+        .Home => {
+            editor.cursor = 0
+            false
+        }
+        .End => {
+            editor.cursor = end
+            false
+        }
+        _ => false
+    }
+}
+
+priv fn replace_range(mut editor: Editor, from: u64, to: u64, with: str) {
+    editor.text = "${editor.text[..from]}$with${editor.text[to..]}"
+    editor.cursor = from + with.len()
+}
+
+priv fn remove_range(mut editor: Editor, from: u64, to: u64) -> bool {
+    if from >= to { return false }
+    replace_range(mut editor, from, to, "")
+    true
+}
+
+priv fn before(editor: Editor) -> u64 {
+    if editor.cursor == 0 { 0 } else { std.text.prev_grapheme(editor.text, editor.cursor) }
+}
+
+priv fn after(editor: Editor) -> u64 {
+    if editor.cursor >= editor.text.len() { editor.cursor } else { std.text.next_grapheme(editor.text, editor.cursor) }
+}
+
+/// The start of the word before the cursor.
+priv fn word_before(editor: Editor) -> u64 {
+    let bytes = std.bytes.of_str(editor.text)
+    let at = editor.cursor
+    while at > 0 && is_space(bytes[at - 1]) { at -= 1 }
+    while at > 0 && !is_space(bytes[at - 1]) { at -= 1 }
+    at
+}
+
+/// The end of the word after the cursor.
+priv fn word_after(editor: Editor) -> u64 {
+    let bytes = std.bytes.of_str(editor.text)
+    let at = editor.cursor
+    while at < bytes.len() && is_space(bytes[at]) { at += 1 }
+    while at < bytes.len() && !is_space(bytes[at]) { at += 1 }
+    at
+}
+
+priv fn is_space(byte: u8) -> bool { byte == ' ' || byte == '\n' || byte == '\t' }
+
+/// How a prompt is being shown.
+@derive(Eq, Show)
+priv enum Stage {
+    Active
+    /// The last answer was refused for this reason.
+    Refused { reason: str }
+    Submitted
+    Cancelled
+}
+
+priv fn is_finished(stage: Stage) -> bool { stage is .Submitted || stage is .Cancelled }
+
+/// The prompts' styles on this terminal.
+@derive(Copy)
+priv struct Pen { colors: Colors, width: u64, height: u64 }
+
+priv fn new_pen() -> Pen needs { Console } {
+    let surface = Console.surface(.Stderr)
+    // Leaves room for the question, the input and the footer.
+    let height = std.num.max(surface.height.saturating_sub(4), 1)
+    Pen { colors: surface.colors, width: surface.width ?? 80, height }
+}
+
+priv fn sgr(pen: Pen, codes: str, text: str) -> str {
+    if pen.colors is .Plain || codes.is_empty() || text.is_empty() { text.clone() } else { "\x1b[${codes}m$text\x1b[0m" }
+}
+
+priv fn dim(pen: Pen, text: str) -> str { sgr(pen, "2", text) }
+
+/// The question behind a `›` in the stage's tone.
+priv fn header(pen: Pen, stage: Stage, question: str) -> str {
+    let tone: Tone = match stage {
+        .Active => .Accent
+        .Refused { .. } => .Warning
+        .Submitted => .Muted
+        .Cancelled => .Error
+    }
+    "${marked(tone.paint("›", pen.colors), question)}\n"
+}
+
+/// The reason an answer was refused, or a hint.
+priv fn footer(pen: Pen, stage: Stage, hint: str) -> str {
+    match stage {
+        .Refused { reason } => "  ${Status.Warning.paint(pen.colors)} $reason\n"
+        .Active => if hint.is_empty() { "" } else { "  ${Tone.Muted.paint(hint, pen.colors)}\n" }
+        .Submitted | .Cancelled => ""
+    }
+}
+
+/// An answer that can no longer change: dimmed, and struck through when the prompt was cancelled.
+priv fn settled(pen: Pen, stage: Stage, text: str) -> str {
+    if text.is_empty() { return "" }
+    let codes = if stage is .Cancelled { "2;9" } else { "2" }
+    let out = ""
+    for row in std.text.lines(text) { out.push("  ${sgr(pen, codes, row)}\n") }
+    out
+}
+
+/// The text with its cursor, or the dimmed placeholder while it's empty.
+priv fn editing(pen: Pen, editor: Editor, placeholder: str) -> str {
+    if !editor.text.is_empty() { return cursor_line(pen, editor.text, editor.cursor, "") }
+    cursor_line(pen, placeholder, 0, "2")
+}
+
+priv fn cursor_line(pen: Pen, text: str, cursor: u64, codes: str) -> str {
+    let end = if cursor < text.len() { std.text.next_grapheme(text, cursor) } else { cursor }
+    let under = text[cursor..end].clone()
+    // The cursor on a line's end, or after the text, is a highlighted space.
+    let shown = if under.is_empty() || under == "\n" { sgr(pen, "7", " ") } else { sgr(pen, "7", under) }
+    let rest = if under == "\n" { text[cursor..].clone() } else { text[end..].clone() }
+    let out = ""
+    let start = text[..cursor].clone()
+    let line = "${sgr(pen, codes, start)}$shown${sgr(pen, codes, rest)}"
+    for row in std.text.split(line, "\n") { out.push("  $row\n") }
+    out
+}
+
+/// Replaces the last frame with this one, counting the rows that long lines wrap onto.
+priv fn draw(pen: Pen, mut last: str, move frame: str) needs { Console } {
+    if last == frame { return }
+    let out = ""
+    let rows = wrapped_rows(last, pen.width)
+    if rows > 0 { out.push("\x1b[${rows}A\x1b[J") }
+    out.push(std.text.replace(frame, "\n", "\r\n"))
+    Console.write(.Stderr, out)
+    last = frame
+}
+
+priv fn wrapped_rows(frame: str, width: u64) -> u64 {
+    let rows: u64 = 0
+    for row in std.text.lines(frame) {
+        let cells = std.num.max(std.text.str_width(clean(row)), 1)
+        rows += (cells + width - 1) / width
+    }
+    rows
+}

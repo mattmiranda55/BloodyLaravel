@@ -67,7 +67,7 @@ priv fn decode_escape(bytes: [u8]) -> (Key, u64) {
     if second == 0x7f { return (.DeleteWord, 2) }
     if second == 'b' { return (.WordLeft, 2) }
     if second == 'f' { return (.WordRight, 2) }
-    if second == 0x1b { return (.Escape, 1) }
+    if second < 0x20 { return (.Escape, 1) }
     if second != '[' && second != 'O' { return (.Other, 2) }
     let end: u64 = 2
     while end < bytes.len() && !(bytes[end] >= 0x40 && bytes[end] <= 0x7e) { end += 1 }
