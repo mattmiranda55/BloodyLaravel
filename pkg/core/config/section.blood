@@ -1,0 +1,192 @@
+/// `@derive(laravel.config.Section)`: a settings struct whose fields read environment variables.
+namespace laravel.config
+
+/// What `@Section(..)` on a field accepts.
+pub struct SectionAttrs {
+    /// The variable the field reads.
+    pub env: str = ""
+    /// The variable to read when `env` isn't set.
+    pub fallback: str = ""
+    /// The application won't start without the variable.
+    pub required: bool = false
+    /// The variable is a whole number of seconds.
+    pub seconds: bool = false
+    /// The variable is a whole number of minutes.
+    pub minutes: bool = false
+    /// The variable is a list, split on this text. Items are trimmed and empty ones left out.
+    pub separator: str = ""
+}
+
+/// A group of settings read from the environment.
+///
+/// ```
+/// @derive(laravel.config.Section)
+/// pub struct Stripe {
+///     @laravel.config.Section(env: "STRIPE_KEY", required: true)
+///     pub key: str
+///     @laravel.config.Section(env: "STRIPE_ACCOUNT")
+///     pub account: Option<str> = .None
+///     @laravel.config.Section(env: "STRIPE_TIMEOUT", seconds: true)
+///     pub timeout: std.time.Duration = std.time.seconds(10)
+/// }
+///
+/// let stripe = Stripe.from_env(mut env)
+/// ```
+///
+/// A field keeps its default when its variable isn't set, and a field without the attribute isn't
+/// read. Every field needs a default, unless it's `required`. An invalid value or a missing
+/// required variable is recorded in the [[Env]], and [[Env.validate]] reports it.
+@deriver(
+    laravel.config.derive_section,
+    attrs: laravel.config.SectionAttrs,
+    uses: [
+        std.Option,
+        laravel.config.Env,
+        laravel.config.internal.read,
+        laravel.config.internal.read_length,
+        laravel.config.internal.read_list,
+        laravel.config.internal.require,
+        laravel.config.internal.apply,
+        laravel.config.internal.apply_some,
+    ],
+)
+pub trait Section {
+    /// Reads the section from the environment, starting from its defaults.
+    fn from_env(mut env: Env) -> Self from {}
+}
+
+/// How a variable's text becomes a field's value.
+@derive(Copy, Eq)
+priv enum Reads { Nothing, Typed, Length, List, Required }
+
+priv struct Plan {
+    field: std.meta.Field
+    reads: Reads
+    env: str
+    fallback: str
+    separator: str
+    seconds: u64
+    /// The type inside the field's `Option`, or the field's own type.
+    value: std.meta.Ty
+    optional: bool
+}
+
+priv fn refused(field: str, reason: str) -> std.meta.Refused {
+    std.meta.Refused { field: field.clone(), reason: reason.clone() }
+}
+
+priv fn plan(s: std.meta.Schema, f: std.meta.Field) -> Plan fails { std.meta.Refused } {
+    let env = std.meta.attr_str(f.attrs, "env", "")?
+    let fallback = std.meta.attr_str(f.attrs, "fallback", "")?
+    let separator = std.meta.attr_str(f.attrs, "separator", "")?
+    let required = std.meta.attr_bool(f.attrs, "required")?
+    let seconds = std.meta.attr_bool(f.attrs, "seconds")?
+    let minutes = std.meta.attr_bool(f.attrs, "minutes")?
+    let has_default = !(f.default is std.meta.Default.Required)
+    let (value, optional) = match std.meta.instance_item(s, f.ty, "std.Option") {
+        .Some(inner) => (inner, true)
+        .None => (f.ty, false)
+    }
+    if f.attrs.len() > 0 && env.is_empty() {
+        fail refused(f.name, "`Section` names a variable, such as `@Section(env: \"APP_NAME\")`")
+    }
+    if seconds && minutes { fail refused(f.name, "a field takes one unit") }
+    let timed = seconds || minutes
+    if timed && !separator.is_empty() { fail refused(f.name, "a field can't have both a unit and a separator") }
+    if required {
+        if has_default || optional { fail refused(f.name, "a required field has no default and isn't an `Option`") }
+        if !fallback.is_empty() { fail refused(f.name, "a required field names exactly one variable") }
+        if timed || !separator.is_empty() {
+            fail refused(f.name, "a required field is read as its type, without a unit or separator")
+        }
+    } else if !has_default {
+        fail refused(f.name, "a section's field needs a default, unless it's `required`")
+    }
+    let reads: Reads = if required { .Required } else if env.is_empty() { .Nothing } else if timed { .Length } else if separator.is_empty() { .Typed } else { .List }
+    Plan { field: f.clone(), reads, env, fallback, separator, seconds: if minutes { 60 } else { 1 }, value, optional }
+}
+
+priv fn call(mut b: std.meta.Builder, callee: std.meta.Def, move type_args: Vec<std.meta.Ty>, move args: Vec<std.meta.CallArg>) -> std.meta.Expr {
+    std.meta.push_expr(mut b, std.meta.ExprNode.Call { callee, type_args, has_member: false, member: "", args })
+}
+
+priv fn moved(value: std.meta.Expr) -> std.meta.CallArg {
+    std.meta.CallArg { convention: std.meta.Convention.Move, value }
+}
+
+/// The call that reads a field's variable: `T` for a required field, otherwise `Option<T>`.
+priv fn read_call(s: std.meta.Schema, mut b: std.meta.Builder, p: Plan) -> std.meta.Expr fails { std.meta.Refused } {
+    let source = std.meta.param(mut b, 0)
+    let env = std.meta.str_lit(mut b, p.env)
+    let fallback = std.meta.str_lit(mut b, p.fallback)
+    match p.reads {
+        .Required => {
+            let f = std.meta.declared_use(s, "laravel.config.internal.require")?
+            call(mut b, f, [p.value], [std.meta.inout_arg(source), std.meta.read_arg(env)])
+        }
+        .Length => {
+            let f = std.meta.declared_use(s, "laravel.config.internal.read_length")?
+            let seconds = std.meta.u64_lit(mut b, p.seconds)
+            call(mut b, f, [], [std.meta.inout_arg(source), std.meta.read_arg(env), std.meta.read_arg(fallback), std.meta.read_arg(seconds)])
+        }
+        .List => {
+            let f = std.meta.declared_use(s, "laravel.config.internal.read_list")?
+            let separator = std.meta.str_lit(mut b, p.separator)
+            call(mut b, f, [], [std.meta.inout_arg(source), std.meta.read_arg(env), std.meta.read_arg(fallback), std.meta.read_arg(separator)])
+        }
+        _ => {
+            let f = std.meta.declared_use(s, "laravel.config.internal.read")?
+            call(mut b, f, [p.value], [std.meta.inout_arg(source), std.meta.read_arg(env), std.meta.read_arg(fallback)])
+        }
+    }
+}
+
+priv fn build_section(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Refused } {
+    let info = std.meta.def_info(s, s.target)
+    if info.type_args.len() > 0 { fail refused("", "`Section` requires a struct without generic parameters") }
+    let fields = match info.shape {
+        std.meta.DefShape.Struct { linear: false, fields } => fields
+        _ => fail refused("", "`Section` can only be derived for a struct")
+    }
+    if fields.len() > 0 && std.meta.is_positional(fields) { fail refused("", "`Section` requires a struct with named fields") }
+    let plans: Vec<Plan> = []
+    for f in fields { plans.push(plan(s, f)?) }
+
+    let option = std.meta.declared_use(s, "std.Option")?
+    let apply = std.meta.declared_use(s, "laravel.config.internal.apply")?
+    let apply_some = std.meta.declared_use(s, "laravel.config.internal.apply_some")?
+    let b = std.meta.builder(s)
+    let steps: Vec<std.meta.Step> = []
+    // Reads every variable in the order of the fields, so problems are listed in that order.
+    for i in 0..plans.len() {
+        if plans[i].reads is .Nothing { continue }
+        let value = read_call(s, mut b, plans[i])?
+        let ty = if plans[i].reads is .Required { plans[i].value } else {
+            std.meta.push_ty(mut b, std.meta.TyNode.Named { def: option, args: [plans[i].value] })
+        }
+        steps.push(std.meta.Step.Let { name: std.meta.numbered("section_", i), ty, value })
+    }
+    let inits: Vec<std.meta.FieldInit> = []
+    for i in 0..plans.len() {
+        if !(plans[i].reads is .Required) { continue }
+        inits.push(std.meta.FieldInit { name: plans[i].field.name.clone(), value: std.meta.local(mut b, std.meta.numbered("section_", i)) })
+    }
+    let built = std.meta.quote_record(mut b, s.target, inits)
+    let self_ty = std.meta.push_ty(mut b, std.meta.TyNode.SelfType)
+    steps.push(std.meta.Step.Let { name: "section", ty: self_ty, value: built })
+    for i in 0..plans.len() {
+        if plans[i].reads is .Nothing | .Required { continue }
+        let out = std.meta.local(mut b, "section")
+        let slot = std.meta.field_expr(mut b, out, plans[i].field.name)
+        let found = std.meta.local(mut b, std.meta.numbered("section_", i))
+        let set = call(mut b, if plans[i].optional { apply_some } else { apply }, [plans[i].value], [std.meta.inout_arg(slot), moved(found)])
+        steps.push(std.meta.Step.Do { expr: set })
+    }
+    let tail = std.meta.local(mut b, "section")
+    let body = std.meta.seq(mut b, steps, tail)
+    std.meta.emit(b, [std.meta.ImplFn { name: "from_env", overflow: .Default, body }])
+}
+
+/// The deriver behind [[Section]].
+@budget(max_steps: 4000000)
+pub fn derive_section(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Refused } { build_section(s)? }

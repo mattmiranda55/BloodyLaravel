@@ -1,0 +1,35 @@
+/// What `@derive(laravel.config.Section)` calls.
+namespace laravel.config.internal
+
+/// The first of two variables that holds a valid value.
+pub fn read<T: laravel.config.Value>(mut env: laravel.config.Env, name: str, fallback: str) -> Option<T> {
+    if env.get_as<T>(name) is .Some(value) { return .Some(value) }
+    if fallback.is_empty() { .None } else { env.get_as<T>(fallback) }
+}
+
+/// The first of two variables that holds a whole number of seconds, or of minutes.
+pub fn read_length(mut env: laravel.config.Env, name: str, fallback: str, unit_seconds: u64) -> Option<std.time.Duration> {
+    let found = if unit_seconds == 60 { env.get_minutes(name) } else { env.get_seconds(name) }
+    if found is .Some(_) || fallback.is_empty() { return found }
+    if unit_seconds == 60 { env.get_minutes(fallback) } else { env.get_seconds(fallback) }
+}
+
+/// The first of two variables that holds a list.
+pub fn read_list(mut env: laravel.config.Env, name: str, fallback: str, separator: str) -> Option<Vec<str>> {
+    env.get_list(if env.is_set(name) || fallback.is_empty() { name } else { fallback }, separator)
+}
+
+/// A variable that must be set.
+pub fn require<T: laravel.config.Value + std.Default>(mut env: laravel.config.Env, name: str) -> T {
+    env.require_as<T>(name)
+}
+
+/// Replaces a default with the value read.
+pub fn apply<T>(mut slot: T, move found: Option<T>) {
+    if move found is .Some(value) { slot = value }
+}
+
+/// Replaces an optional default with the value read.
+pub fn apply_some<T>(mut slot: Option<T>, move found: Option<T>) {
+    if found is .Some(_) { slot = found }
+}
