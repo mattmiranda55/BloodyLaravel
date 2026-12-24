@@ -1,0 +1,104 @@
+namespace laravel.queue
+
+@derive(std.Json, Eq, laravel.queue.Job)
+@laravel.queue.Job(name: "podcasts.process", queue: "podcasts", tries: 3, backoff: "10s, 1m", timeout: "2m", retry_for: "1h 30m")
+priv struct ProcessPodcast { podcast_id: i64, outcome: Option<str> = .None }
+
+@derive(std.Json, Eq, Copy, laravel.queue.Job)
+priv struct Ping {}
+
+@derive(std.Json, laravel.queue.Job)
+@laravel.queue.Job(name: "import", max_errors: 2, unique: true, debounce_for: "30s", max_wait: "5m")
+priv struct Import {
+    @laravel.queue.Job(unique_id: true)
+    team: i64
+    @laravel.queue.Job(debounce_id: true)
+    source: str
+}
+
+@derive(std.Json, Copy)
+priv struct Manual { a: i64, b: i64 }
+
+impl Job for Manual {
+    fn job_name() -> str { "manual" }
+    fn unique_id(job: Manual) -> str { "${job.a}-${job.b}" }
+    fn options() -> JobOptions { JobOptions { unique_for: .Some(laravel.time.ExactDuration.from_seconds(60)) } }
+}
+
+priv fn seconds(n: i64) -> laravel.time.ExactDuration { laravel.time.ExactDuration.from_seconds(n) }
+
+test "a job's attributes become its options" {
+    let podcast = registered<ProcessPodcast>()
+    assert podcast.name == "podcasts.process"
+    assert podcast.options == JobOptions {
+        queue: .Some("podcasts")
+        tries: .Some(3)
+        backoff: [seconds(10), seconds(60)]
+        timeout: .Some(seconds(120))
+        retry_for: .Some(seconds(5400))
+    }
+    assert registered<Ping>() == Registered { name: "laravel.queue.Ping", options: JobOptions {} }
+    let import = registered<Import>().options
+    assert import.max_errors == .Some(2) && import.unique_for == .Some(laravel.time.FOREVER)
+    assert import.debounce_for == .Some(seconds(30)) && import.max_wait == .Some(seconds(300))
+}
+
+test "a job is encoded with its name, its data and its IDs" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live } {
+        let podcast = EncodedJob.new(ProcessPodcast { podcast_id: 42 })?
+        assert podcast.job == "podcasts.process" && podcast.data.encode() == r#"{"podcast_id":42,"outcome":null}"#
+        assert podcast.unique is .None && podcast.debounce_id is .None
+        assert EncodedJob.new(Ping {})?.data == .Null
+        let import = EncodedJob.new(Import { team: 7, source: "crm" })?
+        assert import.unique == .Some(Unique { id: "7", ttl: laravel.time.FOREVER })
+        assert import.debounce_id == .Some("crm")
+        assert EncodedJob.new(Manual { a: 1, b: 2 })?.unique is .Some(u) && u.id == "1-2"
+    }
+}
+
+test "an attempt reads its job and collects what the job asks for" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live } {
+        let payload = Payload.new(EncodedJob.new(ProcessPodcast { podcast_id: 1 })?, laravel.context.Values {})
+        let attempt = Attempt.new(payload, "database", "podcasts", 2)
+        assert attempt.job<ProcessPodcast>()? == ProcessPodcast { podcast_id: 1 }
+        assert (try attempt.job<str>()) is .Err(e) && e.kind == UNDECODABLE && e.message.starts_with("the job `podcasts.process` couldn't be decoded: ")
+        attempt.release(laravel.time.seconds(30))
+        assert attempt.requested == .Some(.Release(seconds(30)))
+        attempt.delete()
+        assert attempt.requested == .Some(.Delete)
+        attempt.append_to_chain(Ping {})?
+        attempt.prepend_to_chain(Import { team: 1, source: "" })?
+        let names: Vec<str> = []
+        for link in attempt.chain { names.push(link.name()) }
+        assert names == ["import", "laravel.queue.Ping"]
+        let refused = try attempt.add_to_batch(Ping {})
+        assert refused is .Err(e) && e.message == "the job `podcasts.process` added jobs to its batch, but it isn't one of a batch's jobs"
+
+        let ping = Attempt.new(Payload.new(EncodedJob.new(Ping {})?, laravel.context.Values {}), "sync", "default", 1)
+        assert ping.job<Ping>()? == Ping {}
+    }
+}
+
+priv layer Jobs.Twice: Jobs {
+    fn registered() -> Vec<Registered> { [registered<Ping>(), registered<Ping>()] }
+    fn run(mut attempt: Attempt) fails { laravel.Error } { fail attempt.unknown() }
+}
+
+test "jobs are found by name, and two can't share one" {
+    provide { Jobs.Twice } {
+        assert find_registered("laravel.queue.Ping")?.options == JobOptions {}
+        let missing = try find_registered("gone")
+        assert missing is .Err(e) && e.message == "no job named `gone` is registered: was it renamed, or removed, after it was dispatched?"
+        assert (try check_names()) is .Err(e) && e.message.starts_with("two jobs are named `laravel.queue.Ping`")
+        let call = Callback { name: "done", point: .Then, data: .Null, values: laravel.context.Values {} }
+        assert (try Jobs.callback(call)) is .Err(e) && e.message.starts_with("no callback named `done` is registered")
+    }
+}
+
+test "lengths of time are read from text" {
+    assert internal.length_of("1h 30m")? == 5_400_000_000 && internal.length_of("250ms")? == 250_000
+    assert internal.length_of("2d")? == 172_800_000_000 && internal.length_of("1w")? == 604_800_000_000
+    for bad in ["", " ", "5", "m", "5 m", "5x", "99999999999999999999s", "99999999999w"] {
+        assert (try internal.length_of(bad)) is .Err(_)
+    }
+}

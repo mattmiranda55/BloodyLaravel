@@ -96,7 +96,22 @@ pub fn Payload.values(p: Payload) -> laravel.context.Values {
 /// The job's name as the worker lists it.
 pub fn Payload.name(p: Payload) -> str { p.display_name.clone() ?? p.job.clone() }
 
-/// How a job is written in a [[Payload]]'s `data`: its fields, or `null` without any.
+/// A job as a payload's `data`: its fields, or `null` when it has none.
 pub fn encode_data<T: std.Json>(data: T) -> std.json.Value fails { laravel.Error } {
-    std.json.Value.parse(std.json.encode(data)) catch { e => fail laravel.Error.msg("a job couldn't be encoded: ${e.format()}") }
+    let value = std.json.Value.parse(std.json.encode(data)) catch { e => fail laravel.Error.msg("a job couldn't be encoded: ${e.format()}") }
+    if value.is_object() && value.len() == 0 { return .Null }
+    value
 }
+
+/// Reads what [[encode_data]] wrote. `what` names it in the error, whose kind is `Undecodable`.
+pub fn decode_data<T: std.Json>(data: std.json.Value, what: str) -> T fails { laravel.Error } {
+    let text = if data.is_null() { "{}" } else { data.encode() }
+    let first = try std.json.decode<T>(text)
+    if move first is .Ok(value) { return value }
+    std.json.decode<T>(data.encode()) catch { e =>
+        fail laravel.Error.msg("$what couldn't be decoded: ${e.format()}").with_kind(UNDECODABLE)
+    }
+}
+
+/// The kind of the error for data that can't be read, which another attempt can't fix.
+pub const UNDECODABLE: str = "Undecodable"

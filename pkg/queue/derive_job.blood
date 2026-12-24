@@ -1,0 +1,88 @@
+/// The deriver behind `@derive(laravel.queue.Job)`.
+namespace laravel.queue
+
+priv fn refused(field: str, reason: str) -> std.meta.Refused { std.meta.Refused { field: field.clone(), reason: reason.clone() } }
+
+/// An attribute that's a length of time, in microseconds, or zero without it.
+priv fn attr_length(attrs: Vec<std.meta.AttrArg>, key: str) -> u64 fails { std.meta.Refused } {
+    let text = std.meta.attr_str(attrs, key, "")?
+    if text.is_empty() { return 0 }
+    let micros = internal.length_of(text) catch { e => fail refused("", "`$key`: ${e.message}") }
+    if micros == 0 { fail refused("", "`$key` can't be zero") }
+    micros
+}
+
+priv fn attr_count(attrs: Vec<std.meta.AttrArg>, key: str) -> u64 fails { std.meta.Refused } {
+    let count = std.meta.attr_int(attrs, key, 1)?
+    if count < 1 { fail refused("", "`$key` is at least 1") }
+    if std.meta.has_attr(attrs, key)? { count.to_u64() } else { 0 }
+}
+
+/// The one field that `key` marks.
+priv fn marked(fields: Vec<std.meta.Field>, key: str) -> Option<std.meta.Field> fails { std.meta.Refused } {
+    let found: Option<std.meta.Field> = .None
+    for f in fields {
+        if !std.meta.attr_bool(f.attrs, key)? { continue }
+        if found is .Some(_) { fail refused(f.name, "only one field can be the `$key`: write `impl laravel.queue.Job` for more") }
+        found = .Some(f.clone())
+    }
+    found
+}
+
+priv fn id_body(s: std.meta.Schema, mut b: std.meta.Builder, field: Option<std.meta.Field>) -> std.meta.Expr fails { std.meta.Refused } {
+    let .Some(f) = field else { return std.meta.str_lit(mut b, "") }
+    let callee = std.meta.declared_use(s, "laravel.queue.internal.text")?
+    let job = std.meta.param(mut b, 0)
+    let value = std.meta.field_expr(mut b, job, f.name)
+    std.meta.push_expr(mut b, std.meta.ExprNode.Call { callee, type_args: [f.ty], has_member: false, member: "", args: [std.meta.read_arg(value)] })
+}
+
+/// The deriver behind [[Job]].
+@budget(max_steps: 4000000)
+pub fn derive_job(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Refused } {
+    let info = std.meta.def_info(s, s.target)
+    let fields = match info.shape {
+        std.meta.DefShape.Struct { linear: false, fields } => fields
+        _ => fail refused("", "a job is a struct")
+    }
+    let attrs = std.meta.def_attrs(s, s.target)
+    let unique_id = marked(fields, "unique_id")?
+    let debounce_id = marked(fields, "debounce_id")?
+    let unique = std.meta.attr_bool(attrs, "unique")?
+    let unique_for = attr_length(attrs, "unique_for")?
+    let debounce_for = attr_length(attrs, "debounce_for")?
+    if unique && unique_for > 0 { fail refused("", "a job is either `unique` or `unique_for` a time") }
+    if unique_id is .Some(f) && !unique && unique_for == 0 { fail refused(f.name, "`unique_id` needs `unique` or `unique_for` on the struct") }
+    if debounce_id is .Some(f) && debounce_for == 0 { fail refused(f.name, "`debounce_id` needs `debounce_for` on the struct") }
+    let backoff = std.meta.attr_str(attrs, "backoff", "")?
+    if (try internal.lengths(backoff)) is .Err(e) { fail refused("", "`backoff`: ${e.message}") }
+    let timeout = attr_length(attrs, "timeout")?
+    let retry_for = attr_length(attrs, "retry_for")?
+    let max_wait = attr_length(attrs, "max_wait")?
+    if max_wait > 0 && debounce_for == 0 { fail refused("", "`max_wait` needs `debounce_for`") }
+
+    let b = std.meta.builder(s)
+    let name = std.meta.str_lit(mut b, std.meta.attr_str(attrs, "name", info.path)?)
+    let args: Vec<std.meta.CallArg> = [std.meta.read_arg(std.meta.str_lit(mut b, std.meta.attr_str(attrs, "queue", "")?))]
+    args.push(std.meta.read_arg(std.meta.u64_lit(mut b, attr_count(attrs, "tries")?)))
+    args.push(std.meta.read_arg(std.meta.u64_lit(mut b, attr_count(attrs, "max_errors")?)))
+    args.push(std.meta.read_arg(std.meta.str_lit(mut b, backoff)))
+    for n in [timeout, retry_for, if unique { 9223372036854775807 } else { unique_for }, debounce_for, max_wait] {
+        args.push(std.meta.read_arg(std.meta.u64_lit(mut b, n)))
+    }
+    let options = std.meta.push_expr(mut b, std.meta.ExprNode.Call {
+        callee: std.meta.declared_use(s, "laravel.queue.internal.options")?
+        type_args: []
+        has_member: false
+        member: ""
+        args
+    })
+    let unique_body = id_body(s, mut b, unique_id)?
+    let debounce_body = id_body(s, mut b, debounce_id)?
+    std.meta.emit(b, [
+        std.meta.ImplFn { name: "job_name", overflow: .Default, body: name },
+        std.meta.ImplFn { name: "options", overflow: .Default, body: options },
+        std.meta.ImplFn { name: "unique_id", overflow: .Default, body: unique_body },
+        std.meta.ImplFn { name: "debounce_id", overflow: .Default, body: debounce_body },
+    ])
+}

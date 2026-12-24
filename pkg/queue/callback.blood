@@ -1,0 +1,44 @@
+/// The callbacks of chains and batches, which are dispatched by name like jobs.
+namespace laravel.queue
+
+/// When a callback is called.
+@derive(Copy, Eq, Show)
+pub enum CallbackPoint {
+    /// Every job of the batch succeeded.
+    Then
+    /// A job of the chain or the batch failed for good.
+    Catch
+    /// Every job of the batch has ended.
+    Finally
+}
+
+/// A callback that a chain or a batch calls, for [[Jobs.callback]].
+@derive(Eq, Show)
+pub struct Callback {
+    pub name: str
+    /// The data given where the chain or batch was dispatched.
+    pub data: std.json.Value
+    /// The values of the context it runs in.
+    pub values: laravel.context.Values
+    /// When it's called.
+    pub point: CallbackPoint
+    /// The batch it's about, for a batch's callback.
+    pub batch: Option<Batch> = .None
+    /// Why the chain or the batch failed, for a `catch` callback.
+    pub error: Option<laravel.Error> = .None
+}
+
+/// The callback's data as a `T`.
+pub fn Callback.input<T: std.Json>(call: Callback) -> T fails { laravel.Error } {
+    decode_data<T>(call.data, "the callback `${call.name}`")?
+}
+
+/// The error for a callback that no arm of [[Jobs.callback]] matches.
+pub fn Callback.unknown(call: Callback) -> laravel.Error {
+    laravel.Error.msg("no callback named `${call.name}` is registered: was it renamed, or removed, after it was dispatched?")
+}
+
+/// The callback `name` with its data, to pass to a chain or a batch.
+pub fn callback<T: std.Json>(name: str, data: T) -> EncodedCallback fails { laravel.Error } {
+    EncodedCallback { callback: name.clone(), data: encode_data(data)? }
+}

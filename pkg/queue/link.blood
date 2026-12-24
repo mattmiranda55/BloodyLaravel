@@ -134,3 +134,11 @@ pub struct BatchSpec {
 }
 
 impl Default for BatchOptions { fn default() -> BatchOptions { BatchOptions {} } }
+
+/// The step's name: its job's, or `batch`.
+pub fn Link.name(link: Link) -> str {
+    match link {
+        .Job(job) => job.job.clone()
+        .Batch(_) => "batch"
+    }
+}

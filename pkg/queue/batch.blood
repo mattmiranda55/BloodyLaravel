@@ -1,0 +1,34 @@
+/// Batches: jobs that run in any order, with callbacks once they're done.
+namespace laravel.queue
+
+/// A batch and its progress.
+@derive(Eq, Show, std.Json)
+pub struct Batch {
+    pub id: BatchId
+    pub name: Option<str> = .None
+    pub total_jobs: u64
+    /// The jobs that haven't succeeded or been skipped, which counts those that failed.
+    pub pending_jobs: u64
+    pub failed_jobs: u64
+    pub created_at: laravel.time.Timestamp
+    pub cancelled_at: Option<laravel.time.Timestamp> = .None
+    pub finished_at: Option<laravel.time.Timestamp> = .None
+}
+
+/// How many jobs have succeeded or been skipped.
+pub fn Batch.processed_jobs(b: Batch) -> u64 { b.total_jobs.saturating_sub(b.pending_jobs) }
+
+/// How much of the batch is done, from 0 to 100.
+pub fn Batch.progress(b: Batch) -> u8 {
+    if b.total_jobs == 0 { return 0 }
+    std.num.min((b.processed_jobs() * 100 + b.total_jobs / 2) / b.total_jobs, 100).to_u8()
+}
+
+/// Whether every job has ended.
+pub fn Batch.is_finished(b: Batch) -> bool { b.finished_at is .Some(_) }
+
+/// Whether the batch was cancelled, by its own jobs' failure or by [[cancel_batch]].
+pub fn Batch.is_cancelled(b: Batch) -> bool { b.cancelled_at is .Some(_) }
+
+/// Whether a job of the batch failed for good.
+pub fn Batch.has_failures(b: Batch) -> bool { b.failed_jobs > 0 }

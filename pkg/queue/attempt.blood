@@ -1,0 +1,135 @@
+/// One run of a job, and what the job asks of the queue as it runs.
+namespace laravel.queue
+
+/// What a job asked for, applied once its attempt ends.
+@derive(Eq, Show)
+pub enum Requested {
+    Release(laravel.time.ExactDuration)
+    Delete
+    Fail(laravel.Error)
+    /// The job failed for good and has dealt with that itself.
+    Settle(laravel.Error)
+}
+
+/// What an attempt does to its batch once it ends.
+@derive(Eq, Show)
+pub struct BatchChanges {
+    pub added: Vec<Chain> = []
+    pub cancel: bool = false
+}
+
+/// One run of a job by a worker, which [[Jobs.run]] takes.
+///
+/// ```
+/// if audio_is_busy() { attempt.release(laravel.time.seconds(30)) }
+/// ```
+@derive(Eq, Show)
+pub struct Attempt {
+    pub id: JobId
+    /// The job's name.
+    pub name: str
+    /// The connection the job came from, such as `database`.
+    pub connection: str
+    /// The queue the job came from, such as `default`.
+    pub queue: str
+    /// The number of this run, starting at 1.
+    pub number: u32
+    /// The batch the job belongs to.
+    pub batch: Option<BatchId> = .None
+    /// The job's data as JSON. [[Attempt.job]] reads it.
+    pub data: std.json.Value = .Null
+    /// The values that the job's context starts with. See [[in_context]].
+    pub values: laravel.context.Values = laravel.context.Values {}
+    /// What the job asked for last.
+    pub requested: Option<Requested> = .None
+    /// The jobs that run after this one.
+    pub chain: Vec<Link> = []
+    pub changes: BatchChanges = BatchChanges {}
+}
+
+/// The run `number` of a payload's job.
+pub fn Attempt.new(payload: Payload, connection: str, queue: str, number: u32) -> Attempt {
+    Attempt {
+        id: payload.id
+        name: payload.job.clone()
+        connection: connection.clone()
+        queue: queue.clone()
+        number
+        batch: payload.batch
+        data: payload.data.clone()
+        values: payload.values()
+        chain: match payload.chain { .Some(chain) => chain.jobs.clone(), .None => [] }
+    }
+}
+
+/// The job itself. A job that can't be read fails for good.
+pub fn Attempt.job<T: std.Json>(a: Attempt) -> T fails { laravel.Error } { decode_data<T>(a.data, "the job `${a.name}`")? }
+
+/// The error for a job that no arm of [[Jobs.run]] matches.
+pub fn Attempt.unknown(a: Attempt) -> laravel.Error { unknown_job(a.name) }
+
+/// Puts the job back on its queue to run again after `delay`.
+///
+/// The next run is another attempt, so it counts toward the job's tries. The `sync` connection
+/// doesn't run released jobs again.
+pub fn Attempt.release(mut a: Attempt, delay: laravel.time.Span) needs { std.sys.Clock } { a.requested = .Some(.Release(delay.exact())) }
+
+/// Removes the job from its queue without running it again or failing it.
+pub fn Attempt.delete(mut a: Attempt) { a.requested = .Some(.Delete) }
+
+/// Fails the job for good without retrying it, and runs its `failed` hook with `error`.
+pub fn Attempt.fail_with(mut a: Attempt, error: laravel.Error) { a.requested = .Some(.Fail(error.clone())) }
+
+/// Fails the job for good after the job has handled its own failure.
+///
+/// The worker shows the failure and deletes the job. It doesn't retry the job, store it with the
+/// failed jobs, run its `failed` hook or report the error. The job's chain ends, and its batch
+/// counts the job as failed.
+pub fn Attempt.fail_settled(mut a: Attempt, error: laravel.Error) { a.requested = .Some(.Settle(error.clone())) }
+
+/// Runs `job` next, before the rest of the chain. A job that isn't in a chain starts one. It joins
+/// the chain only if this attempt succeeds or deletes the job.
+pub fn Attempt.prepend_to_chain<J: Job + std.Json>(mut a: Attempt, job: J) needs { std.sys.Random, std.sys.Clock } fails { laravel.Error } {
+    let chain: Vec<Link> = [.Job(EncodedJob.new(job)?)]
+    for link in a.chain { chain.push(link.clone()) }
+    a.chain = chain
+}
+
+/// Runs `job` at the end of the chain. A job that isn't in a chain starts one. It joins the chain
+/// only if this attempt succeeds or deletes the job.
+pub fn Attempt.append_to_chain<J: Job + std.Json>(mut a: Attempt, job: J) needs { std.sys.Random, std.sys.Clock } fails { laravel.Error } {
+    a.chain.push(.Job(EncodedJob.new(job)?))
+}
+
+/// Adds `job` to this job's batch, if this attempt succeeds or deletes the job. The batch doesn't
+/// finish until the new job has run.
+pub fn Attempt.add_to_batch<J: Job + std.Json>(mut a: Attempt, job: J) needs { std.sys.Random, std.sys.Clock } fails { laravel.Error } {
+    a.add_chain_to_batch(Chain { jobs: [.Job(EncodedJob.new(job)?)] })?
+}
+
+/// Adds a chain of jobs to this job's batch, as [[Attempt.add_to_batch]] adds one job.
+pub fn Attempt.add_chain_to_batch(mut a: Attempt, chain: Chain) fails { laravel.Error } {
+    if a.batch is .None { fail laravel.Error.msg("the job `${a.name}` added jobs to its batch, but it isn't one of a batch's jobs") }
+    a.changes.added.push(chain.clone())
+}
+
+/// Cancels this job's batch once this attempt ends, however it ends.
+///
+/// The batch skips its jobs that haven't run yet, and its `then` callbacks never run. Without a
+/// batch this does nothing.
+pub fn Attempt.cancel_batch(mut a: Attempt) { a.changes.cancel = true }
+
+/// `job` as it waits in a payload, a chain or a batch, with a new ID.
+pub fn EncodedJob.new<J: Job + std.Json>(job: J) -> EncodedJob needs { std.sys.Random, std.sys.Clock } fails { laravel.Error } {
+    let options = Job.options<J>()
+    EncodedJob {
+        id: JobId.generate()?
+        job: Job.job_name<J>()
+        data: encode_data<J>(job)?
+        debounce_id: if options.debounce_for is .Some(_) { .Some(job.debounce_id()) } else { .None }
+        unique: match options.unique_for {
+            .Some(ttl) => .Some(Unique { id: job.unique_id(), ttl })
+            .None => .None
+        }
+    }
+}

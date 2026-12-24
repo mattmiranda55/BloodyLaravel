@@ -1,0 +1,141 @@
+/// Jobs: structs that a queue keeps, and the layer that runs them by name.
+namespace laravel.queue
+
+/// A job's queue, retries and timeout. Whatever isn't set comes from the worker's defaults.
+@derive(Eq, Show)
+pub struct JobOptions {
+    /// The queue the job joins when its dispatch doesn't name another.
+    pub queue: Option<str> = .None
+    /// How many times the job may run, counting releases. The worker ignores this when `retry_for`
+    /// is set.
+    pub tries: Option<u32> = .None
+    /// How many of the job's runs may fail before it fails for good. A run that stops its worker
+    /// counts as a failed run.
+    pub max_errors: Option<u32> = .None
+    /// How long to wait before each retry, in order. The last one repeats once the list runs out.
+    pub backoff: Vec<laravel.time.ExactDuration> = []
+    /// How long one attempt may run.
+    pub timeout: Option<laravel.time.ExactDuration> = .None
+    /// How long after its dispatch the job may still be retried, however many runs that takes.
+    pub retry_for: Option<laravel.time.ExactDuration> = .None
+    /// How long duplicate dispatches are ignored, unless the job finishes first.
+    /// `laravel.time.FOREVER` waits until it does.
+    pub unique_for: Option<laravel.time.ExactDuration> = .None
+    /// How long each dispatch waits before it may run. Of the waiting dispatches with the same
+    /// debounce ID, only the latest runs.
+    pub debounce_for: Option<laravel.time.ExactDuration> = .None
+    /// How long the first of a debounced job's waiting dispatches may wait before a dispatch runs
+    /// at once.
+    pub max_wait: Option<laravel.time.ExactDuration> = .None
+}
+
+/// What `@Job(..)` accepts: the first group on the struct, and the last two on one of its fields.
+///
+/// Lengths of time are text such as `"90s"`, `"5m"`, `"1h 30m"` or `"2d"`, and `backoff` is a list
+/// of them, such as `"10s, 1m"`.
+pub struct JobAttrs {
+    /// The name the queue stores the job under. Without one it's the struct's full name, and moving
+    /// or renaming the struct leaves the jobs that are already queued without a handler.
+    pub name: str = ""
+    pub queue: str = ""
+    pub tries: u32 = 0
+    pub max_errors: u32 = 0
+    pub backoff: str = ""
+    pub timeout: str = ""
+    pub retry_for: str = ""
+    /// Ignore duplicate dispatches until the job finishes. A lost job can leave its lock held, so
+    /// prefer `unique_for`.
+    pub unique: bool = false
+    pub unique_for: str = ""
+    pub debounce_for: str = ""
+    pub max_wait: str = ""
+    /// The field that tells unique dispatches of the job apart.
+    pub unique_id: bool = false
+    /// The field that tells debounced dispatches of the job apart.
+    pub debounce_id: bool = false
+}
+
+/// A struct whose fields are a job's data, which the queue stores until the job runs.
+///
+/// ```
+/// @derive(std.Json, laravel.queue.Job)
+/// @laravel.queue.Job(name: "podcasts.process", queue: "podcasts", tries: 3, backoff: "10s, 1m")
+/// pub struct ProcessPodcast { pub podcast_id: i64 }
+///
+/// laravel.queue.dispatch(ProcessPodcast { podcast_id: 42 })?
+/// ```
+///
+/// Your [[Jobs]] layer runs it. Write the `impl` by hand for an ID made of several fields.
+@deriver(
+    laravel.queue.derive_job,
+    attrs: laravel.queue.JobAttrs,
+    uses: [laravel.queue.JobOptions, laravel.queue.internal.options, laravel.queue.internal.text],
+)
+pub trait Job {
+    /// The name that the queue stores the job under.
+    fn job_name() -> str from {}
+    fn options() -> JobOptions from {} { JobOptions {} }
+    /// Separates unique dispatches of the job. All of them share one lock by default.
+    fn unique_id(job: Self) -> str from {} { "" }
+    /// Tells the job's debounced dispatches apart. All of them share one ID by default.
+    fn debounce_id(job: Self) -> str from {} { "" }
+}
+
+/// A job that a [[Jobs]] layer runs.
+@derive(Eq, Show)
+pub struct Registered {
+    pub name: str
+    pub options: JobOptions
+}
+
+/// `T`'s name and options, for [[Jobs.registered]].
+pub fn registered<T: Job>() -> Registered { Registered { name: Job.job_name<T>(), options: Job.options<T>() } }
+
+/// Your application's jobs. A queue stores a job as a name and data, and this service turns the
+/// name back into code:
+///
+/// ```
+/// pub layer Jobs.App: laravel.queue.Jobs needs { Podcasts } {
+///     fn registered() -> Vec<laravel.queue.Registered> { [laravel.queue.registered<ProcessPodcast>()] }
+///
+///     fn run(mut attempt: laravel.queue.Attempt) fails { laravel.Error } {
+///         match attempt.name {
+///             "podcasts.process" => Podcasts.process(attempt.job<ProcessPodcast>()?.podcast_id)?
+///             _ => fail attempt.unknown()
+///         }
+///     }
+/// }
+/// ```
+pub service Jobs {
+    /// Every job that [[run]] knows.
+    fn registered() -> Vec<Registered>
+
+    /// Runs a job. An error fails the attempt: the worker retries the job after its backoff, or
+    /// fails it for good once it has no tries left. A `TooManyAttempts` error instead releases the
+    /// job until the rate limit allows it.
+    fn run(mut attempt: Attempt) fails { laravel.Error }
+
+    /// Cleans up after a job that failed for good. The worker reports the error this fails with.
+    fn failed(attempt: Attempt, error: laravel.Error) fails { laravel.Error } {}
+
+    /// Runs a chain's or a batch's callback.
+    fn callback(call: Callback) fails { laravel.Error } { fail call.unknown() }
+}
+
+/// The job that `name` names.
+pub fn find_registered(name: str) -> Registered needs { Jobs } fails { laravel.Error } {
+    for one in Jobs.registered() { if one.name == name { return one.clone() } }
+    fail unknown_job(name)
+}
+
+/// Refuses two jobs of the same name. Call it when your application starts.
+pub fn check_names() needs { Jobs } fails { laravel.Error } {
+    let seen = std.Set.new<str>()
+    for one in Jobs.registered() {
+        if !seen.insert(one.name.clone()) { fail laravel.Error.msg("two jobs are named `${one.name}`: give one of them another `@Job(name: ..)`") }
+    }
+}
+
+priv fn unknown_job(name: str) -> laravel.Error {
+    laravel.Error.msg("no job named `$name` is registered: was it renamed, or removed, after it was dispatched?")
+}
