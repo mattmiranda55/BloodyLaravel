@@ -1,0 +1,121 @@
+/// The `opentelemetry` configuration section.
+namespace laravel.config
+
+/// Where and how the application exports traces to OpenTelemetry.
+@derive(Section, Show)
+pub struct OpenTelemetry {
+    /// The full URL to export traces to, or `.None` to not export them. It comes from
+    /// `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT`, or `OTEL_EXPORTER_OTLP_ENDPOINT` followed by
+    /// `/v1/traces`. `OTEL_SDK_DISABLED=true` and `OTEL_TRACES_EXPORTER=none` turn it off.
+    pub endpoint: Option<str> = .None
+    /// HTTP headers sent with every export, from `OTEL_EXPORTER_OTLP_HEADERS` and then
+    /// `OTEL_EXPORTER_OTLP_TRACES_HEADERS`.
+    pub headers: Map<str, str> = Map.new()
+    /// The service name to export traces under, or `.None` for the application's name.
+    @Section(env: "OTEL_SERVICE_NAME")
+    pub service_name: Option<str> = .None
+    /// Attributes describing the service, from `OTEL_RESOURCE_ATTRIBUTES`.
+    pub resource_attributes: Map<str, str> = Map.new()
+    /// Which traces to keep, from `OTEL_TRACES_SAMPLER` and, for the ratio samplers,
+    /// `OTEL_TRACES_SAMPLER_ARG`.
+    pub sampler: OpenTelemetry.Sampler = .ParentBasedAlwaysOn
+}
+
+/// Reads the section from the environment, starting from its defaults.
+pub fn OpenTelemetry.from_env(mut env: Env) -> OpenTelemetry {
+    let telemetry = Section.from_env<OpenTelemetry>(mut env)
+    telemetry.endpoint = traces_endpoint(mut env)
+    for name in ["OTEL_EXPORTER_OTLP_HEADERS", "OTEL_EXPORTER_OTLP_TRACES_HEADERS"] {
+        if env.get(name) is .Some(raw) { add_pairs(mut telemetry.headers, raw) }
+    }
+    if env.get("OTEL_RESOURCE_ATTRIBUTES") is .Some(raw) { add_pairs(mut telemetry.resource_attributes, raw) }
+    if env.get_as<OpenTelemetry.Sampler>("OTEL_TRACES_SAMPLER") is .Some(sampler) {
+        telemetry.sampler = match sampler {
+            .TraceIdRatio(_) => .TraceIdRatio(ratio(mut env))
+            .ParentBasedTraceIdRatio(_) => .ParentBasedTraceIdRatio(ratio(mut env))
+            _ => sampler
+        }
+    }
+    telemetry
+}
+
+/// Which traces the exporter keeps, as `OTEL_TRACES_SAMPLER` names them.
+@derive(Copy, Eq, Show)
+pub enum OpenTelemetry.Sampler {
+    /// `always_on`: keep every trace.
+    AlwaysOn
+    /// `always_off`: keep no traces.
+    AlwaysOff
+    /// `traceidratio`: keep this fraction of traces.
+    TraceIdRatio(f64)
+    /// `parentbased_always_on`: keep every trace that starts here.
+    ParentBasedAlwaysOn
+    /// `parentbased_always_off`: keep no trace that starts here.
+    ParentBasedAlwaysOff
+    /// `parentbased_traceidratio`: keep this fraction of the traces that start here.
+    ParentBasedTraceIdRatio(f64)
+}
+
+impl Value for OpenTelemetry.Sampler {
+    fn from_env_text(raw: str) -> OpenTelemetry.Sampler fails { Unreadable } {
+        match std.text.ascii_lower_str(raw) {
+            "always_on" => .AlwaysOn
+            "always_off" => .AlwaysOff
+            "traceidratio" => .TraceIdRatio(1.0)
+            "parentbased_always_on" => .ParentBasedAlwaysOn
+            "parentbased_always_off" => .ParentBasedAlwaysOff
+            "parentbased_traceidratio" => .ParentBasedTraceIdRatio(1.0)
+            _ => fail Unreadable { reason: "the sampler must be one of always_on, always_off, traceidratio, parentbased_always_on, parentbased_always_off, parentbased_traceidratio" }
+        }
+    }
+}
+
+priv fn ratio(mut env: Env) -> f64 {
+    let ratio = env.get_f64("OTEL_TRACES_SAMPLER_ARG") ?? 1.0
+    if ratio >= 0.0 && ratio <= 1.0 { return ratio }
+    env.record_invalid("OTEL_TRACES_SAMPLER_ARG", env.get("OTEL_TRACES_SAMPLER_ARG") ?? "", "the ratio must be from 0.0 to 1.0")
+    1.0
+}
+
+priv fn traces_endpoint(mut env: Env) -> Option<str> {
+    if env.get_bool("OTEL_SDK_DISABLED") ?? false { return .None }
+    if std.text.ascii_lower_str(env.get("OTEL_TRACES_EXPORTER") ?? "") == "none" { return .None }
+    if env.get("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT") is .Some(endpoint) { return .Some(endpoint) }
+    let .Some(base) = env.get("OTEL_EXPORTER_OTLP_ENDPOINT") else { return .None }
+    while base.ends_with("/") { base = base[..base.len() - 1].clone() }
+    .Some("$base/v1/traces")
+}
+
+/// Adds the pairs of a comma-separated `key=value` list with percent-encoded values.
+priv fn add_pairs(mut pairs: Map<str, str>, raw: str) {
+    for pair in raw.split(",") {
+        let parts = pair.split_once("=") ?? continue
+        let key = parts.before.trim()
+        if !key.is_empty() { pairs.insert(key.clone(), percent_decoded(parts.after.trim())) }
+    }
+}
+
+/// Decodes `%XX` escapes. A malformed escape stays as it is.
+priv fn percent_decoded(text: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let i = 0
+    while i < text.len() {
+        if text.byte(i) == '%' && i + 2 < text.len() {
+            if hex_value(text.byte(i + 1)) is .Some(high) && hex_value(text.byte(i + 2)) is .Some(low) {
+                out.push_byte(high * 16 + low)
+                i += 3
+                continue
+            }
+        }
+        out.push_byte(text.byte(i))
+        i += 1
+    }
+    out.into_str_lossy()
+}
+
+priv fn hex_value(b: u8) -> Option<u8> {
+    if b >= '0' && b <= '9' { return .Some(b - '0') }
+    let lower = std.text.ascii_lower(b)
+    if lower >= 'a' && lower <= 'f' { return .Some(lower - 'a' + 10) }
+    .None
+}

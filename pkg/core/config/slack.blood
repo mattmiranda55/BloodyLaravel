@@ -1,0 +1,31 @@
+/// The `slack` configuration section.
+namespace laravel.config
+
+/// The application's Slack credentials and request timeout.
+@derive(Eq, Section)
+pub struct Slack {
+    /// The bot token that posts messages to routes that don't have their own token.
+    @Section(env: "SLACK_BOT_TOKEN", fallback: "SLACK_BOT_USER_OAUTH_TOKEN")
+    pub bot_token: Option<str> = .None
+    /// The secret that verifies requests from Slack.
+    @Section(env: "SLACK_SIGNING_SECRET")
+    pub signing_secret: Option<str> = .None
+    /// Your Slack app's OAuth client ID.
+    @Section(env: "SLACK_CLIENT_ID")
+    pub client_id: Option<str> = .None
+    /// Your Slack app's OAuth client secret.
+    @Section(env: "SLACK_CLIENT_SECRET")
+    pub client_secret: Option<str> = .None
+    /// How long one request to Slack may take.
+    pub timeout: laravel.time.ExactDuration = laravel.time.ExactDuration.from_seconds(10)
+}
+
+/// Shows the section without its token and secrets.
+impl std.Show for Slack {
+    fn show(s: Slack, mut out: str) {
+        out.push("Slack { bot_token: ${redacted(s.bot_token)}, signing_secret: ${redacted(s.signing_secret)}, client_id: ${s.client_id}, client_secret: ${redacted(s.client_secret)}, timeout: ${s.timeout} }")
+    }
+}
+
+/// How a secret that may be missing is shown.
+priv fn redacted(secret: Option<str>) -> str { if secret is .Some(_) { "[redacted]" } else { "none" } }

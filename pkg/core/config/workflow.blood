@@ -1,0 +1,80 @@
+/// The `workflow` configuration section.
+namespace laravel.config
+
+/// The named stores that keep workflow runs.
+///
+/// | Variable | Setting |
+/// | --- | --- |
+/// | `WORKFLOW_STORE` | `default`, `database` |
+/// | `DB_WORKFLOW_CONNECTION` | The `database` store's connection |
+@derive(Show)
+pub struct Workflow {
+    /// The name of the store that keeps every run.
+    pub default: str
+    /// The stores, by name.
+    pub stores: Map<str, Workflow.Store>
+}
+
+/// Reads the section from the environment, starting from its defaults.
+pub fn Workflow.from_env(mut env: Env) -> Workflow {
+    let workflow = std.Default.default<Workflow>()
+    workflow.default = env.get("WORKFLOW_STORE") ?? workflow.default
+    workflow.add_store("database", .Database(Workflow.DatabaseStore { connection: env.get("DB_WORKFLOW_CONNECTION") }))
+    workflow
+}
+
+impl std.Default for Workflow {
+    fn default() -> Workflow {
+        let workflow = Workflow { default: "database", stores: Map.new() }
+        workflow.add_store("database", .Database(Workflow.DatabaseStore {}))
+        workflow.add_store("memory", .Memory)
+        workflow
+    }
+}
+
+/// Adds a named store, replacing any store with the same name.
+pub fn Workflow.add_store(mut workflow: Workflow, name: str, move store: Workflow.Store) {
+    workflow.stores.insert(name.clone(), store)
+}
+
+/// The store named `name`, or the default one for `""`.
+pub fn Workflow.store(workflow: Workflow, name: str) -> Option<Workflow.Store> {
+    workflow.stores.lookup(if name.is_empty() { workflow.default } else { name })
+}
+
+/// Where a named store keeps workflow runs.
+@derive(Eq, Show)
+pub enum Workflow.Store {
+    /// The application's memory, for as long as the application runs.
+    Memory
+    /// Database tables.
+    Database(Workflow.DatabaseStore)
+    /// A driver that the application or a package provides.
+    Custom(str)
+}
+
+/// The name of the driver that keeps the store's runs.
+pub fn Workflow.Store.driver(store: Workflow.Store) -> str {
+    match store {
+        .Memory => "memory"
+        .Database(_) => "database"
+        .Custom(driver) => driver.clone()
+    }
+}
+
+/// A store that keeps runs in database tables, each optionally qualified by its schema.
+@derive(Eq, Show)
+pub struct Workflow.DatabaseStore {
+    /// The database connection, or `.None` for the default connection.
+    pub connection: Option<str> = .None
+    /// The table of runs.
+    pub runs_table: str = "workflow_runs"
+    /// The table of each run's recorded steps, sleeps and waits.
+    pub steps_table: str = "workflow_steps"
+    /// The table of the tokens that runs are waiting for.
+    pub waits_table: str = "workflow_waits"
+    /// The table of the values that resumes gave each token.
+    pub resumes_table: str = "workflow_resumes"
+    /// The table of each run's attributes.
+    pub attributes_table: str = "workflow_attributes"
+}

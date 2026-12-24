@@ -1,0 +1,42 @@
+/// The `cloud` configuration section, which Laravel Cloud sets.
+namespace laravel.config
+
+/// Where the application sends Laravel Cloud its log lines and events, and how Laravel Cloud
+/// monitors its errors.
+@derive(Eq, Section, Show)
+pub struct Cloud {
+    /// The socket where Laravel Cloud receives log lines and events.
+    @Section(env: "LARAVEL_CLOUD_LOG_SOCKET")
+    pub socket: str = "unix:///tmp/cloud-init.sock"
+    /// Laravel Cloud's error monitoring settings, or `.None` while monitoring is off.
+    @Section(env: "LARAVEL_CLOUD_ERROR_MONITORING")
+    pub error_monitoring: Option<Cloud.ErrorMonitoring> = .None
+    /// The ID of the command that Laravel Cloud started this process to run.
+    @Section(env: "LARAVEL_CLOUD_COMMAND_UUID")
+    pub command_uuid: Option<str> = .None
+}
+
+/// The error monitoring settings that Laravel Cloud sets as JSON.
+@derive(Eq, Show, std.Json)
+pub struct Cloud.ErrorMonitoring {
+    /// Whether Laravel stops reporting an error once its report reaches Laravel Cloud.
+    pub stop: bool = true
+    /// The request headers that reports redact.
+    pub redact_headers: Vec<str> = ["Authorization", "Cookie", "Proxy-Authorization", "X-CSRF-TOKEN", "X-XSRF-TOKEN"]
+    /// The console command arguments and options that reports redact.
+    pub redact_command_input_fields: Vec<str> = ["token", "password", "key", "secret"]
+}
+
+impl Value for Cloud.ErrorMonitoring {
+    fn from_env_text(raw: str) -> Cloud.ErrorMonitoring fails { Unreadable } { from_json(raw)? }
+}
+
+/// Reads a setting that a platform writes as JSON. Keys without a field are ignored.
+priv fn from_json<T: std.Json>(raw: str) -> T fails { Unreadable } {
+    try { std.json.decode<T>(raw)? } catch {
+        std.json.Bad { field, expected, .. } => {
+            let at = field ?? ""
+            fail Unreadable { reason: if at.is_empty() { "it isn't the expected JSON: expected $expected" } else { "it isn't the expected JSON: `$at` must be $expected" } }
+        }
+    }
+}

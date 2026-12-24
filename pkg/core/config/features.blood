@@ -1,0 +1,39 @@
+/// The `features` configuration section.
+namespace laravel.config
+
+/// Where feature flag values are stored.
+@derive(Eq, Section, Show)
+pub struct Features {
+    /// Where feature values are stored.
+    @Section(env: "FEATURE_STORE")
+    pub store: Features.Store = .Database
+    /// The database connection the `database` store uses, or `.None` for the default connection.
+    @Section(env: "DB_FEATURE_CONNECTION")
+    pub connection: Option<str> = .None
+    /// The table the `database` store uses, optionally qualified by its schema.
+    @Section(env: "DB_FEATURE_TABLE")
+    pub table: str = "features"
+}
+
+/// Where feature values are stored.
+@derive(Eq, Show)
+pub enum Features.Store {
+    /// The application's memory. Values are lost when the application stops.
+    Memory
+    /// The section's `table`, on its database `connection`.
+    Database
+    /// A store that the application or a package provides.
+    Custom(str)
+}
+
+impl Value for Features.Store {
+    fn from_env_text(raw: str) -> Features.Store fails { Unreadable } {
+        let name = std.text.ascii_lower_str(raw)
+        match name {
+            "memory" => .Memory
+            "database" => .Database
+            "" => fail unknown_value(raw, "a feature store name")
+            _ => .Custom(name)
+        }
+    }
+}

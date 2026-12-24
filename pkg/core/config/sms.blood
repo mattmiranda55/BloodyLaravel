@@ -1,0 +1,86 @@
+/// The `sms` configuration section.
+namespace laravel.config
+
+/// The default `from` number and the named SMS senders.
+///
+/// | Variable | Setting |
+/// | --- | --- |
+/// | `SMS_SENDER` | `default`, `log` |
+/// | `SMS_FROM` | `from` |
+/// | `SMS_QUEUE_CONNECTION`, `SMS_QUEUE` | `queue_connection` and `queue` |
+@derive(Show)
+pub struct Sms {
+    /// The name of the sender used when a send doesn't name one.
+    pub default: str
+    /// The number or sender ID that messages come from, unless the sender or message sets its own.
+    pub from: Option<str> = .None
+    /// The queue connection for queued messages, or `.None` for the default queue connection.
+    pub queue_connection: Option<str> = .None
+    /// The queue for queued messages, or `.None` for the queue connection's default queue.
+    pub queue: Option<str> = .None
+    /// The senders, by name.
+    pub senders: Map<str, Sms.Sender>
+}
+
+/// Reads the section from the environment, starting from its defaults.
+pub fn Sms.from_env(mut env: Env) -> Sms {
+    let sms = std.Default.default<Sms>()
+    sms.default = env.get("SMS_SENDER") ?? sms.default
+    sms.from = env.get("SMS_FROM")
+    sms.queue_connection = env.get("SMS_QUEUE_CONNECTION")
+    sms.queue = env.get("SMS_QUEUE")
+    sms.add_sender("telnyx", .Telnyx(Sms.Telnyx.from_env(mut env)))
+    sms
+}
+
+impl std.Default for Sms {
+    fn default() -> Sms {
+        let sms = Sms { default: "log", senders: Map.new() }
+        sms.add_sender("telnyx", .Telnyx(Sms.Telnyx {}))
+        sms.add_sender("log", .Log)
+        sms
+    }
+}
+
+/// Adds a named sender, replacing any sender with the same name.
+pub fn Sms.add_sender(mut sms: Sms, name: str, move sender: Sms.Sender) {
+    sms.senders.insert(name.clone(), sender)
+}
+
+/// The sender named `name`, or the default one for `""`.
+pub fn Sms.sender(sms: Sms, name: str) -> Option<Sms.Sender> {
+    sms.senders.lookup(if name.is_empty() { sms.default } else { name })
+}
+
+/// How a named sender sends messages.
+@derive(Eq, Show)
+pub enum Sms.Sender {
+    /// Through Telnyx's messaging API.
+    Telnyx(Sms.Telnyx)
+    /// To the application's log, sending nothing.
+    Log
+}
+
+/// A sender that sends messages through Telnyx's `POST /v2/messages` endpoint.
+@derive(Eq, Section)
+pub struct Sms.Telnyx {
+    /// The API key.
+    @Section(env: "TELNYX_KEY", fallback: "TELNYX_API_KEY")
+    pub key: str = ""
+    /// The messaging profile that sends each message, or `.None` to send with only a number.
+    @Section(env: "TELNYX_MESSAGING_PROFILE_ID")
+    pub messaging_profile_id: Option<str> = .None
+    /// The number or sender ID that this sender's messages come from, in place of `SMS_FROM`.
+    pub from: Option<str> = .None
+    /// The API's origin. Change it for a test server or a proxy.
+    pub endpoint: str = "https://api.telnyx.com"
+    /// How long one request may take.
+    pub timeout: laravel.time.ExactDuration = laravel.time.ExactDuration.from_seconds(10)
+}
+
+/// Shows the sender without its key.
+impl std.Show for Sms.Telnyx {
+    fn show(t: Sms.Telnyx, mut out: str) {
+        out.push("Telnyx { key: [redacted], messaging_profile_id: ${t.messaging_profile_id}, from: ${t.from}, endpoint: ${t.endpoint}, timeout: ${t.timeout} }")
+    }
+}

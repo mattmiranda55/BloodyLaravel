@@ -1,0 +1,135 @@
+/// The sections for outside services, and the small stores.
+namespace laravel.config
+
+priv fn problems_of(env: Env) -> Vec<str> {
+    try { env.validate()?; [] } catch { InvalidEnv { problems } => problems }
+}
+
+test "inertia reads its switches and hosts" {
+    let env = Env.from_pairs([("INERTIA_SSR", "true"), ("INERTIA_DEVTOOLS_HOSTS", "app.test, *.dev")])
+    assert Inertia.from_env(mut env) == Inertia { ssr: true, devtools_hosts: ["app.test", "*.dev"] }
+}
+
+test "the database feature store reads its connection and table" {
+    let env = Env.from_pairs([("FEATURE_STORE", "Database"), ("DB_FEATURE_CONNECTION", "flags"), ("DB_FEATURE_TABLE", "app.features")])
+    assert Features.from_env(mut env) == Features { store: .Database, connection: .Some("flags"), table: "app.features" }
+    let custom = Env.from_pairs([("FEATURE_STORE", "Edge")])
+    assert Features.from_env(mut custom).store == .Custom("edge")
+    let empty = Env.from_pairs([])
+    assert Features.from_env(mut empty) == Features { store: .Database, table: "features" }
+}
+
+test "the workflow defaults define every built-in store" {
+    let workflow = std.Default.default<Workflow>()
+    assert workflow.stores.len() == 2
+    assert workflow.store("") == .Some(.Database(Workflow.DatabaseStore {}))
+    assert workflow.store("memory") == .Some(.Memory)
+}
+
+test "the environment selects the workflow store and its connection" {
+    let env = Env.from_pairs([("WORKFLOW_STORE", "memory"), ("DB_WORKFLOW_CONNECTION", "workflows")])
+    let workflow = Workflow.from_env(mut env)
+    assert workflow.default == "memory"
+    assert workflow.store("database") == .Some(.Database(Workflow.DatabaseStore { connection: .Some("workflows") }))
+}
+
+test "the slack bot token falls back to the oauth token variable" {
+    let fallback = Env.from_pairs([("SLACK_BOT_USER_OAUTH_TOKEN", "xoxb-fallback")])
+    assert Slack.from_env(mut fallback).bot_token == .Some("xoxb-fallback")
+    let env = Env.from_pairs([("SLACK_BOT_TOKEN", "xoxb-new"), ("SLACK_BOT_USER_OAUTH_TOKEN", "xoxb-fallback"), ("SLACK_SIGNING_SECRET", "shh"), ("SLACK_CLIENT_ID", "123.456"), ("SLACK_CLIENT_SECRET", "oauth-secret")])
+    let slack = Slack.from_env(mut env)
+    assert slack.bot_token == .Some("xoxb-new")
+    assert slack.client_secret == .Some("oauth-secret")
+    let shown = "$slack"
+    assert shown.contains("123.456")
+    assert !shown.contains("xoxb") && !shown.contains("shh") && !shown.contains("oauth-secret")
+}
+
+test "the environment selects the sms sender, number and credentials" {
+    let env = Env.from_pairs([("SMS_SENDER", "telnyx"), ("SMS_FROM", "+15555550100"), ("SMS_QUEUE", "sms"), ("TELNYX_KEY", "KEY0123"), ("TELNYX_API_KEY", "KEY_SDK"), ("TELNYX_MESSAGING_PROFILE_ID", "profile-1")])
+    let sms = Sms.from_env(mut env)
+    assert sms.default == "telnyx" && sms.from == .Some("+15555550100") && sms.queue == .Some("sms")
+    assert sms.sender("") == .Some(.Telnyx(Sms.Telnyx { key: "KEY0123", messaging_profile_id: .Some("profile-1") }))
+    assert !"$sms".contains("KEY0123")
+    assert std.Default.default<Sms>().sender("") == .Some(.Log)
+}
+
+test "telnyx falls back to TELNYX_API_KEY" {
+    let env = Env.from_pairs([("TELNYX_API_KEY", "KEY_SDK")])
+    assert Sms.Telnyx.from_env(mut env).key == "KEY_SDK"
+}
+
+test "each provider's client ID and secret become a social client" {
+    let env = Env.from_pairs([("GITHUB_CLIENT_ID", "gh"), ("GITHUB_CLIENT_SECRET", "hidden"), ("LINKEDIN_OPENID_CLIENT_ID", "li"), ("LINKEDIN_OPENID_CLIENT_SECRET", "s"), ("LINKEDIN_OPENID_REDIRECT_URI", "/callback"), ("GITLAB_CLIENT_ID", "gl")])
+    let social = Social.from_env(mut env)
+    assert social.client("GitHub") == .Some(Social.Client { client_id: "gh", client_secret: "hidden" })
+    assert social.client("linkedin-openid") == .Some(Social.Client { client_id: "li", client_secret: "s", redirect: .Some("/callback") })
+    assert social.client("gitlab") is .None
+    assert social.github_url == "https://github.com" && social.microsoft_tenant == "common"
+    assert Social.env_prefix("linkedin-openid") == "LINKEDIN_OPENID"
+    assert !"$social".contains("hidden")
+}
+
+test "the cloud socket defaults and reads from the environment" {
+    let empty = Env.from_pairs([])
+    assert Cloud.from_env(mut empty) == Cloud { socket: "unix:///tmp/cloud-init.sock" }
+    let env = Env.from_pairs([("LARAVEL_CLOUD_LOG_SOCKET", "tcp://127.0.0.1:9000")])
+    assert Cloud.from_env(mut env).socket == "tcp://127.0.0.1:9000"
+}
+
+test "error monitoring is off unless laravel cloud sets its settings" {
+    let env = Env.from_pairs([("LARAVEL_CLOUD_ERROR_MONITORING", "{\"stop\":false,\"capture_request_payload\":true}")])
+    assert Cloud.from_env(mut env).error_monitoring == .Some(Cloud.ErrorMonitoring { stop: false })
+    assert problems_of(env).is_empty()
+    let broken = Env.from_pairs([("LARAVEL_CLOUD_ERROR_MONITORING", "{\"stop\":1}")])
+    assert Cloud.from_env(mut broken).error_monitoring is .None
+    assert problems_of(broken).len() == 1
+}
+
+priv fn exports_to(vars: [(str, str)]) -> str {
+    let env = Env.from_pairs(vars)
+    env.set("OTEL_EXPORTER_OTLP_ENDPOINT", "http://localhost:4318/")
+    OpenTelemetry.from_env(mut env).endpoint ?? "nowhere"
+}
+
+test "traces are exported to the configured endpoint unless they are disabled" {
+    let empty = Env.from_pairs([])
+    assert OpenTelemetry.from_env(mut empty).endpoint is .None
+    assert exports_to([]) == "http://localhost:4318/v1/traces"
+    assert exports_to([("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT", "https://traces.test/v1")]) == "https://traces.test/v1"
+    assert exports_to([("OTEL_SDK_DISABLED", "true")]) == "nowhere"
+    assert exports_to([("OTEL_TRACES_EXPORTER", "NONE")]) == "nowhere"
+    assert exports_to([("OTEL_TRACES_EXPORTER", "otlp")]) != "nowhere"
+}
+
+test "headers, resource attributes and the sampler are read from the environment" {
+    let env = Env.from_pairs([
+        ("OTEL_EXPORTER_OTLP_HEADERS", "x-api-key=base,x-team=core%20infra%2"),
+        ("OTEL_EXPORTER_OTLP_TRACES_HEADERS", "x-api-key=override"),
+        ("OTEL_RESOURCE_ATTRIBUTES", "service.name=billing, deployment.environment.name = production,=x"),
+        ("OTEL_TRACES_SAMPLER", "parentbased_traceidratio"),
+        ("OTEL_TRACES_SAMPLER_ARG", "0.25"),
+    ])
+    let telemetry = OpenTelemetry.from_env(mut env)
+    assert telemetry.headers.lookup("x-api-key") == .Some("override")
+    assert telemetry.headers.lookup("x-team") == .Some("core infra%2")
+    assert telemetry.resource_attributes.len() == 2
+    assert telemetry.resource_attributes.lookup("deployment.environment.name") == .Some("production")
+    assert telemetry.sampler == .ParentBasedTraceIdRatio(0.25)
+}
+
+priv fn sampled(vars: [(str, str)]) -> (OpenTelemetry.Sampler, str) {
+    let env = Env.from_pairs(vars)
+    (OpenTelemetry.from_env(mut env).sampler, std.text.join(problems_of(env), "\n"))
+}
+
+test "the sampler is parsed where the config is read" {
+    assert sampled([]) == (.ParentBasedAlwaysOn, "")
+    assert sampled([("OTEL_TRACES_SAMPLER", "ALWAYS_OFF")]) == (.AlwaysOff, "")
+    assert sampled([("OTEL_TRACES_SAMPLER", "traceidratio")]) == (.TraceIdRatio(1.0), "")
+    let (sampler, unknown) = sampled([("OTEL_TRACES_SAMPLER", "sometimes")])
+    assert sampler == .ParentBasedAlwaysOn
+    assert unknown.contains("`OTEL_TRACES_SAMPLER` is set to `sometimes`, which is invalid")
+    let (_, high) = sampled([("OTEL_TRACES_SAMPLER", "parentbased_traceidratio"), ("OTEL_TRACES_SAMPLER_ARG", "1.5")])
+    assert high.contains("the ratio must be from 0.0 to 1.0")
+}

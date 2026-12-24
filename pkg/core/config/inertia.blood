@@ -1,0 +1,16 @@
+/// The `inertia` configuration section.
+namespace laravel.config
+
+/// Inertia server-side rendering and DevTools.
+@derive(Eq, Section, Show)
+pub struct Inertia {
+    /// Whether pages are rendered on the server.
+    @Section(env: "INERTIA_SSR")
+    pub ssr: bool = false
+    /// Whether to record Inertia requests for DevTools in the local environment on loopback.
+    @Section(env: "INERTIA_DEVTOOLS_ENABLED")
+    pub devtools: bool = false
+    /// Hosts besides loopback, separated by commas, that DevTools also records.
+    @Section(env: "INERTIA_DEVTOOLS_HOSTS", separator: ",")
+    pub devtools_hosts: Vec<str> = []
+}

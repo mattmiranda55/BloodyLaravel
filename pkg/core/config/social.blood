@@ -1,0 +1,64 @@
+/// The `social` configuration section.
+namespace laravel.config
+
+/// Each social login provider's OAuth client, and the settings of the built-in providers.
+@derive(Section, Show)
+pub struct Social {
+    /// The OAuth clients, by provider name with each `-` written as `_`, such as `github`. Every
+    /// pair of `{PROVIDER}_CLIENT_ID` and `{PROVIDER}_CLIENT_SECRET` variables becomes a client.
+    pub clients: Map<str, Social.Client> = Map.new()
+    /// The GitHub server that the `github` provider logs users in with.
+    @Section(env: "GITHUB_URL")
+    pub github_url: str = "https://github.com"
+    /// The Microsoft tenant that users log in through. Use `common` for work and personal
+    /// accounts.
+    @Section(env: "MICROSOFT_TENANT")
+    pub microsoft_tenant: str = "common"
+}
+
+/// Reads the section from the environment, starting from its defaults.
+pub fn Social.from_env(mut env: Env) -> Social {
+    let social = Section.from_env<Social>(mut env)
+    for key in env.keys() {
+        let prefix = key.strip_suffix("_CLIENT_ID") ?? continue
+        if prefix.is_empty() { continue }
+        if Social.Client.from_env(mut env, prefix) is .Some(client) {
+            social.clients.insert(std.text.ascii_lower_str(prefix), client)
+        }
+    }
+    social
+}
+
+/// The provider's OAuth client, or `.None` when its client ID or secret isn't set.
+pub fn Social.client(social: Social, provider: str) -> Option<Social.Client> {
+    social.clients.lookup(provider_key(provider))
+}
+
+/// The prefix of the variables that the provider reads its client from, such as `GITLAB`.
+pub fn Social.env_prefix(provider: str) -> str { std.text.ascii_upper_str(provider_key(provider)) }
+
+priv fn provider_key(provider: str) -> str { std.text.ascii_lower_str(provider).replace("-", "_") }
+
+/// One provider's OAuth client.
+@derive(Eq)
+pub struct Social.Client {
+    pub client_id: str
+    pub client_secret: str
+    /// The callback URL registered with the provider. A path is relative to the application's URL.
+    pub redirect: Option<str> = .None
+}
+
+/// Reads the client from `{prefix}_CLIENT_ID`, `{prefix}_CLIENT_SECRET` and
+/// `{prefix}_REDIRECT_URI`, or `.None` when its ID or secret isn't set.
+pub fn Social.Client.from_env(mut env: Env, prefix: str) -> Option<Social.Client> {
+    let .Some(client_id) = env.get("${prefix}_CLIENT_ID") else { return .None }
+    let .Some(client_secret) = env.get("${prefix}_CLIENT_SECRET") else { return .None }
+    .Some(Social.Client { client_id, client_secret, redirect: env.get("${prefix}_REDIRECT_URI") })
+}
+
+/// Shows the client without its secret.
+impl std.Show for Social.Client {
+    fn show(c: Social.Client, mut out: str) {
+        out.push("Client { client_id: ${c.client_id}, client_secret: [redacted], redirect: ${c.redirect} }")
+    }
+}
