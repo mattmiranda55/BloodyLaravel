@@ -1,0 +1,83 @@
+/// Remembers what a request already read.
+namespace laravel.cache
+
+/// Asks the store under it for each key once, and keeps the answer for as long as the layer lives.
+///
+/// Provide it around one request or job, so repeated reads of a key cost nothing and all see the
+/// same value. Misses are remembered too. A write through this layer forgets the key's answer, and
+/// a write from elsewhere isn't seen.
+pub layer Store.Memo: Store needs { Store } {
+    let answers: Shared<Mutex<std.BTreeMap<str, Option<str>>>> = Shared.new_mutex<std.BTreeMap<str, Option<str>>>(std.BTreeMap.new())
+
+    fn get(key: str) -> Option<str> fails { StoreError } {
+        if is_internal(key) { return Store.get(key)? }
+        let known = Shared.with_mutex(answers) { mut kept => kept.get_cloned(key) }
+        if known is .Some(answer) { return answer }
+        let value = Store.get(key)?
+        Shared.with_mutex(answers) { mut kept => kept.insert(key.clone(), value.clone()) }
+        value
+    }
+    fn many(keys: [str]) -> Vec<Option<str>> fails { StoreError } {
+        // The answers a flexible value needs must be current...
+        for key in keys { if is_internal(key) { return Store.many(keys)? } }
+        let known: Vec<Option<Option<str>>> = Shared.with_mutex(answers) { mut kept =>
+            let found: Vec<Option<Option<str>>> = []
+            for key in keys { found.push(kept.get_cloned(key)) }
+            found
+        }
+        let unknown: Vec<str> = []
+        for i in 0..keys.len() { if known[i].is_none() { unknown.push(keys[i].clone()) } }
+        if unknown.len() > 0 {
+            let values = Store.many(unknown)?
+            Shared.with_mutex(answers) { mut kept =>
+                for i in 0..std.num.min<u64>(unknown.len(), values.len()) { kept.insert(unknown[i].clone(), values[i].clone()) }
+            }
+        }
+        Shared.with_mutex(answers) { mut kept =>
+            let values: Vec<Option<str>> = []
+            for i in 0..keys.len() { values.push(known[i].clone() ?? kept.get_cloned(keys[i]) ?? .None) }
+            values
+        }
+    }
+    fn put(key: str, value: str, ttl: std.time.Duration) fails { StoreError } {
+        defer drop_answer(answers, key)
+        Store.put(key, value, ttl)?
+    }
+    fn put_many(values: [(str, str)], ttl: std.time.Duration) fails { StoreError } {
+        for pair in values { drop_answer(answers, pair.0) }
+        Store.put_many(values, ttl)?
+    }
+    fn add(key: str, value: str, ttl: std.time.Duration) -> bool fails { StoreError } {
+        defer drop_answer(answers, key)
+        Store.add(key, value, ttl)?
+    }
+    fn increment(key: str, by: i64) -> Option<i64> fails { StoreError } {
+        defer drop_answer(answers, key)
+        Store.increment(key, by)?
+    }
+    fn increment_or_add(key: str, by: i64, ttl: std.time.Duration) -> i64 fails { StoreError } {
+        defer drop_answer(answers, key)
+        Store.increment_or_add(key, by, ttl)?
+    }
+    fn compare_and_swap(key: str, current: Option<str>, new: str, ttl: std.time.Duration) -> bool fails { StoreError } {
+        defer drop_answer(answers, key)
+        Store.compare_and_swap(key, current, new, ttl)?
+    }
+    fn touch(key: str, ttl: std.time.Duration) -> bool fails { StoreError } {
+        defer drop_answer(answers, key)
+        Store.touch(key, ttl)?
+    }
+    fn forget(key: str) -> bool fails { StoreError } {
+        defer drop_answer(answers, key)
+        Store.forget(key)?
+    }
+    fn flush() fails { StoreError } {
+        Shared.with_mutex(answers) { mut kept => kept.clear() }
+        Store.flush()?
+    }
+    ..
+}
+
+priv fn drop_answer(answers: Shared<Mutex<std.BTreeMap<str, Option<str>>>>, key: str) {
+    Shared.with_mutex(answers) { mut kept => { let _ = kept.remove(key) } }
+}

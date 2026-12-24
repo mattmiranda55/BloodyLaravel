@@ -1,0 +1,155 @@
+/// What the cache does, for logs, metrics and tests.
+namespace laravel.cache
+
+@derive(Copy, Eq, Show)
+pub enum EventKind {
+    Hit
+    Missed
+    Written
+    Forgotten
+    Flushed
+}
+
+/// One thing the cache did. Values are left out, because they may be secret.
+@derive(Eq, Show)
+pub struct Event {
+    pub kind: EventKind
+    /// The store's name.
+    pub store: str
+    /// Empty for a flush.
+    pub key: str = ""
+    /// The lifetime of a value that was written.
+    pub ttl: std.time.Duration = std.time.Duration { ns: 0 }
+    pub took: std.time.Duration = std.time.Duration { ns: 0 }
+}
+
+/// Hears about each [[Event]] of a store under [[Store.Observed]].
+pub service Events {
+    fn happened(event: Event)
+}
+
+/// Logs each event at the debug level under the target `laravel::cache`.
+pub layer Events.Logged: Events needs { std.Log } {
+    fn happened(event: Event) {
+        let message = match event.kind {
+            .Hit => "Cache hit"
+            .Missed => "Cache missed"
+            .Written => "Cache key written"
+            .Forgotten => "Cache key forgotten"
+            .Flushed => "Cache flushed"
+        }
+        let fields: Vec<std.log.Field> = [.Str("store", event.store.clone())]
+        if !(event.kind is .Flushed) { fields.push(.Str("key", event.key.clone())) }
+        if event.kind is .Written { fields.push(.Int("ttl_seconds", event.ttl.ns / 1_000_000_000)) }
+        fields.push(.Float("duration_ms", event.took.ns.to_f64() / 1_000_000.0))
+        std.Log.log(.Debug, "laravel::cache", message, fields)
+    }
+}
+
+/// Reports each read, write, removal and flush of the store under it to [[Events]].
+///
+/// Counters, [[touch]], locks, rate limits and the keys [[flexible]] keeps for itself aren't
+/// reported. An [[add]] is reported only when it stored the value.
+pub layer Store.Observed: Store needs { Store, Events, std.sys.Clock } {
+    fn get(key: str) -> Option<str> fails { StoreError } {
+        let started = std.sys.Clock.now()
+        let value = Store.get(key)?
+        report_read(Store.name(), key, value.is_some(), started)
+        value
+    }
+    fn many(keys: [str]) -> Vec<Option<str>> fails { StoreError } {
+        let started = std.sys.Clock.now()
+        let values = Store.many(keys)?
+        for i in 0..std.num.min<u64>(keys.len(), values.len()) { report_read(Store.name(), keys[i], values[i].is_some(), started) }
+        values
+    }
+    fn put(key: str, value: str, ttl: std.time.Duration) fails { StoreError } {
+        let started = std.sys.Clock.now()
+        Store.put(key, value, ttl)?
+        report_write(Store.name(), key, ttl, started)
+    }
+    fn put_many(values: [(str, str)], ttl: std.time.Duration) fails { StoreError } {
+        let started = std.sys.Clock.now()
+        Store.put_many(values, ttl)?
+        for pair in values { report_write(Store.name(), pair.0, ttl, started) }
+    }
+    fn add(key: str, value: str, ttl: std.time.Duration) -> bool fails { StoreError } {
+        let started = std.sys.Clock.now()
+        let added = Store.add(key, value, ttl)?
+        if added { report_write(Store.name(), key, ttl, started) }
+        added
+    }
+    fn forget(key: str) -> bool fails { StoreError } {
+        let started = std.sys.Clock.now()
+        let had = Store.forget(key)?
+        if !is_internal(key) {
+            Events.happened(Event { kind: .Forgotten, store: Store.name(), key: key.clone(), took: since(started) })
+        }
+        had
+    }
+    fn flush() fails { StoreError } {
+        let started = std.sys.Clock.now()
+        Store.flush()?
+        Events.happened(Event { kind: .Flushed, store: Store.name(), took: since(started) })
+    }
+    ..
+}
+
+/// The framework's own keys, whatever prefix they have.
+priv fn is_internal(key: str) -> bool { key.contains("laravel:flexible:") || key.contains("rate_limit:") }
+
+priv fn since(started: u64) -> std.time.Duration needs { std.sys.Clock } { std.time.nanos(std.sys.Clock.now() - started) }
+
+priv fn report_read(store: str, key: str, hit: bool, started: u64) needs { Events, std.sys.Clock } {
+    if is_internal(key) { return }
+    let kind: EventKind = if hit { .Hit } else { .Missed }
+    Events.happened(Event { kind, store: store.clone(), key: key.clone(), took: since(started) })
+}
+
+priv fn report_write(store: str, key: str, ttl: std.time.Duration, started: u64) needs { Events, std.sys.Clock } {
+    if is_internal(key) { return }
+    Events.happened(Event { kind: .Written, store: store.clone(), key: key.clone(), ttl, took: since(started) })
+}
+
+/// The events that [[Events.Fake]] kept.
+pub service Recorded {
+    fn events() -> Vec<Event>
+}
+
+/// Keeps every event for the assertions below, instead of logging it. Provide it with
+/// [[Store.Memory]] and [[Store.Observed]] in a test.
+pub layer Events.Fake: Events, Recorded {
+    let kept: Shared<Mutex<Vec<Event>>> = Shared.new_mutex<Vec<Event>>([])
+
+    fn happened(event: Event) { Shared.with_mutex(kept) { mut events => events.push(event.clone()) } }
+    fn events() -> Vec<Event> { Shared.with_mutex(kept) { mut events => events.clone() } }
+}
+
+/// The keys of the recorded events of one kind, in order.
+pub fn recorded_keys(kind: EventKind) -> Vec<str> needs { Recorded } {
+    let keys: Vec<str> = []
+    for event in Recorded.events() { if event.kind == kind { keys.push(event.key.clone()) } }
+    keys
+}
+
+/// Fails the test unless the cache wrote a value under `key`.
+pub fn assert_written(key: str) needs { Recorded, std.test.Asserts } {
+    let keys = recorded_keys(.Written)
+    std.test.assert_msg(keys.contains(key), "Expected the cache to write `$key`. It wrote $keys")
+}
+
+/// Fails the test if the cache wrote a value under `key`.
+pub fn assert_not_written(key: str) needs { Recorded, std.test.Asserts } {
+    std.test.assert_msg(!recorded_keys(.Written).contains(key), "Expected the cache not to write `$key`")
+}
+
+/// Fails the test unless the cache was asked to forget `key`.
+pub fn assert_forgotten(key: str) needs { Recorded, std.test.Asserts } {
+    let keys = recorded_keys(.Forgotten)
+    std.test.assert_msg(keys.contains(key), "Expected the cache to forget `$key`. It forgot $keys")
+}
+
+/// Fails the test unless the cache was flushed.
+pub fn assert_flushed() needs { Recorded, std.test.Asserts } {
+    std.test.assert_msg(recorded_keys(.Flushed).len() > 0, "Expected the cache to be flushed")
+}

@@ -1,0 +1,99 @@
+namespace laravel.cache
+
+test "reads, writes, removals and flushes are events" {
+    provide { std.sys.Clock.Test, Events.Fake, Store.Memory, Store.Observed } {
+        assert get<str>("user")? == .None
+        put("user", "Taylor", MINUTE)?
+        assert has("user")?
+        assert many<str>(["user", "missing"])? == [.Some("Taylor"), .None]
+        put_many<u64>([("a", 1), ("b", 2)], MINUTE)?
+        assert add("claim", true, MINUTE)?
+        assert !add("claim", true, MINUTE)?
+        assert pull<u64>("a")? == .Some(1)
+        let _ = forget("missing")?
+        // Counters and touch aren't events...
+        let _ = increment("b", 1)?
+        let _ = touch("b", MINUTE)?
+        flush()?
+
+        assert recorded_keys(.Hit) == ["user", "user", "a"]
+        assert recorded_keys(.Missed) == ["user", "missing"]
+        assert recorded_keys(.Written) == ["user", "a", "b", "claim"]
+        assert recorded_keys(.Forgotten) == ["a", "missing"]
+        assert Recorded.events()[1] == Event { kind: .Written, store: "memory", key: "user", ttl: MINUTE }
+        assert_written("claim")
+        assert_not_written("missing")
+        assert_forgotten("a")
+        assert_flushed()
+    }
+}
+
+test "remember and flexible report only the application's keys" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, Events.Fake, Store.Memory, Store.Prefixed("app_"), Store.Observed } {
+        for _ in 0..2 {
+            assert remember("users", MINUTE) { 1u64 }? == 1
+            assert flexible("stats", MINUTE, HOUR) { 1u64 }? == 1
+        }
+        assert recorded_keys(.Missed) == ["users", "stats"]
+        assert recorded_keys(.Hit) == ["users", "stats"]
+        assert recorded_keys(.Written) == ["users", "stats"]
+        assert recorded_keys(.Forgotten).is_empty()
+    }
+}
+
+test "events are logged without values" {
+    provide { std.sys.Clock.Test, CapturedLines, Events.Logged, Store.Memory, Store.Observed } {
+        put("user", "secret", MINUTE)?
+        let _ = get<str>("user")?
+        let _ = get<str>("missing")?
+        let _ = forget("user")?
+        flush()?
+        assert Lines.all() == [
+            "debug laravel::cache: Cache key written store=memory key=user ttl_seconds=60 duration_ms=0.0"
+            "debug laravel::cache: Cache hit store=memory key=user duration_ms=0.0"
+            "debug laravel::cache: Cache missed store=memory key=missing duration_ms=0.0"
+            "debug laravel::cache: Cache key forgotten store=memory key=user duration_ms=0.0"
+            "debug laravel::cache: Cache flushed store=memory duration_ms=0.0"
+        ]
+    }
+}
+
+test "memoized reads reach the store once" {
+    let state = Shared.new_mutex(FlakyState {})
+    defer Shared.release_mutex(move state)
+    provide { std.sys.Clock.Test, Store.Memory, Flaky(state) } {
+        put("user", "Taylor", MINUTE)?
+        provide { Store.Memo } {
+            assert get<str>("user")? == .Some("Taylor")
+            assert get<str>("user")? == .Some("Taylor")
+            assert has("user")?
+            assert get<str>("missing")? == .None
+            assert !has("missing")?
+            assert calls(state) == 3
+            assert many<str>(["user", "missing", "other"])? == [.Some("Taylor"), .None, .None]
+            assert many<str>(["user", "missing", "other"])? == [.Some("Taylor"), .None, .None]
+            assert calls(state) == 3
+
+            // Writes forget the answers...
+            put("user", "Abigail", MINUTE)?
+            assert get<str>("user")? == .Some("Abigail")
+            assert add("missing", 0i64, MINUTE)?
+            assert increment("missing", 2)? == .Some(2)
+            assert get<i64>("missing")? == .Some(2)
+            assert forget("user")?
+            assert !has("user")?
+            flush()?
+            assert !has("missing")?
+        }
+        provide { Store.Memo } { assert get<str>("user")? == .None }
+    }
+}
+
+test "flexible and rate limits work through a memo" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, Store.Memory, Store.Memo } {
+        check_flexible()?
+        let limit = laravel.rate_limit.per_minute(2)
+        for _ in 0..2 { assert laravel.rate_limit.attempt("key", limit)?.is_ok() }
+        assert laravel.rate_limit.attempt("key", limit)?.is_err()
+    }
+}

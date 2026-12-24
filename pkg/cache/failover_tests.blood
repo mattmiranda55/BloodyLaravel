@@ -1,0 +1,167 @@
+namespace laravel.cache
+
+/// What was logged, as text.
+priv service Lines { fn all() -> Vec<str> }
+
+priv layer CapturedLines: std.Log, Lines {
+    let lines: Shared<Mutex<Vec<str>>> = Shared.new_mutex<Vec<str>>([])
+
+    fn all() -> Vec<str> { Shared.with_mutex(lines) { mut kept => kept.clone() } }
+    fn enabled(_level: std.log.Level, _target: str) -> bool { true }
+    fn emit(level: std.log.Level, target: str, _ctx: Option<std.log.SpanContext>, msg: str, fields: [std.log.Field]) {
+        let line = "${level.as_str()} $target: $msg"
+        for field in fields {
+            match field {
+                .Str(key, value) => line.push(" $key=$value")
+                .Int(key, value) => line.push(" $key=$value")
+                .Float(key, value) => line.push(" $key=$value")
+                _ => ()
+            }
+        }
+        Shared.with_mutex(lines) { mut kept => kept.push(line.clone()) }
+    }
+    fn begin_span(_level: std.log.Level, _target: str, _parent: Option<std.log.SpanContext>, _name: str, _fields: [std.log.Field]) -> Option<std.log.SpanOpen> { .None }
+    fn end_span(move open: std.log.SpanOpen, _status: std.log.SpanStatus, _fields: [std.log.Field]) { let _ = std.log.SpanOpen.into_parts(move open) }
+}
+
+@derive(Copy)
+priv struct FlakyState { down: bool = false, calls: u64 = 0 }
+
+/// Counts the operations that reach the store under it, and fails them while the store is down.
+priv layer Flaky(state: Shared<Mutex<FlakyState>>): Store needs { Store } {
+    fn name() -> str { "primary" }
+    fn get(key: str) -> Option<str> fails { StoreError } { reach(state)?; Store.get(key)? }
+    fn put(key: str, value: str, ttl: std.time.Duration) fails { StoreError } { reach(state)?; Store.put(key, value, ttl)? }
+    fn add(key: str, value: str, ttl: std.time.Duration) -> bool fails { StoreError } { reach(state)?; Store.add(key, value, ttl)? }
+    fn increment(key: str, by: i64) -> Option<i64> fails { StoreError } { reach(state)?; Store.increment(key, by)? }
+    fn increment_or_add(key: str, by: i64, ttl: std.time.Duration) -> i64 fails { StoreError } {
+        reach(state)?
+        Store.increment_or_add(key, by, ttl)?
+    }
+    fn acquire_lock(name: str, owner: str, ttl: std.time.Duration) -> bool fails { StoreError } {
+        reach(state)?
+        Store.acquire_lock(name, owner, ttl)?
+    }
+    ..
+}
+
+priv fn reach(state: Shared<Mutex<FlakyState>>) fails { StoreError } {
+    let down = Shared.with_mutex(state) { mut s =>
+        s.calls += 1
+        s.down
+    }
+    if down { fail StoreError.Failed(laravel.abort_with(503, "The flaky store is down")) }
+}
+
+priv fn set_down(state: Shared<Mutex<FlakyState>>, down: bool) { Shared.with_mutex(state) { mut s => s.down = down } }
+priv fn calls(state: Shared<Mutex<FlakyState>>) -> u64 { Shared.with_mutex(state) { mut s => s.calls } }
+
+test "the first store that works is used" {
+    let state = Shared.new_mutex(FlakyState {})
+    defer Shared.release_mutex(move state)
+    provide { std.sys.Clock.Test, std.Log.Null, Store.Memory } {
+        provide { Backup.Of } {
+            provide { Store.Memory, Flaky(state), Store.Failover } {
+                put("user", "Taylor", MINUTE)?
+                assert get<str>("user")? == .Some("Taylor")
+                assert Backup.get("user")? == .None
+
+                set_down(state, true)
+                put("user", "Abigail", MINUTE)?
+                assert get<str>("user")? == .Some("Abigail")
+                assert Backup.get("user")? == .Some("\"Abigail\"")
+                assert many<str>(["user", "missing"])? == [.Some("Abigail"), .None]
+
+                // The first store still has what it held before the outage...
+                set_down(state, false)
+                travel(seconds(10))
+                assert get<str>("user")? == .Some("Taylor")
+            }
+        }
+    }
+}
+
+test "a failed store is skipped until its cooldown passes, and logged once" {
+    let state = Shared.new_mutex(FlakyState { down: true })
+    defer Shared.release_mutex(move state)
+    provide { std.sys.Clock.Test, CapturedLines, Store.Memory } {
+        provide { Backup.Of } {
+            provide { Store.Memory, Flaky(state), Store.Failover } {
+                put("key", 1u64, MINUTE)?
+                assert calls(state) == 1
+                assert get<u64>("key")? == .Some(1)
+                travel(seconds(9))
+                assert get<u64>("key")? == .Some(1)
+                assert calls(state) == 1
+                travel(seconds(1))
+                assert get<u64>("key")? == .Some(1)
+                assert calls(state) == 2
+                assert get<u64>("key")? == .Some(1)
+                assert calls(state) == 2
+                assert Lines.all().len() == 1
+
+                // It's logged again after it recovers...
+                set_down(state, false)
+                travel(seconds(10))
+                assert !has("key")?
+                set_down(state, true)
+                assert has("key")?
+                assert Lines.all().len() == 2
+                assert Lines.all()[0] == "warn laravel::cache: The cache failed over to its next store store=failover failed_store=primary error=The flaky store is down"
+            }
+        }
+    }
+}
+
+test "values a store can't use are errors rather than outages" {
+    let state = Shared.new_mutex(FlakyState {})
+    defer Shared.release_mutex(move state)
+    provide { std.sys.Clock.Test, std.Log.Null, Store.Memory } {
+        provide { Backup.Of } {
+            provide { Store.Memory, Flaky(state), Store.Failover } {
+                put("visits", "many", MINUTE)?
+                assert error_of(try { increment("visits", 1)? }).contains("isn't an integer")
+                assert error_of(try { increment_or_add("visits", 1, MINUTE)? }).contains("isn't an integer")
+                assert Backup.get("visits")? == .None
+                // The store wasn't marked as failing...
+                assert get<str>("visits")? == .Some("many")
+                assert calls(state) == 4
+            }
+        }
+    }
+}
+
+test "when every store fails the last error is returned" {
+    let state = Shared.new_mutex(FlakyState { down: true })
+    defer Shared.release_mutex(move state)
+    provide { std.sys.Clock.Test, std.Log.Null, Store.Memory, Flaky(state) } {
+        provide { Backup.Of } {
+            provide { Store.Memory, Flaky(state), Store.Failover } {
+                let e = try { get<u64>("key")?; laravel.Error {} } catch { e => e }
+                assert e.status == 503
+                // The last store is always tried...
+                assert calls(state) == 2
+                assert error_of(try { get<u64>("key")? }).contains("The flaky store is down")
+                assert calls(state) == 3
+            }
+        }
+    }
+}
+
+test "locks always use the first store" {
+    let state = Shared.new_mutex(FlakyState { down: true })
+    defer Shared.release_mutex(move state)
+    provide { std.sys.Clock.Test, std.sys.Random.Live, std.Log.Null, Store.Memory } {
+        provide { Backup.Of } {
+            provide { Store.Memory, Flaky(state), Store.Failover } {
+                let held = lock("reports", MINUTE)?
+                assert error_of(try { held.acquire()? }).contains("The flaky store is down")
+                assert add("claim", true, MINUTE)?
+                set_down(state, false)
+                assert held.acquire()?
+                assert !lock("reports", MINUTE)?.acquire()?
+                assert held.release()?
+            }
+        }
+    }
+}

@@ -1,0 +1,150 @@
+/// The `failover` driver.
+namespace laravel.cache
+
+/// The store that [[Store.Failover]] uses when the first one fails. [[Backup.Of]] makes one from any
+/// store.
+pub service Backup {
+    fn get(key: str) -> Option<str> fails { StoreError }
+    fn put(key: str, value: str, ttl: std.time.Duration) fails { StoreError }
+    fn add(key: str, value: str, ttl: std.time.Duration) -> bool fails { StoreError }
+    fn increment(key: str, by: i64) -> Option<i64> fails { StoreError }
+    fn forget(key: str) -> bool fails { StoreError }
+    fn flush() fails { StoreError }
+    fn increment_or_add(key: str, by: i64, ttl: std.time.Duration) -> i64 fails { StoreError }
+    fn compare_and_swap(key: str, current: Option<str>, new: str, ttl: std.time.Duration) -> bool fails { StoreError }
+    fn touch(key: str, ttl: std.time.Duration) -> bool fails { StoreError }
+    fn many(keys: [str]) -> Vec<Option<str>> fails { StoreError }
+    fn put_many(values: [(str, str)], ttl: std.time.Duration) fails { StoreError }
+    fn prune() -> bool fails { StoreError }
+}
+
+/// Makes the [[Store]] in scope the backup of the store provided next.
+pub layer Backup.Of: Backup needs { Store } {
+    fn get(key: str) -> Option<str> fails { StoreError } { Store.get(key)? }
+    fn put(key: str, value: str, ttl: std.time.Duration) fails { StoreError } { Store.put(key, value, ttl)? }
+    fn add(key: str, value: str, ttl: std.time.Duration) -> bool fails { StoreError } { Store.add(key, value, ttl)? }
+    fn increment(key: str, by: i64) -> Option<i64> fails { StoreError } { Store.increment(key, by)? }
+    fn forget(key: str) -> bool fails { StoreError } { Store.forget(key)? }
+    fn flush() fails { StoreError } { Store.flush()? }
+    fn increment_or_add(key: str, by: i64, ttl: std.time.Duration) -> i64 fails { StoreError } { Store.increment_or_add(key, by, ttl)? }
+    fn compare_and_swap(key: str, current: Option<str>, new: str, ttl: std.time.Duration) -> bool fails { StoreError } {
+        Store.compare_and_swap(key, current, new, ttl)?
+    }
+    fn touch(key: str, ttl: std.time.Duration) -> bool fails { StoreError } { Store.touch(key, ttl)? }
+    fn many(keys: [str]) -> Vec<Option<str>> fails { StoreError } { Store.many(keys)? }
+    fn put_many(values: [(str, str)], ttl: std.time.Duration) fails { StoreError } { Store.put_many(values, ttl)? }
+    fn prune() -> bool fails { StoreError } { Store.prune()? }
+}
+
+/// Uses the store under it, and the [[Backup]] while that store fails.
+///
+/// ```blood
+/// provide { cache.Store.Memory } {
+///     provide { cache.Backup.Of } {
+///         provide { cache.Store.Database(config), cache.Store.Failover } { serve() }
+///     }
+/// }
+/// ```
+///
+/// A store that fails is skipped for 10 seconds, so an outage doesn't slow down every operation. A
+/// warning is logged when it starts failing. Values aren't copied between stores, so expect misses
+/// during an outage. Locks only ever use the first store, because a lock held in one store wouldn't
+/// exclude anyone using another. For more than two stores, make the backup a failover store too.
+pub layer Store.Failover: Store needs { Store, Backup, std.sys.Clock, std.Log } {
+    let retry_at: Shared<Mutex<Option<i64>>> = Shared.new_mutex<Option<i64>>(.None)
+
+    fn name() -> str { "failover" }
+
+    fn get(key: str) -> Option<str> fails { StoreError } {
+        attempt<Option<str>>(retry_at, Store.name(), || try Store.get(key), || try Backup.get(key))?
+    }
+    fn put(key: str, value: str, ttl: std.time.Duration) fails { StoreError } {
+        attempt<()>(retry_at, Store.name(), || try Store.put(key, value, ttl), || try Backup.put(key, value, ttl))?
+    }
+    fn add(key: str, value: str, ttl: std.time.Duration) -> bool fails { StoreError } {
+        attempt<bool>(retry_at, Store.name(), || try Store.add(key, value, ttl), || try Backup.add(key, value, ttl))?
+    }
+    fn increment(key: str, by: i64) -> Option<i64> fails { StoreError } {
+        attempt<Option<i64>>(retry_at, Store.name(), || try Store.increment(key, by), || try Backup.increment(key, by))?
+    }
+    fn forget(key: str) -> bool fails { StoreError } {
+        attempt<bool>(retry_at, Store.name(), || try Store.forget(key), || try Backup.forget(key))?
+    }
+    fn flush() fails { StoreError } {
+        attempt<()>(retry_at, Store.name(), || try Store.flush(), || try Backup.flush())?
+    }
+    fn increment_or_add(key: str, by: i64, ttl: std.time.Duration) -> i64 fails { StoreError } {
+        attempt<i64>(retry_at, Store.name(), || try Store.increment_or_add(key, by, ttl), || try Backup.increment_or_add(key, by, ttl))?
+    }
+    fn compare_and_swap(key: str, current: Option<str>, new: str, ttl: std.time.Duration) -> bool fails { StoreError } {
+        attempt<bool>(
+            retry_at, Store.name(),
+            || try Store.compare_and_swap(key, current, new, ttl),
+            || try Backup.compare_and_swap(key, current, new, ttl),
+        )?
+    }
+    fn touch(key: str, ttl: std.time.Duration) -> bool fails { StoreError } {
+        attempt<bool>(retry_at, Store.name(), || try Store.touch(key, ttl), || try Backup.touch(key, ttl))?
+    }
+    fn many(keys: [str]) -> Vec<Option<str>> fails { StoreError } {
+        attempt<Vec<Option<str>>>(retry_at, Store.name(), || try Store.many(keys), || try Backup.many(keys))?
+    }
+    fn put_many(values: [(str, str)], ttl: std.time.Duration) fails { StoreError } {
+        attempt<()>(retry_at, Store.name(), || try Store.put_many(values, ttl), || try Backup.put_many(values, ttl))?
+    }
+    fn prune() -> bool fails { StoreError } {
+        attempt<bool>(retry_at, Store.name(), || try Store.prune(), || try Backup.prune())?
+    }
+    ..
+}
+
+/// How long a store that failed is skipped, in nanoseconds.
+priv const COOLDOWN: i64 = 10_000_000_000
+
+/// The first store's answer, or the backup's while the first one fails. `retry_at` is when a store
+/// that failed is tried again, and is empty while it works.
+priv fn attempt<T>(
+    retry_at: Shared<Mutex<Option<i64>>>,
+    name: str,
+    first: () -> Result<T, StoreError>,
+    backup: () -> Result<T, StoreError>,
+) -> T needs { std.sys.Clock, std.Log } fails { StoreError } {
+    let now = std.time.wall_ns()
+    let next = now.checked_add(COOLDOWN) ?? std.i64.MAX
+    // Once the cooldown passes, one operation tries the store while the others keep skipping it...
+    let skip = Shared.with_mutex(retry_at) { mut at =>
+        let .Some(retry) = at else { return false }
+        if now < retry { return true }
+        at = .Some(next)
+        false
+    }
+    if !skip {
+        match first() {
+            .Ok(value) => {
+                Shared.with_mutex(retry_at) { mut at => at = .None }
+                return value
+            }
+            .Err(.Unusable(error)) => {
+                // The store answered, so it works...
+                Shared.with_mutex(retry_at) { mut at => at = .None }
+                fail StoreError.Unusable(error)
+            }
+            .Err(.Failed(error)) => {
+                let started = Shared.with_mutex(retry_at) { mut at =>
+                    let working = at.is_none()
+                    at = .Some(next)
+                    working
+                }
+                if started {
+                    std.Log.log(.Warn, "laravel::cache", "The cache failed over to its next store", [
+                        .Str("store", "failover"), .Str("failed_store", name.clone()), .Str("error", error.describe()),
+                    ])
+                }
+            }
+        }
+    }
+    match backup() {
+        .Ok(value) => value
+        .Err(e) => fail e
+    }
+}
