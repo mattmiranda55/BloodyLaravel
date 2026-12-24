@@ -61,7 +61,7 @@ result.assert_error_output_contains("Post `42` published.")
 - Signals: `trap` and `trap_shutdown`.
 - Testing: `call`, `call_with`, the `expect_*` answers and the result's assertions.
 
-## Not ported
+## Left out of the proof of concept
 
 - Command functions and their injected parameters. `std.cli` derives a whole program from a function, not
   one command of several, so a command's arguments are a struct, and services come from the `needs` of
