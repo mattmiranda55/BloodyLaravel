@@ -26,7 +26,7 @@ priv fn wire_name(attrs: Vec<std.meta.AttrArg>, name: str, style: str) -> str fa
     let own = std.meta.attr_str(attrs, "rename", "")?
     if !own.is_empty() { return own }
     match style {
-        "" => name.clone()
+        "" | "snake_case" => name.clone()
         "kebab-case" => name.replace("_", "-")
         "camelCase" => {
             let out = ""
@@ -42,7 +42,7 @@ priv fn wire_name(attrs: Vec<std.meta.AttrArg>, name: str, style: str) -> str fa
             }
             out
         }
-        _ => fail refuse("", "`rename_all` takes `camelCase` or `kebab-case`")
+        _ => fail refuse("", "`rename_all` takes `snake_case`, `camelCase` or `kebab-case`, and an enum's also `PascalCase`")
     }
 }
 
@@ -228,11 +228,12 @@ priv fn derive_struct(s: std.meta.Schema, fields: Vec<std.meta.Field>) -> std.me
 /// An enum without data is one of its variants' names.
 priv fn derive_choice(s: std.meta.Schema, variants: Vec<std.meta.Variant>) -> std.meta.DerivePlan fails { std.meta.Refused } {
     let w = Writer { b: std.meta.builder(s), steps: [] }
+    let style = std.meta.attr_str(std.meta.def_attrs(s, s.target), "rename_all", "snake_case")?
     let names = ""
     let arms: Vec<std.meta.MatchArm> = []
     for v in variants {
         if !v.fields.is_empty() { fail refuse(v.name, "`Input` needs an enum whose variants have no data") }
-        let name = wire_name(v.attrs, variant_name(v.name), "")?
+        let name = if style == "PascalCase" { wire_name(v.attrs, v.name, "")? } else { wire_name(v.attrs, variant_name(v.name), style)? }
         let pattern = std.meta.str_pat(mut w.b, name)
         let unit = std.meta.enum_unit(mut w.b, s.target, v.name)
         arms.push(std.meta.arm(mut w.b, pattern, unit))

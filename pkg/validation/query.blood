@@ -1,0 +1,60 @@
+/// Query strings that ignore bad values: a bookmarked filter that's no longer valid is left out.
+namespace laravel.validation
+
+/// Reads a query string's input as a `T`. A field with a fallback, which is a default, an `Option` or a
+/// [[Sometimes]], gets that when its value is blank or fails its rules. The answer to `Invalid` is
+/// status 400, since there's no form to show the errors on.
+pub fn validate_query<T: Input>(input: Value) -> T needs { Validator } fails { Invalid, laravel.Error } {
+    let rules = all_rules<T>(input)?
+    let sent = input.as_object() ?? fail Invalid.of("input", "The query must have names.")
+    let kept = sent.to_owned()
+    for field in rules.fields {
+        if field.needs_value { continue }
+        for name in names_of(field) {
+            if kept.get(name) is .Some(value) && !value.is_null() && !value.is_blank() { continue }
+            let _ = kept.remove(name)
+        }
+    }
+    loop {
+        let whole = with_defaults(kept, rules)
+        let (read, errors) = run_rules(rules, .Object(move whole), [])?
+        if errors.is_empty() {
+            return try { T.from_input(read)? } catch {
+                Misfit { path, message } => fail Invalid.of(path, message.render(path, Presentation {}, .None))
+            }
+        }
+        // With that many errors, some fields weren't checked.
+        if bag_is_full(errors) { fail errors }
+        let changed = false
+        for (path, _) in errors.errors() {
+            let end = path.find(".") ?? path.len()
+            let i = rules.position(path[0..end].clone()) ?? continue
+            if rules.fields[i].needs_value { continue }
+            for name in names_of(rules.fields[i]) { changed = kept.remove(name) is .Some(_) || changed }
+        }
+        // The others have no fallback, or the fallback itself fails.
+        if !changed { fail errors }
+    }
+}
+
+priv fn names_of(field: FieldRules) -> Vec<str> {
+    let names = field.aliases.clone()
+    names.push(field.name.clone())
+    names
+}
+
+/// The object with the defaults of the fields it doesn't have, in the objects inside it too, so that
+/// rules about other fields see them.
+priv fn with_defaults(object: Object, rules: Rules) -> Object from {} {
+    let out = Object.new()
+    for entry in object.entries() {
+        let nested = if rules.position(entry.key) is .Some(i) { rules.fields[i].shape.object() } else { Option<view Rules>.None }
+        if nested is .Some(inner) && entry.value.as_object() is .Some(value) {
+            out.set(entry.key, .Object(with_defaults(value, inner)))
+        } else { out.set(entry.key, entry.value.clone()) }
+    }
+    for field in rules.fields {
+        if field.default_value is .Some(fallback) && !out.contains(sent_name(object, field)) { out.set(field.name, fallback.clone()) }
+    }
+    out
+}

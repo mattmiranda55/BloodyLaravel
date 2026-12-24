@@ -48,6 +48,7 @@ pub fn configure(mut field: laravel.validation.FieldRules, key: str, value: str)
         "alias" => {
             for alias in value.split(",") { field.aliases.push(alias.trim()) }
         }
+        "default" => field.default_value = .Some(.Text(value.clone()))
         "transform" => field.transform = match value {
             "lowercase" => .Lowercase
             "uppercase" => .Uppercase

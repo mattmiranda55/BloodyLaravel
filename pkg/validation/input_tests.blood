@@ -270,7 +270,7 @@ test "a field that may be left out is checked only when it's there" {
     }
 }
 
-@derive(Eq, Input)
+@derive(Copy, Eq, Input)
 priv enum Status {
     Draft
     InReview

@@ -1,0 +1,134 @@
+/// What happens to every input before validation, as Laravel's `TrimStrings` and
+/// `ConvertEmptyStringsToNull` middleware do it, and what's left for the next page's form.
+namespace laravel.validation
+
+/// Fields that nothing trims, and that a form never gets back.
+pub const PASSWORD_FIELDS: [str; 3] = ["password", "password_confirmation", "current_password"]
+
+/// Removes the space around every text, and the NULs there. The fields in `except` keep theirs, and so
+/// do the top-level password fields. A name is a dotted path, in which `*` matches any characters:
+/// `*.sku` is the `sku` of every item.
+pub fn Value.trim_strings(mut v: Value, except: [str]) {
+    v.each_text { path, value =>
+        if !is_password_name(path) && !is_one_of(path, except) && value.as_text() is .Some(text) {
+            let kept = trimmed(text)
+            value = .Text(move kept)
+        }
+    }
+}
+
+/// Turns every empty text into null, except in the fields in `except`.
+pub fn Value.empty_strings_to_null(mut v: Value, except: [str]) {
+    v.each_text { path, value =>
+        if (value.as_text() ?? "x").is_empty() && !is_one_of(path, except) { value = .Null }
+    }
+}
+
+priv fn is_one_of(path: str, patterns: [str]) -> bool {
+    for pattern in patterns {
+        if resembles(pattern, path) { return true }
+    }
+    false
+}
+
+priv fn trimmed(text: str) -> str {
+    let start = text.len()
+    let end: u64 = 0
+    let at: u64 = 0
+    for c in text.chars() {
+        let next = at + std.text.from_scalar(c).len()
+        if c != 0 && !std.text.is_whitespace(std.text.Char(c)) {
+            start = std.num.min(start, at)
+            end = next
+        }
+        at = next
+    }
+    if start < end { text[start..end].clone() } else { "" }
+}
+
+/// Whether `*` in the pattern can stand for the rest of the path, as in Laravel's `Str::is`.
+priv fn resembles(pattern: str, path: str) -> bool {
+    let parts = pattern.split("*")
+    if parts.len() == 1 { return pattern == path }
+    if !path.starts_with(parts[0]) { return false }
+    let at = parts[0].len()
+    for i in 1..parts.len() - 1 {
+        at = (path.find_from(parts[i], at) ?? return false) + parts[i].len()
+    }
+    let last = parts[parts.len() - 1]
+    path.len() >= at + last.len() && path.ends_with(last)
+}
+
+/// What a form shows again after its input failed: everything but passwords and files. `T`'s own
+/// [[laravel.hash.Password]] fields are left out under every name, with their confirmations.
+pub fn old_input<T: Input>(input: Value) -> Value fails { laravel.Error } {
+    let shown = without_passwords(input, rules_of<T>()?)
+    let out = Object.new()
+    for entry in (shown.as_object() ?? return shown).entries() {
+        if !is_password_name(entry.key) { out.set(entry.key, without_files(entry.value)) }
+    }
+    .Object(move out)
+}
+
+priv fn is_password_name(name: str) -> bool {
+    for i in 0..PASSWORD_FIELDS.len() {
+        if PASSWORD_FIELDS[i] == name { return true }
+    }
+    false
+}
+
+priv fn without_passwords(v: Value, rules: Rules) -> Value from {} {
+    let object = v.as_object() ?? return v.clone()
+    let out = Object.new()
+    for entry in object.entries() {
+        let base = if entry.key.ends_with("_confirmation") { entry.key[0..entry.key.len() - 13].clone() } else { entry.key.clone() }
+        let i = rules.position(entry.key) ?? (rules.position(base) ?? {
+            out.set(entry.key, entry.value.clone())
+            continue
+        })
+        if holds_passwords(rules.fields[i].shape) { continue }
+        out.set(entry.key, without_secrets(entry.value, rules.fields[i].shape))
+    }
+    .Object(move out)
+}
+
+/// Whether it's a password, or a list or map of them.
+priv fn holds_passwords(shape: Shape) -> bool {
+    if shape is .Password { return true }
+    if shape.item() is .Some(boxed) { holds_passwords(boxed.view().shape) } else { false }
+}
+
+priv fn without_secrets(v: Value, shape: Shape) -> Value from {} {
+    if shape.object() is .Some(rules) { return without_passwords(v, rules) }
+    let .Some(boxed) = shape.item() else { return v.clone() }
+    match v {
+        .List(items) => {
+            let out: Vec<Value> = []
+            for item in items { out.push(without_secrets(item, boxed.view().shape)) }
+            .List(move out)
+        }
+        .Object(object) => {
+            let out = Object.new()
+            for entry in object.entries() { out.set(entry.key, without_secrets(entry.value, boxed.view().shape)) }
+            .Object(move out)
+        }
+        _ => v.clone()
+    }
+}
+
+priv fn without_files(v: Value) -> Value from {} {
+    match v {
+        .File(_) => .Null
+        .List(items) => {
+            let out: Vec<Value> = []
+            for item in items { out.push(without_files(item)) }
+            .List(move out)
+        }
+        .Object(object) => {
+            let out = Object.new()
+            for entry in object.entries() { out.set(entry.key, without_files(entry.value)) }
+            .Object(move out)
+        }
+        _ => v.clone()
+    }
+}

@@ -1,0 +1,325 @@
+/// Rules, abilities and values that the application adds in its [[CustomRules]] layer.
+namespace laravel.validation
+
+/// The fields the custom rules checked, in order.
+priv service Calls { fn all() -> Vec<str> }
+
+/// An application with a directory of names, which can be out of reach.
+priv layer AppRules(offline: bool): CustomRules, Calls {
+    let calls: Shared<Mutex<Vec<str>>> = Shared.new_mutex<Vec<str>>([])
+
+    fn all() -> Vec<str> { Shared.with_mutex(calls) { mut seen => seen.clone() } }
+    fn check(name: str, args: [str], field: Field) -> Vec<Message> fails { laravel.Error } {
+        let path = field.path.to_owned()
+        Shared.with_mutex(calls) { mut seen => seen.push(path.clone()) }
+        let text = if field.text() is .Some(found) { found.to_owned() } else { "" }
+        match name {
+            "available" => {
+                if offline { fail laravel.abort_with(503, "The directory is offline.") }
+                if text != "taken" && field.get("tenant") == .Some(.Text("laravel")) { [] } else { [Message.new("The :attribute is unavailable.")] }
+            }
+            "slug" => {
+                for c in text.chars() {
+                    if c != '-' && (c < 'a' || c > 'z') { return [Message.new("The :attribute field must be a slug.")] }
+                }
+                []
+            }
+            "starts_with" => if text.starts_with(args[0]) { [] } else {
+                [Message.new("The :attribute field must start with :prefix.").with("prefix", args[0])]
+            }
+            "matches_root" => if field.input("expected") == .Some(.Text(text)) { [] } else { [Message.new("The :attribute field must match expected.")] }
+            "same_as_sibling" => if field.get("expected") == .Some(.Text(text)) { [] } else { [Message.new("The :attribute field must match its sibling.")] }
+            "ordered" => {
+                let range = field.value() ?? return []
+                let min = try { read_child<u32>(range, "min")? } catch { Misfit { message, .. } => return [message] }
+                let max = try { read_child<u32>(range, "max")? } catch { Misfit { message, .. } => return [message] }
+                if min > max { [Message.new("The minimum exceeds the maximum.")] } else { [] }
+            }
+            "reject" => [Message.new("Rejected.")]
+            _ => fail unknown_rule(name)
+        }
+    }
+    fn allows(ability: str, input: Value) -> bool { ability == "posts.update" && input.has("owner") }
+    fn is_logged_in() -> bool { !offline }
+    fn is_current_password(password: str) -> bool { password == "secret" }
+    fn password_rule() -> PasswordRule { PasswordRule { min: 10, numbers: true } }
+    fn rules(name: str, input: Value) -> Rules fails { laravel.Error } {
+        if name != "badge" { fail laravel.Error.msg("unknown rules") }
+        if input.at("role") is .Some(role) && role.display() == "ADMIN" { Rules.new().field("note", "min_length:5") } else { Rules.new() }
+    }
+}
+
+@derive(Input)
+@Input(anyone: true)
+priv struct Account {
+    tenant: str
+    @Input(alias: "handle", required: true, max_length: 5, custom: "available", label: "user name")
+    name: str
+    age: u32
+}
+
+@derive(Input)
+priv struct Batch {
+    owner: Account
+    @Input(alias: "people")
+    users: Vec<Account>
+}
+
+test "custom errors come with the others, under the names that were sent" {
+    provide { std.sys.Host, AppRules(false), Validator.WithoutDatabase } {
+        assert valid<Account>(r#"{"tenant": "laravel", "name": "rust", "age": 42}"#)?.age == 42
+        assert fails_with<Batch>("owner[tenant]=laravel&owner[handle]=rust&owner[age]=42&people[7][tenant]=laravel&people[7][handle]=taken&people[7][age]=many&people[2][tenant]=other&people[2][name]=rust&people[2][age]=42", r#"{
+            "people.7.handle": ["The user name is unavailable."],
+            "people.7.age": ["The people.7.age field must be an integer."],
+            "people.2.name": ["The user name is unavailable."]
+        }"#)?
+        let seen = Calls.all()
+        assert seen[seen.len() - 3..seen.len()].to_vec() == ["owner.handle", "people.7.handle", "people.2.name"]
+    }
+}
+
+/// The status of the error that stops `receive`, or 422 for field errors and 200 for none.
+priv fn status_of_input<T: Input>(text: str) -> u16 needs { Validator } fails { std.json.Bad } {
+    let input = input_from(text)?
+    try {
+        let _ = receive<T>(input)?
+        200
+    } catch {
+        Invalid { .. } => 422
+        laravel.Error { status, .. } => status
+    }
+}
+
+test "an error of a service stops validation, whatever else is wrong" {
+    provide { std.sys.Host, AppRules(true), Validator.WithoutDatabase } {
+        assert status_of_input<Account>(r#"{"tenant": "laravel", "name": "too-long", "age": 42}"#)? == 503
+    }
+}
+
+@derive(Input)
+priv struct BailAccount {
+    tenant: str
+    @Input(rules: "required|max_length:5 => Too long.|custom:available|bail")
+    name: str
+    @Input(max_length: 5, custom: "available", bail: true)
+    optional: Option<str>
+    @Input(custom: "available")
+    other: str
+}
+
+test "bail applies to the rules before it too, and stops only its own field" {
+    provide { std.sys.Host, AppRules(false), Validator.WithoutDatabase } {
+        assert fails_with<BailAccount>(r#"{"tenant": "laravel", "name": "too-long", "optional": null, "other": "taken"}"#,
+            r#"{"name": ["Too long."], "other": ["The other is unavailable."]}"#)?
+        assert fails_with<BailAccount>(r#"{"tenant": "laravel", "other": "rust"}"#, r#"{"name": ["The name field is required."]}"#)?
+        assert Calls.all() == ["other", "other"]
+    }
+}
+
+@derive(Input)
+priv struct BailLists {
+    tenant: str
+    @Input(max_items: 1, bail: true)
+    users: Vec<Account>
+    @Input(each: "max_length:5|custom:available|bail")
+    names: Vec<str>
+}
+
+test "a list that stopped says nothing about its items, and an item that did leaves the others" {
+    provide { std.sys.Host, AppRules(false), Validator.WithoutDatabase } {
+        assert fails_with<BailLists>(r#"{"tenant": "laravel", "users": [{}, {}], "names": ["too-long", "taken", "rust", 42]}"#, r#"{
+            "users": ["The users field must not have more than 1 items."],
+            "names.0": ["The names.0 field must not be greater than 5 characters."],
+            "names.1": ["The names.1 is unavailable."],
+            "names.3": ["The names.3 field must be a string."]
+        }"#)?
+        assert Calls.all() == ["names.1", "names.2"]
+    }
+}
+
+test "an implicit custom rule runs on what the others skip" {
+    provide { std.sys.Host, AppRules(false), Validator.WithoutDatabase } {
+        for input in ["{}", r#"{"name": null}"#, r#"{"name": ""}"#] {
+            assert rules_give(Rules.new().field("name", "custom:reject").nullable("name"), input, "{}")?
+            assert rules_give(Rules.new().field("name", "custom_implicit:reject|custom_implicit:reject|bail").nullable("name"), input, r#"{"name": ["Rejected."]}"#)?
+        }
+        assert Calls.all().len() == 3
+    }
+}
+
+@derive(Input)
+priv struct OrderItem {
+    @Input(alias: "title", required: true, max_length: 5, custom: "slug")
+    name: str
+    quantity: u32
+}
+
+@derive(Input)
+priv struct Order {
+    @Input(alias: "products", required: true)
+    items: Vec<OrderItem>
+    @Input(each: "required|max_length:5|custom:slug")
+    tags: Vec<str>
+    @Input(custom: "starts_with,order-")
+    reference: str
+}
+
+test "lists collect custom, built-in and type errors" {
+    provide { std.sys.Host, AppRules(false), Validator.WithoutDatabase } {
+        assert fails_with<Order>(r#"{
+            "items": [{"name": "rust", "quantity": 1}, {"name": "TOO-LONG", "quantity": "many"}, {}],
+            "tags": ["rust", "UPPER", "", 42], "reference": "wrong"
+        }"#, r#"{
+            "items.1.name": ["The items.1.name field must not be greater than 5 characters.", "The items.1.name field must be a slug."],
+            "items.1.quantity": ["The items.1.quantity field must be an integer."],
+            "items.2.name": ["The items.2.name field is required."],
+            "items.2.quantity": ["The items.2.quantity field is required."],
+            "tags.1": ["The tags.1 field must be a slug."],
+            "tags.2": ["The tags.2 field is required."],
+            "tags.3": ["The tags.3 field must be a string."],
+            "reference": ["The reference field must start with order-."]
+        }"#)?
+        assert fails_with<Order>("products[7][title]=UPPER&products[7][quantity]=1&products[2][name]=rust&products[2][quantity]=2&tags[9]=TOO-LONG&reference=order-one", r#"{
+            "products.7.title": ["The products.7.title field must be a slug."],
+            "tags.9": ["The tags.9 field must not be greater than 5 characters.", "The tags.9 field must be a slug."]
+        }"#)?
+    }
+}
+
+test "a huge list of bad items reports the first thousand fields" {
+    let input = Value.from_json(r#"{"items": [{"name": "rust", "quantity": 1}], "reference": "order-one"}"#)?
+    let tags: Vec<Value> = []
+    for _ in 0..5000 { tags.push(.Text("")) }
+    input.set("tags", .List(move tags))
+    provide { std.sys.Host, AppRules(false), Validator.WithoutDatabase } {
+        let (_, errors) = run_rules(rules_of<Order>()?, input, [])?
+        assert errors.errors().len() == 1000
+        assert errors.get("tags.999") == ["The tags.999 field is required."]
+        assert !errors.has("tags.1000")
+    }
+}
+
+@derive(Input)
+priv struct MatchingItem {
+    @Input(rename: "display", alias: "label", custom: "matches_root")
+    name: str
+}
+
+@derive(Input)
+priv struct MatchingBatch { items: Vec<MatchingItem> }
+
+@derive(Input)
+priv struct Sibling {
+    @Input(custom: "same_as_sibling")
+    actual: str
+}
+
+@derive(Input)
+priv struct Siblings {
+    object: Sibling
+    items: Vec<Sibling>
+}
+
+test "a custom rule reads the whole input, and the other fields of its object" {
+    provide { std.sys.Host, AppRules(false), Validator.WithoutDatabase } {
+        assert fails_with<MatchingBatch>(r#"{"expected": "ok", "items": [{"label": "bad"}, {"display": "ok"}]}"#,
+            r#"{"items.0.label": ["The items.0.label field must match expected."]}"#)?
+        assert fails_with<Siblings>(r#"{"expected": "root", "object": {"expected": "one", "actual": "one"},
+            "items": [{"expected": "two", "actual": "two"}, {"expected": "three", "actual": "wrong"}]}"#,
+            r#"{"items.1.actual": ["The items.1.actual field must match its sibling."]}"#)?
+    }
+}
+
+test "a custom rule can read an object as numbers" {
+    let rules = Rules.new().field("range", "custom:ordered")
+    provide { std.sys.Host, AppRules(false), Validator.WithoutDatabase } {
+        assert rules_give(rules, r#"{"range": {"min": 2, "max": 10}}"#, "{}")?
+        assert rules_give(rules, "range[min]=2&range[max]=10", "{}")?
+        assert rules_give(rules, r#"{"range": {"min": "11", "max": 10}}"#, r#"{"range": ["The minimum exceeds the maximum."]}"#)?
+        assert rules_give(rules, r#"{"range": {"min": "many", "max": 10}}"#, r#"{"range": ["The range field must be an integer."]}"#)?
+    }
+}
+
+@derive(Input)
+@Input(authenticated: true)
+priv struct ForUsers { name: Option<str> }
+
+@derive(Input)
+@Input(authorize: "posts.update")
+priv struct ForOwners { name: Option<str> }
+
+@derive(Input)
+@Input(authorize: "posts.delete")
+priv struct ForNobody { name: Option<str> }
+
+@derive(Input)
+priv struct ForUnstated { name: Option<str> }
+
+test "a type says who may send it, before its rules run" {
+    provide { std.sys.Host, AppRules(false), Validator.WithoutDatabase } {
+        assert status_of_input<ForUsers>("{}")? == 200
+        assert status_of_input<ForOwners>(r#"{"owner": 1}"#)? == 200
+        assert status_of_input<ForOwners>(r#"{"name": 5}"#)? == 403
+        assert status_of_input<ForNobody>("{}")? == 403
+        assert status_of_input<ForUnstated>("{}")? == 500
+    }
+    provide { std.sys.Host, AppRules(true), Validator.WithoutDatabase } {
+        assert status_of_input<ForUsers>(r#"{"name": 5}"#)? == 401
+    }
+    provide { std.sys.Host, AppRules(false), Validator.WithoutDatabase } {
+        let message = try {
+            authorize<ForNobody>(Value.object())?
+            ""
+        } catch { laravel.Error { message, .. } => message }
+        assert message == "This action is unauthorized."
+    }
+}
+
+@derive(Input)
+priv struct Passwords {
+    @Input(password: true)
+    new: laravel.hash.Password
+    @Input(rules: "password:min:4,symbols => Choose a stronger password.")
+    pin: Option<str>
+    @Input(current_password: true)
+    old: Option<str>
+}
+
+test "a password meets the application's requirements, or the field's own" {
+    provide { std.sys.Host, AppRules(false), Validator.WithoutDatabase } {
+        assert fails_with<Passwords>(r#"{"new": "short", "pin": "abc", "old": "wrong"}"#, r#"{
+            "new": ["The new field must be at least 10 characters.", "The new field must contain at least one number."],
+            "pin": ["Choose a stronger password."],
+            "old": ["The password is incorrect."]
+        }"#)?
+        assert valid<Passwords>(r#"{"new": "long enough 1", "pin": "a-bc", "old": "secret"}"#)?.pin == .Some("a-bc")
+    }
+}
+
+@derive(Input)
+@Input(rules: "badge")
+priv struct Badge {
+    @Input(transform: "lowercase", required: true, email: true, confirmed: true)
+    email: str
+    @Input(transform: "lowercase")
+    role: str
+    @Input(required_if: "role,admin")
+    badge: Option<str>
+    @Input(required: true)
+    note: str
+}
+
+test "transforms run before the rules, and a request can add rules of its own" {
+    provide { std.sys.Host, AppRules(false), Validator.WithoutDatabase } {
+        let badge = valid<Badge>(r#"{"email": "Taylor@EXAMPLE.COM", "email_confirmation": "taylor@Example.com",
+            "role": "ADMIN", "badge": "A-1", "note": "hello world"}"#)?
+        assert badge.email == "taylor@example.com"
+        assert badge.role == "admin"
+        assert badge.badge == .Some("A-1")
+        assert fails_with<Badge>(r#"{"email": "Taylor@EXAMPLE.COM", "email_confirmation": "other@example.com", "role": "ADMIN", "note": "hi"}"#, r#"{
+            "email": ["The email field confirmation does not match."],
+            "badge": ["The badge field is required when role is ADMIN."],
+            "note": ["The note field must be at least 5 characters."]
+        }"#)?
+    }
+}

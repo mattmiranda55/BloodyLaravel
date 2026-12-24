@@ -1,0 +1,56 @@
+/// Trimming, empty texts and the input a form shows again.
+namespace laravel.validation
+
+priv fn cleaned(text: str, trim_except: [str], null_except: [str]) -> str fails { std.json.Bad } {
+    let input = Value.from_json(text)?
+    input.trim_strings(trim_except)
+    input.empty_strings_to_null(null_except)
+    "$input"
+}
+
+test "trims, then turns empty texts into null" {
+    assert cleaned(r#"{"name":"  Taylor  ","password":"  secret  ","empty":"   ","tags":[" a ",""],"user":{"bio":" hi "}}"#, [], [])?
+        == r#"{"name":"Taylor","password":"  secret  ","empty":null,"tags":["a",null],"user":{"bio":"hi"}}"#
+    assert cleaned(r#"{"n":" 5 ","at":"\u0000 x\u3000\u0000","in":"a  b","number":5,"yes":true}"#, [], [])?
+        == r#"{"n":"5","at":"x","in":"a  b","number":5,"yes":true}"#
+}
+
+test "excepted fields keep their texts, and passwords always do" {
+    assert cleaned(r#"{"password":" pw ","secret":" s ","name":" n ","user":{"password":" p "}}"#, ["secret"], [])?
+        == r#"{"password":" pw ","secret":" s ","name":"n","user":{"password":"p"}}"#
+    assert cleaned(r#"{"kept":"","nulled":""}"#, [], ["kept"])? == r#"{"kept":"","nulled":null}"#
+}
+
+test "nested fields are excepted by their path, with asterisks" {
+    assert cleaned(r#"{"address":{"line_1":" a ","line_2":" b "},"tags":[" x "," y "]}"#, ["address.line_2", "tags.1"], [])?
+        == r#"{"address":{"line_1":"a","line_2":" b "},"tags":["x"," y "]}"#
+    let items = r#"{"items":[{"sku":" a ","name":" b "},{"sku":" c "}],"sku":" d "}"#
+    assert cleaned(items, ["items.*.sku"], [])? == r#"{"items":[{"sku":" a ","name":"b"},{"sku":" c "}],"sku":"d"}"#
+    assert cleaned(items, ["*sku"], [])? == r#"{"items":[{"sku":" a ","name":"b"},{"sku":" c "}],"sku":" d "}"#
+    assert cleaned(items, ["*"], [])? == items
+}
+
+@derive(Input)
+priv struct NestedSecrets {
+    @Input(alias: "pin", confirmed: true)
+    secret: laravel.hash.Password
+    note: Option<str>
+}
+
+@derive(Input)
+priv struct Secrets {
+    label: str
+    @Input(confirmed: true)
+    code: Option<laravel.hash.Password>
+    codes: Vec<laravel.hash.Password>
+    nested: NestedSecrets
+    many: Vec<NestedSecrets>
+}
+
+test "a form never gets passwords or files back, under any name" {
+    let input = Value.from_json(r#"{"label":"ok","password":"LEAK","current_password":"LEAK","code_confirmation":"LEAK",
+        "code":"LEAK","codes":["LEAK","LEAK"],"nested":{"pin":"LEAK","secret_confirmation":"LEAK","pin_confirmation":"LEAK","note":"n"},
+        "many":[{"secret":"LEAK","note":"m"},{"secret_confirmation":"LEAK"}],"extra":1}"#)?
+    let shown = old_input<Secrets>(input)?
+    assert "$shown" == r#"{"label":"ok","nested":{"note":"n"},"many":[{"note":"m"},{}],"extra":1}"#
+}

@@ -8,8 +8,16 @@ pub struct Lookup {
     pub value: laravel.db.Value
     /// The row to skip: its ID, and the column that holds it.
     pub ignore: Option<(str, str)> = .None
-    /// Columns and what they must hold: a value, `NULL`, `NOT_NULL`, or `!value`.
-    pub filters: Vec<(str, str)> = []
+    /// Columns and what they must hold.
+    pub filters: Vec<(str, Wanted)> = []
+}
+
+/// What a column must hold for its row to count.
+pub enum Wanted {
+    Null
+    NotNull
+    Is(str)
+    IsNot(str)
 }
 
 /// A value that a row of `table` has in `column`. [[Rule.filter]] narrows the rows.
@@ -57,13 +65,25 @@ priv fn check_row(rule: Rule, f: Field) -> Option<Message> needs { Validator } f
     let at: u64 = if is_unique { 4 } else { 2 }
     while at + 1 < args.len() {
         // A row can't match a value that the request doesn't have.
-        let .Some(wanted) = filled_in(args[at + 1])? else { return if is_unique { .None } else { failed } }
+        let .Some(wanted) = parse_wanted(args[at + 1])? else { return if is_unique { .None } else { failed } }
         lookup.filters.push((args[at].clone(), wanted))
         at += 2
     }
     let .Some(value) = column_value(f) else { return if is_unique { .None } else { failed } }
     lookup.value = move value
     if Validator.has_row(lookup)? == is_unique { failed } else { .None }
+}
+
+/// What a filter's argument asks for. A value of the request never means `NULL` or a `!`.
+priv fn parse_wanted(arg: str) -> Option<Wanted> needs { Validator } fails { laravel.Error } {
+    if arg == "NULL" { return .Some(.Null) }
+    if arg == "NOT_NULL" { return .Some(.NotNull) }
+    if arg.starts_with("!") {
+        let .Some(other) = filled_in(arg[1..arg.len()].clone())? else { return .None }
+        return .Some(.IsNot(other))
+    }
+    let .Some(value) = filled_in(arg)? else { return .None }
+    .Some(.Is(value))
 }
 
 /// A rule argument, with the request's value for one such as `{user}`.
@@ -113,12 +133,19 @@ pub fn Lookup.run(lookup: Lookup) -> bool needs { sql.Db } fails { laravel.Error
     if out is .Rows { rows } { !rows.is_empty() } else { false }
 }
 
-priv fn push_filter(mut q: sql.QueryBuilder, driver: laravel.db.Driver, column: str, wanted: str) {
+priv fn push_filter(mut q: sql.QueryBuilder, driver: laravel.db.Driver, column: str, wanted: Wanted) {
     q.lit(" and ${laravel.db.quote(driver, column)} ")
-    if wanted == "NULL" { q.lit("is null") } else if wanted == "NOT_NULL" { q.lit("is not null") } else {
-        let is_other = wanted.starts_with("!")
-        q.lit(if is_other { "<> " } else { "= " })
-        q.push_val(.Text(if is_other { wanted[1..wanted.len()].clone() } else { wanted.clone() }))
+    match wanted {
+        .Null => q.lit("is null")
+        .NotNull => q.lit("is not null")
+        .Is(value) => {
+            q.lit("= ")
+            q.push_val(.Text(value.clone()))
+        }
+        .IsNot(value) => {
+            q.lit("<> ")
+            q.push_val(.Text(value.clone()))
+        }
     }
 }
 

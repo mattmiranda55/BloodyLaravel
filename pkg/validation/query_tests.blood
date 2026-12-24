@@ -1,0 +1,195 @@
+/// Query strings that leave out bad filters.
+namespace laravel.validation
+
+@derive(Copy, Eq, Input)
+priv enum Priority { Low, High }
+
+@derive(Input)
+priv struct Filters {
+    priority: Option<Priority>
+    assignee: Option<i64>
+    @Input(max_length: 10)
+    q: str = ""
+    @Input(min_value: 1)
+    page: u32 = 1
+    status: Sometimes<str>
+    labels: Vec<i64> = []
+}
+
+/// Whether the query fails with exactly these errors, given as JSON.
+priv fn query_fails<T: Input>(text: str, expected: str) -> bool needs { std.sys.Stdio, Validator } fails { laravel.Error, std.json.Bad } {
+    let input = Value.from_form(text)
+    input.empty_strings_to_null([])
+    let found = try {
+        let _ = validate_query<T>(input)?
+        Invalid.new()
+    } catch {
+        laravel.Error { message, .. } => fail laravel.Error.msg(message)
+        invalid => invalid
+    }
+    matches_errors(text, found, expected)?
+}
+
+test "a field with a fallback gets it when its value is bad" {
+    provide { std.sys.Host, CustomRules.None, Validator.WithoutDatabase } {
+        let bad = validate_query<Filters>(Value.from_form("priority=bogus&assignee=abc&q=a+long+search&page=0&status=&labels[]=1&labels[]=x"))?
+        assert bad.priority is .None
+        assert bad.assignee is .None
+        assert bad.q == ""
+        assert bad.page == 1
+        assert bad.status is .Missing
+        assert bad.labels.is_empty()
+        let good = validate_query<Filters>(Value.from_form("priority=high&assignee=7&q=crash&page=3&status=open&labels[]=3"))?
+        assert good.priority == .Some(Priority.High)
+        assert good.assignee == .Some(7)
+        assert good.q == "crash"
+        assert good.page == 3
+        assert good.status is .Present("open")
+        assert good.labels == [3]
+        assert validate_query<Filters>(Value.from_form("priority=bogus&assignee=7"))?.assignee == .Some(7)
+    }
+}
+
+@derive(Input)
+priv struct Sorted {
+    @Input(alias: "order", one_of: "name,created_at")
+    sort: Option<str>
+}
+
+test "a bad field is left out under every name" {
+    provide { std.sys.Host, CustomRules.None, Validator.WithoutDatabase } {
+        assert validate_query<Sorted>(Value.from_form("order=name"))?.sort == .Some("name")
+        assert validate_query<Sorted>(Value.from_form("sort=bogus&order=password"))?.sort is .None
+    }
+}
+
+@derive(Input)
+priv struct Callback {
+    @Input(min_length: 4)
+    code: str
+    @Input(min_value: 1)
+    page: u32 = 1
+}
+
+test "a field without a fallback has to be right" {
+    provide { std.sys.Host, CustomRules.None, Validator.WithoutDatabase } {
+        let query = validate_query<Callback>(Value.from_form("code=abcd&page=abc"))?
+        assert query.code == "abcd"
+        assert query.page == 1
+        assert query_fails<Callback>("code=&page=abc", r#"{"code": ["The code field is required."]}"#)?
+        assert query_fails<Callback>("code=ab&page=0", r#"{"code": ["The code field must be at least 4 characters."]}"#)?
+    }
+}
+
+@derive(Input)
+priv struct Tagged {
+    @Input(each: "max_length:1")
+    tags: Vec<str> = []
+    @Input(max_length: 3)
+    q: Option<str>
+}
+
+test "too many errors fail the query, since some fields weren't checked" {
+    let many = ""
+    for _ in 0..1000 { many.push("tags[]=xx&") }
+    provide { std.sys.Host, CustomRules.None, Validator.WithoutDatabase } {
+        let failed: Option<Tagged> = try validate_query<Tagged>(Value.from_form("${many}q=far+too+long"))
+        assert failed is .None
+        let few = validate_query<Tagged>(Value.from_form("tags[]=xx&tags[]=a&q=far+too+long"))?
+        assert few.tags.is_empty()
+        assert few.q is .None
+    }
+}
+
+@derive(Input)
+priv struct Report {
+    @Input(max_value: 100)
+    limit: u32 = 10
+    @Input(required: true, lte: "limit")
+    offset: u32
+}
+
+@derive(Input)
+priv struct Conditional {
+    mode: str
+    @Input(required_if: "mode,custom")
+    filter: Option<str>
+    @Input(required: true)
+    tag: Option<str>
+}
+
+@derive(Input)
+priv struct FallbackWithout {
+    @Input(max_value: 100)
+    max: Option<u32>
+    @Input(required_without: "max")
+    fallback: Option<str>
+}
+
+test "rules about other fields see the fallbacks" {
+    provide { std.sys.Host, CustomRules.None, Validator.WithoutDatabase } {
+        assert query_fails<Report>("limit=999999&offset=500", r#"{"offset": ["The offset field must be less than or equal to 10."]}"#)?
+        assert validate_query<Report>(Value.from_form("limit=999999&offset=5"))?.limit == 10
+        assert validate_query<Report>(Value.from_form("limit=50&offset=25"))?.offset == 25
+        for query in ["mode=custom&tag=blood", "mode=custom&filter=&tag=blood"] {
+            assert query_fails<Conditional>(query, r#"{"filter": ["The filter field is required when mode is custom."]}"#)?
+        }
+        assert query_fails<Conditional>("mode=basic", r#"{"tag": ["The tag field is required."]}"#)?
+        assert validate_query<Conditional>(Value.from_form("mode=basic&tag=blood"))?.filter is .None
+        assert validate_query<Conditional>(Value.from_form("mode=custom&filter=active&tag=blood"))?.filter == .Some("active")
+        assert query_fails<FallbackWithout>("max=abc", r#"{"fallback": ["The fallback field is required when max is not present."]}"#)?
+        assert validate_query<FallbackWithout>(Value.from_form("max=50"))?.max == .Some(50)
+    }
+}
+
+@derive(Input)
+priv struct Hardened {
+    @Input(max_value: 100)
+    limit: u32 = 10
+    @Input(different: "limit")
+    other_limit: u32
+    @Input(prohibited_if: "limit,10")
+    prohibited_when_ten: Option<str>
+    @Input(required_if: "limit,10")
+    required_when_ten: Option<str>
+}
+
+test "a default counts as sent, whether its field was bad or missing" {
+    provide { std.sys.Host, CustomRules.None, Validator.WithoutDatabase } {
+        for query in ["limit=999&other_limit=10&required_when_ten=ok", "other_limit=10&required_when_ten=ok"] {
+            assert query_fails<Hardened>(query, r#"{"other_limit": ["The other limit field and limit must be different."]}"#)?
+        }
+        assert query_fails<Hardened>("limit=999&other_limit=20", r#"{"required_when_ten": ["The required when ten field is required when limit is 10."]}"#)?
+        let query = validate_query<Hardened>(Value.from_form("limit=999&other_limit=20&required_when_ten=ok&prohibited_when_ten=YES"))?
+        assert query.limit == 10
+        assert query.other_limit == 20
+        assert query.prohibited_when_ten is .None
+        assert query.required_when_ten == .Some("ok")
+    }
+}
+
+@derive(Copy, Eq, Input)
+priv enum Mode { Public, Private }
+
+@derive(Copy, Input)
+priv struct StrictDefault {
+    @Input(one_of: "private", default: "public")
+    mode: Mode = Mode.Public
+}
+
+@derive(Input)
+priv struct CrossField {
+    @Input(default: "public")
+    mode: Mode = Mode.Public
+    @Input(prohibited_if: "mode,public")
+    secret_filter: Option<str>
+}
+
+test "an enum's default follows the rules too" {
+    provide { std.sys.Host, CustomRules.None, Validator.WithoutDatabase } {
+        assert query_fails<StrictDefault>("", r#"{"mode": ["The selected mode is invalid."]}"#)?
+        assert validate_query<StrictDefault>(Value.from_form("mode=private"))?.mode == Mode.Private
+        assert validate_query<CrossField>(Value.from_form("secret_filter=admin"))?.secret_filter is .None
+        assert validate_query<CrossField>(Value.from_form("mode=private&secret_filter=admin"))?.secret_filter == .Some("admin")
+    }
+}

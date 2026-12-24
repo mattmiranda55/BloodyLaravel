@@ -18,12 +18,13 @@ pub struct Field {
 }
 
 /// The object that holds a field, whose other fields a rule can name.
-@derive(Copy)
 pub struct Scope {
     raw: view Value
     read: view Value
     rules: view Rules
     path: view str
+    /// The whole input as it was sent.
+    root: view Value
     /// A null, for fields that aren't there.
     nothing: view Value
     /// What each `*` of the field's own name stands for, joined with dots.
@@ -65,6 +66,11 @@ pub fn Field.get(f: Field, other: str) -> Option<Value> {
     let found = f.scope.find(other)
     if found.raw is .None { return .None }
     if found.read is .Some(value) { .Some(value.to_owned()) } else { .None }
+}
+
+/// A field of the whole input, by the path it was sent under, for a rule in a list or a nested object.
+pub fn Field.input(f: Field, path: str) -> Option<Value> {
+    if f.scope.root.at(path) is .Some(value) { .Some(value.to_owned()) } else { .None }
 }
 
 /// The name of another field in messages.

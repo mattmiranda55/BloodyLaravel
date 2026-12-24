@@ -22,10 +22,14 @@ pub struct InputAttrs {
     pub each_invalid: str = ""
     /// The name the field or variant is sent under.
     pub rename: str = ""
-    /// On the type, how the names of its fields are sent: `camelCase` or `kebab-case`.
+    /// On the type, how the names of its fields are sent: `camelCase`, `kebab-case`, or `snake_case` as
+    /// they are without this. An enum's variants also have `PascalCase`.
     pub rename_all: str = ""
     /// Other names the field may be sent under, separated by commas.
     pub alias: str = ""
+    /// What a field that wasn't sent holds, as input has it. Other fields' rules see a default that's a
+    /// number, a text or a bool by themselves; an enum's default needs this.
+    pub default: str = ""
     /// Changes text to `lowercase` or `uppercase` before the rules run.
     pub transform: str = ""
     /// On the type: any client may send it.

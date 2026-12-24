@@ -14,6 +14,13 @@ priv struct Run {
     patterns: Patterns
 }
 
+/// What every object of the walk needs.
+@derive(Copy)
+priv struct Top {
+    root: view Value
+    nothing: view Value
+}
+
 /// Which rules run on a field.
 @derive(Copy)
 priv enum Selection {
@@ -40,7 +47,8 @@ priv fn run_rules(rules: Rules, input: Value, only: Vec<str>) -> (Value, Invalid
     let nothing = Object.new()
     let read = read_object(root.as_object() ?? nothing, rules, "", mut failures)
     let run = Run { errors: Invalid.new(), failures: move failures, only: only.clone(), stopped: [], oversized: [], patterns: Patterns { compiled: [] } }
-    run.check_object(rules, root, read, "", false, .Null)?
+    let null = Value.Null
+    run.check_object(rules, root, read, "", false, Top { root, nothing: null })?
     run.add_type_errors()
     (move read, run.errors.clone())
 }
@@ -56,14 +64,14 @@ priv fn Run.includes(run: Run, path: str) -> bool {
 priv fn Run.has_failed(run: Run, path: str) -> bool { run.errors.has(path) || contains_text(run.oversized, path) }
 
 priv fn Run.check_object(
-    mut run: Run, rules: Rules, raw: Value, read: Value, path: str, parent_failed: bool, nothing: Value,
+    mut run: Run, rules: Rules, raw: Value, read: Value, path: str, parent_failed: bool, top: Top,
 ) needs { Validator } fails { laravel.Error } {
     if rules.mistake is .Some(why) { fail laravel.Error.msg(why) }
     let limits = run.oversized.len()
     for field in rules.fields {
         // A dotted limit can follow the list whose items it's about.
         if !field.name.contains(".") && run.only.is_empty() { continue }
-        let scope = Scope { raw, read, rules, path, nothing, stars: "" }
+        let scope = Scope { raw, read, rules, path, root: top.root, nothing: top.nothing, stars: "" }
         let .Some(max) = field.item_limit() else { continue }
         let found = scope.find(field.name)
         if found.raw is .Some(list) && (list.item_count() ?? 0) > max { run.oversized.push(join_path(path, found.sent)) }
@@ -72,7 +80,7 @@ priv fn Run.check_object(
         if bag_is_full(run.errors) { break }
         for name in names_in(raw, field) {
             let stars = matched_stars(field.name, name)
-            let scope = Scope { raw, read, rules, path, nothing, stars }
+            let scope = Scope { raw, read, rules, path, root: top.root, nothing: top.nothing, stars }
             let found = scope.find(name)
             let full = join_path(path, found.sent)
             let failed = parent_failed || (name.contains(".") && run.has_failed_above(full))
@@ -138,7 +146,7 @@ priv fn Run.check(mut run: Run, t: Target, scope: Scope, parent_failed: bool) ne
     if raw.is_null() { return }
     let failed = parent_failed || run.has_failed(t.path.to_owned())
     match field.shape {
-        .Object(rules) => if raw is .Object(_) { run.check_object(rules, raw, read, t.path.to_owned(), failed, scope.nothing)? }
+        .Object(rules) => if raw is .Object(_) { run.check_object(rules, raw, read, t.path.to_owned(), failed, Top { root: scope.root, nothing: scope.nothing })? }
         .List(item) | .Map(item) => {
             let item = item.view()
             for key in raw.keys() ?? [] {
