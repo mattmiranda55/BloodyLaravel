@@ -1,0 +1,65 @@
+namespace laravel.url
+
+priv layer Links: laravel.http.Routes {
+    fn map(mut route: laravel.routing.Router) {
+        route.get("/", "home")
+        route.get("/users/{user}", "user")
+        route.get("/comments/{comment}", "comment")
+        route.get("/archive/{year?}/{month?}", "archive")
+        route.get("/files/{*path}", "file")
+        route.get("/caf\u{e9} menu/{{x}}", "cafe")
+        route.get("/a", "twice")
+        route.get("/b", "twice")
+        route.group(laravel.routing.RouteGroup { domain: "{account}.example.com" }) { route => route.get("/posts/{page?}", "page") }
+    }
+}
+
+priv fn site() -> laravel.config.App { laravel.config.App { url: "http://example.com:8000", key: .Some("base64:2fl+Ktvkfl+Fuz4Qp/A75G2RTiWVA/ZoKZvp6fiiM10=") } }
+
+priv fn built(name: str, params: Vec<(str, str)>) -> str needs { Urls } { try { route(name, params)? } catch { e => e.message } }
+
+test "paths become absolute" {
+    provide { Links, laravel.routing.RouteTable.Live, Urls.Live(site()) } {
+        assert to("/") == "http://example.com:8000"
+        assert to("users/") == "http://example.com:8000/users"
+        assert to("/?page=2") == "http://example.com:8000?page=2"
+        assert to("mailto:taylor@example.com") == "mailto:taylor@example.com"
+    }
+}
+
+test "named routes fill their parameters" {
+    provide { Links, laravel.routing.RouteTable.Live, Urls.Live(site()) } {
+        assert route("home")? == to("/")
+        assert route("home", [("page", "2")])? == to("/?page=2")
+        assert route("user", [("user", "a/b"), ("tab", "open orders")])? == "http://example.com:8000/users/a%2Fb?tab=open+orders"
+        assert route("file", positional(["a/../../admin"]))? == "http://example.com:8000/files/a/%2E%2E/%2E%2E/admin"
+        assert route("cafe")? == "http://example.com:8000/caf%C3%A9%20menu/%7Bx%7D"
+        assert route("archive")? == "http://example.com:8000/archive"
+        assert route("archive", positional(["2026"]))? == "http://example.com:8000/archive/2026"
+        assert route("archive", positional(["2026", "10"]))? == "http://example.com:8000/archive/2026/10"
+        assert route("archive", positional(["2026", ""]))? == "http://example.com:8000/archive/2026"
+        assert route("page", [("account", "acme")])? == "http://acme.example.com:8000/posts"
+        assert route("page", positional(["acme", "2"]))? == "http://acme.example.com:8000/posts/2"
+        assert route("page", [("account", "acme"), ("tab", "all")])? == "http://acme.example.com:8000/posts?tab=all"
+    }
+}
+
+test "routes that can't be filled say why" {
+    provide { Links, laravel.routing.RouteTable.Live, Urls.Live(site()) } {
+        assert built("page", []) == "missing parameter `account` for `page` ({account}.example.com/posts/{page?})"
+        assert built("page", [("account", "evil.com")]) == "parameter `account` for `page` ({account}.example.com/posts/{page?}) can't be filled: `evil.com` isn't a single host label"
+        assert built("comment", positional(["1", "2"])) == "unused parameter `2` for `comment` (/comments/{comment})"
+        assert built("comment", positional([""])) == "missing parameter `comment` for `comment` (/comments/{comment})"
+        assert built("archive", positional(["", "10"])) == "parameter `month` for `archive` (/archive/{year?}/{month?}) can't be filled while `year` before it is left out"
+        assert built("twice", []).contains("names more than one route")
+        assert built("nowhere", []).contains("no route is named `nowhere`")
+    }
+}
+
+test "requests build urls on the address the client used" {
+    provide { Links, laravel.routing.RouteTable.Live, Urls.Live(site()) } {
+        let request = laravel.http.Request.new(.Get, "/").with_header("host", "shop.test")
+        assert request.url_to("/cart") == "http://shop.test/cart"
+        assert request.route_url("page", [("account", "acme")])? == "http://acme.example.com/posts"
+    }
+}

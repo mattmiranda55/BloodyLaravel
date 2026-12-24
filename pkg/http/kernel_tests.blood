@@ -1,34 +1,143 @@
 namespace laravel.http
 
 priv layer Web: Routes {
-    fn map(mut route: Router) {
+    fn map(mut route: laravel.routing.Router) {
+        route.health = "/up"
         route.get("/", "home")
+        route.get("/users/{user}", "show")
+        route.post("/users", "store")
+        route.add(laravel.routing.Route.post("/tiny", "store").limit_body(10))
         route.get("/missing", "missing")
+        route.get("/broken", "broken")
+        route.get("/away", "away")
+        route.get("/file", "file")
+        route.redirect("/old/{user}", "/users/{user}")
+        route.api { route => route.get("/items/{item}", "item") }
     }
 }
 
 priv layer Pages: Handlers {
-    fn call(action: str, mut request: http.Request) -> http.Response fails { laravel.Error } {
+    fn call(action: str, mut request: Request) -> Response fails { laravel.Error } {
         match action {
-            "home" => http.Response.text(200, "Welcome")
-            _ => fail laravel.abort(404)
+            "home" => Response.text("Welcome").with_header("x-peer", "a").with_cookie(laravel.cookie.Cookie.new("seen", "yes"))
+            "show" => Response.text("user ${request.params[0].1}")
+            "store" => Response.text(request.text("name") ?? "")
+            "missing" => fail laravel.abort(404)
+            "broken" => fail laravel.Error.msg("the database is on fire")
+            "away" => Redirect.route("show", [("user", "a b"), ("tab", "1")])
+            "file" => Response.file("/files/hello.txt")
+            _ => fail laravel.Error.msg("no handler for `$action`")
         }
     }
 }
 
 priv layer Stamp: Kernel needs { Kernel } {
-    fn handle(route: Route, mut request: http.Request) -> http.Response {
-        Kernel.handle(route, mut request).with_added_header("x-action", route.action)
+    fn handle(mut request: Request) -> Response {
+        let action = match request.current_route() {
+            .Some(route) => route.action.clone()
+            .None => "none"
+        }
+        Kernel.handle(mut request).with_header("x-action", action)
     }
 }
 
+priv bundle TestApp = {
+    Web, Pages, Views.None, Streams.None, laravel.routing.RouteTable.Live, std.sys.MemFs, laravel.errors.Reporter.Fake,
+    App,
+}
+
 test "a request runs through middleware to its handler" {
-    provide { Web, Pages, Kernel.Dispatch, Stamp, App } {
+    provide { TestApp, Kernel.Dispatch, Stamp, Kernel.Routing, laravel.errors.Errors.Live(laravel.config.App {}) } {
         let ok = http.call_req(http.TestReq.get("/"))
         assert ok.status == 200
         assert ok.body_text()? == "Welcome"
         assert (ok.header("x-action") ?? "") == "home"
-        assert http.call(.Get, "/missing").status == 404
-        assert http.call(.Get, "/nowhere").status == 404
+        assert (ok.header("content-type") ?? "") == "text/plain; charset=utf-8"
+        assert (ok.header("set-cookie") ?? "").starts_with("seen=yes")
+        assert http.call_req(http.TestReq.get("/users/7/")).body_text()? == "user 7"
+    }
+}
+
+test "refused requests get error pages" {
+    provide { TestApp, Kernel.Dispatch, Stamp, Kernel.Routing, laravel.errors.Errors.Live(laravel.config.App {}) } {
+        let page = http.call_req(http.TestReq.get("/missing"))
+        assert page.status == 404
+        assert page.body_text()?.contains("<strong>404</strong><span>Not Found</span>")
+        assert (page.header("x-action") ?? "") == "missing"
+        assert http.call_req(http.TestReq.get("/nowhere")).status == 404
+        laravel.errors.assert_nothing_reported()
+        let refused = http.call_req(http.TestReq.delete("/users/1"))
+        assert refused.status == 405
+        assert (refused.header("allow") ?? "") == "GET, HEAD"
+        let options = http.call_req(http.TestReq.options("/users"))
+        assert options.status == 200
+        assert (options.header("allow") ?? "") == "POST"
+        let long = http.call_req(http.TestReq.post("/tiny").header("content-type", "application/x-www-form-urlencoded").body_text("name=abcdefgh"))
+        assert long.status == 413
+    }
+}
+
+test "api routes and json clients get json errors" {
+    provide { TestApp, Kernel.Dispatch, Stamp, Kernel.Routing, laravel.errors.Errors.Live(laravel.config.App {}) } {
+        let missing = http.call_req(http.TestReq.get("/api/nowhere"))
+        assert missing.status == 404
+        assert missing.body_text()? == "{\"message\":\"Not Found\"}"
+        assert http.call_req(http.TestReq.post("/api/items/1")).body_text()? == "{\"message\":\"Method Not Allowed\"}"
+        let asked = http.call_req(http.TestReq.get("/broken").header("accept", "application/json"))
+        assert asked.status == 500
+        assert asked.body_text()? == "{\"message\":\"Server Error\"}"
+        laravel.errors.assert_reported("the database is on fire")
+    }
+}
+
+test "the debug page shows a server error's details but no credentials" {
+    provide { TestApp, Kernel.Dispatch, Stamp, Kernel.Routing, laravel.errors.Errors.Live(laravel.config.App { debug: true }) } {
+        let request = http.TestReq.get("/broken").header("authorization", "Bearer hunter2").header("x-tenant", "<acme>")
+        let page = http.call_req(request).body_text()?
+        assert page.contains("the database is on fire")
+        assert page.contains("&lt;acme&gt;")
+        assert !page.contains("hunter2")
+        assert http.call_req(http.TestReq.get("/missing")).body_text()?.contains("<strong>404</strong>")
+        let json = http.call_req(http.TestReq.get("/broken").header("accept", "application/json")).body_text()?
+        assert json == "{\"message\":\"the database is on fire\",\"causes\":[]}"
+    }
+}
+
+test "redirects go to routes on the address the client used" {
+    provide { TestApp, Kernel.Dispatch, Stamp, Kernel.Routing, laravel.errors.Errors.Live(laravel.config.App {}) } {
+        let away = http.call_req(http.TestReq.get("/away").host("shop.test:8080"))
+        assert away.status == 302
+        assert (away.header("location") ?? "") == "http://shop.test:8080/users/a%20b?tab=1"
+        let sent = http.call_req(http.TestReq.get("/old/a%2Fb"))
+        assert sent.status == 302
+        assert (sent.header("location") ?? "") == "/users/a%2Fb"
+    }
+}
+
+test "health checks answer before middleware" {
+    provide { TestApp, Kernel.Dispatch, Stamp, Kernel.Routing, laravel.errors.Errors.Live(laravel.config.App {}) } {
+        let up = http.call_req(http.TestReq.get("/up"))
+        assert up.status == 200
+        assert up.body_text()?.contains("Application up")
+        assert up.header("x-action") is .None
+        assert http.call_req(http.TestReq.post("/up")).status == 404
+    }
+}
+
+test "files answer ranges and conditional requests" {
+    provide { TestApp, Kernel.Dispatch, Stamp, Kernel.Routing, laravel.errors.Errors.Live(laravel.config.App {}) } {
+        assert http.call_req(http.TestReq.get("/file")).status == 404
+        std.sys.Fs.make_dir_all("/files")?
+        std.sys.Fs.write("/files/hello.txt", text_bytes("hello world"))?
+        let whole = http.call_req(http.TestReq.get("/file"))
+        assert whole.status == 200
+        assert whole.body_text()? == "hello world"
+        assert (whole.header("content-type") ?? "") == "text/plain; charset=utf-8"
+        let part = http.call_req(http.TestReq.get("/file").header("range", "bytes=0-4"))
+        assert part.status == 206
+        assert part.body_text()? == "hello"
+        assert (part.header("content-range") ?? "") == "bytes 0-4/11"
+        let etag: str = (whole.header("etag") ?? "missing").to_owned()
+        assert http.call_req(http.TestReq.get("/file").header("if-none-match", etag)).status == 304
     }
 }

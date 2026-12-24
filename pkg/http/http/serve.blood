@@ -1,0 +1,48 @@
+/// Reading the files that responses name.
+namespace laravel.http
+
+/// Reads a file response's file. Answers ranges and conditional requests, and keeps the status and
+/// headers the response already has. A missing file is a 404.
+pub fn serve_file_content(move response: Response, req: http.Request) -> Response needs { std.sys.Fs } fails { laravel.Error } {
+    let .File { file } = response.content.clone() else { return response }
+    let name = std.path.file_name(file.path) catch { std.NotFound => fail laravel.abort(404) }
+    if file.download || file.name is .Some(_) {
+        let shown = file.name.clone() ?? name.clone()
+        response.set_header("content-disposition", content_disposition(if file.download { "attachment" } else { "inline" }, shown))
+    }
+    if req.method() is .Get | .Head {
+        let parent = std.path.parent(file.path) ?? "."
+        let options = http.FileOptions { index: .None, symlinks: .WithinRoot, max_buffered_bytes: std.u64.MAX }
+        let served = http.serve_file(std.path.OsPath.from_str(if parent.len() == 0 { "." } else { parent }), laravel.url.encode_segment(name), req, options)
+        if served.status == 404 || served.status >= 500 { fail laravel.abort(served.status) }
+        response = in_place_of(move response, move served)
+    } else {
+        let bytes = std.sys.Fs.read(file.path) catch { std.sys.IoError { .. } => fail laravel.abort(404) }
+        response.content = .Bytes { value: bytes }
+        if response.header("content-type") is .None { response.set_header("content-type", std.mime.from_path(name) ?? "application/octet-stream") }
+    }
+    if file.delete_after_send {
+        std.sys.Fs.remove(file.path) catch { std.sys.IoError { kind, .. } => fail laravel.Error.msg("the file sent to the client can't be deleted: $kind") }
+    }
+    response
+}
+
+priv fn in_place_of(move response: Response, move served: http.Response) -> Response {
+    let http.Response { status, content_type, headers, body } = move served
+    if status != 200 { response.status = status }
+    if response.header("content-type") is .None && content_type.len() > 0 { response.set_header("content-type", content_type) }
+    for line in headers.split("\r\n") {
+        let colon = std.text.find_byte_in(line, 0, line.len(), ':')
+        if colon >= line.len() { continue }
+        let name = line[0..colon].clone()
+        let value = line[colon + 1..].clone()
+        if response.header(name) is .None { response.set_header(name, value.trim()) }
+    }
+    response.content = match move body {
+        .Empty => .Empty
+        .SizedEmpty(size) => .Unsent { size }
+        .Text(value) => .Text { value }
+        .Bytes(value) => .Bytes { value }
+    }
+    response
+}

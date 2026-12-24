@@ -1,0 +1,51 @@
+/// The built-in error pages.
+namespace laravel.errors
+
+priv const STYLE: str = ".laravel-error,.laravel-error *{box-sizing:border-box}.laravel-error{position:fixed;inset:0;overflow:auto;z-index:2147483647;font:15px/1.6 ui-sans-serif,system-ui,-apple-system,sans-serif;background:#fafaf9;color:#1c1917;text-align:left}.laravel-error .center{min-height:100%;display:flex;align-items:center;justify-content:center;gap:1rem;color:#78716c;font-size:1.1rem}.laravel-error .center strong{color:#1c1917;padding-right:1rem;border-right:1px solid #d6d3d1}@media (prefers-color-scheme:dark){.laravel-error{background:#0c0a09;color:#e7e5e4}.laravel-error .center strong{color:#fafaf9}}"
+
+priv const DEBUG_STYLE: str = ".laravel-error main{max-width:72rem;margin:0 auto;padding:3rem 1.5rem}.laravel-error h1{margin:0;font-size:1.9rem;overflow-wrap:anywhere}.laravel-error h2{margin:2.5rem 0 .5rem;font-size:1.1rem}.laravel-error .status{color:#e11d48;font-weight:500}.laravel-error .message{font-size:1.25rem;overflow-wrap:anywhere}.laravel-error .url,.laravel-error dl,.laravel-error ol{font:.85rem/1.5 ui-monospace,monospace;overflow-wrap:anywhere}.laravel-error dl{margin:0}.laravel-error dl div{display:flex;flex-wrap:wrap;justify-content:space-between;gap:1rem;padding:.5rem 0;border-bottom:2px dotted #d6d3d1}.laravel-error dt{color:#78716c;text-transform:uppercase}.laravel-error dd{margin:0;max-width:70%}"
+
+/// The page for a status: its code and a short message.
+pub fn simple_page(status: u16, message: str) -> str {
+    let title = "$status ${laravel.view.escape(laravel.reason(status))}"
+    let body = "<div class=\"center\"><strong>$status</strong><span>${laravel.view.escape(message)}</span></div>"
+    page(title, "body{margin:0}$STYLE", body)
+}
+
+/// The page developers see for a server error: the error, its causes, and the request. It leaves out
+/// cookies and credentials.
+pub fn debug_page(error: laravel.Error, request: laravel.http.Request) -> str {
+    let kind = if error.kind.len() > 0 { error.kind.clone() } else { "laravel.Error" }
+    let body = "<main><p class=\"status\">${error.status} ${laravel.view.escape(laravel.reason(error.status))}</p>"
+    body.push("<h1>${laravel.view.escape(kind)}</h1><p class=\"message\">${laravel.view.escape(error.message)}</p>")
+    body.push("<p class=\"url\">${laravel.routing.method_name(request.method)} ${laravel.view.escape(request.full_url())}</p>")
+    if error.causes.len() > 0 {
+        body.push("<h2>Caused by</h2><ol>")
+        for cause in error.causes { body.push("<li>${laravel.view.escape(cause)}</li>") }
+        body.push("</ol>")
+    }
+    let headers: Vec<(str, str)> = []
+    for (name, value) in request.headers {
+        if name != "cookie" && name != "authorization" && name != "proxy-authorization" { headers.push((name.clone(), value.clone())) }
+    }
+    push_rows(mut body, "Headers", headers)
+    if request.matched is .Some(route) {
+        push_rows(mut body, "Routing", [("Handler", route.target_name()), ("URI", route.uri.clone())])
+        push_rows(mut body, "Routing parameters", request.params)
+    }
+    body.push("</main>")
+    page(laravel.view.escape(error.message), "body{margin:0}$STYLE$DEBUG_STYLE", body)
+}
+
+priv fn page(title: str, style: str, body: str) -> str {
+    "<!DOCTYPE html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width, initial-scale=1\"><title>$title</title><style>$style</style></head><body><div class=\"laravel-error\">$body</div></body></html>"
+}
+
+priv fn push_rows(mut body: str, title: str, rows: Vec<(str, str)>) {
+    if rows.len() == 0 { return }
+    body.push("<h2>$title</h2><dl>")
+    for (name, value) in rows {
+        body.push("<div><dt>${laravel.view.escape(name)}</dt><dd>${laravel.view.escape(value)}</dd></div>")
+    }
+    body.push("</dl>")
+}

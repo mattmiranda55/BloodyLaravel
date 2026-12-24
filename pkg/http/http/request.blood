@@ -120,7 +120,7 @@ pub fn Request.bearer_token(request: Request) -> Option<str> {
 pub fn Request.cookie(request: Request, name: str) -> Option<str> {
     for (header, value) in request.headers {
         if header == "cookie" {
-            if http.Cookie.get(value, name) is .Some(found) { return .Some(decode_cookie(found)) }
+            for (own, found) in laravel.cookie.parse(value) { if own == name { return .Some(found.clone()) } }
         }
     }
     .None

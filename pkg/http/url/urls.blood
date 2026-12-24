@@ -1,0 +1,50 @@
+/// URLs of the application: `laravel.url.to("/about")` and `laravel.url.route("posts.show", [("post", "1")])`.
+///
+/// They start with `APP_URL`. In a handler, [[Request.route_url]] starts with the address the
+/// client used.
+namespace laravel.url
+
+/// Knows the application's routes, address and signing keys.
+pub shareable service Urls {
+    fn app() -> laravel.config.App
+    fn destination(name: str, params: Vec<(str, str)>, origin: str) -> Destination fails { laravel.Error }
+}
+
+/// Builds URLs from the application's routes and its `app` configuration.
+pub layer Urls.Live(move config: laravel.config.App): Urls needs { laravel.routing.RouteTable } {
+    fn app() -> laravel.config.App { config.clone() }
+    fn destination(name: str, params: Vec<(str, str)>, origin: str) -> Destination fails { laravel.Error } {
+        laravel.routing.RouteTable.destination(name, params, origin)?
+    }
+}
+
+/// The absolute URL of a path. Whole URLs, fragments and `mailto:` links stay as they are.
+pub fn to(path: str) -> str needs { Urls } { join(Urls.app().url, path) }
+
+/// The absolute URL of the route named `name`. See `Table.destination` for how `params` fill it.
+pub fn route(name: str, params: Vec<(str, str)> = []) -> str needs { Urls } fails { laravel.Error } {
+    Urls.destination(name, params, Urls.app().url)?.url()
+}
+
+/// [[to]], on the address the client used.
+pub fn laravel.http.Request.url_to(request: laravel.http.Request, path: str) -> str { join(request.origin(), path) }
+
+/// [[route]], on the address the client used.
+pub fn laravel.http.Request.route_url(request: laravel.http.Request, name: str, params: Vec<(str, str)> = []) -> str needs { Urls } fails { laravel.Error } {
+    Urls.destination(name, params, request.origin())?.url()
+}
+
+/// Joins a path to an origin.
+pub fn join(origin: str, path: str) -> str {
+    if is_url(path) { return path.clone() }
+    let mark = std.text.find_byte_in(path, 0, path.len(), '?')
+    let before = path[0..mark].clone()
+    let trimmed = before.trim_matches("/")
+    let slash = if trimmed.len() > 0 { "/" } else { "" }
+    "$origin$slash$trimmed${path[mark..]}"
+}
+
+priv fn is_url(path: str) -> bool {
+    for prefix in ["#", "//", "http://", "https://", "mailto:", "tel:", "sms:"] { if path.starts_with(prefix) { return true } }
+    false
+}

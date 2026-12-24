@@ -11,8 +11,8 @@ pub struct Router {
     pub attributes: RouteGroup = RouteGroup {}
     /// Where API routes start.
     pub api_prefix: str = "/api"
-    /// The path that reports whether the application is up. Empty for none.
-    pub health: str = "/up"
+    /// The path that answers health checks before any middleware runs, such as `/up`. Empty for none.
+    pub health: str = ""
 }
 
 /// What the routes in a group share.

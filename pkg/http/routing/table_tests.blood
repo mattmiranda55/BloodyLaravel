@@ -227,7 +227,7 @@ test "conflicts and malformed routes fail at startup" {
     assert startup_error { route =>
         route.group(RouteGroup { domain: "{account}.example.com" }) { route => route.get("/{account}", "a") }
     }.contains("both the domain and path")
-    assert startup_error { route => route.get("/up", "a") }.contains("since the health check answers `/up`")
+    assert startup_error { route => route.health = "/up"; route.get("/up", "a") }.contains("since the health check answers `/up`")
 }
 
 test "redirects a route can't fill fail at startup" {

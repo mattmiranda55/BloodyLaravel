@@ -7,8 +7,10 @@ pub enum Content {
     Empty
     Text { value: str }
     Bytes { value: Vec<u8> }
-    /// A file, which the `ServeFiles` layer reads.
+    /// A file, which [[App]] reads.
     File { file: FileContent }
+    /// A body of `size` bytes that isn't sent, for a `HEAD` request.
+    Unsent { size: u64 }
     /// Chunks the application's [[Streams]] layer writes, by name.
     Stream { stream: StreamContent }
 }
@@ -32,7 +34,7 @@ pub struct Response {
     pub status: u16 = 200
     /// Header names are lowercase.
     pub headers: Vec<(str, str)> = []
-    pub cookies: Vec<Cookie> = []
+    pub cookies: Vec<laravel.cookie.Cookie> = []
     pub content: Content = .Empty
     pub location: Location = .None
     /// Query parameters and a fragment to add to `location`.
@@ -141,21 +143,21 @@ pub fn is_header_value(value: str) -> bool {
 }
 
 /// Sets a cookie, in place of one with the same name, path and domain.
-pub fn Response.with_cookie(move response: Response, move cookie: Cookie) -> Response {
+pub fn Response.with_cookie(move response: Response, move cookie: laravel.cookie.Cookie) -> Response {
     response.set_cookie(move cookie)
     response
 }
 
 /// Sets a cookie, in place of one with the same name, path and domain.
-pub fn Response.set_cookie(mut response: Response, move cookie: Cookie) {
+pub fn Response.set_cookie(mut response: Response, move cookie: laravel.cookie.Cookie) {
     response.cookies.retain { c => c.name != cookie.name || c.path != cookie.path || c.domain != cookie.domain }
     response.cookies.push(move cookie)
 }
 
 /// Drops the browser's cookie named `name`. For a cookie with its own path or domain, pass
-/// [[Cookie.removal]] to [[Response.with_cookie]].
+/// `Cookie.removal` to [[Response.with_cookie]].
 pub fn Response.without_cookie(move response: Response, name: str) -> Response {
-    response.set_cookie(Cookie.new(name, "").removal())
+    response.set_cookie(laravel.cookie.Cookie.removal(name))
     response
 }
 
@@ -216,6 +218,8 @@ pub fn Response.body_text(response: Response) -> Option<str> {
             let text = std.text.from_utf8_slice(value) ?? return .None
             .Some(text)
         }
-        .File { .. } | .Stream { .. } => .None
+        .File { .. } | .Unsent { .. } | .Stream { .. } => .None
     }
 }
+
+priv fn is_token(name: str) -> bool { name.len() > 0 && http.token_end(name, 0, name.len()) == name.len() }

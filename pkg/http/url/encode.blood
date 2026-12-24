@@ -40,3 +40,19 @@ pub fn decode(text: str) -> Option<str> {
     std.url.decode_segment(text, mut decoded) ?? return .None
     .Some(decoded)
 }
+
+/// Encodes literal route text for a URL: spaces, control characters, non-ASCII and
+/// `" # < > ? ^ \` { }` only.
+pub fn encode_text(text: str) -> str {
+    let encoded = ""
+    let bytes: [u8] = text
+    for i in 0..bytes.len() {
+        let byte = bytes[i]
+        let special = byte == '"' || byte == '#' || byte == '<' || byte == '>' || byte == '?' || byte == '^' || byte == 0x60 || byte == '{' || byte == '}'
+        if byte <= ' ' || byte >= 0x7F || special {
+            encoded.push("%")
+            encoded.push_hex_u64_upper(byte.to_u64(), 2)
+        } else { encoded.push(text[i..i + 1]) }
+    }
+    encoded
+}

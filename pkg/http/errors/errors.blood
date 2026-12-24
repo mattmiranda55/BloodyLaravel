@@ -1,0 +1,71 @@
+/// How the application renders errors.
+///
+/// Errors render as JSON for clients that expect it and for API routes, and as an HTML page
+/// otherwise. With `APP_DEBUG` on, server errors show their details. An application changes any of
+/// this with its own [[Errors]] layer.
+namespace laravel.errors
+
+/// Hooks around error handling. Each has a default, so a layer defines only what it changes.
+pub service Errors {
+    /// Whether server errors show their details.
+    fn debug() -> bool { false }
+    /// Renders an error in place of the default page.
+    fn render(error: laravel.Error, request: laravel.http.Request) -> Option<laravel.http.Response> { .None }
+    /// Adjusts every rendered error.
+    fn respond(move response: laravel.http.Response, error: laravel.Error, request: laravel.http.Request) -> laravel.http.Response { response }
+    /// Fields never put in the session as old input, besides passwords.
+    fn dont_flash() -> Vec<str> { [] }
+}
+
+/// The defaults, showing details when `APP_DEBUG` is on.
+pub layer Errors.Live(move app: laravel.config.App): Errors {
+    fn debug() -> bool { app.debug }
+}
+
+/// Turns a response that carries an error into its page. Reports server errors.
+pub fn finish(move response: laravel.http.Response, request: laravel.http.Request) -> laravel.http.Response needs { Errors, Reporter } {
+    let .Some(error) = response.error.clone() else { return response }
+    let _reported = report(error)
+    let page = Errors.render(error, request) ?? default_response(error, request, Errors.debug())
+    page = Errors.respond(move page, error, request)
+    // Headers that middleware or the error set, such as `Allow`, unless the page has its own.
+    for (name, value) in response.headers { add_missing(mut page, name, value) }
+    for (name, value) in error.headers { add_missing(mut page, name, value) }
+    for cookie in response.cookies { page.set_cookie(cookie.clone()) }
+    page
+}
+
+priv fn add_missing(mut page: laravel.http.Response, name: str, value: str) {
+    if page.header(name) is .None && !name.eq_ignore_ascii_case("content-type") { page.set_header(name, value) }
+}
+
+/// The page or JSON for an error.
+pub fn default_response(error: laravel.Error, request: laravel.http.Request, debug: bool) -> laravel.http.Response {
+    let message = public_message(error, debug)
+    if wants_json(request) { return error_json(error, message, debug).with_status(error.status) }
+    if debug && error.status >= 500 { return laravel.http.Response.html(debug_page(error, request)).with_status(error.status) }
+    let shown = if error.status == 403 { message } else { laravel.reason(error.status) }
+    laravel.http.Response.html(simple_page(error.status, shown)).with_status(error.status)
+}
+
+/// Whether the client gets JSON errors: it expects JSON, or an API route refused it.
+pub fn wants_json(request: laravel.http.Request) -> bool {
+    if request.expects_json() { return true }
+    match request.matched {
+        .Some(route) => route.group == .Api
+        .None => false
+    }
+}
+
+priv fn error_json(error: laravel.Error, message: str, debug: bool) -> laravel.http.Response {
+    let body = std.json.object()
+    body.push("message", std.json.Value.Str { value: message.clone() })
+    if error.errors.len() > 0 { body.push("errors", laravel.http.errors_json(error.errors)) }
+    if debug && error.status >= 500 {
+        if error.kind.len() > 0 { body.push("error", std.json.Value.Str { value: error.kind.clone() }) }
+        let causes = std.buf.new<std.json.Value>()
+        for cause in error.causes { causes.push(std.json.Value.Str { value: cause.clone() }) }
+        body.push("causes", std.json.Value.List { items: causes })
+    }
+    laravel.http.Response.json(body.finish())
+}

@@ -37,10 +37,10 @@ test "vary lists each header once" {
 
 test "replacing a cookie keeps other names, paths and domains" {
     let response = Response.text("")
-        .with_cookie(Cookie.new("theme", "light"))
-        .with_cookie(Cookie { name: "theme", value: "admin", path: .Some("/admin") })
-        .with_cookie(Cookie { name: "theme", value: "other", domain: .Some("other.com") })
-        .with_cookie(Cookie.new("theme", "dark"))
+        .with_cookie(laravel.cookie.Cookie.new("theme", "light"))
+        .with_cookie(laravel.cookie.Cookie { name: "theme", value: "admin", path: .Some("/admin") })
+        .with_cookie(laravel.cookie.Cookie { name: "theme", value: "other", domain: .Some("other.com") })
+        .with_cookie(laravel.cookie.Cookie.new("theme", "dark"))
     assert [cookie.value.clone() for cookie in response.cookies] == ["admin", "other", "dark"]
     let removed = response.without_cookie("theme")
     assert removed.cookies.len() == 3

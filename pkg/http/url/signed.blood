@@ -1,0 +1,93 @@
+/// Signed URLs, which stop working when anyone changes them.
+///
+/// The signature is Laravel's: `APP_KEY` signs the whole URL, and `expires` limits how long it lasts.
+namespace laravel.url
+
+/// The URL of a route, signed so that `ValidateSignature` accepts only this URL.
+pub fn signed_route(name: str, params: Vec<(str, str)> = []) -> str needs { Urls } fails { laravel.Error } {
+    let app = Urls.app()
+    sign_path(app, signable(name, params, app.url)?)?
+}
+
+/// A signed URL that stops working at `expires`.
+pub fn temporary_signed_route(name: str, expires: laravel.time.Moment, params: Vec<(str, str)> = []) -> str needs { Urls, std.sys.Clock } fails { laravel.Error } {
+    let app = Urls.app()
+    let destination = signable(name, params, app.url)?
+    let separator = if destination.path.contains("?") { "&" } else { "?" }
+    destination.path.push("${separator}expires=${expires.time().seconds()}")
+    sign_path(app, destination)?
+}
+
+priv fn signable(name: str, params: Vec<(str, str)>, origin: str) -> Destination needs { Urls } fails { laravel.Error } {
+    for (key, _) in params {
+        if key == "signature" || key == "expires" {
+            fail laravel.Error.msg("`$key` is reserved in signed URLs: give the parameter another name")
+        }
+    }
+    Urls.destination(name, params, origin)?
+}
+
+/// Signs a URL with the application's key.
+pub fn sign_path(app: laravel.config.App, destination: Destination) -> str fails { laravel.Error } {
+    let key = app.key.clone() ?? ""
+    if key.len() == 0 { fail laravel.Error.msg("URLs can't be signed without an `APP_KEY`: run `artisan key:generate`") }
+    let mark = std.text.find_byte_in(destination.path, 0, destination.path.len(), '?')
+    let path = destination.path[0..mark]
+    let query = if mark < destination.path.len() { destination.path[mark + 1..] } else { "" }
+    let signature = laravel.crypt.hmac.sign(key, payload(destination.origin, path, query))
+    let before = if mark < destination.path.len() { "$query&" } else { "" }
+    Destination { origin: destination.origin.clone(), path: "$path?${before}signature=$signature" }.url()
+}
+
+/// Whether a URL is signed, unchanged and still valid at `now`. Fails with 403 otherwise.
+///
+/// `ignore` names query parameters that may be added or changed, besides the application's own
+/// `signed_url_ignore`.
+pub fn check_signature(app: laravel.config.App, origin: str, path: str, query: str, ignore: Vec<str>, now: i64) fails { laravel.Error } {
+    let signatures: Vec<str> = []
+    let expiries: Vec<str> = []
+    let signed: Vec<str> = []
+    for part in query.split("&") {
+        let mark = std.text.find_byte_in(part, 0, part.len(), '=')
+        let name = decode_field(part[0..mark])
+        let value = if mark < part.len() { decode_field(part[mark + 1..]) } else { "" }
+        // The expiry is always signed, so ignoring it can't extend a link's life.
+        if name == "signature" {
+            signatures.push(value)
+        } else if name == "expires" {
+            expiries.push(value)
+            signed.push(part.clone())
+        } else if !ignore.contains(name) && !app.signed_url_ignore.contains(name) {
+            signed.push(part.clone())
+        }
+    }
+    // One signature and at most one expiry, so that no two readers can disagree about them.
+    if signatures.len() != 1 || expiries.len() > 1 { fail incorrect() }
+    if !is_signed_by(app, payload(origin, path, std.text.join(signed, "&")), signatures[0]) { fail incorrect() }
+    for expires in expiries {
+        let until = std.num.parse_u64(expires) ?? fail incorrect()
+        if now > 0 && now.to_u64() > until { fail laravel.abort_with(403, "This link has expired.") }
+    }
+}
+
+priv fn incorrect() -> laravel.Error { laravel.abort_with(403, "Invalid signature.") }
+
+priv fn is_signed_by(app: laravel.config.App, message: str, signature: str) -> bool {
+    let keys = app.previous_keys.clone()
+    if app.key is .Some(key) { keys.push(key.clone()) }
+    for key in keys { if key.len() > 0 && laravel.crypt.hmac.verify(key, message, signature) { return true } }
+    false
+}
+
+priv fn decode_field(text: str) -> str { decode(text.replace("+", " ")) ?? "" }
+
+// The host without case or a default port, and no slash at the end.
+priv fn payload(origin: str, path: str, query: str) -> str {
+    let host = origin.ascii_lower_str()
+    if host.starts_with("http://") && host.ends_with(":80") { host = host[0..host.len() - 3].clone() }
+    if host.starts_with("https://") && host.ends_with(":443") { host = host[0..host.len() - 4].clone() }
+    let url = "$host$path"
+    let end = url.len()
+    while end > 0 && std.text.byte(url, end - 1) == '/' { end -= 1 }
+    if query.len() == 0 { url[0..end].clone() } else { "${url[0..end]}?$query" }
+}

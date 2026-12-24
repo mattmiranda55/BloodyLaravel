@@ -145,7 +145,7 @@ priv fn without_optionals(segments: Vec<Segment>) -> Vec<Vec<Segment>> {
     paths
 }
 
-/// Finds the route for a request. `path` is as sent, and a slash at its end doesn't matter.
+/// Finds the route for a request. `path` is as sent, and slashes at its end don't matter.
 ///
 /// A domain's routes come before those of every host. `GET` routes answer `HEAD` too. When no
 /// route has the path, the closest fallback answers.
@@ -287,7 +287,8 @@ pub fn method_name(method: http.Method) -> str {
 priv fn split_path(path: str) -> Option<Vec<str>> {
     let bytes: [u8] = path
     let from: u64 = if bytes.len() > 0 && bytes[0] == '/' { 1 } else { 0 }
-    let to = if bytes.len() > from && bytes[bytes.len() - 1] == '/' { bytes.len() - 1 } else { bytes.len() }
+    let to = bytes.len()
+    while to > from && bytes[to - 1] == '/' { to -= 1 }
     let parts: Vec<str> = []
     if from >= to { return .Some(parts) }
     for part in path[from..to].clone().split("/") {
@@ -295,4 +296,33 @@ priv fn split_path(path: str) -> Option<Vec<str>> {
         parts.push(decoded)
     }
     .Some(parts)
+}
+
+/// The application's routes, compiled once when it starts.
+pub shareable service RouteTable {
+    fn find(method: http.Method, host: str, path: str) -> Match
+    /// The route at a [[Match]]'s index.
+    fn route(index: u64) -> Route
+    fn destination(name: str, params: Vec<(str, str)>, origin: str) -> laravel.url.Destination fails { laravel.Error }
+    fn list() -> Vec<RouteInfo>
+    /// The path of the health check, or nothing.
+    fn health() -> str
+}
+
+/// Compiles the routes [[laravel.http.Routes]] registers. Fails when any of them can't work.
+pub layer RouteTable.Live: RouteTable needs { laravel.http.Routes } fails { laravel.Error } {
+    let table: Table = compiled_routes()?
+    fn find(method: http.Method, host: str, path: str) -> Match { table.find(method, host, path) }
+    fn route(index: u64) -> Route { table.routes[index].clone() }
+    fn destination(name: str, params: Vec<(str, str)>, origin: str) -> laravel.url.Destination fails { laravel.Error } {
+        table.destination(name, params, origin)?
+    }
+    fn list() -> Vec<RouteInfo> { table.list() }
+    fn health() -> str { table.health.clone() }
+}
+
+priv fn compiled_routes() -> Table needs { laravel.http.Routes } fails { laravel.Error } {
+    let router = Router {}
+    laravel.http.Routes.map(mut router)
+    router.compile()?
 }

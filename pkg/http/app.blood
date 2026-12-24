@@ -1,0 +1,101 @@
+/// The edge of the application, where Blood's server meets the [[Kernel]].
+namespace laravel.http
+
+/// Serves [[Routes]] through the [[Kernel]] as a Blood `http.App`.
+///
+/// Bodies are sent whole, so an event stream arrives once it ends. `LiveApp` sends them as they
+/// are written.
+pub layer App: http.App needs { Kernel, laravel.routing.RouteTable, laravel.errors.Errors, laravel.errors.Reporter, Streams, std.sys.Fs } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } { accept_paths(mut b)? }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        let request = Request.from_http(req)
+        request.trim_path()
+        if answers_health(request) { return to_wire(Response.html(HEALTHY)) }
+        let response = resolve_location(Kernel.handle(mut request), request)
+        let served = serve_file_content(move response, req) catch { e => Response.failed(e) }
+        to_wire(laravel.errors.finish(move served, request))
+    }
+}
+
+// The kernel matches routes itself, after middleware that may change the method or the host. Blood's
+// router only has to let encoded slashes through, which it refuses in paths no route allows them in.
+fn accept_paths(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+    let pattern = ""
+    for depth in 1..=16u64 {
+        pattern.push("/{p$depth}")
+        b.add(.Get, pattern, depth.to_u32(), http.RoutePolicy { encoding: .Encoded })?
+    }
+}
+
+const HEALTHY: str = "<!DOCTYPE html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>Application up</title>\n<style>html{min-height:100%;background:linear-gradient(oklch(84.5% 0.143 164.978),#fff)}</style></head><body></body></html>"
+
+/// Drops the slashes a path ends with, so `/users/` is `/users`.
+pub fn Request.trim_path(mut request: Request) {
+    let end = request.path.len()
+    while end > 1 && std.text.byte(request.path, end - 1) == '/' { end -= 1 }
+    request.path = request.path[0..end].clone()
+}
+
+fn answers_health(request: Request) -> bool needs { laravel.routing.RouteTable } {
+    let health = laravel.routing.RouteTable.health()
+    health.len() > 0 && request.path == health && request.method is .Get | .Head
+}
+
+/// Works out where a redirect goes and sets its `Location`.
+pub fn resolve_location(move response: Response, request: Request) -> Response needs { laravel.routing.RouteTable } {
+    let url = match response.location {
+        .None => return response
+        .Url { url } => url.clone()
+        .Back => previous_url(request, .None)
+        .Route { name, params } => {
+            let destination = laravel.routing.RouteTable.destination(name, params, request.origin()) catch {
+                e => return Response.failed(e)
+            }
+            destination.url()
+        }
+    }
+    let target = response.finish_location(url)
+    response.set_header("location", target)
+    response.location = .None
+    response
+}
+
+/// The page the client came from: the `Referer` when it's on this site, then `fallback`, then the
+/// root.
+pub fn previous_url(request: Request, fallback: Option<str>) -> str {
+    let origin = request.origin()
+    if request.header("referer") is .Some(referer) {
+        if referer == origin || referer.starts_with("$origin/") || referer.starts_with("$origin?") { return referer.to_owned() }
+    }
+    fallback.clone() ?? "$origin/"
+}
+
+/// Writes a finished response for Blood's server.
+pub fn to_wire(move response: Response) -> http.Response needs { Streams } {
+    let Response { status, headers, cookies, content, .. } = move response
+    let body: http.Body = match move content {
+        .Empty | .File { .. } => .Empty
+        .Unsent { size } => .SizedEmpty(size)
+        .Text { value } => .Text(value)
+        .Bytes { value } => .Bytes(value)
+        .Stream { stream } => .Text(whole_stream(stream))
+    }
+    let wire = http.Response { status, content_type: "", headers: "", body }
+    for (name, value) in headers { wire = wire.with_added_header(name, value) }
+    for cookie in cookies {
+        if cookie.clone().with_defaults(laravel.cookie.Defaults {}).to_header() is .Some(line) { wire = wire.with_added_header("set-cookie", line) }
+    }
+    wire
+}
+
+// Everything a stream writes. A failure ends it there, since its first chunks may be sent already.
+priv fn whole_stream(stream: StreamContent) -> str needs { Streams } {
+    let text = ""
+    let step: u64 = 0
+    loop {
+        let more = Streams.next(stream.name, stream.input, step, mut text) ?? false
+        if !more { return text }
+        step += 1
+    }
+}

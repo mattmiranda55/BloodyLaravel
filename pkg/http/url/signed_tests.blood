@@ -1,0 +1,75 @@
+namespace laravel.url
+
+priv const KEY: str = "base64:2fl+Ktvkfl+Fuz4Qp/A75G2RTiWVA/ZoKZvp6fiiM10="
+
+// A URL that Laravel signed.
+priv const LARAVEL: str = "http://localhost/invoices/1?expires=2000000000&signature=f3721b4dfac03380e99b29a5e9cf416e4d307bfcec9972cfbc5d55bb419cdb7f"
+
+priv fn app() -> laravel.config.App { laravel.config.App { key: .Some(KEY) } }
+
+priv fn check(app: laravel.config.App, url: str, ignore: Vec<str>, now: i64) -> str {
+    let start = (url.find("://") ?? 0) + 3
+    let slash = std.text.find_byte_in(url, start, url.len(), '/')
+    let mark = std.text.find_byte_in(url, start, url.len(), '?')
+    let query = if mark < url.len() { url[mark + 1..].clone() } else { "" }
+    try {
+        check_signature(app, url[0..slash], url[slash..mark], query, ignore, now)?
+        "ok"
+    } catch { e => "${e.status} ${e.message}" }
+}
+
+test "laravel's signatures validate until they expire" {
+    assert check(app(), LARAVEL, [], 1900000000) == "ok"
+    assert check(app(), LARAVEL, [], 2000000000) == "ok"
+    assert check(app(), LARAVEL, [], 2000000001) == "403 This link has expired."
+}
+
+test "urls are signed as laravel does" {
+    assert sign_path(app(), Destination { origin: "http://localhost", path: "/invoices/1?expires=2000000000" })? == LARAVEL
+}
+
+test "changed urls are incorrect" {
+    for url in [
+        LARAVEL.replace("/1?", "/2?"), LARAVEL.replace("expires=2000000000", "expires=2100000000")
+        LARAVEL.replace("localhost", "evil.test"), LARAVEL.replace("http:", "https:"), "$LARAVEL&admin=1"
+        LARAVEL.replace("&signature=f3", "&signature=f4"), "http://localhost/invoices/1?expires=2000000000"
+        "$LARAVEL&signature=00", "http://localhost/invoices/1"
+    ] {
+        assert check(app(), url, [], 0) == "403 Invalid signature."
+    }
+}
+
+test "only ignored parameters may be added" {
+    assert check(app(), "$LARAVEL&utm_source=newsletter", [], 0) == "403 Invalid signature."
+    assert check(app(), "$LARAVEL&utm_source=newsletter", ["utm_source"], 0) == "ok"
+    assert check(laravel.config.App { signed_url_ignore: ["fbclid"], ..app() }, "$LARAVEL&fbclid=abc", [], 0) == "ok"
+    assert check(app(), LARAVEL.replace("expires=2000000000", "expires=2100000000"), ["expires"], 0) == "403 Invalid signature."
+    assert check(app(), "$LARAVEL&expires=1", ["expires"], 0) == "403 Invalid signature."
+}
+
+test "hosts are compared without case or default ports" {
+    assert check(app(), LARAVEL.replace("localhost", "LOCALHOST:80"), [], 0) == "ok"
+}
+
+test "previous keys validate" {
+    let rotated = laravel.config.App { key: .Some("base64:a-new-key"), previous_keys: [KEY], ..app() }
+    assert check(rotated, LARAVEL, [], 0) == "ok"
+}
+
+priv layer Invoices: laravel.http.Routes {
+    fn map(mut route: laravel.routing.Router) { route.get("/invoices/{invoice}", "invoice") }
+}
+
+test "signed routes need a key and leave the reserved names alone" {
+    provide { Invoices, laravel.routing.RouteTable.Live, Urls.Live(app()), std.sys.Clock.Fixed } {
+        assert check(app(), signed_route("invoice", [("invoice", "1")])?, [], 0) == "ok"
+        let temporary = temporary_signed_route("invoice", .At(laravel.time.Timestamp.from_seconds(2000000000)), [("invoice", "1")])?
+        assert temporary == LARAVEL
+        let problem = try { signed_route("invoice", [("invoice", "1"), ("expires", "9")])? } catch { e => e.message }
+        assert problem.contains("`expires` is reserved in signed URLs")
+    }
+    provide { Invoices, laravel.routing.RouteTable.Live, Urls.Live(laravel.config.App {}) } {
+        let problem = try { signed_route("invoice", [("invoice", "1")])? } catch { e => e.message }
+        assert problem.contains("without an `APP_KEY`")
+    }
+}

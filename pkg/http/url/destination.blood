@@ -1,0 +1,124 @@
+/// URLs of named routes.
+namespace laravel.url
+
+/// An absolute URL in two parts.
+@derive(Eq, Show)
+pub struct Destination {
+    pub origin: str
+    /// The path and query.
+    pub path: str
+}
+
+/// The whole URL. The root has no slash: `https://example.com`.
+pub fn Destination.url(destination: Destination) -> str {
+    if destination.path == "/" || destination.path.starts_with("/?") { return "${destination.origin}${destination.path[1..]}" }
+    "${destination.origin}${destination.path}"
+}
+
+/// Values for a route's parameters in order, such as `positional(["acme", "2"])`.
+pub fn positional(values: Vec<str>) -> Vec<(str, str)> { [("", value.clone()) for value in values] }
+
+/// The URL of the route named `name` on `origin`.
+///
+/// `params` fill its parameters by name. An empty name fills the next parameter in order. Names the
+/// route doesn't have become the query string, and an empty value counts as none.
+pub fn laravel.routing.Table.destination(
+    table: laravel.routing.Table, name: str, params: Vec<(str, str)>, origin: str,
+) -> Destination fails { laravel.Error } {
+    let route = table.only_route(name)?
+    let about = "`$name` (${route.domain}${route.uri})"
+    let given = params.clone()
+    let host_origin = origin.clone()
+    if route.domain.len() > 0 {
+        let host = fill_host(route.domain, mut given, about)?
+        host_origin = origin_on(host, origin)
+    }
+    let path = fill_path(route.uri, mut given, about)?
+    let query: Vec<(str, str)> = []
+    for (key, value) in given {
+        if key.len() == 0 { fail laravel.Error.msg("unused parameter `$value` for $about") }
+        query.push((key.clone(), value.clone()))
+    }
+    if query.len() > 0 { path.push("?${encode_query(query)}") }
+    Destination { origin: host_origin, path }
+}
+
+/// The only route named `name`. Routes for different methods may share a name and a path.
+pub fn laravel.routing.Table.only_route(table: laravel.routing.Table, name: str) -> laravel.routing.Route fails { laravel.Error } {
+    let found: Option<u64> = .None
+    for i in 0..table.routes.len() {
+        if table.routes[i].name != name || name.len() == 0 { continue }
+        let .Some(first) = found else {
+            found = .Some(i)
+            continue
+        }
+        if table.routes[first].uri != table.routes[i].uri || table.routes[first].domain != table.routes[i].domain {
+            fail laravel.Error.msg("`$name` names more than one route (${table.routes[first].domain}${table.routes[first].uri}, ${table.routes[i].domain}${table.routes[i].uri}): give each its own name")
+        }
+    }
+    let .Some(index) = found else { fail laravel.Error.msg("no route is named `$name`: `route:list` lists them") }
+    table.routes[index].clone()
+}
+
+// Takes the value for `name`, or the first one without a name.
+priv fn take(mut given: Vec<(str, str)>, name: str) -> str {
+    let found: Option<u64> = .None
+    for i in 0..given.len() {
+        if given[i].0 == name {
+            found = .Some(i)
+            break
+        }
+        if given[i].0.len() == 0 && found is .None { found = .Some(i) }
+    }
+    let .Some(index) = found else { return "" }
+    let (_, value) = given.remove(index) ?? return ""
+    value
+}
+
+priv fn fill_host(domain: str, mut given: Vec<(str, str)>, about: str) -> str fails { laravel.Error } {
+    let labels: Vec<str> = []
+    for label in laravel.routing.parse_domain(domain)? {
+        if !label.parameter {
+            labels.push(label.text.clone())
+            continue
+        }
+        let value = take(mut given, label.text)
+        if value.len() == 0 { fail laravel.Error.msg("missing parameter `${label.text}` for $about") }
+        if !laravel.routing.is_label(value) {
+            fail laravel.Error.msg("parameter `${label.text}` for $about can't be filled: `$value` isn't a single host label")
+        }
+        labels.push(value.ascii_lower_str())
+    }
+    std.text.join(labels, ".")
+}
+
+priv fn fill_path(uri: str, mut given: Vec<(str, str)>, about: str) -> str fails { laravel.Error } {
+    let path = ""
+    let omitted = ""
+    for segment in laravel.routing.parse_path(uri)? {
+        let .Some(parameter) = segment.parameter else {
+            path.push("/${encode_text(segment.text)}")
+            continue
+        }
+        let value = take(mut given, parameter.name)
+        if value.len() == 0 {
+            if !parameter.optional { fail laravel.Error.msg("missing parameter `${parameter.name}` for $about") }
+            if omitted.len() == 0 { omitted = parameter.name.clone() }
+            continue
+        }
+        if omitted.len() > 0 {
+            fail laravel.Error.msg("parameter `${parameter.name}` for $about can't be filled while `$omitted` before it is left out")
+        }
+        path.push("/${encode_text(segment.text)}")
+        path.push(if parameter.wildcard { encode_path(value) } else { encode_segment(value) })
+    }
+    if path.len() == 0 { "/" } else { path }
+}
+
+/// `origin` with another host. Keeps its scheme and port.
+pub fn origin_on(host: str, origin: str) -> str {
+    let start = (origin.find("://") ?? 0) + 3
+    let port = origin.len()
+    for i in start..origin.len() { if std.text.byte(origin, i) == ':' { port = i } }
+    "${origin[0..start]}$host${origin[port..]}"
+}

@@ -3,70 +3,79 @@
 /// Laravel for Rust stores handler closures in its router. Blood can't store a function that
 /// `needs` services, so a route holds the name of its action and the application's [[Handlers]]
 /// layer matches on it. Middleware is a layer that wraps [[Kernel]].
+///
+/// List middleware from the inside out. What stands before [[Kernel.Routing]] runs for matched
+/// routes, and what stands after it runs for every request:
+///
+/// ```blood
+/// provide { Web, Pages, RouteTable.Live, Kernel.Dispatch, Auth, Kernel.Routing, HandleCors, App } { .. }
+/// ```
 namespace laravel.http
 
-/// One registered route.
-@derive(Eq, Show)
-pub struct Route {
-    pub method: http.Method
-    pub uri: str
-    /// What [[Handlers.call]] matches on, such as `"users.show"`.
-    pub action: str
-    pub name: str = ""
-    pub middleware: Vec<str> = []
-}
-
-/// Collects an application's routes.
-pub struct Router { pub routes: Vec<Route> = [] }
-
-/// Registers `action` for `GET uri`.
-pub fn Router.get(mut router: Router, uri: str, action: str) {
-    router.routes.push(Route { method: .Get, uri: uri.clone(), action: action.clone(), name: action.clone() })
-}
-
 /// The application's routes.
-pub service Routes {
-    fn map(mut route: Router)
+pub shareable service Routes {
+    fn map(mut route: laravel.routing.Router)
 }
 
 /// The application's handlers, matched by a route's action.
 pub service Handlers {
-    fn call(action: str, mut request: http.Request) -> http.Response fails { laravel.Error }
+    fn call(action: str, mut request: Request) -> Response fails { laravel.Error }
 }
 
 /// Handles a request. Each middleware is a layer that `needs { Kernel }` and wraps it.
 pub service Kernel {
-    fn handle(route: Route, mut request: http.Request) -> http.Response
+    fn handle(mut request: Request) -> Response
 }
 
-/// The innermost kernel: calls the route's handler and turns a failure into a response.
-pub layer Kernel.Dispatch: Kernel needs { Handlers } {
-    fn handle(route: Route, mut request: http.Request) -> http.Response {
-        try { Handlers.call(route.action, mut request)? } catch {
-            e => http.Response.text(e.status, if e.status < 500 { e.message.clone() } else { laravel.reason(e.status) })
+/// Renders the views of `route.view(..)`.
+pub service Views {
+    fn render(name: str, request: Request) -> str fails { laravel.Error }
+}
+
+/// For applications without view routes.
+pub layer Views.None: Views {
+    fn render(name: str, request: Request) -> str fails { laravel.Error } {
+        fail laravel.Error.msg("the view `$name` can't be rendered: `Views.None` is provided")
+    }
+}
+
+/// The innermost kernel: runs what the route names and turns a failure into a response.
+pub layer Kernel.Dispatch: Kernel needs { Handlers, Views } {
+    fn handle(mut request: Request) -> Response {
+        let .Some(route) = request.matched.clone() else { return Response.failed(laravel.abort(404)) }
+        match route.target {
+            .Handler => try { Handlers.call(route.action, mut request)? } catch { e => Response.failed(e) }
+            .Redirect { to, status } => Redirect.to(laravel.routing.fill_destination(to, request.params)).with_status(status)
+            .View { name } => try { Response.html(Views.render(name, request)?) } catch { e => Response.failed(e) }
+            .NotFound => Response.failed(laravel.abort(404))
         }
     }
 }
 
-/// Serves [[Routes]] through the [[Kernel]] as a Blood `http.App`.
-pub layer App: http.App needs { Routes, Kernel } {
-    let table: Router = mapped()
-
-    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
-        for i in 0..table.routes.len() {
-            let route = table.routes[i].clone()
-            b.add(route.method, route.uri, i.to_u32())?
+/// Matches the route and reads the body. Refuses requests that no route answers.
+pub layer Kernel.Routing: Kernel needs { Kernel, laravel.routing.RouteTable } {
+    fn handle(mut request: Request) -> Response {
+        match laravel.routing.RouteTable.find(request.method, host_of(request.host()), request.path) {
+            .Found { route, params } => {
+                let found = laravel.routing.RouteTable.route(route)
+                let limits = route_limits(found)
+                request.matched = .Some(found)
+                request.params = params.clone()
+                request.load_input(limits) catch { e => return Response.failed(e) }
+                Kernel.handle(mut request)
+            }
+            .WrongMethod { allow, route, params } => {
+                request.matched = .Some(laravel.routing.RouteTable.route(route))
+                request.params = params.clone()
+                let refusal = if request.method == .Options { Response.empty(200) } else { Response.failed(laravel.abort(405)) }
+                refusal.with_header("allow", allow)
+            }
+            .NotFound => Response.failed(laravel.abort(404))
         }
-    }
-
-    fn handle(mut req: http.Request) -> http.Response {
-        if http.unmatched_response(req) is .Some(answer) { return answer }
-        Kernel.handle(table.routes[req.route_id().to_u64()], mut req)
     }
 }
 
-priv fn mapped() -> Router needs { Routes } {
-    let router = Router {}
-    Routes.map(mut router)
-    router
+priv fn route_limits(route: laravel.routing.Route) -> Limits {
+    let defaults = Limits {}
+    Limits { body: route.max_body ?? defaults.body, upload: route.max_upload ?? defaults.upload, ..defaults }
 }
