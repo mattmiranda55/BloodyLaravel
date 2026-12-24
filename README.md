@@ -7,6 +7,11 @@
 
 Blood is pre-alpha, and its cryptography and TLS are unaudited. **Don't run this in production.**
 
+This is a proof of concept: it ports what a typical application uses.
+
+- **In scope:** configuration, console, database, models, validation, views, routing, sessions, cache, HTTP client, queues, scheduling, events, local storage, authentication and authorization, Inertia, mail, and testing
+- **Left out:** S3, SMS, Slack, social login, search, AI, workflows, feature flags, and the Reverb server
+
 ## Use it
 
 You need Blood 0.0.22 and Clang 16 or newer.
