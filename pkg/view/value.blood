@@ -1,0 +1,259 @@
+/// The values templates work with.
+namespace laravel.view
+
+/// A value in a template. View data becomes values through JSON, so anything that writes JSON can
+/// be shown: `Value.from(user)`.
+pub enum Value {
+    /// Data the view wasn't given. Printing it, looping over it or comparing it is an error.
+    Undefined
+    /// What `x if condition` gives when the condition is false and there's no `else`. It prints
+    /// nothing.
+    Silent
+    /// JSON's `null` and Jinja's `none`. It prints nothing.
+    Null
+    Bool(bool)
+    Int(i64)
+    Float(f64)
+    /// A whole number too large for `Int`, as its exact digits.
+    Exact(str)
+    Str(str)
+    /// Markup, which is printed without escaping.
+    Safe(str)
+    List(Vec<Value>)
+    Map(Dict)
+    /// An element's attributes.
+    Attributes(Attributes)
+    /// Something only the template engine makes, such as a macro or a `loop`.
+    Object(Object)
+}
+
+/// The values the engine makes while it renders. They only have a meaning during that render.
+pub enum Object {
+    /// `loop` in a `for`.
+    Loop(LoopInfo)
+    Macro { id: u64, name: str }
+    Namespace(u64)
+    /// An imported template: its macros and variables, and what it printed.
+    Module { exports: Dict, markup: str }
+    /// A function, such as `url`, when it's used as a value.
+    Function(str)
+}
+
+/// Where a `for` is, as `loop` in its body tells.
+@derive(Copy)
+pub struct LoopInfo {
+    /// Which loop of this render it is.
+    pub id: u64
+    /// The item's position, counting from zero.
+    pub index0: u64
+    pub length: u64
+    /// How deep a recursive loop is, counting from zero.
+    pub depth0: u64
+}
+
+/// What kind of value one is, as errors name it.
+@derive(Copy, Eq, Ord)
+pub enum Kind {
+    Undefined
+    Null
+    Bool
+    Number
+    Str
+    List
+    Map
+    Object
+}
+
+impl std.Show for Kind {
+    fn show(x: Self, mut s: str) {
+        s.push(match x {
+            .Undefined => "undefined"
+            .Null => "none"
+            .Bool => "bool"
+            .Number => "number"
+            .Str => "string"
+            .List => "sequence"
+            .Map => "map"
+            .Object => "plain object"
+        })
+    }
+}
+
+/// The value of anything that writes JSON, such as a struct with `@derive(std.Json)`.
+pub fn Value.from<T: std.Json>(x: T) -> Value fails { TemplateError } {
+    Value.parse(std.json.encode(x))?
+}
+
+/// The value of some JSON text.
+pub fn Value.parse(json: str) -> Value fails { TemplateError } {
+    try { Value.from_json(std.json.Value.parse(json)?) } catch {
+        std.json.Bad => fail TemplateError.new(.BadSerialization, "the data isn't JSON, or is nested too deeply")
+    }
+}
+
+/// The value of a JSON document.
+pub fn Value.from_json(json: std.json.Value) -> Value {
+    match json {
+        .Null => .Null
+        .Bool(on) => .Bool(on)
+        .Number(number) => number_value(number.text)
+        .Str(text) => .Str(text.clone())
+        .List(items) => {
+            let list: Vec<Value> = Vec.with_capacity(items.len())
+            for i in 0..items.len() { list.push(Value.from_json(items.get(i))) }
+            .List(move list)
+        }
+        .Object { keys, values } => {
+            let map: Dict = Dict.new()
+            for i in 0..keys.len() { map.set(keys.get(i), Value.from_json(values.get(i))) }
+            .Map(move map)
+        }
+    }
+}
+
+/// The value of a number's JSON text.
+priv fn number_value(text: str) -> Value {
+    if text.contains(".") || text.contains("e") || text.contains("E") {
+        return .Float(std.num.parse_f64(text) ?? 0.0)
+    }
+    if (try std.text.parse_i64(text)).ok() is .Some(n) { return .Int(n) }
+    .Exact(text.clone())
+}
+
+/// The value as JSON. Undefined values are `null`, and what the engine makes is written as the
+/// text it prints.
+pub fn Value.to_json(v: Value) -> std.json.Value {
+    match v {
+        .Undefined | .Silent | .Null => .Null
+        .Bool(on) => .Bool(on)
+        .Int(n) => std.json.Value.from_i64(n)
+        .Float(n) => std.json.Value.from_f64(n)
+        .Exact(digits) => .Number(std.json.Number { text: digits.clone() })
+        .Str(text) | .Safe(text) => .Str(text.clone())
+        .List(items) => {
+            let list: buf<std.json.Value> = std.buf.new()
+            for item in items { list.push(item.to_json()) }
+            .List(move list)
+        }
+        .Map(map) => dict_json(map)
+        .Attributes(attributes) => .Str(attributes.markup())
+        .Object(object) => {
+            if object is .Module { exports, .. } { return dict_json(exports) }
+            .Str("$v")
+        }
+    }
+}
+
+priv fn dict_json(map: Dict) -> std.json.Value {
+    let object: std.json.ObjectBuilder = std.json.object()
+    for entry in map.entries { object.push("${entry.key}", entry.value.to_json()) }
+    object.finish()
+}
+
+/// Text, which is escaped when it's printed.
+pub fn Value.str(text: str) -> Value { .Str(text.clone()) }
+
+/// Markup, which is printed as it is.
+pub fn Value.safe(text: str) -> Value { .Safe(text.clone()) }
+
+/// What kind of value this is.
+pub fn Value.kind(v: Value) -> Kind {
+    match v {
+        .Undefined | .Silent => .Undefined
+        .Null => .Null
+        .Bool(_) => .Bool
+        .Int(_) | .Float(_) | .Exact(_) => .Number
+        .Str(_) | .Safe(_) => .Str
+        .List(_) => .List
+        .Map(_) => .Map
+        .Attributes(_) => .Object
+        .Object(object) => match object {
+            .Loop(_) | .Namespace(_) | .Module { .. } => .Map
+            .Macro { .. } | .Function(_) => .Object
+        }
+    }
+}
+
+/// Whether an `if` takes this value as true: zero, empty text, and empty lists and maps aren't.
+pub fn Value.is_true(v: Value) -> bool {
+    match v {
+        .Undefined | .Silent | .Null => false
+        .Bool(on) => on
+        .Int(n) => n != 0
+        .Float(n) => n != 0.0
+        .Exact(_) => true
+        .Str(text) | .Safe(text) => text.len() > 0
+        .List(items) => items.len() > 0
+        .Map(map) => map.len() > 0
+        .Attributes(attributes) => !attributes.is_empty()
+        .Object(object) => if object is .Module { exports, .. } { exports.len() > 0 } else { true }
+    }
+}
+
+/// Whether the value is missing data.
+pub fn Value.is_undefined(v: Value) -> bool { v is .Undefined | .Silent }
+
+/// The value's text, or `.None` when it isn't text.
+pub fn Value.as_text(v: Value) -> Option<view str> {
+    match v {
+        .Str(text) => .Some(text)
+        .Safe(text) => .Some(text)
+        _ => .None
+    }
+}
+
+/// The whole number a value holds. `true` is 1, and `2.0` is 2.
+pub fn Value.as_int(v: Value) -> Option<i64> {
+    match v {
+        .Bool(on) => .Some(if on { 1 } else { 0 })
+        .Int(n) => .Some(n)
+        .Float(x) => if x.to_i64().to_f64() == x && x.abs() < 9223372036854775807.0 { .Some(x.to_i64()) } else { .None }
+        _ => .None
+    }
+}
+
+/// The number a value holds, which may lose digits of a very large one.
+pub fn Value.as_float(v: Value) -> Option<f64> {
+    match v {
+        .Bool(on) => .Some(if on { 1.0 } else { 0.0 })
+        .Int(n) => .Some(n.to_f64())
+        .Float(x) => .Some(x)
+        .Exact(digits) => (try std.num.parse_f64(digits)).ok()
+        _ => .None
+    }
+}
+
+/// How many characters, items or entries there are, or `.None` for a value without a length.
+pub fn Value.length(v: Value) -> Option<u64> {
+    match v {
+        .Str(text) | .Safe(text) => .Some(count_chars(text))
+        .List(items) => .Some(items.len())
+        .Map(map) => .Some(map.len())
+        .Object(object) => if object is .Module { exports, .. } { .Some(exports.len()) } else { .None }
+        _ => .None
+    }
+}
+
+priv fn count_chars(text: str) -> u64 {
+    let n: u64 = 0
+    for i in 0..text.len() {
+        if text.byte(i) & 0xC0 != 0x80 { n += 1 }
+    }
+    n
+}
+
+/// How deeply lists and maps are nested in a value, stopping at `limit`.
+pub fn Value.depth(v: Value, limit: u64) -> u64 {
+    if limit == 0 { return 0 }
+    let deepest: u64 = 0
+    match v {
+        .List(items) => {
+            for item in items { deepest = std.num.max(deepest, item.depth(limit - 1) + 1) }
+        }
+        .Map(map) => {
+            for entry in map.entries { deepest = std.num.max(deepest, entry.value.depth(limit - 1) + 1) }
+        }
+        _ => ()
+    }
+    deepest
+}

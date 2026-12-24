@@ -1,0 +1,103 @@
+/// Errors in templates, at a file and line.
+namespace laravel.view
+
+/// What kind of mistake a template error is.
+@derive(Copy, Eq)
+pub enum Fault {
+    InvalidOperation
+    Syntax
+    TemplateNotFound
+    TooManyArguments
+    MissingArgument
+    UnknownFilter
+    UnknownFunction
+    UnknownTest
+    UnknownMethod
+    BadEscape
+    Undefined
+    BadSerialization
+    BadInclude
+    EvalBlock
+    CannotUnpack
+    UnknownBlock
+    /// The template ran for too long or wrote too much.
+    Exhausted
+    /// A function or filter of the application or the framework failed.
+    Failed
+}
+
+/// What an error of this kind is called, such as `unknown filter`.
+pub fn Fault.describe(fault: Fault) -> str {
+    match fault {
+        .InvalidOperation => "invalid operation"
+        .Syntax => "syntax error"
+        .TemplateNotFound => "template not found"
+        .TooManyArguments => "too many arguments"
+        .MissingArgument => "missing argument"
+        .UnknownFilter => "unknown filter"
+        .UnknownFunction => "unknown function"
+        .UnknownTest => "unknown test"
+        .UnknownMethod => "unknown method"
+        .BadEscape => "bad string escape"
+        .Undefined => "undefined value"
+        .BadSerialization => "could not serialize to value"
+        .BadInclude => "could not render include"
+        .EvalBlock => "could not render block"
+        .CannotUnpack => "cannot unpack"
+        .UnknownBlock => "unknown block"
+        .Exhausted => "the template does too much"
+        .Failed => ""
+    }
+}
+
+/// An error in a template. It shows as `{message} ({path}:{line})`, where the path is the file the
+/// mistake is in, which may be a layout or an include of the view that was rendered.
+pub struct TemplateError {
+    pub fault: Fault
+    pub detail: str = ""
+    /// The template's file, or `""` until the error has reached the template it's in.
+    pub path: str = ""
+    /// The line, counting from one, or `0` when it's unknown.
+    pub line: u64 = 0
+    /// What caused the error, outermost first, such as the error inside an included template.
+    pub causes: Vec<str> = []
+    /// The response's status when the error came from a function that chose one, or `0`.
+    pub status: u16 = 0
+}
+
+/// An error of one kind, with what went wrong.
+pub fn TemplateError.new(fault: Fault, move detail: str) -> TemplateError {
+    TemplateError { fault, detail }
+}
+
+/// The error a function reports when it's given something it can't use.
+pub fn TemplateError.invalid(move detail: str) -> TemplateError {
+    TemplateError { fault: .InvalidOperation, detail }
+}
+
+/// What went wrong, without where: `unknown filter: filter shout is unknown`.
+pub fn TemplateError.message(e: TemplateError) -> str {
+    let kind: str = e.fault.describe()
+    if e.detail.len() == 0 { return kind }
+    if kind.len() == 0 { return e.detail.clone() }
+    "$kind: ${e.detail}"
+}
+
+/// The error with its place, unless it already has one from deeper in the template.
+pub fn TemplateError.at(move e: TemplateError, path: str, line: u64) -> TemplateError {
+    if e.line == 0 && e.path.len() == 0 {
+        e.path = path.clone()
+        e.line = line
+    }
+    e
+}
+
+impl std.Show for TemplateError {
+    fn show(x: Self, mut s: str) {
+        s.push(x.message())
+        if x.path.len() == 0 && x.line == 0 { return }
+        s.push(" (${x.path}")
+        if x.line > 0 { s.push(":${x.line}") }
+        s.push(")")
+    }
+}

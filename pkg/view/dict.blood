@@ -1,0 +1,120 @@
+/// Maps in templates, which keep the order their keys were added in.
+namespace laravel.view
+
+/// A key of a map and its value.
+pub struct Entry {
+    pub key: Value
+    pub value: Value
+}
+
+/// What a map gives for a key it doesn't have.
+@derive(Copy, Eq)
+pub enum Missing {
+    /// An undefined value, as for most maps.
+    Undefined
+    /// An empty list, as `errors` does for a field without errors.
+    List
+    /// An empty map of errors, as `form_errors` does for a form without errors.
+    Errors
+}
+
+/// A map whose keys keep their order.
+pub struct Dict {
+    pub entries: Vec<Entry> = []
+    pub missing: Missing = .Undefined
+    /// The entries' positions in the order of their keys, once there are enough of them that
+    /// looking through them all would be slow.
+    priv sorted: Vec<u32> = []
+}
+
+const DICT_SCAN: u64 = 12
+
+/// An empty map.
+pub fn Dict.new() -> Dict { Dict {} }
+
+/// How many keys there are.
+pub fn Dict.len(d: Dict) -> u64 { d.entries.len() }
+
+/// Sets the value of a text key.
+pub fn Dict.set(mut d: Dict, key: str, move value: Value) { d.insert(.Str(key.clone()), move value) }
+
+/// Sets the value of a key. An existing key keeps its place.
+pub fn Dict.insert(mut d: Dict, move key: Value, move value: Value) {
+    match d.search(key) {
+        .Ok(at) => { d.entries[at].value = move value }
+        .Err(place) => {
+            let at: u32 = d.entries.len().to_u32()
+            d.entries.push(Entry { key: move key, value: move value })
+            if d.sorted.len() > 0 {
+                d.sorted.insert(place, at) ?? ()
+            } else if d.entries.len() > DICT_SCAN {
+                d.build_index()
+            }
+        }
+    }
+}
+
+priv fn Dict.build_index(mut d: Dict) {
+    let order: Vec<u32> = Vec.with_capacity(d.entries.len() + 1)
+    for i in 0..d.entries.len() { order.push(i.to_u32()) }
+    order.sort_by { a, b => compare_values(d.entries[a].key, d.entries[b].key) }
+    d.sorted = move order
+}
+
+/// The entry a key is at, or the place in the sorted order where it would go.
+priv fn Dict.search(d: Dict, key: Value) -> Result<u64, u64> {
+    if d.sorted.len() == 0 {
+        for i in 0..d.entries.len() {
+            if values_equal(d.entries[i].key, key) { return .Ok(i) }
+        }
+        return .Err(0)
+    }
+    let low: u64 = 0
+    let high: u64 = d.sorted.len()
+    while low < high {
+        let middle: u64 = low + (high - low) / 2
+        let at: u64 = d.sorted[middle].to_u64()
+        match compare_values(d.entries[at].key, key) {
+            .Less => { low = middle + 1 }
+            .Greater => { high = middle }
+            .Equal => { return .Ok(at) }
+        }
+    }
+    .Err(low)
+}
+
+/// The value of a key.
+pub fn Dict.get(d: Dict, key: Value) -> Option<view Value> from { d } {
+    if d.search(key) is .Ok(at) { .Some(d.entries[at].value) } else { .None }
+}
+
+/// The value of a text key.
+pub fn Dict.get_str(d: Dict, key: str) -> Option<view Value> from { d } {
+    if d.sorted.len() > 0 {
+        let whole: Value = .Str(key.clone())
+        let found: Result<u64, u64> = d.search(whole)
+        return if found is .Ok(at) { .Some(d.entries[at].value) } else { .None }
+    }
+    for i in 0..d.entries.len() {
+        if d.entries[i].key.as_text() is .Some(name) && name == key { return .Some(d.entries[i].value) }
+    }
+    .None
+}
+
+/// Whether the map has a text key.
+pub fn Dict.has(d: Dict, key: str) -> bool { d.get_str(key) is .Some(_) }
+
+/// The value of a key, or what the map gives for a key it doesn't have.
+pub fn Dict.item(d: Dict, key: Value) -> Value {
+    if d.get(key) is .Some(value) { return value.to_owned() }
+    match d.missing {
+        .Undefined => .Undefined
+        .List => .List([])
+        .Errors => .Map(Dict { missing: .List })
+    }
+}
+
+/// Sets every key of another map.
+pub fn Dict.extend(mut d: Dict, move more: Dict) {
+    for entry in move more.entries { d.insert(move entry.key, move entry.value) }
+}

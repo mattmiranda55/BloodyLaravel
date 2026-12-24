@@ -1,0 +1,109 @@
+namespace laravel.view
+
+@derive(std.Json)
+priv struct ValueUser {
+    name: str
+    age: u32
+    admin: bool
+    tags: Vec<str>
+    email: Option<str>
+}
+
+priv fn shown(json: str) -> str fails { TemplateError } {
+    let v = Value.parse(json)?
+    "$v"
+}
+
+test "anything that writes JSON becomes a value" {
+    let user = ValueUser { name: "Taylor", age: 39, admin: true, tags: ["a", "b"], email: .None }
+    let v = Value.from(user)?
+    assert "$v" == r#"{"name": "Taylor", "age": 39, "admin": True, "tags": ["a", "b"], "email": None}"#
+    assert v.kind() == .Map
+}
+
+test "text prints as it is and quoted inside lists" {
+    assert shown(r#""it's <b>""#)? == "it's <b>"
+    assert shown(r#"["a\"b", "line\n", "é", "\u0001"]"#)? == r#"["a\"b", "line\n", "é", "\u{1}"]"#
+}
+
+test "numbers print with their point and without exponents" {
+    assert shown("[1, -2, 2.5, 3.0, 1e21, 0.0000001, -1.5e20]")? == "[1, -2, 2.5, 3.0, 1000000000000000000000.0, 0.0000001, -150000000000000000000.0]"
+    assert shown("12345678901234567890123")? == "12345678901234567890123"
+}
+
+test "what an if takes as true" {
+    for json in ["0", "0.0", "\"\"", "[]", "{}", "null", "false"] {
+        assert !Value.parse(json)?.is_true()
+    }
+    for json in ["1", "-0.5", "\"0\"", "[0]", "{\"a\": null}", "true", "99999999999999999999"] {
+        assert Value.parse(json)?.is_true()
+    }
+    assert !Value.Undefined.is_true()
+}
+
+test "numbers are equal by what they count" {
+    assert values_equal(.Int(1), .Float(1.0))
+    assert values_equal(.Bool(true), .Int(1))
+    assert !values_equal(.Int(1), .Str("1"))
+    assert values_equal(.Str("a"), .Safe("a"))
+    assert !values_equal(.Undefined, .Null)
+}
+
+test "maps are equal whatever their order" {
+    assert values_equal(Value.parse(r#"{"a": 1, "b": [2]}"#)?, Value.parse(r#"{"b": [2], "a": 1}"#)?)
+    assert !values_equal(Value.parse(r#"{"a": 1}"#)?, Value.parse(r#"{"a": 2}"#)?)
+    assert !values_equal(Value.parse("[1, 2]")?, Value.parse("[1]")?)
+}
+
+test "values are ordered by kind and then by value" {
+    assert compare_values(.Int(2), .Float(2.5)) == .Less
+    assert compare_values(.Str("b"), .Str("a")) == .Greater
+    assert compare_values(.Int(9), .Str("1")) == .Less
+    assert compare_values(.Exact("99999999999999999999"), .Exact("100000000000000000000")) == .Less
+    assert compare_values(Value.parse("[1, 2]")?, Value.parse("[1, 3]")?) == .Less
+}
+
+test "large maps keep their order and find every key" {
+    let map = Dict.new()
+    for i in 0..200u64 { map.set("key${(i * 7919) % 200}", .Int(i.to_i64())) }
+    assert map.len() == 200
+    assert "${map.entries[1].key}" == "key119"
+    for i in 0..200u64 {
+        assert map.get_str("key${(i * 7919) % 200}") is .Some(v) && v.as_int() == .Some(i.to_i64())
+    }
+    assert !map.has("key200")
+    map.set("key119", .Null)
+    assert map.len() == 200 && map.entries[1].value is .Null
+}
+
+test "keys may be numbers" {
+    let map = Dict.new()
+    map.insert(.Int(1), .Str("one"))
+    assert "${map.item(.Int(1))}" == "one"
+    assert "${map.item(.Float(1.0))}" == "one"
+    assert map.item(.Int(2)).is_undefined()
+}
+
+test "maps of errors give an empty list for a field without any" {
+    let forms = Dict { missing: .Errors }
+    let form = forms.item(.Str("login"))
+    assert form.kind() == .Map && !form.is_true()
+    if form is .Map(fields) { assert "${fields.item(.Str("email"))}" == "[]" } else { assert false }
+}
+
+test "values turn back into the JSON they came from" {
+    let json: str = r#"{"a":[1,2.5,null,true,"x"],"b":{"c":12345678901234567890123}}"#
+    assert Value.parse(json)?.to_json().encode() == json
+}
+
+test "a mistake shows with its file and line" {
+    let e = TemplateError.new(.UnknownFilter, "filter shout is unknown").at("users/index.html", 3).at("outer.html", 9)
+    assert "$e" == "unknown filter: filter shout is unknown (users/index.html:3)"
+    assert "${TemplateError { fault: .Undefined }}" == "undefined value"
+}
+
+test "how deeply a value is nested stops at the limit" {
+    let v = Value.parse("[[[1]], {\"a\": 1}]")?
+    assert v.depth(10) == 3
+    assert v.depth(2) == 2
+}

@@ -1,0 +1,226 @@
+/// How values compare and how they're written as text.
+namespace laravel.view
+
+/// Whether two values are equal. Numbers are equal by what they count, so `1 == 1.0`, and maps
+/// are equal whatever the order of their keys.
+priv fn values_equal(a: Value, b: Value) -> bool {
+    if a.as_text() is .Some(x) && b.as_text() is .Some(y) { return x == y }
+    if a.is_undefined() || b.is_undefined() { return a.is_undefined() && b.is_undefined() }
+    if a.as_float() is .Some(x) && b.as_float() is .Some(y) { return numbers_ordered(a, b, x, y) is .Equal }
+    match a {
+        .Null => b is .Null
+        .List(xs) => {
+            if b is .List(ys) && xs.len() == ys.len() {
+                for i in 0..xs.len() {
+                    if !values_equal(xs[i], ys[i]) { return false }
+                }
+                return true
+            }
+            false
+        }
+        .Map(xs) => {
+            if b is .Map(ys) && xs.len() == ys.len() {
+                for entry in xs.entries {
+                    if ys.get(entry.key) is .Some(other) && values_equal(entry.value, other) { continue }
+                    return false
+                }
+                return true
+            }
+            false
+        }
+        .Attributes(x) => if b is .Attributes(y) { x == y } else { false }
+        .Object(x) => if b is .Object(y) { objects_equal(x, y) } else { false }
+        _ => false
+    }
+}
+
+priv fn objects_equal(a: Object, b: Object) -> bool {
+    match a {
+        .Loop(x) => if b is .Loop(y) { x.id == y.id } else { false }
+        .Macro { id, .. } => if b is .Macro { id: other, .. } { id == other } else { false }
+        .Namespace(x) => if b is .Namespace(y) { x == y } else { false }
+        .Function(x) => if b is .Function(y) { x == y } else { false }
+        .Module { .. } => false
+    }
+}
+
+/// The order of two values. Values of different kinds are ordered by their kinds.
+priv fn compare_values(a: Value, b: Value) -> Ordering {
+    let kinds: Ordering = a.kind().cmp(b.kind())
+    if !(kinds is .Equal) { return kinds }
+    if a.as_text() is .Some(x) && b.as_text() is .Some(y) { return x.cmp(y) }
+    if a.as_float() is .Some(x) && b.as_float() is .Some(y) { return numbers_ordered(a, b, x, y) }
+    if a is .List(xs) && b is .List(ys) {
+        for i in 0..std.num.min(xs.len(), ys.len()) {
+            let order: Ordering = compare_values(xs[i], ys[i])
+            if !(order is .Equal) { return order }
+        }
+        return xs.len().cmp(ys.len())
+    }
+    if a is .Map(xs) && b is .Map(ys) {
+        for i in 0..std.num.min(xs.len(), ys.len()) {
+            let keys: Ordering = compare_values(xs.entries[i].key, ys.entries[i].key)
+            if !(keys is .Equal) { return keys }
+            let order: Ordering = compare_values(xs.entries[i].value, ys.entries[i].value)
+            if !(order is .Equal) { return order }
+        }
+        return xs.len().cmp(ys.len())
+    }
+    if a is .Null | .Undefined | .Silent { return .Equal }
+    "$a".cmp("$b")
+}
+
+priv fn numbers_ordered(a: Value, b: Value, x: f64, y: f64) -> Ordering {
+    if whole(a) is .Some(m) && whole(b) is .Some(n) { return m.cmp(n) }
+    if a is .Exact(m) && b is .Exact(n) { return digits_ordered(m, n) }
+    if x < y { return .Less }
+    if x > y { return .Greater }
+    if x == y { return .Equal }
+    // Something that isn't a number comes after the numbers...
+    x.is_nan().cmp(y.is_nan())
+}
+
+priv fn whole(v: Value) -> Option<i64> {
+    match v {
+        .Int(n) => .Some(n)
+        .Bool(on) => .Some(if on { 1 } else { 0 })
+        _ => .None
+    }
+}
+
+/// The order of two whole numbers by their digits.
+priv fn digits_ordered(a: str, b: str) -> Ordering {
+    let below: bool = a.starts_with("-")
+    if below != b.starts_with("-") { return if below { .Less } else { .Greater } }
+    let order: Ordering = if a.len() == b.len() { a.cmp(b) } else { a.len().cmp(b.len()) }
+    if !below { return order }
+    match order {
+        .Less => .Greater
+        .Greater => .Less
+        .Equal => .Equal
+    }
+}
+
+/// A value as templates print it, before escaping. Text is printed as it is, and the text inside
+/// lists and maps is quoted.
+impl std.Show for Value {
+    fn show(x: Self, mut s: str) {
+        match x {
+            .Undefined | .Silent => ()
+            .Str(text) | .Safe(text) => s.push(text)
+            _ => push_debug(mut s, x)
+        }
+    }
+}
+
+priv fn push_debug(mut s: str, v: Value) {
+    match v {
+        .Undefined | .Silent => s.push("undefined")
+        .Null => s.push("None")
+        .Bool(on) => s.push(if on { "True" } else { "False" })
+        .Int(n) => s.push_i64(n)
+        .Float(x) => push_float(mut s, x)
+        .Exact(digits) => s.push(digits)
+        .Str(text) | .Safe(text) => push_quoted(mut s, text)
+        .List(items) => {
+            s.push("[")
+            for i in 0..items.len() {
+                if i > 0 { s.push(", ") }
+                push_debug(mut s, items[i])
+            }
+            s.push("]")
+        }
+        .Map(map) => push_map(mut s, map)
+        .Attributes(attributes) => s.push(attributes.markup())
+        .Object(object) => match object {
+            .Loop(at) => s.push("<loop ${at.index0}/${at.length}>")
+            .Macro { name, .. } => s.push("<macro $name>")
+            .Namespace(_) => s.push("<namespace>")
+            .Module { markup, .. } => s.push(markup)
+            .Function(name) => s.push(name)
+        }
+    }
+}
+
+priv fn push_map(mut s: str, map: Dict) {
+    s.push("{")
+    for i in 0..map.len() {
+        if i > 0 { s.push(", ") }
+        push_debug(mut s, map.entries[i].key)
+        s.push(": ")
+        push_debug(mut s, map.entries[i].value)
+    }
+    s.push("}")
+}
+
+/// A number with a point, and never with an exponent.
+priv fn push_float(mut s: str, x: f64) {
+    if x.is_nan() { return s.push("NaN") }
+    if x.is_infinite() { return s.push(if x < 0.0 { "-inf" } else { "inf" }) }
+    s.push(plain_digits(x))
+}
+
+priv fn plain_digits(x: f64) -> str {
+    let short: str = ""
+    short.push_f64_shortest(x)
+    let e: u64 = short.find("e") ?? short.len()
+    let mantissa: str = short[..e].clone()
+    if e == short.len() {
+        if !mantissa.contains(".") { mantissa.push(".0") }
+        return mantissa
+    }
+    let written: str = short[e + 1..].clone()
+    let exponent: i64 = std.text.parse_i64(written.strip_prefix("+") ?? written.clone()) ?? 0
+    let below: bool = mantissa.starts_with("-")
+    let digits: str = mantissa.replace("-", "").replace(".", "")
+    let point: i64 = (mantissa.replace("-", "").find(".") ?? digits.len()).to_i64() + exponent
+    let out: str = if below { "-" } else { "" }
+    let count: i64 = digits.len().to_i64()
+    if point <= 0 {
+        out.push("0.")
+        out.push(std.text.repeat("0", (0 - point).to_u64()))
+        out.push(digits)
+    } else if point >= count {
+        // The exponent of a float is never more than 308, so there are few zeros...
+        out.push(digits)
+        out.push(std.text.repeat("0", (point - count).to_u64()))
+        out.push(".0")
+    } else {
+        let at: u64 = point.to_u64()
+        let front: view str = digits[..at]
+        let back: view str = digits[at..]
+        out.push(front)
+        out.push(".")
+        out.push(back)
+    }
+    out
+}
+
+/// Text in double quotes, with what can't be seen written as escapes.
+priv fn push_quoted(mut s: str, text: str) {
+    s.push("\"")
+    for c in text.chars() {
+        if c == '"' { s.push("\\\"") }
+        else if c == '\\' { s.push("\\\\") }
+        else if c == '\n' { s.push("\\n") }
+        else if c == '\r' { s.push("\\r") }
+        else if c == '\t' { s.push("\\t") }
+        else if c == 0 { s.push("\\0") }
+        else if c < 32 || c == 127 { s.push("\\u{${hex(c)}}") }
+        else { s.push_scalar(c) }
+    }
+    s.push("\"")
+}
+
+priv fn hex(c: u32) -> str {
+    let digits: view str = "0123456789abcdef"
+    let out: str = ""
+    let rest: u32 = c
+    while rest > 0 {
+        let digit: u64 = (rest % 16).to_u64()
+        let one: view str = digits[digit..digit + 1]
+        out = "$one$out"
+        rest /= 16
+    }
+    if out.len() == 0 { "0" } else { out }
+}
