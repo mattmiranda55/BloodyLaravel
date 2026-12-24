@@ -22,3 +22,20 @@ test "abort_if fails only when the condition holds" {
     let failed = try { abort_if(true, 403)?; false } catch { e => e.status == 403 }
     assert failed
 }
+
+test "failed validation shows the first message and counts the rest" {
+    assert Error.invalid([]).message == "The given data was invalid."
+    let one = Error.invalid_field("name", "The name field is required.")
+    assert one.status == 422
+    assert one.message == "The name field is required."
+    let two = Error.invalid([("name", ["The name field is required."]), ("email", ["The email field is required."])])
+    assert two.message == "The name field is required. (and 1 more error)"
+    let three = Error.invalid([("name", ["The name field is required."]), ("email", ["Required.", "Invalid."])])
+    assert three.message == "The name field is required. (and 2 more errors)"
+    assert three.errors.len() == 2
+}
+
+test "only errors raised for the client are public" {
+    assert abort_with(503, "Back in a minute.").public
+    assert !Error.msg("disk full").public
+}

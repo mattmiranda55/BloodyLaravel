@@ -14,6 +14,13 @@ pub struct Error {
     pub causes: Vec<str> = []
     /// Response headers the error page sends, such as `Retry-After`.
     pub headers: Vec<(str, str)> = []
+    /// Messages for each invalid field. The error page sends them as JSON `errors`, or flashes them
+    /// and redirects back to the form.
+    pub errors: Vec<(str, Vec<str>)> = []
+    /// Which error it is, such as `TokenMismatch`, for renderers and tests to match on.
+    pub kind: str = ""
+    /// Whether the client may see `message` even though `status` is 500 or higher.
+    pub public: bool = false
 }
 
 /// An internal error with status 500.
@@ -24,6 +31,36 @@ pub fn Error.new(status: u16, message: str) -> Error { Error { status, message: 
 
 /// An internal error that describes `cause`.
 pub fn Error.from_show<E: Show>(cause: E) -> Error { Error { message: "$cause" } }
+
+/// Failed validation: status 422, with the messages for each field.
+pub fn Error.invalid(errors: Vec<(str, Vec<str>)>) -> Error {
+    let first = ""
+    let count: u64 = 0
+    for (_, messages) in errors {
+        for message in messages {
+            if count == 0 { first.push(message) }
+            count += 1
+        }
+    }
+    let message = match count {
+        0 => "The given data was invalid."
+        1 => first
+        2 => "$first (and 1 more error)"
+        _ => "$first (and ${count - 1} more errors)"
+    }
+    Error { status: 422, message, errors: errors.clone(), kind: "InvalidInput" }
+}
+
+/// Failed validation with one message for one field.
+pub fn Error.invalid_field(field: str, message: str) -> Error {
+    Error.invalid([(field.clone(), [message.clone()])])
+}
+
+/// Names which error it is, such as `TokenMismatch`.
+pub fn Error.with_kind(move e: Error, kind: str) -> Error {
+    e.kind = kind.clone()
+    e
+}
 
 /// Adds what the program was doing when the error happened.
 pub fn Error.context(move e: Error, doing: str) -> Error {
@@ -77,7 +114,9 @@ pub fn reason(status: u16) -> str {
 pub fn abort(status: u16) -> Error { Error { status, message: reason(status) } }
 
 /// Ends the request with `status` and a message for the client.
-pub fn abort_with(status: u16, message: str) -> Error { Error.new(status, message) }
+pub fn abort_with(status: u16, message: str) -> Error {
+    Error { status, message: message.clone(), public: true }
+}
 
 /// Fails with `status` when `condition` holds.
 pub fn abort_if(condition: bool, status: u16) fails { Error } {
