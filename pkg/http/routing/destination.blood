@@ -1,0 +1,195 @@
+/// Where redirect routes go: a URL that may use the route's parameters.
+///
+/// `{name}`, `{*name}` and `{name?}` may stand anywhere in its path, query and fragment, with text
+/// around them.
+namespace laravel.routing
+
+priv enum Part {
+    Text { text: str }
+    Param { parameter: Parameter }
+}
+
+priv struct Template {
+    /// The scheme and host, which can't use parameters.
+    origin: str
+    segments: Vec<Vec<Part>>
+    /// The query string and fragment.
+    suffix: Vec<Part>
+}
+
+/// `destination` with a request's parameters filled in.
+pub fn fill_destination(destination: str, params: Vec<(str, str)>) -> str {
+    if !destination.contains("{") && !destination.contains("}") { return destination.clone() }
+    let template = parse_template(destination) ?? return destination.clone()
+    template.fill(params) ?? destination.clone()
+}
+
+/// Fails when a request to a route with `parameters` couldn't fill `destination`. Each parameter
+/// comes with whether it may be left out.
+pub fn check_destination(destination: str, parameters: Vec<(str, bool)>) fails { laravel.Error } {
+    let template = parse_template(destination)?
+    let omittable: Option<(u64, str)> = .None
+    for parts in template.segments {
+        for part in parts {
+            let .Param { parameter } = part else { continue }
+            let index = parameter_index(parameter, parameters)?
+            if omittable is .Some(earlier) {
+                if !parameters[index].1 || index < earlier.0 {
+                    fail laravel.Error.msg("`{${earlier.1}?}` can be left out, but not while `{${parameter.name}}` after it is filled in")
+                }
+            }
+            if parts.len() == 1 && parameter.optional && parameters[index].1 {
+                omittable = .Some((index, parameter.name.clone()))
+            }
+        }
+    }
+    for part in template.suffix {
+        if part is .Param { parameter } { parameter_index(parameter, parameters)? }
+    }
+}
+
+priv fn parameter_index(parameter: Parameter, parameters: Vec<(str, bool)>) -> u64 fails { laravel.Error } {
+    let name = parameter.name.clone()
+    for i in 0..parameters.len() {
+        if parameters[i].0 != name { continue }
+        if parameters[i].1 && !parameter.optional {
+            fail laravel.Error.msg("`$name` is optional in the route, so write `{$name?}`")
+        }
+        return i
+    }
+    fail laravel.Error.msg("the route has no `$name` parameter (write `{{` and `}}` for literal braces)")
+}
+
+priv fn parse_template(destination: str) -> Template fails { laravel.Error } {
+    let start = path_start(destination)
+    let origin = destination[0..start].clone()
+    if origin.contains("{") || origin.contains("}") {
+        fail laravel.Error.msg("the destination's scheme and host can't use parameters")
+    }
+    let template = Template { origin, segments: [], suffix: [] }
+    let parts: Vec<Part> = []
+    let text = ""
+    let in_suffix = false
+    let bytes: [u8] = destination
+    let at = start
+    loop {
+        if at >= bytes.len() { break }
+        let byte = bytes[at]
+        if (byte == '{' || byte == '}') && at + 1 < bytes.len() && bytes[at + 1] == byte {
+            text.push(destination[at..at + 1])
+            at += 2
+        } else if byte == '{' {
+            let end = std.text.find_byte_in(destination, at, destination.len(), '}')
+            if end >= bytes.len() { fail laravel.Error.msg("a `{` is never closed (write `{{` for a literal brace)") }
+            let inside = destination[at + 1..end].clone()
+            let parameter = parse_parameter(inside) ?? fail laravel.Error.msg("`{$inside}` isn't a placeholder: write `{name}`, `{*name}` or `{name?}`")
+            end_text(mut parts, mut text)
+            parts.push(.Param { parameter })
+            at = end + 1
+        } else if byte == '}' {
+            fail laravel.Error.msg("a `}` closes no placeholder (write `}}` for a literal brace)")
+        } else if !in_suffix && (byte == '/' || byte == '?' || byte == '#') {
+            end_text(mut parts, mut text)
+            template.segments.push(std.mem.take(mut parts))
+            if byte != '/' {
+                in_suffix = true
+                text.push(destination[at..at + 1])
+            }
+            at += 1
+        } else {
+            let from = at
+            loop {
+                if at >= bytes.len() || is_special(bytes[at], in_suffix) { break }
+                at += 1
+            }
+            text.push(destination[from..at])
+        }
+    }
+    end_text(mut parts, mut text)
+    if in_suffix { template.suffix = move parts } else { template.segments.push(move parts) }
+    template
+}
+
+priv fn is_special(byte: u8, in_suffix: bool) -> bool {
+    byte == '{' || byte == '}' || (!in_suffix && (byte == '/' || byte == '?' || byte == '#'))
+}
+
+priv fn end_text(mut parts: Vec<Part>, mut text: str) {
+    if text.len() > 0 { parts.push(.Text { text: std.mem.take(mut text) }) }
+}
+
+// Where the path starts, after a scheme and host if there is one.
+priv fn path_start(destination: str) -> u64 {
+    let scheme = destination.find("://") ?? return 0
+    for i in 0..scheme {
+        let byte = std.text.byte(destination, i)
+        if byte == '/' || byte == '?' || byte == '#' || byte == '{' { return 0 }
+    }
+    for i in scheme + 3..destination.len() {
+        let byte = std.text.byte(destination, i)
+        if byte == '/' || byte == '?' || byte == '#' { return i }
+    }
+    destination.len()
+}
+
+priv fn Template.fill(template: Template, params: Vec<(str, str)>) -> Option<str> {
+    let path = ""
+    let omitted = false
+    let count: u64 = 0
+    for parts in template.segments {
+        if omits(parts, params) {
+            omitted = true
+            continue
+        }
+        if count > 0 { path.push("/") }
+        count += 1
+        for part in parts {
+            match part {
+                .Text { text } => path.push(text)
+                .Param { parameter } => {
+                    let value = value_of(params, parameter.name)
+                    if value.len() == 0 && !parameter.optional { return .None }
+                    if value.len() > 0 && omitted { return .None }
+                    path.push(if parameter.wildcard { laravel.url.encode_path(value) } else { encode_value(value) })
+                }
+            }
+        }
+    }
+    if path.len() == 0 && template.segments.len() > 1 { path.push("/") }
+    // A wildcard's value may start with slashes, and `//host` would leave the site.
+    if template.origin.len() == 0 && path.starts_with("//") { path = "/${after_slashes(path)}" }
+    let filled = "${template.origin}$path"
+    for part in template.suffix {
+        match part {
+            .Text { text } => filled.push(text)
+            .Param { parameter } => {
+                let value = value_of(params, parameter.name)
+                if value.len() == 0 && !parameter.optional { return .None }
+                filled.push(encode_value(value))
+            }
+        }
+    }
+    .Some(filled)
+}
+
+priv fn encode_value(value: str) -> str { laravel.url.encode_segment(value) }
+
+priv fn after_slashes(path: str) -> str {
+    let at: u64 = 0
+    loop {
+        if at >= path.len() || std.text.byte(path, at) != '/' { break }
+        at += 1
+    }
+    path[at..].clone()
+}
+
+priv fn omits(parts: Vec<Part>, params: Vec<(str, str)>) -> bool {
+    if parts.len() != 1 { return false }
+    let .Param { parameter } = parts[0] else { return false }
+    parameter.optional && value_of(params, parameter.name).len() == 0
+}
+
+priv fn value_of(params: Vec<(str, str)>, name: str) -> str {
+    for (key, value) in params { if key == name { return value.clone() } }
+    ""
+}

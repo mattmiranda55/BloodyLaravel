@@ -1,0 +1,298 @@
+/// The compiled routes: which one answers a request.
+namespace laravel.routing
+
+/// Every route, checked and ordered for matching.
+pub struct Table {
+    /// Routes in the order they were registered, then fallbacks.
+    pub routes: Vec<Route>
+    pub health: str = ""
+    hosts: Vec<Host> = []
+}
+
+/// The routes of one domain. The first host has no domain and answers every host.
+priv struct Host {
+    domain: str = ""
+    labels: Vec<Label> = []
+    /// Most specific first.
+    entries: Vec<Entry> = []
+    fallbacks: Vec<Entry> = []
+}
+
+priv struct Entry { route: u64, segments: Vec<Segment> }
+
+/// What a request matched. `params` has the domain's parameters first.
+@derive(Eq, Show)
+pub enum Match {
+    Found { route: u64, params: Vec<(str, str)> }
+    /// Routes answer the path, but not with this method. `route` is the first of them.
+    WrongMethod { allow: str, route: u64, params: Vec<(str, str)> }
+    NotFound
+}
+
+/// Checks a router's routes and prepares them for matching. Fails with every problem it finds.
+pub fn Router.compile(router: Router) -> Table fails { laravel.Error } {
+    let problems = router.problems.clone()
+    let table = Table { routes: [], health: router.health.clone(), hosts: [Host {}] }
+    let keys: Map<str, u64> = Map.new()
+    for route in router.routes { table.add(route, mut keys, mut problems) }
+    for route in router.fallbacks { table.add(route, mut keys, mut problems) }
+    table.check_health(mut problems)
+    if problems.len() > 0 { fail laravel.Error.msg(std.text.join(problems, "\n")) }
+    for host in mut table.hosts {
+        host.entries.sort_by { (a: Entry, b: Entry) -> Ordering => compare_patterns(a.segments, b.segments) }
+        host.fallbacks.sort_by { (a: Entry, b: Entry) -> Ordering => compare_patterns(a.segments, b.segments) }
+    }
+    table
+}
+
+priv fn Table.add(mut table: Table, route: Route, mut keys: Map<str, u64>, mut problems: Vec<str>) {
+    let index = table.routes.len()
+    table.routes.push(route.clone())
+    let segments = parse_path(route.uri) catch {
+        e => {
+            problems.push("`${route.uri}` (${route.target_name()}) can't be registered: ${e.message}")
+            return
+        }
+    }
+    let host = table.host_index(route.domain) catch {
+        e => {
+            problems.push("domain `${route.domain}`: ${e.message}")
+            return
+        }
+    }
+    if repeated_parameter(table.hosts[host].labels, segments) is .Some(problem) {
+        problems.push("`${route.uri}` (${route.target_name()}): $problem")
+        return
+    }
+    if route.target is .Redirect { to } {
+        check_destination(to, parameters_of(table.hosts[host].labels, segments)) catch {
+            e => problems.push("`${route.uri}` redirects to `$to`: ${e.message}")
+        }
+    }
+    if route.fallback {
+        table.hosts[host].fallbacks.push(Entry { route: index, segments })
+        return
+    }
+    for path in without_optionals(segments) {
+        for method in route.methods {
+            let key = "${route.domain} $method ${shape(path)}"
+            if keys.get_cloned(key) is .Some(other) {
+                if other != index {
+                    problems.push("`${laravel.routing.method_name(method)} ${route.uri}` is registered twice: by ${table.routes[other].target_name()} and by ${route.target_name()}")
+                }
+            } else { keys.insert(key, index) }
+        }
+        table.hosts[host].entries.push(Entry { route: index, segments: path.clone() })
+    }
+}
+
+priv fn Table.host_index(mut table: Table, domain: str) -> u64 fails { laravel.Error } {
+    for i in 0..table.hosts.len() { if table.hosts[i].domain == domain { return i } }
+    table.hosts.push(Host { domain: domain.clone(), labels: parse_domain(domain)? })
+    table.hosts.len() - 1
+}
+
+priv fn Table.check_health(table: Table, mut problems: Vec<str>) {
+    if table.health.len() == 0 { return }
+    for route in table.routes {
+        if route.uri == table.health && !route.fallback && answers_get(route) {
+            problems.push("`GET ${route.uri}` can't be reached, since the health check answers `${table.health}`: give one of them another path")
+        }
+    }
+}
+
+priv fn answers_get(route: Route) -> bool {
+    for method in route.methods { if method is .Get | .Head { return true } }
+    false
+}
+
+/// A route's parameters, the domain's first, and whether each may be left out.
+pub fn parameters_of(labels: Vec<Label>, segments: Vec<Segment>) -> Vec<(str, bool)> {
+    let names: Vec<(str, bool)> = []
+    for label in labels { if label.parameter { names.push((label.text.clone(), false)) } }
+    for segment in segments {
+        if segment.parameter is .Some(parameter) { names.push((parameter.name.clone(), parameter.optional)) }
+    }
+    names
+}
+
+priv fn repeated_parameter(labels: Vec<Label>, segments: Vec<Segment>) -> Option<str> {
+    let seen: Vec<str> = []
+    for segment in segments {
+        let .Some(parameter) = segment.parameter else { continue }
+        for label in labels {
+            if label.parameter && label.text == parameter.name {
+                return .Some("parameter `${parameter.name}` appears in both the domain and path")
+            }
+        }
+        for name in seen { if name == parameter.name { return .Some("parameter `$name` appears twice") } }
+        seen.push(parameter.name.clone())
+    }
+    .None
+}
+
+// `/a/{b?}/{c?}` answers `/a`, `/a/{b}` and `/a/{b}/{c}`.
+priv fn without_optionals(segments: Vec<Segment>) -> Vec<Vec<Segment>> {
+    let paths: Vec<Vec<Segment>> = []
+    let path: Vec<Segment> = []
+    for segment in segments {
+        let optional = false
+        if segment.parameter is .Some(parameter) { optional = parameter.optional }
+        if optional { paths.push(path.clone()) }
+        path.push(segment.clone())
+    }
+    paths.push(move path)
+    paths
+}
+
+/// Finds the route for a request. `path` is as sent, and a slash at its end doesn't matter.
+///
+/// A domain's routes come before those of every host. `GET` routes answer `HEAD` too. When no
+/// route has the path, the closest fallback answers.
+pub fn Table.find(table: Table, method: http.Method, host: str, path: str) -> Match {
+    let .Some(parts) = split_path(path) else { return .NotFound }
+    let best: Option<u64> = .None
+    let best_params: Vec<(str, str)> = []
+    let refused: Option<u64> = .None
+    let refused_params: Vec<(str, str)> = []
+    let allowed: Vec<str> = []
+    for i in 0..table.hosts.len() {
+        let .Some(host_params) = table.host_params(i, host) else { continue }
+        for entry in table.hosts[i].entries {
+            let route = table.routes[entry.route]
+            let answered = route.answers(method)
+            // A less specific pattern of this host can't replace the first match, only add methods.
+            let .Some(params) = capture(entry.segments, parts) else { continue }
+            if !route.accepts(params) { continue }
+            for allow in route.methods { note_method(mut allowed, allow) }
+            if answered && method == .Head && !route.methods.contains(.Head) && table.has_head_twin(i, entry) { continue }
+            if answered {
+                if table.comes_before(entry.route, best) {
+                    best = .Some(entry.route)
+                    best_params = with_host(host_params, params)
+                }
+                break
+            }
+            if table.refuses_before(entry.route, refused) {
+                refused = .Some(entry.route)
+                refused_params = with_host(host_params, params)
+            }
+        }
+    }
+    if best is .Some(route) { return .Found { route, params: best_params } }
+    if refused is .Some(route) {
+        allowed.sort()
+        return .WrongMethod { allow: std.text.join(allowed, ", "), route, params: refused_params }
+    }
+    let fallback = table.find_fallback(host, parts)
+    if fallback is .Found { route, params } {
+        if !table.routes[route].answers(method) { return .WrongMethod { allow: "GET, HEAD", route, params: params.clone() } }
+    }
+    fallback
+}
+
+// Whether a route registered for `HEAD` has the same path as this `GET` one: it answers instead.
+priv fn Table.has_head_twin(table: Table, host: u64, own: Entry) -> bool {
+    for entry in table.hosts[host].entries {
+        if entry.route != own.route && table.routes[entry.route].methods.contains(.Head) && shape(entry.segments) == shape(own.segments) { return true }
+    }
+    false
+}
+
+priv fn Table.host_params(table: Table, i: u64, host: str) -> Option<Vec<(str, str)>> {
+    if table.hosts[i].domain.len() == 0 { return .Some([]) }
+    capture_host(table.hosts[i].labels, host)
+}
+
+priv fn Table.find_fallback(table: Table, host: str, parts: Vec<str>) -> Match {
+    let best: Option<u64> = .None
+    let best_params: Vec<(str, str)> = []
+    for i in 0..table.hosts.len() {
+        let .Some(host_params) = table.host_params(i, host) else { continue }
+        for entry in table.hosts[i].fallbacks {
+            if entry.segments.len() > parts.len() { continue }
+            let prefix = [parts[p].clone() for p in 0..entry.segments.len()]
+            let .Some(params) = capture(entry.segments, prefix) else { continue }
+            if table.comes_before(entry.route, best) {
+                best = .Some(entry.route)
+                best_params = with_host(host_params, params)
+            }
+            break
+        }
+    }
+    match best {
+        .Some(route) => .Found { route, params: best_params }
+        .None => .NotFound
+    }
+}
+
+// Routes with a domain win, then the one registered first.
+priv fn Table.comes_before(table: Table, route: u64, current: Option<u64>) -> bool {
+    let .Some(other) = current else { return true }
+    let own = table.routes[route].domain.len() == 0
+    let theirs = table.routes[other].domain.len() == 0
+    if own != theirs { theirs } else { route < other }
+}
+
+// Like comes_before, but an API route goes first, so that its 405 is JSON.
+priv fn Table.refuses_before(table: Table, route: u64, current: Option<u64>) -> bool {
+    let .Some(other) = current else { return true }
+    let own = table.routes[route].group == .Api
+    let theirs = table.routes[other].group == .Api
+    let same_host = (table.routes[route].domain.len() == 0) == (table.routes[other].domain.len() == 0)
+    if same_host && own != theirs { own } else { table.comes_before(route, current) }
+}
+
+priv fn Route.answers(route: Route, method: http.Method) -> bool {
+    for own in route.methods { if own == method || (own == .Get && method == .Head) { return true } }
+    false
+}
+
+priv fn Route.accepts(route: Route, params: Vec<(str, str)>) -> bool {
+    for (name, constraint) in route.constraints {
+        for (param, value) in params { if param == name && !constraint.allows(value) { return false } }
+    }
+    true
+}
+
+priv fn with_host(host_params: Vec<(str, str)>, params: Vec<(str, str)>) -> Vec<(str, str)> {
+    let all = host_params.clone()
+    for param in params { all.push(param.clone()) }
+    all
+}
+
+fn note_method(mut allowed: Vec<str>, method: http.Method) {
+    let name = method_name(method)
+    if !allowed.contains(name) { allowed.push(name) }
+    if method == .Get && !allowed.contains("HEAD") { allowed.push("HEAD") }
+}
+
+/// A method as HTTP writes it, such as `GET`.
+pub fn method_name(method: http.Method) -> str {
+    match method {
+        .Get => "GET"
+        .Head => "HEAD"
+        .Post => "POST"
+        .Put => "PUT"
+        .Delete => "DELETE"
+        .Patch => "PATCH"
+        .Options => "OPTIONS"
+        .Connect => "CONNECT"
+        .Trace => "TRACE"
+        .Query => "QUERY"
+    }
+}
+
+// The path's segments, decoded. `None` when one isn't text.
+priv fn split_path(path: str) -> Option<Vec<str>> {
+    let bytes: [u8] = path
+    let from: u64 = if bytes.len() > 0 && bytes[0] == '/' { 1 } else { 0 }
+    let to = if bytes.len() > from && bytes[bytes.len() - 1] == '/' { bytes.len() - 1 } else { bytes.len() }
+    let parts: Vec<str> = []
+    if from >= to { return .Some(parts) }
+    for part in path[from..to].clone().split("/") {
+        let .Some(decoded) = laravel.url.decode(part) else { return .None }
+        parts.push(decoded)
+    }
+    .Some(parts)
+}

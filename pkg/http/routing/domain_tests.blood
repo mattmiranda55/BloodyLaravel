@@ -1,0 +1,23 @@
+namespace laravel.routing
+
+priv fn host_params(domain: str, host: str) -> str fails { laravel.Error } {
+    let .Some(params) = capture_host(parse_domain(domain)?, host) else { return "no match" }
+    laravel.url.encode_query(params)
+}
+
+priv fn domain_problem(domain: str) -> str { try { parse_domain(domain)?; "" } catch { e => e.message } }
+
+test "each parameter takes one label" {
+    assert host_params("{account}.example.com", "ACME.example.COM")? == "account=acme"
+    assert host_params("{region}.{account}.example.com", "eu.acme.example.com")? == "region=eu&account=acme"
+    for host in ["example.com", "other.test", "deep.acme.example.com", "acme.example.com.test", ".example.com"] {
+        assert host_params("{account}.example.com", host)? == "no match"
+    }
+}
+
+test "malformed domains are refused" {
+    assert domain_problem("https://example.com").starts_with("domains must contain")
+    assert domain_problem("example.com:8000").starts_with("domains must contain")
+    assert domain_problem("{account}.{account}.example.com") == "duplicate domain parameter `account`"
+    assert domain_problem("{account?}.example.com") == "invalid domain parameter `account?`"
+}

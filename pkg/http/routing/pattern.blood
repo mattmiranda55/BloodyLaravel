@@ -1,0 +1,186 @@
+/// Route paths: `/users/{user}`, `/archive/{year?}/{month?}`, `/files/{*path}`, `/posts/{post:slug}`.
+///
+/// A parameter ends its segment, though text may come before it, as in `post-{id}`. `{{` and `}}`
+/// write literal braces.
+namespace laravel.routing
+
+/// One segment of a route path.
+@derive(Eq, Show)
+pub struct Segment {
+    /// Literal text, before the parameter if there is one.
+    pub text: str
+    pub parameter: Option<Parameter> = .None
+}
+
+/// A parameter in a route path.
+@derive(Eq, Show)
+pub struct Parameter {
+    pub name: str
+    /// The model's field to find it by, such as `slug`.
+    pub field: str = ""
+    /// Matches the rest of the path.
+    pub wildcard: bool = false
+    pub optional: bool = false
+}
+
+/// Joins a group's prefix and a path: one slash between them, and none at the end.
+pub fn join(prefix: str, uri: str) -> str {
+    let joined = "${prefix.trim_matches("/")}/${uri.trim_matches("/")}".trim_matches("/")
+    "/$joined"
+}
+
+/// Splits a route path. Fails with what's wrong with it.
+pub fn parse_path(uri: str) -> Vec<Segment> fails { laravel.Error } {
+    let segments: Vec<Segment> = []
+    for part in uri.trim_matches("/").split("/") {
+        if part.len() == 0 { continue }
+        segments.push(parse_segment(part)?)
+    }
+    let optional = false
+    for segment in segments {
+        match segment.parameter {
+            .Some(parameter) if parameter.optional => {
+                if parameter.wildcard || segment.text.len() > 0 {
+                    fail bad("optional parameters must occupy a whole trailing segment: `{name?}`")
+                }
+                optional = true
+            }
+            .Some(_) | .None => if optional { fail bad("only trailing parameters may be optional") }
+        }
+    }
+    for i in 0..segments.len() {
+        if segments[i].parameter is .Some(parameter) {
+            if parameter.wildcard && i + 1 < segments.len() {
+                fail bad("`{*${parameter.name}}` must be the last segment")
+            }
+        }
+    }
+    segments
+}
+
+priv fn bad(problem: str) -> laravel.Error { laravel.Error.msg(problem) }
+
+/// Splits one segment into its text and parameter.
+pub fn parse_segment(segment: str) -> Segment fails { laravel.Error } {
+    let bytes: [u8] = segment
+    if segment.starts_with(":") || segment.starts_with("*") {
+        fail bad("`$segment` isn't a parameter: parameters are written in braces, such as `{id}` or `{*path}`")
+    }
+    let text = ""
+    let at: u64 = 0
+    let from: u64 = 0
+    loop {
+        if at >= bytes.len() { break }
+        let byte = bytes[at]
+        if byte != '{' && byte != '}' {
+            at += 1
+            continue
+        }
+        text.push(segment[from..at])
+        if at + 1 < bytes.len() && bytes[at + 1] == byte {
+            text.push(segment[at..at + 1])
+            at += 2
+            from = at
+            continue
+        }
+        let end = std.text.find_byte_in(segment, at, segment.len(), '}')
+        if byte == '}' || end >= bytes.len() {
+            fail bad("`$segment` has an unmatched brace: write `{{` or `}}` for a literal brace")
+        }
+        if end + 1 < bytes.len() {
+            fail bad("`$segment` has text after a parameter: a parameter must end its segment, though text may come before it, as in `post-{id}`")
+        }
+        let inside = segment[at + 1..end].clone()
+        return Segment { text, parameter: .Some(parse_parameter(inside)?) }
+    }
+    text.push(segment[from..])
+    Segment { text }
+}
+
+/// Reads what is between a parameter's braces, such as `*path` or `post:slug`.
+pub fn parse_parameter(inside: str) -> Parameter fails { laravel.Error } {
+    let name = inside.clone()
+    let optional = name.ends_with("?")
+    if optional { name = name[0..name.len() - 1].clone() }
+    let wildcard = name.starts_with("*")
+    if wildcard { name = name[1..].clone() }
+    let colon = std.text.find_byte_in(name, 0, name.len(), ':')
+    let field = ""
+    if colon < name.len() {
+        field = name[colon + 1..].clone()
+        name = name[0..colon].clone()
+        if wildcard { fail bad("`{*$name:$field}` can't name a field: a wildcard parameter can't bind a model") }
+        if !is_name(field) {
+            fail bad("`$field` in `{$name:$field}` isn't a field name: name the field to find the model by, as in `{post:slug}`")
+        }
+    }
+    if name.len() == 0 || name.contains("{") || name.contains("*") || name.contains("?") {
+        fail bad("`{$inside}` isn't a parameter: write `{name}`, `{*name}` or `{name?}`")
+    }
+    Parameter { name, field, wildcard, optional }
+}
+
+priv fn is_name(text: str) -> bool {
+    let bytes: [u8] = text
+    if bytes.len() == 0 || std.text.is_ascii_digit(bytes[0]) { return false }
+    for byte in bytes { if !std.text.is_ascii_alnum(byte) && byte != '_' { return false } }
+    true
+}
+
+/// Whether each segment of `path`, already decoded, fits `segments`. Returns the parameters.
+pub fn capture(segments: Vec<Segment>, path: Vec<str>) -> Option<Vec<(str, str)>> {
+    let params: Vec<(str, str)> = []
+    for i in 0..segments.len() {
+        let .Some(parameter) = segments[i].parameter else {
+            if i >= path.len() || path[i] != segments[i].text { return .None }
+            continue
+        }
+        if i >= path.len() {
+            if parameter.optional { return .Some(params) }
+            return .None
+        }
+        let value = path[i].clone()
+        if parameter.wildcard { value = join_rest(path, i) }
+        if !value.starts_with(segments[i].text) || value.len() == segments[i].text.len() { return .None }
+        params.push((parameter.name.clone(), value[segments[i].text.len()..].clone()))
+        if parameter.wildcard { return .Some(params) }
+    }
+    if path.len() > segments.len() { .None } else { .Some(params) }
+}
+
+priv fn join_rest(path: Vec<str>, from: u64) -> str {
+    let rest = path[from].clone()
+    for i in from + 1..path.len() {
+        rest.push("/")
+        rest.push(path[i])
+    }
+    rest
+}
+
+/// Orders patterns from the most specific: text beats parameters, longer text before a parameter
+/// beats shorter, and `{param}` beats `{*wildcard}`.
+pub fn compare_patterns(a: Vec<Segment>, b: Vec<Segment>) -> Ordering {
+    for i in 0..std.num.min(a.len(), b.len()) {
+        let order = rank(b[i]).cmp(rank(a[i]))
+        if order != .Equal { return order }
+    }
+    b.len().cmp(a.len())
+}
+
+priv fn rank(segment: Segment) -> u64 {
+    match segment.parameter {
+        .None => 1_000_000
+        .Some(parameter) => segment.text.len() * 4 + (if parameter.wildcard { 0 } else if parameter.optional { 1 } else { 2 })
+    }
+}
+
+/// The pattern with its parameters unnamed. Two routes for one method can't share a shape.
+pub fn shape(segments: Vec<Segment>) -> str {
+    let shape = ""
+    for segment in segments {
+        shape.push("/")
+        shape.push(laravel.url.encode_segment(segment.text))
+        if segment.parameter is .Some(parameter) { shape.push(if parameter.wildcard { "{*}" } else { "{}" }) }
+    }
+    shape
+}

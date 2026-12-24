@@ -1,0 +1,32 @@
+/// What `route:list` shows.
+namespace laravel.routing
+
+/// A route, as `route:list` and tools show it.
+@derive(std.Json, Eq, Show)
+pub struct RouteInfo {
+    /// `["ANY"]` for a route that answers every method.
+    pub methods: Vec<str>
+    pub uri: str
+    pub domain: str
+    pub name: str
+    /// What answers it: its action, a redirect or a view.
+    pub handler: str
+    pub middleware: Vec<str>
+}
+
+/// The registered routes, in the order they were registered, then the fallbacks.
+pub fn Table.list(table: Table) -> Vec<RouteInfo> { [route.info() for route in table.routes] }
+
+pub fn Route.info(route: Route) -> RouteInfo {
+    let methods: Vec<str> = []
+    if route.methods.len() == any_method().len() {
+        methods.push("ANY")
+    } else {
+        for method in route.methods { note_method(mut methods, method) }
+    }
+    let uri = if !route.fallback { route.uri.clone() } else if route.uri == "/" { "/{fallback}" } else { "${route.uri}/{fallback}" }
+    RouteInfo {
+        methods, uri, domain: route.domain.clone(), name: route.name.clone()
+        handler: route.target_name(), middleware: route.middleware.clone()
+    }
+}

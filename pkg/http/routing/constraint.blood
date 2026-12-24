@@ -1,0 +1,43 @@
+/// Checks on route parameters.
+namespace laravel.routing
+
+/// Whether `value` fits the constraint.
+pub fn Constraint.allows(constraint: Constraint, value: str) -> bool {
+    let bytes: [u8] = value
+    match constraint {
+        .Number => {
+            for byte in bytes { if !std.text.is_ascii_digit(byte) { return false } }
+            bytes.len() > 0
+        }
+        .Alpha => {
+            for byte in bytes { if !std.text.is_ascii_alpha(byte) { return false } }
+            bytes.len() > 0
+        }
+        .AlphaNumeric => {
+            for byte in bytes { if !std.text.is_ascii_alnum(byte) { return false } }
+            bytes.len() > 0
+        }
+        .Uuid => is_uuid(bytes)
+        .Ulid => is_ulid(bytes)
+        .In { values } => values.contains(value)
+    }
+}
+
+priv fn is_uuid(bytes: [u8]) -> bool {
+    if bytes.len() != 36 { return false }
+    for i in 0..36 {
+        let dash = i == 8 || i == 13 || i == 18 || i == 23
+        if dash != (bytes[i] == '-') || (!dash && !std.text.is_ascii_hexdigit(bytes[i])) { return false }
+    }
+    true
+}
+
+// Crockford's base 32: no I, L, O or U, and at most `7` first.
+priv fn is_ulid(bytes: [u8]) -> bool {
+    if bytes.len() != 26 || bytes[0] > '7' { return false }
+    for byte in bytes {
+        let letter = std.text.ascii_upper(byte)
+        if !std.text.is_ascii_alnum(byte) || letter == 'I' || letter == 'L' || letter == 'O' || letter == 'U' { return false }
+    }
+    true
+}

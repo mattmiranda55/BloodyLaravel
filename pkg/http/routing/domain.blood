@@ -1,0 +1,48 @@
+/// Domains routes answer, such as `{account}.example.com`.
+namespace laravel.routing
+
+/// One label of a domain: a parameter, or text in lowercase.
+@derive(Eq, Show)
+pub struct Label { pub text: str, pub parameter: bool }
+
+/// Splits a domain into labels. A parameter takes a whole label.
+pub fn parse_domain(domain: str) -> Vec<Label> fails { laravel.Error } {
+    let labels: Vec<Label> = []
+    for part in domain.split(".") {
+        if part.starts_with("{") && part.ends_with("}") && part.len() >= 2 {
+            let name = part[1..part.len() - 1].clone()
+            if name.contains("-") || !is_label(name) { fail laravel.Error.msg("invalid domain parameter `$name`") }
+            for label in labels {
+                if label.parameter && label.text == name { fail laravel.Error.msg("duplicate domain parameter `$name`") }
+            }
+            labels.push(Label { text: name, parameter: true })
+        } else if is_label(part) {
+            labels.push(Label { text: part.ascii_lower_str(), parameter: false })
+        } else {
+            fail laravel.Error.msg("domains must contain host labels or `{parameters}`, without a scheme or port")
+        }
+    }
+    labels
+}
+
+/// Whether `text` is one label of a host name.
+pub fn is_label(text: str) -> bool {
+    let bytes: [u8] = text
+    for byte in bytes { if !std.text.is_ascii_alnum(byte) && byte != '-' && byte != '_' { return false } }
+    bytes.len() > 0
+}
+
+/// The parameters of a host that fits `labels`.
+pub fn capture_host(labels: Vec<Label>, host: str) -> Option<Vec<(str, str)>> {
+    let parts = host.split(".")
+    if parts.len() != labels.len() { return .None }
+    let params: Vec<(str, str)> = []
+    for i in 0..labels.len() {
+        let value = parts[i].ascii_lower_str()
+        if labels[i].parameter {
+            if !is_label(value) { return .None }
+            params.push((labels[i].text.clone(), value))
+        } else if labels[i].text != value { return .None }
+    }
+    .Some(params)
+}

@@ -1,0 +1,191 @@
+/// The router an application registers its routes with.
+namespace laravel.routing
+
+/// Collects an application's routes.
+pub struct Router {
+    pub routes: Vec<Route> = []
+    pub fallbacks: Vec<Route> = []
+    /// What was wrong with registrations. [[Router.compile]] reports them.
+    pub problems: Vec<str> = []
+    /// What routes added now take from the groups around them.
+    pub attributes: RouteGroup = RouteGroup {}
+    /// Where API routes start.
+    pub api_prefix: str = "/api"
+    /// The path that reports whether the application is up. Empty for none.
+    pub health: str = "/up"
+}
+
+/// What the routes in a group share.
+@derive(Eq, Show)
+pub struct RouteGroup {
+    pub prefix: str = ""
+    pub domain: str = ""
+    /// Put before the names of the group's routes, as in `admin.`.
+    pub name: str = ""
+    pub middleware: Vec<str> = []
+    pub without_middleware: Vec<str> = []
+    pub group: Group = .None
+}
+
+/// Every method a route may answer, as `any` registers.
+pub fn any_method() -> Vec<http.Method> { [.Get, .Head, .Post, .Put, .Patch, .Delete, .Options] }
+
+/// A route for [[Router.add]], such as `Route.on([.Get], "/profile", "profile.show").with_middleware("auth")`.
+pub fn Route.on(methods: Vec<http.Method>, uri: str, action: str) -> Route {
+    Route { methods: methods.clone(), uri: uri.clone(), action: action.clone(), name: action.clone() }
+}
+
+pub fn Route.get(uri: str, action: str) -> Route { Route.on([.Get], uri, action) }
+
+pub fn Route.post(uri: str, action: str) -> Route { Route.on([.Post], uri, action) }
+
+pub fn Route.put(uri: str, action: str) -> Route { Route.on([.Put], uri, action) }
+
+pub fn Route.patch(uri: str, action: str) -> Route { Route.on([.Patch], uri, action) }
+
+pub fn Route.delete(uri: str, action: str) -> Route { Route.on([.Delete], uri, action) }
+
+/// Names the route for `laravel.url`, in place of its action.
+pub fn Route.with_name(move route: Route, name: str) -> Route { Route { name: name.clone(), ..route } }
+
+/// Adds route middleware by name, such as `auth` or `throttle:60,1`.
+pub fn Route.with_middleware(move route: Route, name: str) -> Route {
+    route.middleware.push(name.clone())
+    route
+}
+
+/// Leaves out middleware the route takes from its groups.
+pub fn Route.without_middleware(move route: Route, name: str) -> Route {
+    route.excluded.push(name.clone())
+    route
+}
+
+/// Requires a parameter to look like `constraint`. Requests that don't fit skip the route.
+pub fn Route.where_is(move route: Route, parameter: str, constraint: Constraint) -> Route {
+    route.constraints.push((parameter.clone(), constraint.clone()))
+    route
+}
+
+/// Limits the body kept in memory, in bytes.
+pub fn Route.limit_body(move route: Route, bytes: u64) -> Route { Route { max_body: .Some(bytes), ..route } }
+
+/// Limits uploads, in bytes.
+pub fn Route.limit_uploads(move route: Route, bytes: u64) -> Route { Route { max_upload: .Some(bytes), ..route } }
+
+/// Registers a route in the current group.
+pub fn Router.add(mut router: Router, move route: Route) {
+    let placed = router.in_group(move route)
+    router.routes.push(placed)
+}
+
+priv fn Router.in_group(router: Router, move route: Route) -> Route {
+    let around = router.attributes
+    let middleware = [name.clone() for name in around.middleware]
+    for name in route.middleware { middleware.push(name.clone()) }
+    for name in around.without_middleware { route.excluded.push(name.clone()) }
+    let excluded = route.excluded.clone()
+    middleware.retain { name => !is_excluded(name, excluded) }
+    Route {
+        uri: join(around.prefix, route.uri)
+        name: if route.name.len() > 0 { "${around.name}${route.name}" } else { "" }
+        domain: around.domain.clone()
+        group: around.group
+        middleware
+        ..route
+    }
+}
+
+priv fn is_excluded(name: str, excluded: Vec<str>) -> bool {
+    for other in excluded { if name == other || name.starts_with("$other:") { return true } }
+    false
+}
+
+pub fn Router.get(mut router: Router, uri: str, action: str) { router.add(Route.get(uri, action)) }
+
+pub fn Router.post(mut router: Router, uri: str, action: str) { router.add(Route.post(uri, action)) }
+
+pub fn Router.put(mut router: Router, uri: str, action: str) { router.add(Route.put(uri, action)) }
+
+pub fn Router.patch(mut router: Router, uri: str, action: str) { router.add(Route.patch(uri, action)) }
+
+pub fn Router.delete(mut router: Router, uri: str, action: str) { router.add(Route.delete(uri, action)) }
+
+pub fn Router.options(mut router: Router, uri: str, action: str) { router.add(Route.on([.Options], uri, action)) }
+
+/// Registers a route for every method.
+pub fn Router.any(mut router: Router, uri: str, action: str) { router.add(Route.on(any_method(), uri, action)) }
+
+/// Registers a route for several methods.
+pub fn Router.on(mut router: Router, methods: Vec<http.Method>, uri: str, action: str) {
+    router.add(Route.on(methods, uri, action))
+}
+
+/// Redirects `from` to `to`, which may use the route's parameters, with a 302.
+pub fn Router.redirect(mut router: Router, from: str, to: str) { router.redirect_with(from, to, 302) }
+
+/// Redirects `from` to `to` with a 301.
+pub fn Router.permanent_redirect(mut router: Router, from: str, to: str) { router.redirect_with(from, to, 301) }
+
+priv fn Router.redirect_with(mut router: Router, from: str, to: str, status: u16) {
+    router.add(Route { target: .Redirect { to: to.clone(), status }, ..Route.on(any_method(), from, "") })
+}
+
+/// Answers `GET uri` with the view `name`.
+pub fn Router.view(mut router: Router, uri: str, name: str) {
+    router.add(Route { target: .View { name: name.clone() }, ..Route.get(uri, "") })
+}
+
+/// Answers `GET` requests under the group's prefix that match no route. A later fallback for the
+/// same prefix and domain replaces an earlier one.
+pub fn Router.fallback(mut router: Router, action: str) { router.add_fallback(Route.on([.Get, .Head], "/", action)) }
+
+/// Registers `route` as a fallback. Its path is a prefix under the group's.
+pub fn Router.add_fallback(mut router: Router, move route: Route) {
+    let placed = router.in_group(Route { fallback: true, ..route })
+    router.fallbacks.retain { f => f.uri != placed.uri || f.domain != placed.domain }
+    router.fallbacks.push(placed)
+}
+
+/// Registers routes that share a prefix, domain, name or middleware. Groups nest.
+///
+/// ```blood
+/// route.group(RouteGroup { prefix: "/admin", middleware: ["auth"] }) { route =>
+///     route.get("/", "admin.home")
+/// }
+/// ```
+pub fn Router.group(mut router: Router, group: RouteGroup, routes: |mut Router| -> ()) {
+    let outer = router.attributes.clone()
+    let middleware = [name.clone() for name in outer.middleware if !is_excluded(name, group.without_middleware)]
+    for name in group.middleware { middleware.push(name.clone()) }
+    let without = outer.without_middleware.clone()
+    for name in group.without_middleware { without.push(name.clone()) }
+    router.attributes = RouteGroup {
+        prefix: join(outer.prefix, group.prefix)
+        domain: if group.domain.len() > 0 { group.domain.clone() } else { outer.domain.clone() }
+        name: "${outer.name}${group.name}"
+        middleware
+        without_middleware: without
+        group: if group.group == .None { outer.group } else { group.group }
+    }
+    routes(mut router)
+    router.attributes = move outer
+}
+
+/// Middleware that routes in the `web` group run, outermost first.
+pub const WEB_MIDDLEWARE: [str; 3] = ["cookies", "session", "csrf"]
+
+/// Registers routes for browsers: with encrypted cookies, a session and CSRF protection.
+pub fn Router.web(mut router: Router, routes: |mut Router| -> ()) {
+    router.group(RouteGroup { group: .Web, middleware: [name.clone() for name in WEB_MIDDLEWARE] }, routes)
+}
+
+/// Registers routes for API clients under [[Router.api_prefix]], without a session. Their errors,
+/// and requests under the prefix that match no route, are answered in JSON.
+pub fn Router.api(mut router: Router, routes: |mut Router| -> ()) {
+    router.group(RouteGroup { group: .Api, prefix: router.api_prefix.clone() }) { route =>
+        let has_fallback = false
+        for fallback in route.fallbacks { if fallback.uri == route.attributes.prefix { has_fallback = true } }
+        if !has_fallback { route.add_fallback(Route { target: .NotFound, ..Route.on(any_method(), "/", "") }) }
+        routes(mut route)
+    }
+}

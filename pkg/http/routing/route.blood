@@ -47,6 +47,8 @@ pub struct Route {
     pub domain: str = ""
     /// Names of route middleware, outermost first, such as `auth` or `throttle:60,1`.
     pub middleware: Vec<str> = []
+    /// Names of group middleware the route leaves out.
+    pub excluded: Vec<str> = []
     pub constraints: Vec<(str, Constraint)> = []
     pub group: Group = .None
     pub target: Target = .Handler
@@ -56,4 +58,39 @@ pub struct Route {
     pub max_upload: Option<u64> = .None
     /// Whether this answers a GET that no route matched, under `uri` as a prefix.
     pub fallback: bool = false
+}
+
+/// The arguments the route gives the middleware `name`: empty for `auth`, and `["60", "1"]` for
+/// `throttle:60,1`. `None` when the route doesn't run it.
+pub fn Route.middleware_args(route: Route, name: str) -> Option<Vec<str>> {
+    for entry in route.middleware {
+        if entry == name { return .Some([]) }
+        if entry.starts_with("$name:") {
+            return .Some([arg.trim().clone() for arg in entry[name.len() + 1..].clone().split(",")])
+        }
+    }
+    .None
+}
+
+/// Whether the route runs the middleware `name`.
+pub fn Route.runs(route: Route, name: str) -> bool { route.middleware_args(name) is .Some(_) }
+
+/// What answers the route, as `route:list` shows it.
+pub fn Route.target_name(route: Route) -> str {
+    match route.target {
+        .Handler => route.action.clone()
+        .Redirect { to, status } => "redirect $status ${redirect_reason(status)} \u{2192} $to"
+        .View { name } => "view $name"
+        .NotFound => "not found"
+    }
+}
+
+priv fn redirect_reason(status: u16) -> str {
+    match status {
+        301 => "Moved Permanently"
+        303 => "See Other"
+        307 => "Temporary Redirect"
+        308 => "Permanent Redirect"
+        _ => "Found"
+    }
 }

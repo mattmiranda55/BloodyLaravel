@@ -1,0 +1,70 @@
+namespace laravel.routing
+
+priv fn listed(name: str, options: Resource) -> Vec<str> fails { laravel.Error } {
+    let router = Router {}
+    router.resource_with(name, options)
+    [describe(entry) for entry in router.compile()?.list()]
+}
+
+priv fn describe(route: RouteInfo) -> str {
+    let methods = if route.methods.contains("GET") { "GET" } else { std.text.join(route.methods, "|") }
+    "$methods ${route.uri} ${route.handler}"
+}
+
+priv fn resource_problem(name: str, options: Resource) -> str {
+    try { listed(name, options)?; "" } catch { e => e.message }
+}
+
+test "every action gets its conventional route" {
+    assert listed("photos", Resource {})? == [
+        "GET /photos photos.index", "GET /photos/create photos.create", "POST /photos photos.store"
+        "GET /photos/{photo} photos.show", "GET /photos/{photo}/edit photos.edit"
+        "PUT|PATCH /photos/{photo} photos.update", "DELETE /photos/{photo} photos.destroy"
+    ]
+    assert listed("blog-posts", Resource { only: [.Show] })? == ["GET /blog-posts/{blog_post} blog-posts.show"]
+    assert listed("caches", Resource { only: [.Show] })? == ["GET /caches/{cache} caches.show"]
+}
+
+test "nested resources name their parents unless shallow" {
+    assert listed("photos.comments", Resource { only: [.Index, .Show] })? == [
+        "GET /photos/{photo}/comments photos.comments.index", "GET /photos/{photo}/comments/{comment} photos.comments.show"
+    ]
+    assert listed("photos.comments", Resource { shape: .Shallow, only: [.Store, .Destroy] })? == [
+        "POST /photos/{photo}/comments photos.comments.store", "DELETE /comments/{comment} photos.comments.destroy"
+    ]
+}
+
+test "single resources have no parameter" {
+    let router = Router {}
+    router.singleton("profile")
+    assert [route.uri.clone() for route in router.routes] == ["/profile", "/profile/edit", "/profile"]
+    assert listed("photos.thumbnail", Resource { shape: .Single, except: [.Edit, .Show, .Update] })? == [
+        "GET /photos/{photo}/thumbnail/create photos.thumbnail.create", "POST /photos/{photo}/thumbnail photos.thumbnail.store"
+        "DELETE /photos/{photo}/thumbnail photos.thumbnail.destroy"
+    ]
+}
+
+test "parameters and names can be changed" {
+    assert listed("photos", Resource { only: [.Show], parameters: [("photos", "admin_photo")] })? == ["GET /photos/{admin_photo} photos.show"]
+    assert listed("draft_posts", Resource { only: [.Show], parameters: [("draft-posts", "draft")] })? == ["GET /draft_posts/{draft} draft_posts.show"]
+    let router = Router {}
+    router.resource_with("photos", Resource { only: [.Index], name: "pictures" })
+    assert router.routes[0].name == "pictures.index"
+}
+
+test "middleware applies to every action or some" {
+    let router = Router {}
+    router.group(RouteGroup { middleware: ["group"] }) { route =>
+        route.resource_with("photos", Resource {
+            only: [.Index, .Store], middleware: ["all"], middleware_for: [(.Store, "audited")], without_middleware_for: [(.Index, "group")]
+        })
+    }
+    assert router.routes[0].middleware == ["all"]
+    assert router.routes[1].middleware == ["group", "all", "audited"]
+}
+
+test "definitions that can't work stop the application" {
+    assert resource_problem("photos..comments", Resource {}).contains("`photos..comments` isn't a resource name")
+    assert resource_problem("profile", Resource { shape: .Single, only: [.Index] }).contains("the single resource `profile` can't have an `index` action")
+    assert resource_problem("photos.comments", Resource { parameters: [("photo", "album")] }).contains("`photo` isn't a segment of the resource `photos.comments`")
+}

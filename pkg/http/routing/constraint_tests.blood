@@ -1,0 +1,16 @@
+namespace laravel.routing
+
+test "constraints check values" {
+    assert Constraint.Number.allows("042")
+    assert !Constraint.Number.allows("4a")
+    assert !Constraint.Number.allows("")
+    assert Constraint.Alpha.allows("abC")
+    assert !Constraint.Alpha.allows("ab1")
+    assert Constraint.AlphaNumeric.allows("ab1")
+    assert !Constraint.AlphaNumeric.allows("a-b")
+    assert Constraint.Uuid.allows("550e8400-e29b-41d4-a716-446655440000")
+    assert !Constraint.Uuid.allows("550e8400e29b-41d4-a716-4466554400000")
+    assert Constraint.Ulid.allows("01ARZ3NDEKTSV4RRFFQ69G5FAV")
+    assert !Constraint.Ulid.allows("81ARZ3NDEKTSV4RRFFQ69G5FAV")
+    assert !Constraint.Ulid.allows("01ARZ3NDEKTSV4RRFFQ69G5FAU")
+}

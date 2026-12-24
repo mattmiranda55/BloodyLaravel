@@ -1,0 +1,248 @@
+namespace laravel.routing
+
+// What a table answers, such as `users.show user=1`, `405 GET, HEAD` or `404`.
+priv fn found(table: Table, method: http.Method, url: str) -> str {
+    let slash = std.text.find_byte_in(url, 0, url.len(), '/')
+    match table.find(method, url[0..slash], url[slash..]) {
+        .Found { route, params } => "${table.routes[route].target_name()} ${laravel.url.encode_query(params)}".trim()
+        .WrongMethod { allow, .. } => "405 $allow"
+        .NotFound => "404"
+    }
+}
+
+priv fn compiled(routes: |mut Router| -> ()) -> Table fails { laravel.Error } {
+    let router = Router {}
+    routes(mut router)
+    router.compile()?
+}
+
+priv fn startup_error(routes: |mut Router| -> ()) -> str {
+    let router = Router {}
+    routes(mut router)
+    try { router.compile()?; "" } catch { e => e.message }
+}
+
+test "the most specific route matches whatever the order" {
+    let table = compiled { route =>
+        route.get("/users/{user}", "show")
+        route.get("/users/create", "create")
+        route.get("/{*path}", "page")
+    }?
+    assert found(table, .Get, "/users/create") == "create"
+    assert found(table, .Get, "/users/create/") == "create"
+    assert found(table, .Get, "/users/1") == "show user=1"
+    assert found(table, .Get, "/about/team") == "page path=about%2Fteam"
+    assert found(table, .Get, "/users/a%20b%2Fc") == "show user=a+b%2Fc"
+    assert found(table, .Get, "/users/%FF") == "404"
+}
+
+test "each method matches its own paths" {
+    let table = compiled { route =>
+        route.get("/onboarding/{step}", "step")
+        route.post("/onboarding/basics", "save")
+        route.get("/posts/{post}", "show")
+        route.delete("/posts/{id}", "delete")
+    }?
+    assert found(table, .Get, "/onboarding/basics") == "step step=basics"
+    assert found(table, .Post, "/onboarding/basics") == "save"
+    assert found(table, .Head, "/onboarding/basics") == "step step=basics"
+    assert found(table, .Options, "/onboarding/basics") == "405 GET, HEAD, POST"
+    assert found(table, .Delete, "/onboarding/basics") == "405 GET, HEAD, POST"
+    assert found(table, .Get, "/posts/7") == "show post=7"
+    assert found(table, .Delete, "/posts/7") == "delete id=7"
+}
+
+test "head reaches the route that get reaches" {
+    let table = compiled { route =>
+        route.get("/hooks/status", "status")
+        route.any("/hooks/{provider}", "hook")
+        route.get("/files/{id}/download", "download")
+        route.on([.Head, .Post], "/files/{*rest}", "files")
+        route.get("/archive/{*path}", "archive")
+        route.on([.Head], "/archive/{year}", "year")
+        route.get("/reports/doc-{id}", "doc")
+        route.on([.Head], "/reports/doc-{*rest}", "docs")
+        route.get("/docs/v2-{*rest}", "v2")
+        route.on([.Head], "/docs/{page}", "page")
+        route.get("/users", "users")
+        route.on([.Head], "/users", "users.head")
+    }?
+    assert found(table, .Head, "/hooks/status") == "status"
+    assert found(table, .Head, "/hooks/github") == "hook provider=github"
+    assert found(table, .Head, "/files/7/download") == "download id=7"
+    assert found(table, .Head, "/files/7/preview") == "files rest=7%2Fpreview"
+    assert found(table, .Head, "/archive/2026") == "year year=2026"
+    assert found(table, .Head, "/archive/2026/12") == "archive path=2026%2F12"
+    assert found(table, .Head, "/reports/doc-7") == "doc id=7"
+    assert found(table, .Head, "/reports/doc-7/preview") == "docs rest=7%2Fpreview"
+    assert found(table, .Head, "/docs/v2-intro") == "v2 rest=intro"
+    assert found(table, .Head, "/docs/v1-intro") == "page page=v1-intro"
+    assert found(table, .Get, "/users") == "users"
+    assert found(table, .Head, "/users") == "users.head"
+}
+
+test "domains take precedence and supply parameters" {
+    let table = compiled { route =>
+        route.get("/dashboard", "generic")
+        route.post("/users", "store")
+        route.group(RouteGroup { domain: "admin.example.com" }) { route =>
+            route.get("/dashboard", "admin")
+            route.get("/users", "admin.users")
+            route.delete("/users", "admin.delete")
+        }
+        route.group(RouteGroup { domain: "{account}.example.com" }) { route =>
+            route.get("/dashboard", "tenant")
+            route.get("/posts/{page?}", "posts")
+        }
+    }?
+    assert found(table, .Get, "example.test/dashboard") == "generic"
+    assert found(table, .Get, "admin.example.com/dashboard") == "admin"
+    assert found(table, .Get, "ACME.example.com/dashboard") == "tenant account=acme"
+    assert found(table, .Get, "acme.example.com/posts") == "posts account=acme"
+    assert found(table, .Get, "acme.example.com/posts/2") == "posts account=acme&page=2"
+    assert found(table, .Post, "admin.example.com/users") == "store"
+    assert found(table, .Put, "admin.example.com/users") == "405 DELETE, GET, HEAD, POST"
+}
+
+test "interleaved domains follow the order routes were registered in" {
+    let table = compiled { route =>
+        route.group(RouteGroup { domain: "{account}.example.com" }) { route => route.get("/other", "other") }
+        route.group(RouteGroup { domain: "admin.example.com" }) { route =>
+            route.get("/dashboard", "specific")
+            route.fallback("specific.fallback")
+        }
+        route.group(RouteGroup { domain: "{account}.example.com" }) { route =>
+            route.get("/dashboard", "broad")
+            route.fallback("broad.fallback")
+        }
+    }?
+    assert found(table, .Get, "admin.example.com/dashboard") == "specific"
+    assert found(table, .Get, "admin.example.com/missing") == "specific.fallback"
+    assert found(table, .Get, "acme.example.com/missing") == "broad.fallback account=acme"
+}
+
+test "fallbacks answer under their prefix and domain" {
+    let table = compiled { route =>
+        route.get("/admin/shared", "shared")
+        route.fallback("generic")
+        route.group(RouteGroup { domain: "{account}.example.com", prefix: "/admin" }) { route => route.fallback("admin") }
+        route.group(RouteGroup { domain: "{account}.example.com", prefix: "/teams/{team}" }) { route => route.fallback("team") }
+    }?
+    assert found(table, .Get, "acme.example.com/admin/no") == "admin account=acme"
+    assert found(table, .Get, "acme.example.com/administer") == "generic"
+    assert found(table, .Get, "other.test/admin/no") == "generic"
+    assert found(table, .Get, "acme.example.com/admin/shared") == "shared"
+    assert found(table, .Get, "acme.example.com/teams/laravel/missing") == "team account=acme&team=laravel"
+    assert found(table, .Post, "other.test/no") == "405 GET, HEAD"
+}
+
+test "a later fallback for the same prefix replaces an earlier one" {
+    let table = compiled { route =>
+        route.fallback("package")
+        route.group(RouteGroup { prefix: "/api" }) { route => route.fallback("api") }
+        route.fallback("application")
+    }?
+    assert found(table, .Get, "/missing") == "application"
+    assert found(table, .Get, "/api/missing") == "api"
+    assert table.routes.len() == 2
+}
+
+test "api routes have a prefix and refuse other paths under it" {
+    assert startup_error { route =>
+        route.api { route => route.get("/items/{item}", "items.show") }
+        route.any("/api/items/{item}", "web")
+    }.contains("`GET /api/items/{item}` is registered twice: by items.show and by web")
+    let table = compiled { route =>
+        route.api { route =>
+            route.get("/items/{item}", "items.show")
+            route.post("/items/special", "items.special")
+        }
+    }?
+    assert found(table, .Get, "/api/items/special") == "items.show item=special"
+    assert found(table, .Delete, "/api/items/special") == "405 GET, HEAD, POST"
+    assert found(table, .Post, "/api/nowhere") == "not found"
+    assert table.routes[0].group == .Api
+}
+
+test "constraints send other values past the route" {
+    let table = compiled { route =>
+        route.add(Route.get("/users/{user}", "show").where_is("user", .Number))
+        route.add(Route.get("/{kind}/{slug}", "page").where_is("kind", .In { values: ["users", "posts"] }))
+    }?
+    assert found(table, .Get, "/users/12") == "show user=12"
+    assert found(table, .Get, "/users/taylor") == "page kind=users&slug=taylor"
+    assert found(table, .Get, "/news/a") == "404"
+}
+
+test "groups nest" {
+    let table = compiled { route =>
+        route.web { route =>
+            route.group(RouteGroup { prefix: "/admin", name: "admin.", middleware: ["auth"] }) { route =>
+                route.get("/", "home")
+                route.group(RouteGroup { prefix: "users", without_middleware: ["auth"] }) { route =>
+                    route.add(Route.get("/{user}", "show").with_name("user").with_middleware("throttle:60,1"))
+                }
+                route.add(Route.post("/hook", "hook").without_middleware("csrf"))
+            }
+        }
+    }?
+    let list = table.list()
+    assert list[0].uri == "/admin"
+    assert list[0].name == "admin.home"
+    assert list[0].middleware == ["cookies", "session", "csrf", "auth"]
+    assert list[1].uri == "/admin/users/{user}"
+    assert list[1].name == "admin.user"
+    assert list[1].middleware == ["cookies", "session", "csrf", "throttle:60,1"]
+    assert list[2].middleware == ["cookies", "session", "auth"]
+    assert (table.routes[1].middleware_args("throttle") ?? []) == ["60", "1"]
+    assert !table.routes[1].runs("auth")
+}
+
+test "the route list names methods and targets" {
+    let table = compiled { route =>
+        route.any("/hook", "hook")
+        route.get("/posts/{page?}", "posts.index")
+        route.redirect("/old/{id}", "/new/{id}")
+        route.view("/about", "about")
+        route.fallback("missing")
+    }?
+    let list = table.list()
+    assert list[0].methods == ["ANY"]
+    assert list[1].methods == ["GET", "HEAD"]
+    assert list[1].uri == "/posts/{page?}"
+    assert list[2].handler == "redirect 302 Found \u{2192} /new/{id}"
+    assert list[3].handler == "view about"
+    assert list[4].uri == "/{fallback}"
+}
+
+test "conflicts and malformed routes fail at startup" {
+    assert startup_error { route => route.get("/posts", "a"); route.get("/posts/{page?}", "b") } == "`GET /posts/{page?}` is registered twice: by a and by b"
+    assert startup_error { route => route.get("/users/:id", "a") }.contains("in braces")
+    assert startup_error { route =>
+        route.group(RouteGroup { prefix: "/:locale" }) { route => route.fallback("a") }
+    }.contains("in braces")
+    assert startup_error { route =>
+        route.group(RouteGroup { domain: "example.com:8000" }) { route => route.get("/", "a") }
+    }.contains("domain `example.com:8000`")
+    assert startup_error { route =>
+        route.group(RouteGroup { domain: "{account}.example.com" }) { route => route.get("/{account}", "a") }
+    }.contains("both the domain and path")
+    assert startup_error { route => route.get("/up", "a") }.contains("since the health check answers `/up`")
+}
+
+test "redirects a route can't fill fail at startup" {
+    let cases = [
+        ("/away", "https://example.org/{nothing}", "the route has no `nothing` parameter")
+        ("/blog/{*slug}", "/posts/{*slug}?from={source}", "the route has no `source` parameter")
+        ("/old/{page?}", "/posts/{page}", "`page` is optional in the route, so write `{page?}`")
+        ("/old/{post}/{page?}", "/posts/{page?}/{post}", "`{page?}` can be left out, but not while `{post}` after it is filled in")
+        ("/old/{post}", "/posts/{post", "a `{` is never closed")
+        ("/old/{account}", "https://{account}.example.com", "the destination's scheme and host can't use parameters")
+    ]
+    for (from, to, message) in cases {
+        assert startup_error { route => route.redirect(from, to) }.contains("`$from` redirects to `$to`: $message")
+    }
+    assert startup_error { route =>
+        route.group(RouteGroup { domain: "{account}.example.com" }) { route => route.redirect("/old/{post}", "/{account}/posts/{post}") }
+    } == ""
+}

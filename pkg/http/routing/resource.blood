@@ -1,0 +1,134 @@
+/// Resource routes: the usual seven actions for a kind of thing.
+namespace laravel.routing
+
+/// What a resource's routes do.
+@derive(Copy, Eq, Show)
+pub enum Action { Index, Create, Store, Show, Edit, Update, Destroy }
+
+/// How a resource's paths nest.
+@derive(Copy, Eq, Show)
+pub enum ResourceShape {
+    /// `/photos/{photo}/comments/{comment}`.
+    Nested
+    /// Actions on one child leave the parent out: `/comments/{comment}`.
+    Shallow
+    /// There is only one, so its paths have no parameter: `/profile`.
+    Single
+}
+
+/// Options for [[Router.resource_with]].
+@derive(Eq, Show)
+pub struct Resource {
+    pub shape: ResourceShape = .Nested
+    /// Registers only these actions, when there are any.
+    pub only: Vec<Action> = []
+    pub except: Vec<Action> = []
+    /// Names for parameters, by path segment. Otherwise the singular of the segment.
+    pub parameters: Vec<(str, str)> = []
+    /// Put before `.index` and the others in route names. The resource's name otherwise.
+    pub name: str = ""
+    pub middleware: Vec<str> = []
+    pub without_middleware: Vec<str> = []
+    /// Middleware for some actions only.
+    pub middleware_for: Vec<(Action, str)> = []
+    pub without_middleware_for: Vec<(Action, str)> = []
+}
+
+/// Every resource action, in the order they're registered.
+pub const ACTIONS: [Action; 7] = [.Index, .Create, .Store, .Show, .Edit, .Update, .Destroy]
+
+/// The action's name, as in `photos.index`.
+pub fn Action.name(action: Action) -> str {
+    match action {
+        .Index => "index"
+        .Create => "create"
+        .Store => "store"
+        .Show => "show"
+        .Edit => "edit"
+        .Update => "update"
+        .Destroy => "destroy"
+    }
+}
+
+/// Registers the seven resource routes for `name`, such as `photos` or `photos.comments`. Their
+/// actions are `photos.index`, `photos.show` and so on.
+pub fn Router.resource(mut router: Router, name: str) { router.resource_with(name, Resource {}) }
+
+/// [[Router.resource]] without the `create` and `edit` forms, which an API has no use for.
+pub fn Router.api_resource(mut router: Router, name: str) {
+    router.resource_with(name, Resource { except: [.Create, .Edit] })
+}
+
+/// Registers a resource there is only one of, such as `profile`: show, edit and update.
+pub fn Router.singleton(mut router: Router, name: str) {
+    router.resource_with(name, Resource { shape: .Single, only: [.Show, .Edit, .Update] })
+}
+
+/// Registers the resource `name` with `options`.
+pub fn Router.resource_with(mut router: Router, name: str, options: Resource) {
+    let segments = name.split(".")
+    for segment in segments {
+        if !is_label(segment) {
+            router.problems.push("`$name` isn't a resource name: name it like `photos`, or `photos.comments` for a nested resource")
+            return
+        }
+    }
+    for (segment, _) in options.parameters {
+        if !has_segment(segments, segment) {
+            router.problems.push("`$segment` isn't a segment of the resource `$name`, so `parameters` can't name its parameter")
+            return
+        }
+    }
+    if options.shape == .Single && options.only.contains(.Index) {
+        router.problems.push("the single resource `$name` can't have an `index` action, since there's only one: leave it out of `only`")
+        return
+    }
+    for action in ACTIONS {
+        if options.shape == .Single && action == .Index { continue }
+        if options.except.contains(action) || (options.only.len() > 0 && !options.only.contains(action)) { continue }
+        let route = Route.on(methods_of(action), resource_uri(segments, action, options), "$name.${action.name()}")
+        if options.name.len() > 0 { route.name = "${options.name}.${action.name()}" }
+        for middleware in options.middleware { route.middleware.push(middleware.clone()) }
+        for (own, middleware) in options.middleware_for { if own == action { route.middleware.push(middleware.clone()) } }
+        for middleware in options.without_middleware { route.excluded.push(middleware.clone()) }
+        for (own, middleware) in options.without_middleware_for { if own == action { route.excluded.push(middleware.clone()) } }
+        router.add(route)
+    }
+}
+
+priv fn has_segment(segments: Vec<str>, name: str) -> bool {
+    for segment in segments { if segment.replace("-", "_") == name.replace("-", "_") { return true } }
+    false
+}
+
+priv fn methods_of(action: Action) -> Vec<http.Method> {
+    match action {
+        .Index | .Create | .Show | .Edit => [.Get]
+        .Store => [.Post]
+        .Update => [.Put, .Patch]
+        .Destroy => [.Delete]
+    }
+}
+
+priv fn resource_uri(segments: Vec<str>, action: Action, options: Resource) -> str {
+    let on_one = action is .Show | .Edit | .Update | .Destroy
+    let last = segments.len() - 1
+    let uri = ""
+    for i in 0..segments.len() {
+        let shallow = options.shape == .Shallow && on_one
+        if i < last && shallow { continue }
+        uri.push("/${segments[i]}")
+        if i < last || (on_one && options.shape != .Single) { uri.push("/{${parameter_for(segments[i], options)}}") }
+    }
+    match action {
+        .Create => uri.push("/create")
+        .Edit => uri.push("/edit")
+        .Index | .Store | .Show | .Update | .Destroy => {}
+    }
+    uri
+}
+
+priv fn parameter_for(segment: str, options: Resource) -> str {
+    for (own, name) in options.parameters { if own.replace("-", "_") == segment.replace("-", "_") { return name.clone() } }
+    laravel.inflector.singular(segment.replace("-", "_"))
+}

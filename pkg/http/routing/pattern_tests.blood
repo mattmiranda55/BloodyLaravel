@@ -1,0 +1,62 @@
+namespace laravel.routing
+
+priv fn problem(uri: str) -> str { try { parse_path(uri)?; "" } catch { e => e.message } }
+
+priv fn captured(uri: str, path: str) -> str fails { laravel.Error } {
+    let parts: Vec<str> = if path == "/" { [] } else { path[1..].clone().split("/") }
+    let .Some(params) = capture(parse_path(uri)?, parts) else { return "no match" }
+    laravel.url.encode_query(params)
+}
+
+test "joins prefixes and paths" {
+    assert join("", "/") == "/"
+    assert join("", "users") == "/users"
+    assert join("/admin", "/") == "/admin"
+    assert join("/admin/", "/users/{user}/") == "/admin/users/{user}"
+    assert join("admin", "users") == "/admin/users"
+}
+
+test "malformed paths say what's wrong" {
+    assert problem("/posts/{id?}/edit").contains("only trailing")
+    assert problem("/posts/post-{id?}").contains("whole trailing")
+    assert problem("/posts/{*path?}").contains("whole trailing")
+    assert problem("/users/:id").contains("in braces")
+    assert problem("/files/*").contains("in braces")
+    assert problem("/posts/{id").contains("unmatched brace")
+    assert problem("/posts/a}b").contains("unmatched brace")
+    assert problem("/posts/{post:}").contains("isn't a field name")
+    assert problem("/posts/{post:title-slug}").contains("isn't a field name")
+    assert problem("/files/{*path:name}").contains("a wildcard parameter can't bind a model")
+    assert problem("/posts/{post}.html").contains("has text after a parameter")
+    assert problem("/files/{name}-{size}").contains("has text after a parameter")
+    assert problem("/files/{*path}/x").contains("must be the last segment")
+    assert problem("/posts/{}").contains("isn't a parameter")
+    assert problem("/posts/{post:slug}/{{x}}") == ""
+}
+
+test "paths capture their parameters" {
+    assert captured("/users/{user}", "/users/42")? == "user=42"
+    assert captured("/users/{user}", "/users")? == "no match"
+    assert captured("/users/{user}", "/users/42/edit")? == "no match"
+    assert captured("/posts/post-{id}", "/posts/post-7")? == "id=7"
+    assert captured("/posts/post-{id}", "/posts/post-")? == "no match"
+    assert captured("/{{hello}}/{id}", "/{hello}/1")? == "id=1"
+    assert captured("/files/{*path}", "/files/a/b")? == "path=a%2Fb"
+    assert captured("/files/{*path}", "/files")? == "no match"
+    assert captured("/docs/v2-{*rest}", "/docs/v2-a/b")? == "rest=a%2Fb"
+    assert captured("/", "/")? == ""
+}
+
+test "optional parameters may be left out" {
+    assert captured("/archive/{year?}/{month?}", "/archive")? == ""
+    assert captured("/archive/{year?}/{month?}", "/archive/2026")? == "year=2026"
+    assert captured("/archive/{year?}/{month?}", "/archive/2026/10")? == "year=2026&month=10"
+    assert captured("/archive/{year?}/{month?}", "/archive/2026/10/1")? == "no match"
+}
+
+test "more specific patterns come first" {
+    let uris = ["/{*path}", "/users/{user}", "/users/create", "/docs/{page}", "/docs/v2-{*rest}"]
+    let patterns = [parse_path(uri)? for uri in uris]
+    patterns.sort_by { (a: Vec<Segment>, b: Vec<Segment>) -> Ordering => compare_patterns(a, b) }
+    assert [shape(pattern) for pattern in patterns] == ["/users/create", "/docs/v2-{*}", "/users/{}", "/docs/{}", "/{*}"]
+}

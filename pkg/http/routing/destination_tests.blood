@@ -1,0 +1,55 @@
+namespace laravel.routing
+
+priv fn destination_problem(to: str, parameters: Vec<(str, bool)>) -> str {
+    try { check_destination(to, parameters)?; "" } catch { e => e.message }
+}
+
+test "destinations are filled in" {
+    assert fill_destination("/posts/{post}.html", [("post", "hello")]) == "/posts/hello.html"
+    assert fill_destination("/files/{name}-{size}.png", [("name", "a b"), ("size", "2x")]) == "/files/a%20b-2x.png"
+    assert fill_destination("/v{version}/docs", [("version", "2")]) == "/v2/docs"
+    assert fill_destination("/docs/{*page}.html", [("page", "a/b c")]) == "/docs/a/b%20c.html"
+    assert fill_destination("/docs/{page}/", [("page", "intro")]) == "/docs/intro/"
+    assert fill_destination("/{{x}}/{id}.txt", [("id", "1")]) == "/{x}/1.txt"
+}
+
+test "optional parameters may be left out of a destination" {
+    assert fill_destination("/posts/{page?}", []) == "/posts"
+    assert fill_destination("/{page?}", []) == "/"
+    assert fill_destination("/posts{format?}/list", []) == "/posts/list"
+    assert fill_destination("/posts{format?}/list", [("format", ".json")]) == "/posts.json/list"
+    assert fill_destination("/a/{b?}/{c?}", [("c", "1")]) == "/a/{b?}/{c?}"
+}
+
+test "destinations may be on another site" {
+    assert fill_destination("https://blog.example.com/{*slug}", [("slug", "2026/hi")]) == "https://blog.example.com/2026/hi"
+    assert fill_destination("https://example.com?tag={tag}", [("tag", "a")]) == "https://example.com?tag=a"
+    assert fill_destination("/go/{id}?to=https://example.com/{id}", [("id", "1")]) == "/go/1?to=https://example.com/1"
+    assert fill_destination("/a/{id}?ref={ref?}#{id}", [("id", "1")]) == "/a/1?ref=#1"
+}
+
+test "wildcards can't leave the site" {
+    assert fill_destination("/{*slug}", [("slug", "/evil.example")]) == "/evil.example"
+    assert fill_destination("{*path}", [("path", "//evil.example")]) == "/evil.example"
+}
+
+test "destinations a route can't fill are refused" {
+    assert destination_problem("/new/{nothing}", [("post", false)]).contains("no `nothing` parameter")
+    assert destination_problem("/new?from={missing}", []).contains("no `missing` parameter")
+    assert destination_problem("/new/{page}", [("page", true)]).contains("write `{page?}`")
+    assert destination_problem("/new/{page?}/{post}", [("post", false), ("page", true)]).contains("can be left out")
+    assert destination_problem("/new/{b?}/{a?}", [("a", true), ("b", true)]).contains("can be left out")
+    assert destination_problem("/new/{a?}/{b?}/{a?}", [("a", true), ("b", true)]).contains("can be left out")
+    assert destination_problem("/new/{post", [("post", false)]).contains("never closed")
+    assert destination_problem("/new/post}", []).contains("closes no placeholder")
+    assert destination_problem("/new/{}", []).contains("isn't a placeholder")
+    assert destination_problem("https://{account}.example.com/", [("account", false)]).contains("scheme and host")
+}
+
+test "destinations a route always fills are accepted" {
+    assert destination_problem("/new/{a?}/{b?}", [("a", true), ("b", true)]) == ""
+    assert destination_problem("/new/{post}/{page?}", [("post", false), ("page", true)]) == ""
+    assert destination_problem("/new/{post?}", [("post", false)]) == ""
+    assert destination_problem("/new/{page?}/edit", [("page", true)]) == ""
+    assert destination_problem("/new/{a?}/v{b?}", [("a", true), ("b", true)]) == ""
+}
