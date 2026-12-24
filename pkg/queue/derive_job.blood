@@ -47,19 +47,14 @@ pub fn derive_job(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Re
     }
     let attrs = std.meta.def_attrs(s, s.target)
     let unique_id = marked(fields, "unique_id")?
-    let debounce_id = marked(fields, "debounce_id")?
     let unique = std.meta.attr_bool(attrs, "unique")?
     let unique_for = attr_length(attrs, "unique_for")?
-    let debounce_for = attr_length(attrs, "debounce_for")?
     if unique && unique_for > 0 { fail refused("", "a job is either `unique` or `unique_for` a time") }
     if unique_id is .Some(f) && !unique && unique_for == 0 { fail refused(f.name, "`unique_id` needs `unique` or `unique_for` on the struct") }
-    if debounce_id is .Some(f) && debounce_for == 0 { fail refused(f.name, "`debounce_id` needs `debounce_for` on the struct") }
     let backoff = std.meta.attr_str(attrs, "backoff", "")?
     if (try internal.lengths(backoff)) is .Err(e) { fail refused("", "`backoff`: ${e.message}") }
     let timeout = attr_length(attrs, "timeout")?
     let retry_for = attr_length(attrs, "retry_for")?
-    let max_wait = attr_length(attrs, "max_wait")?
-    if max_wait > 0 && debounce_for == 0 { fail refused("", "`max_wait` needs `debounce_for`") }
 
     let b = std.meta.builder(s)
     let name = std.meta.str_lit(mut b, std.meta.attr_str(attrs, "name", info.path)?)
@@ -67,7 +62,7 @@ pub fn derive_job(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Re
     args.push(std.meta.read_arg(std.meta.u64_lit(mut b, attr_count(attrs, "tries")?)))
     args.push(std.meta.read_arg(std.meta.u64_lit(mut b, attr_count(attrs, "max_errors")?)))
     args.push(std.meta.read_arg(std.meta.str_lit(mut b, backoff)))
-    for n in [timeout, retry_for, if unique { 9223372036854775807 } else { unique_for }, debounce_for, max_wait] {
+    for n in [timeout, retry_for, if unique { 9223372036854775807 } else { unique_for }] {
         args.push(std.meta.read_arg(std.meta.u64_lit(mut b, n)))
     }
     let options = std.meta.push_expr(mut b, std.meta.ExprNode.Call {
@@ -78,11 +73,9 @@ pub fn derive_job(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Re
         args
     })
     let unique_body = id_body(s, mut b, unique_id)?
-    let debounce_body = id_body(s, mut b, debounce_id)?
     std.meta.emit(b, [
         std.meta.ImplFn { name: "job_name", overflow: .Default, body: name },
         std.meta.ImplFn { name: "options", overflow: .Default, body: options },
         std.meta.ImplFn { name: "unique_id", overflow: .Default, body: unique_body },
-        std.meta.ImplFn { name: "debounce_id", overflow: .Default, body: debounce_body },
     ])
 }

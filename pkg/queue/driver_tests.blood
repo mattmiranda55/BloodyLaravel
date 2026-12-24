@@ -1,0 +1,144 @@
+namespace laravel.queue
+
+/// The payload of a job whose data is `n`.
+priv fn numbered(n: i64) -> Payload needs { std.sys.Clock, std.sys.Random } fails { laravel.Error } {
+    let job = EncodedJob { id: JobId.generate()?, job: "count", data: encode_data(n)? }
+    Payload.new(job, laravel.context.Values {})
+}
+
+priv fn push_number(connection: str, queue: str, n: i64, delay: i64) needs { Queue, std.sys.Clock, std.sys.Random } fails { laravel.Error } {
+    Queue.push(connection, queue, [PendingJob { payload: numbered(n)?, delay: seconds(delay) }])?
+}
+
+priv fn number_of(job: Reserved) -> i64 fails { laravel.Error } { decode_data<i64>(Payload.decode(job.payload)?.data, "the number")? }
+
+/// Reserves the next job, which has to be `n` on its attempt `attempt`.
+priv fn take(connection: str, queues: Vec<str>, n: i64, attempt: u32) -> Reserved needs { Queue } fails { laravel.Error } {
+    let .Some(job) = Queue.reserve(connection, queues)? else { fail laravel.Error.msg("expected the job $n") }
+    assert number_of(job)? == n && job.attempts == attempt
+    job
+}
+
+/// What every driver that keeps jobs does.
+priv fn check_driver(name: str) needs { Queue, std.sys.Clock, std.sys.Random } fails { laravel.Error } {
+    // Jobs run in order, by the order of the queues, and only once.
+    push_number(name, "low", 1, 0)?
+    push_number(name, "high", 2, 0)?
+    push_number(name, "high", 3, 0)?
+    assert Queue.sizes(name, "high")?.pending == 2
+    let first = take(name, ["high", "low"], 2, 1)?
+    assert first.queue == "high" && first.connection == name
+    let second = take(name, ["high", "low"], 3, 1)?
+    let third = take(name, ["high", "low"], 1, 1)?
+    assert Queue.reserve(name, ["high", "low"])? is .None
+    assert Queue.sizes(name, "high")? == Sizes { reserved: 2 }
+    assert Queue.delete(first)? && !Queue.delete(first)?
+    assert Queue.delete(third)?
+
+    // A released job waits for its delay, and its next run is another attempt.
+    assert Queue.release(second, seconds(30))?
+    assert Queue.reserve(name, ["high"])? is .None && Queue.sizes(name, "high")? == Sizes { delayed: 1 }
+    travel(30)
+    let again = take(name, ["high"], 3, 2)?
+    assert !Queue.delete(second)? && !Queue.renew(second, LEASE)?
+
+    // Another worker takes a job whose worker is gone.
+    travel(59)
+    assert Queue.reserve(name, ["high"])? is .None
+    travel(1)
+    let taken = take(name, ["high"], 3, 3)?
+    assert !Queue.release(again, seconds(0))?
+
+    // Renewing holds the job for as long as asked.
+    assert Queue.renew(taken, seconds(300))?
+    travel(299)
+    assert Queue.reserve(name, ["high"])? is .None && Queue.sizes(name, "high")?.reserved == 1
+    travel(1)
+    let last = take(name, ["high"], 3, 4)?
+    assert Queue.delete(last)?
+
+    // Delayed jobs, sizes and clearing.
+    push_number(name, "later", 7, 60)?
+    push_number(name, "later", 8, 0)?
+    let sizes = Queue.sizes(name, "later")?
+    assert sizes.pending == 1 && sizes.delayed == 1 && sizes.total() == 2
+    assert sizes.oldest_pending == .Some(laravel.now())
+    let _ = take(name, ["later"], 8, 1)?
+    travel(59)
+    assert Queue.reserve(name, ["later"])? is .None
+    assert Queue.clear(name, "later")? == 2 && Queue.clear(name, "later")? == 0
+    assert Queue.sizes(name, "later")? == Sizes {}
+}
+
+priv fn travel(n: i64) needs { std.sys.Clock } { std.time.sleep(std.time.seconds(n)) }
+
+test "the memory driver keeps, delays, reserves and releases jobs" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, Queue.Memory } {
+        assert Queue.connection(.None)? == Connection { name: "memory", driver: "memory" }
+        check_driver("memory")?
+    }
+}
+
+test "the database driver keeps, delays, reserves and releases jobs" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory } {
+        let config = std.Default.default<laravel.config.Queue>()
+        create_tables(config)?
+        provide { Queue.Database(config) } { check_driver("database")? }
+        drop_tables(config)?
+    }
+}
+
+@derive(sql.Row)
+priv struct RawJob { queue: str, attempts: i64, reserved_at: Option<str>, available_at: str, created_at: str }
+
+test "the database driver writes the rows that Laravel reads" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory } {
+        let config = std.Default.default<laravel.config.Queue>()
+        config.add_connection("reports", .Database(laravel.config.Queue.Table { table: "report_jobs", queue: "reports" }))
+        create_tables(config)?
+        travel(1_791_806_400)
+        provide { Queue.Database(config) } {
+            push_number("database", "default", 1, 90)?
+            push_number("reports", "reports", 2, 0)?
+            let rows = sql"SELECT queue, attempts, reserved_at, available_at, created_at FROM jobs".query_as<RawJob>()?
+            assert rows.len() == 1 && rows[0].queue == "default" && rows[0].attempts == 0 && rows[0].reserved_at is .None
+            assert rows[0].available_at == "2026-10-12T12:01:30+00:00" && rows[0].created_at == "2026-10-12T12:00:00+00:00"
+            assert Queue.connection(.Some("reports"))? == Connection { name: "reports", driver: "database", queue: "reports" }
+            let _ = take("reports", ["reports"], 2, 1)?
+            assert Queue.reserve("database", ["reports"])? is .None
+        }
+    }
+}
+
+test "many jobs are pushed in one go, in order" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory } {
+        let config = std.Default.default<laravel.config.Queue>()
+        create_tables(config)?
+        provide { Queue.Database(config) } {
+            let jobs: Vec<PendingJob> = []
+            for n in 0..501 { jobs.push(PendingJob { payload: numbered(n.to_i64())? }) }
+            Queue.push("database", "default", jobs)?
+            assert Queue.sizes("database", "default")?.pending == 501
+            let _ = take("database", ["default"], 0, 1)?
+            let _ = take("database", ["default"], 1, 1)?
+        }
+    }
+}
+
+test "connections that aren't defined or keep no jobs say so" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory } {
+        let config = std.Default.default<laravel.config.Queue>()
+        provide { Queue.Database(config) } {
+            assert (try Queue.connection(.Some("beanstalkd"))) is .Err(e) && e.message == "queue connection `beanstalkd` isn't defined"
+            push_number("discard", "default", 1, 0)?
+            let refused = try Queue.reserve("discard", ["default"])
+            assert refused is .Err(e) && e.message == "queue connection `discard` uses the `discard` driver, which keeps no jobs to work"
+        }
+        config.default = "beanstalkd"
+        assert (try check_default(config)) is .Err(e) && e.message == "the default queue connection `beanstalkd` isn't defined"
+    }
+    provide { std.sys.Clock.Test, std.sys.Random.Live, Queue.Discard } {
+        push_number("discard", "default", 1, 0)?
+        assert Queue.reserve("discard", ["default"])? is .None
+    }
+}

@@ -1,0 +1,58 @@
+/// The tables of the database queue, the failed jobs and the batches.
+namespace laravel.queue
+
+/// Creates the `jobs`, `failed_jobs`, `job_batches` and `job_batch_jobs` tables, under the names that
+/// `config` gives them. Call it from a migration.
+pub fn create_tables(config: laravel.config.Queue) needs { sql.Db } fails { laravel.Error } {
+    let sqlite = sql.Db.dialect() is .Sqlite
+    let id = if sqlite { "integer PRIMARY KEY AUTOINCREMENT" } else { "bigserial PRIMARY KEY" }
+    let integer = if sqlite { "integer" } else { "bigint" }
+    let time = if sqlite { "datetime" } else { "timestamp(6) without time zone" }
+    for (path, columns, index) in tables_of(config) {
+        let table = table_name(path)?
+        let written = columns.replace("{id}", id).replace("{integer}", integer).replace("{time}", time)
+        let _ = try { sql"CREATE TABLE $table (${sql.unsafe_raw(written)})".exec()? } catch { e => fail table_error(e) }
+        if !index.is_empty() {
+            let _ = try { index_on(path, index).exec()? } catch { e => fail table_error(e) }
+        }
+    }
+}
+
+/// Drops the tables that [[create_tables]] created, for a migration's rollback.
+pub fn drop_tables(config: laravel.config.Queue) needs { sql.Db } fails { laravel.Error } {
+    for (path, _, _) in tables_of(config) {
+        let table = table_name(path)?
+        let _ = try { sql"DROP TABLE $table".exec()? } catch { e => fail table_error(e) }
+    }
+}
+
+/// Each table with its columns and the columns of its index.
+priv fn tables_of(config: laravel.config.Queue) -> Vec<(str, str, str)> {
+    let tables: Vec<(str, str, str)> = []
+    for name in config.connections.keys() {
+        let .Some(.Database(database)) = config.connections.lookup(name) else { continue }
+        let created = false
+        for table in tables { if table.0 == database.table { created = true } }
+        if created { continue }
+        tables.push((database.table.clone(), "id {id}, queue varchar(255) NOT NULL, payload text NOT NULL, attempts {integer} NOT NULL DEFAULT 0, reserved_at {time}, available_at {time} NOT NULL, created_at {time} NOT NULL", "queue, id"))
+    }
+    if config.failed is .Database(failed) {
+        tables.push((failed.table.clone(), "id {id}, job_id varchar(36) NOT NULL UNIQUE, connection varchar(255) NOT NULL, queue varchar(255) NOT NULL, payload text NOT NULL, error text NOT NULL, failed_at {time} NOT NULL", "connection, queue, failed_at"))
+    }
+    tables.push((config.batches.table.clone(), "id varchar(36) NOT NULL PRIMARY KEY, name varchar(255), total_jobs {integer} NOT NULL, pending_jobs {integer} NOT NULL, failed_jobs {integer} NOT NULL, options text NOT NULL, created_at {time} NOT NULL, cancelled_at {time}, finished_at {time}", ""))
+    tables.push((config.batches.jobs_table.clone(), "batch_id varchar(36) NOT NULL, job_id varchar(36) NOT NULL, status varchar(16) NOT NULL, PRIMARY KEY (batch_id, job_id)", ""))
+    tables
+}
+
+/// Indexes `columns`, as `jobs_queue_id_index` for the table `jobs`. SQLite takes the schema on the
+/// index, and PostgreSQL on the table.
+priv fn index_on(path: str, columns: str) -> sql.Query needs { sql.Db } {
+    let table = laravel.db.TableName.parse(path)
+    let index = "${path.replace(".", "_")}_${columns.replace(", ", "_")}_index"
+    sql.unsafe_raw(match sql.Db.dialect() {
+        .Sqlite => "CREATE INDEX ${table.in_schema(.Sqlite, index)} ON ${laravel.db.quote(.Sqlite, table.name)} ($columns)"
+        _ => "CREATE INDEX ${laravel.db.quote(.Postgres, index)} ON ${table.quoted(.Postgres)} ($columns)"
+    })
+}
+
+priv fn table_error(e: sql.Error) -> laravel.Error { laravel.Error.from_show(e).context("the queue's tables couldn't be changed") }

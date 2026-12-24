@@ -21,15 +21,9 @@ pub struct JobOptions {
     /// How long duplicate dispatches are ignored, unless the job finishes first.
     /// `laravel.time.FOREVER` waits until it does.
     pub unique_for: Option<laravel.time.ExactDuration> = .None
-    /// How long each dispatch waits before it may run. Of the waiting dispatches with the same
-    /// debounce ID, only the latest runs.
-    pub debounce_for: Option<laravel.time.ExactDuration> = .None
-    /// How long the first of a debounced job's waiting dispatches may wait before a dispatch runs
-    /// at once.
-    pub max_wait: Option<laravel.time.ExactDuration> = .None
 }
 
-/// What `@Job(..)` accepts: the first group on the struct, and the last two on one of its fields.
+/// What `@Job(..)` accepts: the options on the struct, and `unique_id` on one of its fields.
 ///
 /// Lengths of time are text such as `"90s"`, `"5m"`, `"1h 30m"` or `"2d"`, and `backoff` is a list
 /// of them, such as `"10s, 1m"`.
@@ -47,12 +41,8 @@ pub struct JobAttrs {
     /// prefer `unique_for`.
     pub unique: bool = false
     pub unique_for: str = ""
-    pub debounce_for: str = ""
-    pub max_wait: str = ""
     /// The field that tells unique dispatches of the job apart.
     pub unique_id: bool = false
-    /// The field that tells debounced dispatches of the job apart.
-    pub debounce_id: bool = false
 }
 
 /// A struct whose fields are a job's data, which the queue stores until the job runs.
@@ -77,8 +67,6 @@ pub trait Job {
     fn options() -> JobOptions from {} { JobOptions {} }
     /// Separates unique dispatches of the job. All of them share one lock by default.
     fn unique_id(job: Self) -> str from {} { "" }
-    /// Tells the job's debounced dispatches apart. All of them share one ID by default.
-    fn debounce_id(job: Self) -> str from {} { "" }
 }
 
 /// A job that a [[Jobs]] layer runs.

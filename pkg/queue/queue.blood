@@ -1,2 +1,127 @@
 /// Jobs, queue drivers, workers, chains and batches.
 namespace laravel.queue
+
+/// A delay of nothing.
+pub const NO_DELAY: laravel.time.ExactDuration = laravel.time.ExactDuration.from_seconds(0)
+
+/// A job to push, and how long to wait before it may run.
+@derive(Eq, Show, std.Json)
+pub struct PendingJob {
+    pub payload: Payload
+    pub delay: laravel.time.ExactDuration = NO_DELAY
+}
+
+/// A job that a worker holds. Another worker takes it once the reservation runs out.
+@derive(Eq, Show)
+pub struct Reserved {
+    pub connection: str
+    pub queue: str
+    /// The payload's JSON.
+    pub payload: str
+    /// How many times the job has been reserved, counting this one.
+    pub attempts: u32
+    /// What the driver finds the job by.
+    pub key: str
+}
+
+/// How many jobs a queue has.
+@derive(Eq, Show, Copy)
+pub struct Sizes {
+    /// The jobs that a worker may take now.
+    pub pending: u64 = 0
+    /// The jobs that wait for their delay.
+    pub delayed: u64 = 0
+    /// The jobs that a worker holds.
+    pub reserved: u64 = 0
+    /// When the oldest pending job was pushed.
+    pub oldest_pending: Option<laravel.time.Timestamp> = .None
+    /// Whether the driver only estimates its sizes.
+    pub approximate: bool = false
+}
+
+/// Every job on the queue.
+pub fn Sizes.total(s: Sizes) -> u64 { s.pending.saturating_add(s.delayed).saturating_add(s.reserved) }
+
+/// A named connection.
+@derive(Eq, Show)
+pub struct Connection {
+    pub name: str
+    /// The connection's driver, such as `database`.
+    pub driver: str
+    /// The queue of the jobs that don't name one.
+    pub queue: str = "default"
+}
+
+/// Whether the connection runs each job as it's pushed.
+pub fn Connection.runs_inline(c: Connection) -> bool { c.driver == "sync" }
+
+/// How long a worker holds a job unless it asks for longer, which is the time after which another
+/// worker may take a job whose worker is gone.
+pub const LEASE: laravel.time.ExactDuration = laravel.time.ExactDuration.from_seconds(60)
+
+/// Where jobs wait. Provide [[Queue.Database]], [[Queue.Memory]] or [[Queue.Discard]].
+///
+/// The operations are what a driver does. Applications call the functions of `laravel.queue`, which
+/// name jobs, route them and take their locks.
+pub service Queue {
+    /// The connection named `name`, or the default one for `.None`.
+    fn connection(name: Option<str>) -> Connection fails { laravel.Error }
+
+    /// Adds jobs to a queue, in order.
+    fn push(connection: str, queue: str, jobs: Vec<PendingJob>) fails { laravel.Error }
+
+    /// Takes the next job of the first queue that has one.
+    fn reserve(connection: str, queues: Vec<str>) -> Option<Reserved> fails { laravel.Error }
+
+    /// Holds a job for `lasting` from now. False when the worker no longer holds it.
+    fn renew(job: Reserved, lasting: laravel.time.ExactDuration) -> bool fails { laravel.Error }
+
+    /// Removes a job. False when the worker no longer holds it.
+    fn delete(job: Reserved) -> bool fails { laravel.Error }
+
+    /// Puts a job back, to run after `delay`. False when the worker no longer holds it.
+    fn release(job: Reserved, delay: laravel.time.ExactDuration) -> bool fails { laravel.Error }
+
+    /// Removes every job of a queue, and counts them.
+    fn clear(connection: str, queue: str) -> u64 fails { laravel.Error }
+
+    fn sizes(connection: str, queue: str) -> Sizes fails { laravel.Error }
+}
+
+/// Discards every job, whatever connection it names.
+pub layer Queue.Discard: Queue {
+    fn connection(name: Option<str>) -> Connection { Connection { name: name.clone() ?? "discard", driver: "discard" } }
+    fn push(connection: str, queue: str, jobs: Vec<PendingJob>) {}
+    fn reserve(connection: str, queues: Vec<str>) -> Option<Reserved> { .None }
+    fn renew(job: Reserved, lasting: laravel.time.ExactDuration) -> bool { false }
+    fn delete(job: Reserved) -> bool { false }
+    fn release(job: Reserved, delay: laravel.time.ExactDuration) -> bool { false }
+    fn clear(connection: str, queue: str) -> u64 { 0 }
+    fn sizes(connection: str, queue: str) -> Sizes { Sizes {} }
+}
+
+/// The error for a connection that isn't configured.
+pub fn undefined_connection(name: str) -> laravel.Error { laravel.Error.msg("queue connection `$name` isn't defined") }
+
+priv fn keeps_no_jobs(connection: Connection) -> laravel.Error {
+    laravel.Error.msg("queue connection `${connection.name}` uses the `${connection.driver}` driver, which keeps no jobs to work")
+}
+
+/// A configured connection, or the default one.
+priv fn configured(config: laravel.config.Queue, name: Option<str>) -> Connection fails { laravel.Error } {
+    let chosen = name.clone() ?? config.default.clone()
+    let .Some(found) = config.connection(chosen) else { fail undefined_connection(chosen) }
+    Connection { name: chosen, driver: found.driver(), queue: found.queue() }
+}
+
+/// Refuses a configuration whose default connection doesn't exist.
+priv fn check_default(config: laravel.config.Queue) fails { laravel.Error } {
+    if config.connections.lookup(config.default) is .None {
+        fail laravel.Error.msg("the default queue connection `${config.default}` isn't defined")
+    }
+}
+
+/// `delay` from `now`.
+priv fn later(now: laravel.time.Timestamp, delay: laravel.time.ExactDuration) -> laravel.time.Timestamp {
+    now.shift(delay.as_micros().to_i64())
+}

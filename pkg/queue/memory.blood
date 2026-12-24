@@ -1,0 +1,125 @@
+/// The `memory` driver.
+namespace laravel.queue
+
+priv struct MemoryJob {
+    id: u64
+    connection: str
+    queue: str
+    payload: str
+    attempts: u32
+    /// When a worker may take the job, or take it over.
+    ready_at: laravel.time.Timestamp
+    reserved: bool
+    created_at: laravel.time.Timestamp
+}
+
+priv struct MemoryJobs {
+    jobs: Vec<MemoryJob> = []
+    next_id: u64 = 1
+}
+
+/// Keeps jobs in this process's memory for as long as the layer lives, whatever connection they
+/// name. A worker in the same process runs them, which suits tests.
+pub layer Queue.Memory: Queue needs { std.sys.Clock } {
+    let state: Shared<Mutex<MemoryJobs>> = Shared.new_mutex<MemoryJobs>(MemoryJobs {})
+
+    fn connection(name: Option<str>) -> Connection { Connection { name: name.clone() ?? "memory", driver: "memory" } }
+
+    fn push(connection: str, queue: str, jobs: Vec<PendingJob>) {
+        let now = laravel.now()
+        Shared.with_mutex(state) { mut st =>
+            for job in jobs {
+                st.jobs.push(MemoryJob {
+                    id: st.next_id
+                    connection: connection.clone()
+                    queue: queue.clone()
+                    payload: job.payload.encode()
+                    attempts: 0
+                    ready_at: later(now, job.delay)
+                    reserved: false
+                    created_at: now
+                })
+                st.next_id += 1
+            }
+        }
+    }
+
+    fn reserve(connection: str, queues: Vec<str>) -> Option<Reserved> {
+        let now = laravel.now()
+        Shared.with_mutex(state) { mut st =>
+            for queue in queues {
+                for job in mut st.jobs {
+                    if job.connection != connection || job.queue != queue || job.ready_at > now { continue }
+                    job.attempts += 1
+                    job.reserved = true
+                    job.ready_at = later(now, LEASE)
+                    return .Some(Reserved {
+                        connection: connection.clone()
+                        queue: queue.clone()
+                        payload: job.payload.clone()
+                        attempts: job.attempts
+                        key: "${job.id}"
+                    })
+                }
+            }
+            .None
+        }
+    }
+
+    fn renew(job: Reserved, lasting: laravel.time.ExactDuration) -> bool {
+        let until = later(laravel.now(), lasting)
+        Shared.with_mutex(state) { mut st =>
+            let .Some(at) = held(st, job) else { return false }
+            st.jobs[at].ready_at = until
+            true
+        }
+    }
+
+    fn delete(job: Reserved) -> bool {
+        Shared.with_mutex(state) { mut st =>
+            let .Some(at) = held(st, job) else { return false }
+            (try st.jobs.remove(at)) is .Ok(_)
+        }
+    }
+
+    fn release(job: Reserved, delay: laravel.time.ExactDuration) -> bool {
+        let until = later(laravel.now(), delay)
+        Shared.with_mutex(state) { mut st =>
+            let .Some(at) = held(st, job) else { return false }
+            st.jobs[at].ready_at = until
+            st.jobs[at].reserved = false
+            true
+        }
+    }
+
+    fn clear(connection: str, queue: str) -> u64 {
+        Shared.with_mutex(state) { mut st =>
+            let before = st.jobs.len()
+            st.jobs.retain(|job: MemoryJob| -> bool { job.connection != connection || job.queue != queue })
+            before - st.jobs.len()
+        }
+    }
+
+    fn sizes(connection: str, queue: str) -> Sizes {
+        let now = laravel.now()
+        Shared.with_mutex(state) { mut st =>
+            let sizes = Sizes {}
+            for job in st.jobs {
+                if job.connection != connection || job.queue != queue { continue }
+                if job.ready_at <= now {
+                    sizes.pending += 1
+                    if sizes.oldest_pending is .None { sizes.oldest_pending = .Some(job.created_at) }
+                } else if job.reserved { sizes.reserved += 1 } else { sizes.delayed += 1 }
+            }
+            sizes
+        }
+    }
+}
+
+/// Where the job that a worker holds is, unless another worker has taken it over.
+priv fn held(st: MemoryJobs, job: Reserved) -> Option<u64> {
+    for i in 0..st.jobs.len() {
+        if "${st.jobs[i].id}" == job.key { return if st.jobs[i].reserved && st.jobs[i].attempts == job.attempts { .Some(i) } else { .None } }
+    }
+    .None
+}

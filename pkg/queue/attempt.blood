@@ -126,7 +126,6 @@ pub fn EncodedJob.new<J: Job + std.Json>(job: J) -> EncodedJob needs { std.sys.R
         id: JobId.generate()?
         job: Job.job_name<J>()
         data: encode_data<J>(job)?
-        debounce_id: if options.debounce_for is .Some(_) { .Some(job.debounce_id()) } else { .None }
         unique: match options.unique_for {
             .Some(ttl) => .Some(Unique { id: job.unique_id(), ttl })
             .None => .None

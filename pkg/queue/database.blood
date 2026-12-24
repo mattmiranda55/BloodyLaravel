@@ -1,0 +1,149 @@
+/// The `database` driver.
+namespace laravel.queue
+
+priv const BULK_ROWS: u64 = 500
+
+/// Keeps jobs in a table, for the connections of `config` whose driver is `database`. Its `discard`
+/// connections discard their jobs.
+///
+/// ```
+/// provide { sql.pg.Pool(config), laravel.queue.Queue.Database(settings.queue) } { .. }
+/// ```
+///
+/// The tables come from [[create_tables]]. The layer uses the `sql.Db` it's provided with, so a
+/// connection's own `connection` doesn't choose the database. It works with SQLite and PostgreSQL.
+pub layer Queue.Database(config: laravel.config.Queue): Queue needs { sql.Db, std.sys.Clock } fails { laravel.Error } {
+    let _checked: () = check_database(config)?
+
+    fn connection(name: Option<str>) -> Connection fails { laravel.Error } { configured(config, name)? }
+
+    fn push(connection: str, queue: str, jobs: Vec<PendingJob>) fails { laravel.Error } {
+        let .Some(table) = jobs_table(config, connection)? else { return }
+        let now = laravel.now()
+        let created = now.to_sql()
+        let at: u64 = 0
+        while at < jobs.len() {
+            let rows: Vec<sql.Query> = []
+            for i in at..std.num.min(at + BULK_ROWS, jobs.len()) {
+                let payload = jobs[i].payload.encode()
+                let available = later(now, jobs[i].delay).to_sql()
+                rows.push(sql"($queue, $payload, 0, $available, $created)")
+            }
+            at += rows.len()
+            let _ = try {
+                sql"INSERT INTO $table (queue, payload, attempts, available_at, created_at) VALUES ${sql.join_queries(rows, ", ")}".exec()?
+            } catch { e => fail database_failed(e) }
+        }
+    }
+
+    fn reserve(connection: str, queues: Vec<str>) -> Option<Reserved> fails { laravel.Error } {
+        let table = kept_jobs(config, connection)?
+        for queue in queues {
+            let now = laravel.now()
+            let time = now.to_sql()
+            let lost = lease_start(now).to_sql()
+            let lock = sql.unsafe_raw(match sql.Db.dialect() { .Sqlite => "", _ => " FOR UPDATE SKIP LOCKED" })
+            let row = try {
+                sql"UPDATE $table SET attempts = attempts + 1, reserved_at = $time WHERE id = (SELECT id FROM $table WHERE queue = $queue AND ((reserved_at IS NULL AND available_at <= $time) OR reserved_at <= $lost) ORDER BY id LIMIT 1$lock) RETURNING id, payload, attempts".returning_opt<JobRow>()?
+            } catch { e => fail database_failed(e) }
+            if row is .Some(row) {
+                return .Some(Reserved {
+                    connection: connection.clone()
+                    queue: queue.clone()
+                    payload: row.payload.clone()
+                    attempts: std.num.clamp(row.attempts, 0, 4_294_967_295).to_u32()
+                    key: "${row.id}"
+                })
+            }
+        }
+        .None
+    }
+
+    fn renew(job: Reserved, lasting: laravel.time.ExactDuration) -> bool fails { laravel.Error } {
+        let (table, id, attempts) = reservation(config, job)?
+        // The row says when the job was taken, so holding it for longer than a lease puts that later...
+        let since = lease_start(later(laravel.now(), lasting)).to_sql()
+        try {
+            sql"UPDATE $table SET reserved_at = $since WHERE id = $id AND attempts = $attempts AND reserved_at IS NOT NULL".exec()? > 0
+        } catch { e => fail database_failed(e) }
+    }
+
+    fn delete(job: Reserved) -> bool fails { laravel.Error } {
+        let (table, id, attempts) = reservation(config, job)?
+        try { sql"DELETE FROM $table WHERE id = $id AND attempts = $attempts".exec()? > 0 } catch { e => fail database_failed(e) }
+    }
+
+    fn release(job: Reserved, delay: laravel.time.ExactDuration) -> bool fails { laravel.Error } {
+        let (table, id, attempts) = reservation(config, job)?
+        let available = later(laravel.now(), delay).to_sql()
+        try {
+            sql"UPDATE $table SET reserved_at = NULL, available_at = $available WHERE id = $id AND attempts = $attempts".exec()? > 0
+        } catch { e => fail database_failed(e) }
+    }
+
+    fn clear(connection: str, queue: str) -> u64 fails { laravel.Error } {
+        let table = kept_jobs(config, connection)?
+        try { sql"DELETE FROM $table WHERE queue = $queue".exec()?.to_u64() } catch { e => fail database_failed(e) }
+    }
+
+    fn sizes(connection: str, queue: str) -> Sizes fails { laravel.Error } {
+        let table = kept_jobs(config, connection)?
+        let now = laravel.now()
+        let time = now.to_sql()
+        let lost = lease_start(now).to_sql()
+        let ready = sql"((reserved_at IS NULL AND available_at <= $time) OR reserved_at <= $lost)"
+        try {
+            Sizes {
+                pending: counted(sql"SELECT count(*) FROM $table WHERE queue = $queue AND $ready".scalar<i64>()?)
+                delayed: counted(sql"SELECT count(*) FROM $table WHERE queue = $queue AND reserved_at IS NULL AND available_at > $time".scalar<i64>()?)
+                reserved: counted(sql"SELECT count(*) FROM $table WHERE queue = $queue AND reserved_at > $lost".scalar<i64>()?)
+                oldest_pending: sql"SELECT created_at FROM $table WHERE queue = $queue AND $ready ORDER BY id LIMIT 1".scalar_opt<laravel.time.Timestamp>()?
+            }
+        } catch { e => fail database_failed(e) }
+    }
+}
+
+@derive(sql.Row)
+priv struct JobRow { id: i64, payload: str, attempts: i64 }
+
+priv fn counted(n: i64) -> u64 { std.num.max(n, 0).to_u64() }
+
+/// A job reserved before this has lost its worker.
+priv fn lease_start(now: laravel.time.Timestamp) -> laravel.time.Timestamp { now.shift(-LEASE.as_micros().to_i64()) }
+
+priv fn check_database(config: laravel.config.Queue) needs { sql.Db } fails { laravel.Error } {
+    check_default(config)?
+    if laravel.db.driver()?.is_mysql_family() { fail laravel.Error.msg("the database queue supports SQLite and PostgreSQL") }
+    for name in config.connections.keys() {
+        if config.connections.lookup(name) is .Some(.Database(database)) { let _ = table_name(database.table)? }
+    }
+}
+
+priv fn table_name(table: str) -> sql.Query needs { sql.Db } fails { laravel.Error } {
+    if !laravel.db.is_identifier_path(table) {
+        fail laravel.Error.msg("the queue table `$table` must be letters, digits and underscores, optionally schema-qualified")
+    }
+    sql.unsafe_raw(laravel.db.quote(laravel.db.driver()?, table))
+}
+
+/// The table of a connection's jobs, or `.None` when the connection discards them.
+priv fn jobs_table(config: laravel.config.Queue, name: str) -> Option<sql.Query> needs { sql.Db } fails { laravel.Error } {
+    match config.connection(name) {
+        .Some(.Database(database)) => .Some(table_name(database.table)?)
+        .Some(.Discard) => .None
+        .Some(connection) => fail laravel.Error.msg("queue connection `$name` uses the `${connection.driver()}` driver, which no layer provides")
+        .None => fail undefined_connection(name)
+    }
+}
+
+priv fn kept_jobs(config: laravel.config.Queue, name: str) -> sql.Query needs { sql.Db } fails { laravel.Error } {
+    jobs_table(config, name)? ?? fail keeps_no_jobs(configured(config, .Some(name.clone()))?)
+}
+
+/// The table, row and attempt of a job that a worker holds.
+priv fn reservation(config: laravel.config.Queue, job: Reserved) -> (sql.Query, i64, i64) needs { sql.Db } fails { laravel.Error } {
+    let id = std.num.parse_i64(job.key) ?? fail laravel.Error.msg("the job's key `${job.key}` isn't a row's ID")
+    (kept_jobs(config, job.connection)?, id, job.attempts.to_i64())
+}
+
+priv fn database_failed(e: sql.Error) -> laravel.Error { laravel.Error.from_show(e).context("the database queue failed") }

@@ -8,11 +8,10 @@ priv struct ProcessPodcast { podcast_id: i64, outcome: Option<str> = .None }
 priv struct Ping {}
 
 @derive(std.Json, laravel.queue.Job)
-@laravel.queue.Job(name: "import", max_errors: 2, unique: true, debounce_for: "30s", max_wait: "5m")
+@laravel.queue.Job(name: "import", max_errors: 2, unique: true)
 priv struct Import {
     @laravel.queue.Job(unique_id: true)
     team: i64
-    @laravel.queue.Job(debounce_id: true)
     source: str
 }
 
@@ -40,18 +39,16 @@ test "a job's attributes become its options" {
     assert registered<Ping>() == Registered { name: "laravel.queue.Ping", options: JobOptions {} }
     let import = registered<Import>().options
     assert import.max_errors == .Some(2) && import.unique_for == .Some(laravel.time.FOREVER)
-    assert import.debounce_for == .Some(seconds(30)) && import.max_wait == .Some(seconds(300))
 }
 
 test "a job is encoded with its name, its data and its IDs" {
     provide { std.sys.Clock.Test, std.sys.Random.Live } {
         let podcast = EncodedJob.new(ProcessPodcast { podcast_id: 42 })?
         assert podcast.job == "podcasts.process" && podcast.data.encode() == r#"{"podcast_id":42,"outcome":null}"#
-        assert podcast.unique is .None && podcast.debounce_id is .None
+        assert podcast.unique is .None
         assert EncodedJob.new(Ping {})?.data == .Null
         let import = EncodedJob.new(Import { team: 7, source: "crm" })?
         assert import.unique == .Some(Unique { id: "7", ttl: laravel.time.FOREVER })
-        assert import.debounce_id == .Some("crm")
         assert EncodedJob.new(Manual { a: 1, b: 2 })?.unique is .Some(u) && u.id == "1-2"
     }
 }

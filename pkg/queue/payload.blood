@@ -36,6 +36,7 @@ pub struct Payload {
     pub group: Option<str> = .None
     @std.Json(omit_empty: true)
     pub deduplication_id: Option<str> = .None
+    /// The Rust framework's debounced jobs have it. This version runs each of their dispatches.
     @std.Json(omit_empty: true)
     pub debounce_id: Option<str> = .None
     /// The retries that this dispatch chose, which replace those of the job's options.
