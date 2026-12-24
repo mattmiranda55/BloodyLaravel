@@ -1,2 +1,212 @@
-/// Local, in-memory and S3 file storage.
+/// Files on named disks: `storage.put("reports/may.csv", csv)` on the default disk, and
+/// `storage.disk("public").put("avatars/1.png", png)` on another.
 namespace laravel.storage
+
+/// What [[Disk.get]] reads at most. Pass [[Disk.get_with_limit]] a limit of your own.
+pub const READ_LIMIT: u64 = 8_388_608
+
+/// One of the application's disks. An empty name is the default disk.
+@derive(Eq, Show)
+pub struct Disk { pub name: str = "" }
+
+/// The disk named `name` in the `filesystems` configuration.
+pub fn disk(name: str) -> Disk { Disk { name: name.clone() } }
+
+/// A file's bytes, up to 8 MiB. Fails with `FileNotFound` when there's no such file.
+pub fn Disk.get(d: Disk, path: str) -> Vec<u8> needs { Disks } fails { laravel.Error } { d.get_with_limit(path, READ_LIMIT)? }
+
+/// A file's bytes. Fails with `FileTooLarge` when it has more than `limit`.
+pub fn Disk.get_with_limit(d: Disk, path: str, limit: u64) -> Vec<u8> needs { Disks } fails { laravel.Error } {
+    Disks.read(d.name, clean_path(path)?, limit)?
+}
+
+/// A file's text. Fails when it isn't UTF-8.
+pub fn Disk.get_text(d: Disk, path: str) -> str needs { Disks } fails { laravel.Error } {
+    let bytes = d.get(path)?
+    std.text.from_utf8(bytes) catch { std.Malformed { .. } => fail laravel.Error.msg("the file `$path` isn't UTF-8 text") }
+}
+
+/// Reads a JSON file as a `T`.
+pub fn Disk.json<T: std.Json>(d: Disk, path: str) -> T needs { Disks } fails { laravel.Error } {
+    let text = d.get_text(path)?
+    std.json.decode<T>(text) catch { e => fail laravel.Error.from_show(e).context("the file `$path` can't be read") }
+}
+
+/// Writes a file, in place of any at the path. Text and bytes both fit.
+pub fn Disk.put(d: Disk, path: str, contents: [u8]) needs { Disks } fails { laravel.Error } {
+    Disks.write(d.name, clean_path(path)?, contents)?
+}
+
+/// Adds to the end of a file, on a new line, or creates it. The whole file is read and written again,
+/// so two requests that append at once can lose a line.
+pub fn Disk.append(d: Disk, path: str, contents: [u8]) needs { Disks } fails { laravel.Error } {
+    let file = clean_path(path)?
+    let all = Disks.read(d.name, file, std.u64.MAX) catch {
+        e => {
+            if !is_not_found(e) { fail e }
+            Disks.write(d.name, file, contents)?
+            return
+        }
+    }
+    all.push('\n')
+    for byte in contents { all.push(byte) }
+    Disks.write(d.name, file, all)?
+}
+
+/// Whether there's a file at the path. A directory isn't one.
+pub fn Disk.exists(d: Disk, path: str) -> bool needs { Disks } fails { laravel.Error } {
+    try {
+        let _found = d.metadata(path)?
+        true
+    } catch { e => if is_not_found(e) { false } else { fail e } }
+}
+
+pub fn Disk.missing(d: Disk, path: str) -> bool needs { Disks } fails { laravel.Error } { !d.exists(path)? }
+
+/// A file's size, type and time in one read.
+pub fn Disk.metadata(d: Disk, path: str) -> Metadata needs { Disks } fails { laravel.Error } { Disks.metadata(d.name, clean_path(path)?)? }
+
+/// A file's size in bytes.
+pub fn Disk.size(d: Disk, path: str) -> u64 needs { Disks } fails { laravel.Error } { d.metadata(path)?.size }
+
+pub fn Disk.last_modified(d: Disk, path: str) -> laravel.time.Timestamp needs { Disks } fails { laravel.Error } { d.metadata(path)?.last_modified }
+
+/// The type a file's name suggests, such as `image/png`.
+pub fn Disk.mime_type(d: Disk, path: str) -> Option<str> needs { Disks } fails { laravel.Error } { d.metadata(path)?.content_type }
+
+/// Deletes a file. It's fine if there is none.
+pub fn Disk.delete(d: Disk, path: str) needs { Disks } fails { laravel.Error } { Disks.remove(d.name, clean_path(path)?)? }
+
+/// Deletes several files. When some can't be, it deletes the rest and then fails with
+/// `DeleteFailed`, whose `errors` have the reason for each path that's left.
+pub fn Disk.delete_many(d: Disk, paths: Vec<str>) needs { Disks } fails { laravel.Error } {
+    let files: Vec<str> = []
+    for path in paths { files.push(clean_path(path)?) }
+    let failures: Vec<(str, Vec<str>)> = []
+    for file in files { Disks.remove(d.name, file) catch { e => failures.push((file.clone(), [e.describe()])) } }
+    if failures.is_empty() { return }
+    let message = "${failures.len()} of the files couldn't be deleted, including `${failures[0].0}`: ${failures[0].1[0]}"
+    fail laravel.Error { message, errors: failures, kind: "DeleteFailed" }
+}
+
+/// Copies a file on the same disk.
+pub fn Disk.copy_to(d: Disk, path: str, destination: str) needs { Disks } fails { laravel.Error } { d.copy_to_disk(d, path, destination)? }
+
+/// Moves a file on the same disk.
+pub fn Disk.move_to(d: Disk, path: str, destination: str) needs { Disks } fails { laravel.Error } { d.move_to_disk(d, path, destination)? }
+
+/// Copies a file to another disk, at the same path unless `destination` says otherwise.
+pub fn Disk.copy_to_disk(d: Disk, other: Disk, path: str, destination: str = "") needs { Disks } fails { laravel.Error } {
+    let (from, to) = two_files(d, other, path, destination)?
+    Disks.write(other.name, to, Disks.read(d.name, from, std.u64.MAX)?)?
+}
+
+/// Moves a file to another disk, at the same path unless `destination` says otherwise.
+pub fn Disk.move_to_disk(d: Disk, other: Disk, path: str, destination: str = "") needs { Disks } fails { laravel.Error } {
+    let (from, to) = two_files(d, other, path, destination)?
+    if d.is_same(other) {
+        Disks.rename(d.name, from, to)?
+        return
+    }
+    Disks.write(other.name, to, Disks.read(d.name, from, std.u64.MAX)?)?
+    Disks.remove(d.name, from)?
+}
+
+priv fn Disk.is_same(d: Disk, other: Disk) -> bool needs { Disks } {
+    let config = Disks.config()
+    full_name(config, d.name) == full_name(config, other.name)
+}
+
+// The two ends of a transfer, which have to be different files: a move onto itself would lose it.
+priv fn two_files(d: Disk, other: Disk, path: str, destination: str) -> (str, str) needs { Disks } fails { laravel.Error } {
+    let from = clean_path(path)?
+    let to = clean_path(if destination.len() == 0 { path } else { destination })?
+    let same = if Disks.real_path(d.name, from)? is .Some(real) { Disks.real_path(other.name, to)? == .Some(real.clone()) } else { false }
+    if same || (from == to && d.is_same(other)) { fail invalid_path(to, "can't transfer a file onto itself") }
+    (from, to)
+}
+
+/// The files in a directory, as paths on the disk. `""` is the disk's root.
+pub fn Disk.files(d: Disk, directory: str = "") -> Vec<str> needs { Disks } fails { laravel.Error } { d.walk(directory, false, false)? }
+
+/// The files in a directory and in the directories below it.
+pub fn Disk.all_files(d: Disk, directory: str = "") -> Vec<str> needs { Disks } fails { laravel.Error } { d.walk(directory, true, false)? }
+
+/// The directories in a directory.
+pub fn Disk.directories(d: Disk, directory: str = "") -> Vec<str> needs { Disks } fails { laravel.Error } { d.walk(directory, false, true)? }
+
+/// The directories in a directory and in the directories below it.
+pub fn Disk.all_directories(d: Disk, directory: str = "") -> Vec<str> needs { Disks } fails { laravel.Error } { d.walk(directory, true, true)? }
+
+priv fn Disk.walk(d: Disk, directory: str, deep: bool, want_directories: bool) -> Vec<str> needs { Disks } fails { laravel.Error } {
+    let found: Vec<str> = []
+    let pending: Vec<str> = [clean_directory(directory)?]
+    while (try pending.pop()).ok() is .Some(at) {
+        for entry in Disks.list(d.name, at)? {
+            let path = join_path(at, entry.name)
+            if entry.is_directory && deep { pending.push(path.clone()) }
+            if entry.is_directory == want_directories { found.push(path) }
+        }
+    }
+    found.sort()
+    found
+}
+
+/// Creates a directory and those above it.
+pub fn Disk.make_directory(d: Disk, path: str) needs { Disks } fails { laravel.Error } { Disks.make_directory(d.name, clean_path(path)?)? }
+
+pub fn Disk.directory_exists(d: Disk, path: str) -> bool needs { Disks } fails { laravel.Error } { Disks.directory_exists(d.name, clean_path(path)?)? }
+
+/// Deletes a directory with everything in it. It's fine if there is none.
+pub fn Disk.delete_directory(d: Disk, path: str) needs { Disks } fails { laravel.Error } { Disks.remove_directory(d.name, clean_path(path)?)? }
+
+/// Where a file is, or will be, in the file system, for programs that need a real file. `""` gives
+/// the disk's root. `None` for disks that aren't in the file system. Unlike the disk itself, such a
+/// program follows links that lead outside the root.
+pub fn Disk.path(d: Disk, path: str = "") -> Option<str> needs { Disks } fails { laravel.Error } {
+    let file = clean_directory(path)?
+    let .Some(root) = Disks.root(d.name)? else { return .None }
+    .Some(if file.len() == 0 { root } else { "$root/$file" })
+}
+
+/// [[Disk.get]] on the default disk.
+pub fn get(path: str) -> Vec<u8> needs { Disks } fails { laravel.Error } { Disk {}.get(path)? }
+
+/// [[Disk.get_text]] on the default disk.
+pub fn get_text(path: str) -> str needs { Disks } fails { laravel.Error } { Disk {}.get_text(path)? }
+
+/// [[Disk.json]] on the default disk.
+pub fn json<T: std.Json>(path: str) -> T needs { Disks } fails { laravel.Error } { Disk {}.json<T>(path)? }
+
+/// [[Disk.put]] on the default disk.
+pub fn put(path: str, contents: [u8]) needs { Disks } fails { laravel.Error } { Disk {}.put(path, contents)? }
+
+/// [[Disk.append]] on the default disk.
+pub fn append(path: str, contents: [u8]) needs { Disks } fails { laravel.Error } { Disk {}.append(path, contents)? }
+
+/// [[Disk.exists]] on the default disk.
+pub fn exists(path: str) -> bool needs { Disks } fails { laravel.Error } { Disk {}.exists(path)? }
+
+/// [[Disk.missing]] on the default disk.
+pub fn missing(path: str) -> bool needs { Disks } fails { laravel.Error } { Disk {}.missing(path)? }
+
+/// [[Disk.size]] on the default disk.
+pub fn size(path: str) -> u64 needs { Disks } fails { laravel.Error } { Disk {}.size(path)? }
+
+/// [[Disk.last_modified]] on the default disk.
+pub fn last_modified(path: str) -> laravel.time.Timestamp needs { Disks } fails { laravel.Error } { Disk {}.last_modified(path)? }
+
+/// [[Disk.delete]] on the default disk.
+pub fn delete(path: str) needs { Disks } fails { laravel.Error } { Disk {}.delete(path)? }
+
+/// [[Disk.copy_to]] on the default disk.
+pub fn copy_to(path: str, destination: str) needs { Disks } fails { laravel.Error } { Disk {}.copy_to(path, destination)? }
+
+/// [[Disk.move_to]] on the default disk.
+pub fn move_to(path: str, destination: str) needs { Disks } fails { laravel.Error } { Disk {}.move_to(path, destination)? }
+
+/// [[Disk.files]] on the default disk.
+pub fn files(directory: str = "") -> Vec<str> needs { Disks } fails { laravel.Error } { Disk {}.files(directory)? }
+
+/// [[Disk.all_files]] on the default disk.
+pub fn all_files(directory: str = "") -> Vec<str> needs { Disks } fails { laravel.Error } { Disk {}.all_files(directory)? }

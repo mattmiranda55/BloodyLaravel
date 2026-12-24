@@ -1,0 +1,17 @@
+/// Checking what a test stored.
+namespace laravel.storage
+
+/// Checks that a file exists.
+pub fn Disk.assert_exists(d: Disk, path: str) needs { Disks, std.test.Asserts } fails { laravel.Error } {
+    std.test.assert_msg(d.exists(path)?, "expected storage file `$path` to exist")
+}
+
+/// Checks that no file is at the path.
+pub fn Disk.assert_missing(d: Disk, path: str) needs { Disks, std.test.Asserts } fails { laravel.Error } {
+    std.test.assert_msg(d.missing(path)?, "expected storage file `$path` to be missing")
+}
+
+/// Checks that a file has exactly these contents.
+pub fn Disk.assert_contents(d: Disk, path: str, expected: [u8]) needs { Disks, std.test.Asserts } fails { laravel.Error } {
+    std.test.assert_msg(std.bytes.eq(d.get(path)?, expected), "unexpected storage file contents for `$path`")
+}

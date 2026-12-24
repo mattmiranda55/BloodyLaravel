@@ -1,0 +1,153 @@
+namespace laravel.storage
+
+priv fn kind_of(result: Result<(), laravel.Error>) -> str { match result { .Ok(_) => "ok", .Err(e) => e.kind.clone() } }
+
+test "paths can't leave the disk" {
+    assert clean_path("a//b/./c.txt")? == "a/b/c.txt"
+    assert clean_directory("")? == ""
+    for path in ["/etc/passwd", "../secret", "a/../../secret", "a/..", "a\\..\\b", "a\0b", "a\nb", "", ".", ".laravel-storage-x/a"] {
+        let refused = try { let _ = clean_path(path)?; "" } catch { e => e.kind }
+        assert refused == "InvalidPath"
+    }
+}
+
+priv fn check_disk(d: Disk) needs { Disks, std.test.Asserts } fails { laravel.Error } {
+    d.put("reports/may.csv", "name,total\n")?
+    d.assert_exists("reports/may.csv")?
+    d.assert_contents("reports/may.csv", "name,total\n")?
+    std.test.assert_eq("size", d.size("reports/may.csv")?, 11)
+    std.test.assert_msg(d.mime_type("reports/may.csv")? == .Some("text/csv"), "a type by name")
+    d.put("reports/may.csv", "new")?
+    std.test.assert_eq("text", d.get_text("reports/may.csv")?, "new")
+    d.append("reports/may.csv", "line")?
+    d.append("log.txt", "first")?
+    d.assert_contents("reports/may.csv", "new\nline")?
+    d.assert_contents("log.txt", "first")?
+
+    std.test.assert_msg(!d.exists("reports")?, "a directory isn't a file")
+    std.test.assert_msg(d.missing("nope/none.txt")?, "missing")
+    std.test.assert_eq("missing", kind_of(try { let _ = d.get("nope.txt")? }), "FileNotFound")
+    std.test.assert_eq("large", kind_of(try { let _ = d.get_with_limit("reports/may.csv", 7)? }), "FileTooLarge")
+    std.test.assert_eq("exact", d.get_with_limit("reports/may.csv", 8)?.len(), 8)
+
+    d.copy_to("reports/may.csv", "archive/2026/may.csv")?
+    d.move_to("log.txt", "archive/log.txt")?
+    d.assert_missing("log.txt")?
+    d.assert_contents("archive/log.txt", "first")?
+    std.test.assert_eq("onto itself", kind_of(try d.move_to("archive/log.txt", "archive//log.txt")), "InvalidPath")
+    std.test.assert_eq("move nothing", kind_of(try d.move_to("gone", "b")), "FileNotFound")
+    d.assert_exists("archive/log.txt")?
+
+    d.make_directory("empty/inner")?
+    std.test.assert_msg(d.directory_exists("empty/inner")? && !d.directory_exists("reports/may.csv")?, "directories")
+    std.test.assert_msg(d.files("archive")? == ["archive/log.txt"], "files")
+    std.test.assert_msg(d.all_files()? == ["archive/2026/may.csv", "archive/log.txt", "reports/may.csv"], "all files")
+    std.test.assert_msg(d.directories()? == ["archive", "empty", "reports"], "directories")
+    std.test.assert_msg(d.all_directories()? == ["archive", "archive/2026", "empty", "empty/inner", "reports"], "all directories")
+    std.test.assert_msg(d.files("nowhere")?.is_empty(), "a missing directory is empty")
+
+    d.delete("reports/may.csv")?
+    d.delete("reports/may.csv")?
+    d.delete_directory("archive")?
+    d.delete_directory("archive")?
+    std.test.assert_msg(d.all_files()?.is_empty() && !d.directory_exists("archive/2026")?, "deleted")
+}
+
+test "local disks keep files" {
+    provide { Disks.Local(usual_disks()), std.sys.MemFs } {
+        check_disk(disk(""))?
+        check_disk(disk("public"))?
+        put("a.txt", "x")?
+        assert std.sys.Fs.read_text("storage/app/private/a.txt")? == "x"
+        assert disk("").path("a.txt")? == .Some("storage/app/private/a.txt")
+        assert disk("public").missing("a.txt")?
+        assert std.sys.Fs.list("storage/app/private")?.len() == 3
+    }
+}
+
+test "fake disks keep files" {
+    provide { Disks.Fake, std.sys.Clock.Test } {
+        check_disk(disk(""))?
+        check_disk(disk("s3"))?
+        put("a.txt", "x")?
+        assert disk("local").exists("a.txt")? && disk("public").missing("a.txt")?
+        assert disk("").path("a.txt")? is .None
+        assert last_modified("a.txt")? == laravel.now()
+    }
+}
+
+test "files move between disks" {
+    provide { Disks.Fake, std.sys.Clock.Fixed } {
+        put("a.txt", "x")?
+        disk("local").copy_to_disk(disk("public"), "a.txt")?
+        disk("local").move_to_disk(disk("public"), "a.txt", "b.txt")?
+        assert missing("a.txt")?
+        assert disk("public").files()? == ["a.txt", "b.txt"]
+        assert kind_of(try disk("").copy_to_disk(disk("local"), "c.txt")) == "InvalidPath"
+    }
+}
+
+@derive(Eq, Show, std.Json)
+priv struct Settings { theme: str }
+
+test "json files are typed" {
+    provide { Disks.Fake, std.sys.Clock.Fixed } {
+        put("settings.json", "{\"theme\":\"dark\"}")?
+        assert json<Settings>("settings.json")?.theme == "dark"
+        put("settings.json", "{")?
+        assert (try json<Settings>("settings.json")).is_err()
+    }
+}
+
+test "links can't lead outside a disk" {
+    provide { Disks.Local(usual_disks()), std.sys.MemFs } {
+        put("inner/a.txt", "inside")?
+        std.sys.Fs.make_dir_all("/secret")?
+        std.sys.Fs.write("/secret/key", std.bytes.of_str("hidden"))?
+        std.sys.Fs.symlink("/secret", "storage/app/private/out")?
+        std.sys.Fs.symlink("/secret/key", "storage/app/private/key")?
+        std.sys.Fs.symlink("/secret/new", "storage/app/private/dangling")?
+        std.sys.Fs.symlink("inner", "storage/app/private/alias")?
+        let d = disk("")
+        for refused in [
+            kind_of(try { let _ = d.get("out/key")? }), kind_of(try { let _ = d.get("key")? }), kind_of(try { let _ = d.exists("key")? })
+            kind_of(try d.put("out/new", "x")), kind_of(try d.delete("out/key")), kind_of(try d.copy_to("inner/a.txt", "out/a.txt"))
+            kind_of(try d.move_to("inner/a.txt", "out/a.txt")), kind_of(try d.make_directory("out/dir")), kind_of(try d.delete_directory("out/x"))
+            kind_of(try { let _ = d.files("out")? }), kind_of(try { let _ = d.get("dangling")? }), kind_of(try d.append("key", "x"))
+        ] { assert refused == "InvalidPath" }
+        // Links inside the disk work, and are the file they lead to.
+        assert d.get_text("alias/a.txt")? == "inside"
+        assert kind_of(try d.move_to("inner/a.txt", "alias/a.txt")) == "InvalidPath"
+        // Listings skip links, and writing or deleting one leaves its target alone.
+        assert d.all_files()? == ["inner/a.txt"]
+        d.put("key", "mine")?
+        d.delete("dangling")?
+        d.delete_directory("out")?
+        assert d.get_text("key")? == "mine"
+        assert std.sys.Fs.read_text("/secret/key")? == "hidden"
+    }
+}
+
+test "unknown disks and disks without a driver are named" {
+    provide { Disks.Local(laravel.config.Filesystems.from_env(mut laravel.config.Env.from_pairs([]))), std.sys.MemFs } {
+        let unknown = try { disk("nope").put("a", "x")?; "" } catch { e => e.message }
+        assert unknown == "disk `nope` isn't defined"
+        let s3 = try { disk("s3").put("a", "x")?; "" } catch { e => e.message }
+        assert s3.starts_with("disk `s3` isn't in a directory")
+    }
+}
+
+test "deleting several files goes on past the ones it can't" {
+    provide { Disks.Local(usual_disks()), std.sys.MemFs } {
+        for path in ["a.txt", "dir/b.txt", "c.txt"] { put(path, "x")? }
+        let e = try { disk("").delete_many(["a.txt", "dir", "c.txt"])?; laravel.Error {} } catch { e => e }
+        assert e.kind == "DeleteFailed"
+        assert e.errors.len() == 1 && e.errors[0].0 == "dir"
+        assert all_files()? == ["dir/b.txt"]
+    }
+}
+
+test "a request's missing file is a 404" {
+    assert or_404(file_not_found("a")).status == 404
+    assert or_404(laravel.Error.msg("disk on fire")).status == 500
+}

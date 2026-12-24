@@ -1,0 +1,162 @@
+/// Disks that are directories on the server.
+namespace laravel.storage
+
+/// Keeps files in the directories that the `filesystems` configuration names.
+///
+/// Links that lead outside a disk's root are refused. They're checked just before the file is
+/// opened, so don't let programs you don't trust write to the disk's directories.
+pub layer Disks.Local(move config: laravel.config.Filesystems): Disks needs { std.sys.Fs } {
+    fn config() -> laravel.config.Filesystems { config.clone() }
+
+    fn read(disk: str, path: str, limit: u64) -> Vec<u8> fails { laravel.Error } {
+        let file = inside(local_disk(config, disk)?.root, path)?
+        let (size, bytes) = read_file(file, limit) catch { e => fail from_io(e, "read", path) }
+        let .Some(size) = size else { fail file_not_found(path) }
+        if size > limit { fail too_large(limit) }
+        bytes
+    }
+
+    fn write(disk: str, path: str, contents: [u8]) fails { laravel.Error } {
+        let local = local_disk(config, disk)?
+        let (directory, name) = place(local.root, path)?
+        // Web servers may read public files, and nobody else may read private ones.
+        let mode: u32 = if local.public { 420 } else { 384 }
+        write_file(directory, name, contents, mode) catch { e => fail from_io(e, "write", path) }
+    }
+
+    fn metadata(disk: str, path: str) -> Metadata fails { laravel.Error } {
+        let file = inside(local_disk(config, disk)?.root, path)?
+        let stat = std.sys.Fs.stat(file) catch { e => fail from_io(e, "read", path) }
+        if !(stat.kind is .File) { fail file_not_found(path) }
+        Metadata { size: stat.len, content_type: std.mime.from_path(path), last_modified: laravel.time.Timestamp.from_std(stat.modified) }
+    }
+
+    fn remove(disk: str, path: str) fails { laravel.Error } {
+        let (directory, name) = place(local_disk(config, disk)?.root, path)?
+        remove_file("$directory/$name") catch { e => fail from_io(e, "delete", path) }
+    }
+
+    fn rename(disk: str, from: str, to: str) fails { laravel.Error } {
+        let root = local_disk(config, disk)?.root
+        let (directory, name) = place(root, from)?
+        let (into, new_name) = place(root, to)?
+        let stat = std.sys.Fs.stat("$directory/$name") catch { e => fail from_io(e, "move", from) }
+        if stat.kind is .Dir { fail file_not_found(from) }
+        try {
+            std.sys.Fs.make_dir_all(into)?
+            std.sys.Fs.rename("$directory/$name", "$into/$new_name")?
+        } catch { e => fail from_io(e, "move", from) }
+    }
+
+    fn make_directory(disk: str, path: str) fails { laravel.Error } {
+        let directory = inside(local_disk(config, disk)?.root, path)?
+        std.sys.Fs.make_dir_all(directory) catch { e => fail from_io(e, "create", path) }
+    }
+
+    fn directory_exists(disk: str, path: str) -> bool fails { laravel.Error } {
+        let directory = inside(local_disk(config, disk)?.root, path)?
+        is_directory(directory) catch { e => fail from_io(e, "read", path) }
+    }
+
+    fn remove_directory(disk: str, path: str) fails { laravel.Error } {
+        let (directory, name) = place(local_disk(config, disk)?.root, path)?
+        std.sys.Fs.remove_tree("$directory/$name") catch { e => fail from_io(e, "delete", path) }
+    }
+
+    fn list(disk: str, path: str) -> Vec<Entry> fails { laravel.Error } {
+        let directory = inside(local_disk(config, disk)?.root, path)?
+        list_directory(directory) catch { e => fail from_io(e, "list", path) }
+    }
+
+    fn root(disk: str) -> Option<str> fails { laravel.Error } { .Some(local_disk(config, disk)?.root.clone()) }
+
+    fn real_path(disk: str, path: str) -> Option<str> fails { laravel.Error } { .Some(inside(local_disk(config, disk)?.root, path)?) }
+}
+
+priv fn local_disk(config: laravel.config.Filesystems, name: str) -> laravel.config.Filesystems.LocalDisk fails { laravel.Error } {
+    match configured(config, name)? {
+        .Local(local) => local
+        _ => fail laravel.Error.msg("disk `${full_name(config, name)}` isn't in a directory: `Disks.Local` has no driver for it")
+    }
+}
+
+// A path's place in the file system, with its links followed. It may not exist yet.
+priv fn inside(root: str, path: str) -> str needs { std.sys.Fs } fails { laravel.Error } {
+    let base = std.sys.Fs.resolve(root) catch { e => fail from_io(e, "open", path) }
+    if path.len() == 0 { return base }
+    let real = std.sys.Fs.resolve("$root/$path") catch { e => fail from_io(e, "open", path) }
+    let prefix = if base.ends_with("/") { base.clone() } else { "$base/" }
+    if real != base && !real.starts_with(prefix) { fail invalid_path(path, "it leads outside the disk") }
+    real
+}
+
+// The directory that holds an entry, with its links followed, and the entry's own name. The entry
+// itself may be a link, which operations on the entry replace, rename or remove.
+priv fn place(root: str, path: str) -> (str, str) needs { std.sys.Fs } fails { laravel.Error } {
+    let name = name_of(path)
+    let parent = if name.len() < path.len() { path[0..path.len() - name.len() - 1].clone() } else { "" }
+    (inside(root, parent)?, name)
+}
+
+// The size of a regular file, and its bytes unless it's over the limit.
+priv fn read_file(path: str, limit: u64) -> (Option<u64>, Vec<u8>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let stat = std.sys.Fs.stat_fd(fd)?
+    if !(stat.kind is .File) { return (.None, []) }
+    if stat.len > limit { return (.Some(stat.len), []) }
+    let bytes = std.sys.Fs.read_regular_bounded_fd(fd, limit)?
+    (.Some(bytes.len()), std.bytes.Bytes.into_vec(move bytes))
+}
+
+// Writes beside the file and renames into place, so an unfinished write never shows.
+priv fn write_file(directory: str, name: str, contents: [u8], mode: u32) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(directory)?
+    let (process, nonce) = std.sys.Fs.temp_seed(name)
+    let staged = "$directory/$UNFINISHED$process-$nonce"
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(staged), .CreateNew, mode)?
+    let written = try {
+        std.sys.Fs.write_all(fd, contents)?
+        std.sys.Fs.sync(fd, .Stable)?
+    }
+    std.sys.Fs.close_quiet(move fd)
+    let moved = if written is .Ok(_) { try std.sys.Fs.rename(staged, "$directory/$name") } else { move written }
+    if moved is .Err(e) {
+        std.sys.Fs.remove(staged) ?? ()
+        fail e
+    }
+}
+
+priv fn remove_file(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let stat = std.sys.Fs.stat(path) catch {
+        std.sys.IoError { kind: .NotFound, .. } | std.sys.IoError { kind: .NotDir, .. } => return
+        _ => ?
+    }
+    if stat.kind is .Dir { fail std.sys.io(.IsDir, path) }
+    std.sys.Fs.remove(path)?
+}
+
+priv fn is_directory(path: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let stat = std.sys.Fs.stat(path) catch {
+        std.sys.IoError { kind: .NotFound, .. } | std.sys.IoError { kind: .NotDir, .. } => return false
+        _ => ?
+    }
+    stat.kind is .Dir
+}
+
+priv fn list_directory(path: str) -> Vec<Entry> needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !is_directory(path)? { return [] }
+    let entries: Vec<Entry> = []
+    for found in std.sys.Fs.list(path)? {
+        // Links could lead out of the disk or in circles.
+        if found.name.starts_with(UNFINISHED) || !(found.kind is .Dir | .File) { continue }
+        entries.push(Entry { name: found.name.clone(), is_directory: found.kind is .Dir })
+    }
+    entries.sort_by { a, b => a.name.cmp(b.name) }
+    entries
+}
+
+priv fn from_io(e: std.sys.IoError, doing: str, path: str) -> laravel.Error {
+    if e.kind is .NotFound | .NotDir { return file_not_found(path) }
+    laravel.Error.from_show(e).context("can't $doing `$path`")
+}

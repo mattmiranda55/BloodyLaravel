@@ -1,0 +1,113 @@
+/// Disks for tests.
+namespace laravel.storage
+
+/// Keeps every disk's files in memory, whatever its driver, so a test sees what the application
+/// stored and leaves nothing behind. `local` and `public` have their usual URLs. For a disk with a
+/// mount of its own, provide [[Disks.Local]] with `std.sys.MemFs` instead.
+///
+/// ```blood
+/// provide { storage.Disks.Fake, std.sys.Clock.Test } {
+///     upload_avatar()?
+///     storage.disk("public").assert_exists("avatars/1.png")?
+/// }
+/// ```
+pub layer Disks.Fake: Disks needs { std.sys.Clock } {
+    let filesystems: laravel.config.Filesystems = usual_disks()
+    let state: Shared<Mutex<FakeFiles>> = Shared.new_mutex(FakeFiles {})
+
+    fn config() -> laravel.config.Filesystems { filesystems.clone() }
+
+    fn read(disk: str, path: str, limit: u64) -> Vec<u8> fails { laravel.Error } {
+        let .Some(file) = Shared.with_mutex(state) { mut s => s.files.get_cloned(key_of(filesystems, disk, path)) } else { fail file_not_found(path) }
+        if file.bytes.len() > limit { fail too_large(limit) }
+        file.bytes
+    }
+
+    fn write(disk: str, path: str, contents: [u8]) fails { laravel.Error } {
+        let file = FakeFile { bytes: contents.to_vec(), last_modified: laravel.now() }
+        let key = key_of(filesystems, disk, path)
+        Shared.with_mutex(state) { mut s => s.add_file(key, file.clone()) }
+    }
+
+    fn metadata(disk: str, path: str) -> Metadata fails { laravel.Error } {
+        let .Some(file) = Shared.with_mutex(state) { mut s => s.files.get_cloned(key_of(filesystems, disk, path)) } else { fail file_not_found(path) }
+        Metadata { size: file.bytes.len(), content_type: std.mime.from_path(path), last_modified: file.last_modified }
+    }
+
+    fn remove(disk: str, path: str) fails { laravel.Error } {
+        Shared.with_mutex(state) { mut s =>
+            let _ = s.files.remove(key_of(filesystems, disk, path))
+        }
+    }
+
+    fn rename(disk: str, from: str, to: str) fails { laravel.Error } {
+        Shared.with_mutex(state) { mut s =>
+            let .Some(file) = s.files.remove(key_of(filesystems, disk, from)) else { fail file_not_found(from) }
+            s.add_file(key_of(filesystems, disk, to), file)
+        }
+    }
+
+    fn make_directory(disk: str, path: str) fails { laravel.Error } {
+        Shared.with_mutex(state) { mut s => s.add_directories(key_of(filesystems, disk, path)) }
+    }
+
+    fn directory_exists(disk: str, path: str) -> bool fails { laravel.Error } {
+        path.len() == 0 || Shared.with_mutex(state) { mut s => s.directories.contains(key_of(filesystems, disk, path)) }
+    }
+
+    fn remove_directory(disk: str, path: str) fails { laravel.Error } {
+        Shared.with_mutex(state) { mut s => s.remove_directory(key_of(filesystems, disk, path)) }
+    }
+
+    fn list(disk: str, path: str) -> Vec<Entry> fails { laravel.Error } {
+        let prefix = if path.len() == 0 { key_of(filesystems, disk, "") } else { "${key_of(filesystems, disk, path)}/" }
+        let entries = Shared.with_mutex(state) { mut s => s.list(prefix) }
+        entries.sort_by { a, b => a.name.cmp(b.name) }
+        entries
+    }
+
+    fn root(disk: str) -> Option<str> fails { laravel.Error } { .None }
+
+    fn real_path(disk: str, path: str) -> Option<str> fails { laravel.Error } { .None }
+}
+
+priv fn usual_disks() -> laravel.config.Filesystems { std.Default.default<laravel.config.Filesystems>() }
+
+priv struct FakeFile { bytes: Vec<u8>, last_modified: laravel.time.Timestamp }
+
+// Names are a disk's, a line break, which no path has, and the path.
+priv struct FakeFiles {
+    files: std.BTreeMap<str, FakeFile> = std.BTreeMap.new()
+    directories: std.BTreeSet<str> = std.BTreeSet.new()
+}
+
+priv fn key_of(config: laravel.config.Filesystems, disk: str, path: str) -> str { "${full_name(config, disk)}\n$path" }
+
+priv fn FakeFiles.add_file(mut s: FakeFiles, key: str, move file: FakeFile) {
+    let name = name_of(key)
+    if name.len() < key.len() { s.add_directories(key[0..key.len() - name.len() - 1].clone()) }
+    s.files.insert(key.clone(), file)
+}
+
+priv fn FakeFiles.add_directories(mut s: FakeFiles, key: str) {
+    let bytes: [u8] = key
+    for i in 0..bytes.len() { if bytes[i] == '/' { let _ = s.directories.insert(key[0..i].clone()) } }
+    let _ = s.directories.insert(key.clone())
+}
+
+priv fn FakeFiles.remove_directory(mut s: FakeFiles, key: str) {
+    let _ = s.directories.remove(key)
+    for name in s.files.keys_cloned() { if name.starts_with("$key/") { let _ = s.files.remove(name) } }
+    for name in s.directories.to_vec_cloned() { if name.starts_with("$key/") { let _ = s.directories.remove(name) } }
+}
+
+priv fn FakeFiles.list(s: FakeFiles, prefix: str) -> Vec<Entry> {
+    let entries: Vec<Entry> = []
+    s.files.for_each { name, _ => if name.starts_with(prefix) { push_child(mut entries, name[prefix.len()..].clone(), false) } }
+    s.directories.for_each { name => if name.starts_with(prefix) { push_child(mut entries, name[prefix.len()..].clone(), true) } }
+    entries
+}
+
+priv fn push_child(mut entries: Vec<Entry>, name: str, is_directory: bool) {
+    if name.len() > 0 && !name.contains("/") { entries.push(Entry { name: name.clone(), is_directory }) }
+}

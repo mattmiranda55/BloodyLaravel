@@ -1,0 +1,54 @@
+/// The disks that files live on.
+namespace laravel.storage
+
+/// The application's disks, by name. Use them through [[disk]] and the functions beside it, which
+/// check every path first.
+///
+/// The name `""` is the default disk. Paths are relative to the disk's root and already went through
+/// [[clean_path]].
+pub shareable service Disks {
+    fn config() -> laravel.config.Filesystems
+    /// Fails with `FileTooLarge` when the file has more than `limit` bytes.
+    fn read(disk: str, path: str, limit: u64) -> Vec<u8> fails { laravel.Error }
+    /// Replaces the file in one step, so nobody reads half of it.
+    fn write(disk: str, path: str, contents: [u8]) fails { laravel.Error }
+    fn metadata(disk: str, path: str) -> Metadata fails { laravel.Error }
+    /// Removes a file, if it's there.
+    fn remove(disk: str, path: str) fails { laravel.Error }
+    fn rename(disk: str, from: str, to: str) fails { laravel.Error }
+    fn make_directory(disk: str, path: str) fails { laravel.Error }
+    fn directory_exists(disk: str, path: str) -> bool fails { laravel.Error }
+    /// Removes a directory and everything in it, if it's there.
+    fn remove_directory(disk: str, path: str) fails { laravel.Error }
+    /// What a directory holds, sorted by name. A missing directory holds nothing.
+    fn list(disk: str, path: str) -> Vec<Entry> fails { laravel.Error }
+    /// Where the disk's root is in the file system, if it's there at all.
+    fn root(disk: str) -> Option<str> fails { laravel.Error }
+    /// Where a path really is once links are followed, which is never outside the root. `None` for
+    /// disks that aren't in the file system.
+    fn real_path(disk: str, path: str) -> Option<str> fails { laravel.Error }
+}
+
+/// What a disk knows about a file.
+@derive(Eq, Show)
+pub struct Metadata {
+    /// In bytes.
+    pub size: u64
+    /// The type its name suggests. Don't rely on it to check what someone uploaded.
+    pub content_type: Option<str> = .None
+    pub last_modified: laravel.time.Timestamp
+}
+
+/// A name in a directory.
+@derive(Eq, Show)
+pub struct Entry {
+    pub name: str
+    pub is_directory: bool = false
+}
+
+/// The configuration of the disk named `name`, or of the default one for `""`.
+priv fn configured(config: laravel.config.Filesystems, name: str) -> laravel.config.Filesystems.Disk fails { laravel.Error } {
+    config.disk(name) ?? fail laravel.Error.msg("disk `${if name.len() == 0 { config.default.clone() } else { name.clone() }}` isn't defined")
+}
+
+priv fn full_name(config: laravel.config.Filesystems, name: str) -> str { if name.len() == 0 { config.default.clone() } else { name.clone() } }

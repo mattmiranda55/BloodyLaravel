@@ -1,0 +1,65 @@
+/// Checking the paths of stored files.
+namespace laravel.storage
+
+/// What the name of a file starts with while it's being written.
+priv const UNFINISHED: str = ".laravel-storage-"
+
+/// The path without empty and `.` segments. Fails with an `InvalidPath` error for a path that could
+/// name something outside its disk: an absolute path, one with a `..` segment, a backslash or a
+/// control character.
+pub fn clean_path(path: str) -> str fails { laravel.Error } {
+    let clean = clean_directory(path)?
+    if clean.len() == 0 { fail invalid_path(path, "an object path is required") }
+    clean
+}
+
+/// [[clean_path]] for a directory, where `""` is the disk's root.
+pub fn clean_directory(path: str) -> str fails { laravel.Error } {
+    if path.starts_with("/") || has_forbidden(path) {
+        fail invalid_path(path, "storage paths must be relative and contain no control characters or backslashes")
+    }
+    let parts: Vec<str> = []
+    for part in path.split("/") {
+        if part.starts_with(UNFINISHED) { fail invalid_path(path, "the `$UNFINISHED` prefix is reserved for unpublished writes") }
+        if part == ".." { fail invalid_path(path, "parent traversal is forbidden") }
+        if part.len() > 0 && part != "." { parts.push(part.clone()) }
+    }
+    std.text.join(parts, "/")
+}
+
+priv fn has_forbidden(path: str) -> bool {
+    for c in path.chars() { if c == '\\' || c < 0x20 || (c >= 0x7F && c < 0xA0) { return true } }
+    false
+}
+
+priv fn join_path(directory: str, name: str) -> str { if directory.len() == 0 { name.clone() } else { "$directory/$name" } }
+
+/// The last segment of a path.
+priv fn name_of(path: str) -> str {
+    let from: u64 = 0
+    let bytes: [u8] = path
+    for i in 0..bytes.len() { if bytes[i] == '/' { from = i + 1 } }
+    path[from..].clone()
+}
+
+/// The error for a file that isn't on its disk. Its kind is `FileNotFound` and its status 500, since
+/// a file the application expects is usually one it stored itself. Turn it into a 404 when the
+/// request named the file: see [[or_404]].
+pub fn file_not_found(path: str) -> laravel.Error { laravel.Error.msg("the file `$path` doesn't exist").with_kind("FileNotFound") }
+
+/// Whether an error says that a stored file doesn't exist.
+pub fn is_not_found(e: laravel.Error) -> bool { e.kind == "FileNotFound" }
+
+/// The client's 404 for a file that doesn't exist or a path that can't name one, and other errors as
+/// they are: `storage.get("reports/$name") catch { e => fail storage.or_404(e) }`.
+pub fn or_404(e: laravel.Error) -> laravel.Error {
+    if e.kind == "FileNotFound" || e.kind == "InvalidPath" { laravel.abort(404) } else { e.clone() }
+}
+
+priv fn invalid_path(path: str, reason: str) -> laravel.Error {
+    laravel.Error.msg("the storage path `${std.text.show(path)}` is invalid: $reason").with_kind("InvalidPath")
+}
+
+priv fn too_large(limit: u64) -> laravel.Error {
+    laravel.Error.msg("the stored file is larger than the $limit-byte read limit").with_kind("FileTooLarge")
+}
