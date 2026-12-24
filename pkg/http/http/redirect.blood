@@ -1,0 +1,63 @@
+/// Redirects.
+namespace laravel.http
+
+/// Builds redirects. Each is a [[Response]] with status 302.
+@derive(Copy) pub struct Redirect {}
+
+/// Redirects to `url`, which may be a path.
+pub fn Redirect.to(url: str) -> Response { Response { status: 302, location: .Url { url: url.clone() } } }
+
+/// Redirects to the page the client came from, or to the site's root when it isn't known.
+pub fn Redirect.back() -> Response { Response { status: 302, location: .Back } }
+
+/// Redirects to the route named `name`. Parameters with an empty name fill the route's in order.
+pub fn Redirect.route(name: str, params: Vec<(str, str)> = []) -> Response {
+    Response { status: 302, location: .Route { name: name.clone(), params: params.clone() } }
+}
+
+/// Makes a redirect permanent: status 301.
+pub fn Response.permanent(move response: Response) -> Response { response.with_status(301) }
+
+/// Adds query parameters to a redirect.
+pub fn Response.with_query(move response: Response, pairs: Vec<(str, str)>) -> Response {
+    for (key, value) in pairs { response.location_query.push((key.clone(), value.clone())) }
+    response
+}
+
+/// Sets a redirect's fragment.
+pub fn Response.with_fragment(move response: Response, fragment: str) -> Response {
+    response.location_fragment = .Some(if fragment.starts_with("#") { fragment[1..].clone() } else { fragment.clone() })
+    response
+}
+
+/// `url` with the query parameters and fragment the response adds.
+pub fn Response.finish_location(response: Response, url: str) -> str {
+    let hash = std.text.find_byte_in(url, 0, url.len(), '#')
+    let target = url[0..hash].clone()
+    if response.location_query.len() > 0 {
+        target.push(if target.contains("?") { "&" } else { "?" })
+        target.push(laravel.url.encode_query(response.location_query))
+    }
+    match response.location_fragment {
+        .Some(fragment) => {
+            target.push("#")
+            target.push(encode_fragment(fragment))
+        }
+        .None => target.push(url[hash..])
+    }
+    target
+}
+
+// Encodes what a fragment can't hold, and leaves `%` for fragments that are encoded already.
+priv fn encode_fragment(fragment: str) -> str {
+    let bytes: [u8] = fragment
+    let encoded = ""
+    for i in 0..bytes.len() {
+        let byte = bytes[i]
+        if byte <= 0x20 || byte >= 0x7F || byte == '"' || byte == '<' || byte == '>' || byte == '`' {
+            encoded.push("%")
+            encoded.push_hex_u64_upper(byte.to_u64(), 2)
+        } else { encoded.push(fragment[i..i + 1]) }
+    }
+    encoded
+}

@@ -1,0 +1,64 @@
+/// Responses sent in chunks, and server-sent events.
+namespace laravel.http
+
+/// Which of the application's streams to send, and what to give it.
+@derive(Eq, Show)
+pub struct StreamContent {
+    /// What [[Streams.next]] matches on.
+    pub name: str
+    pub input: std.json.Value = .Null
+    /// Whether chunks are server-sent events.
+    pub events: bool = false
+}
+
+/// The application's streams, matched by name. Each call writes the next chunk.
+///
+/// `step` counts from 0. Return false once there is nothing more to send.
+pub service Streams {
+    fn next(name: str, input: std.json.Value, step: u64, mut chunk: str) -> bool fails { laravel.Error }
+}
+
+/// An application without streams.
+pub layer Streams.None: Streams {
+    fn next(name: str, input: std.json.Value, step: u64, mut chunk: str) -> bool fails { laravel.Error } {
+        fail laravel.Error.msg("no stream is named `$name`")
+    }
+}
+
+/// Sends what the stream `name` writes, starting before it's finished.
+pub fn Response.stream(name: str, input: std.json.Value = .Null) -> Response {
+    Response {
+        headers: [("content-type", "text/plain; charset=utf-8"), ("x-accel-buffering", "no")]
+        content: .Stream { stream: StreamContent { name: name.clone(), input: input.clone() } }
+    }
+}
+
+/// Sends the events the stream `name` writes with [[push_event]].
+pub fn Response.event_stream(name: str, input: std.json.Value = .Null) -> Response {
+    Response {
+        headers: [("content-type", "text/event-stream"), ("cache-control", "no-cache"), ("x-accel-buffering", "no")]
+        content: .Stream { stream: StreamContent { name: name.clone(), input: input.clone(), events: true } }
+    }
+}
+
+/// One server-sent event.
+@derive(Eq, Show)
+pub struct Event {
+    /// What listeners wait for. Empty sends a plain `message`.
+    pub name: str = "update"
+    pub data: str
+    /// What the browser sends back as `Last-Event-ID` when it reconnects.
+    pub id: str = ""
+}
+
+/// Writes an event to a chunk. Fails when its name or ID has a line break.
+pub fn push_event(mut chunk: str, event: Event) fails { laravel.Error } {
+    if has_break(event.name) { fail laravel.Error.msg("an event's name can't contain line breaks: `${event.name}`") }
+    if has_break(event.id) { fail laravel.Error.msg("an event's ID can't contain line breaks: `${event.id}`") }
+    if event.name.len() > 0 { chunk.push("event: ${event.name}\n") }
+    for line in event.data.replace("\r\n", "\n").replace("\r", "\n").split("\n") { chunk.push("data: $line\n") }
+    if event.id.len() > 0 { chunk.push("id: ${event.id}\n") }
+    chunk.push("\n")
+}
+
+priv fn has_break(text: str) -> bool { text.contains("\n") || text.contains("\r") || text.contains("\0") }

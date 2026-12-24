@@ -1,0 +1,73 @@
+/// Files and downloads.
+namespace laravel.http
+
+/// A file to send, relative to the application's base path unless it's absolute.
+@derive(Eq, Show)
+pub struct FileContent {
+    pub path: str
+    /// Saves the file instead of showing it.
+    pub download: bool = false
+    /// The name the client sees.
+    pub name: Option<str> = .None
+    pub delete_after_send: bool = false
+}
+
+/// Shows the file at `path`. A missing file is a 404.
+pub fn Response.file(path: str) -> Response { Response { content: .File { file: FileContent { path: path.clone() } } } }
+
+/// Downloads the file at `path`.
+pub fn Response.download_file(path: str) -> Response {
+    Response { content: .File { file: FileContent { path: path.clone(), download: true } } }
+}
+
+/// Names a file response's file, in place of its own name.
+pub fn Response.named(move response: Response, name: str) -> Response {
+    if response.content is .File { file } {
+        response.content = .File { file: FileContent { name: .Some(name.clone()), ..file.clone() } }
+    }
+    response
+}
+
+/// Deletes a file response's file once it's sent.
+pub fn Response.delete_after_send(move response: Response) -> Response {
+    if response.content is .File { file } {
+        response.content = .File { file: FileContent { delete_after_send: true, ..file.clone() } }
+    }
+    response
+}
+
+/// Downloads `text` as a file named `name`, whose extension decides its type.
+pub fn Response.download(name: str, text: str) -> Response { Response.download_bytes(name, text_bytes(text)) }
+
+/// Downloads `bytes` as a file named `name`, whose extension decides its type.
+pub fn Response.download_bytes(name: str, move bytes: Vec<u8>) -> Response {
+    Response.bytes(std.mime.from_path(name) ?? "application/octet-stream", move bytes)
+        .with_header("content-disposition", content_disposition("attachment", name))
+}
+
+/// A `Content-Disposition` for `name`: ASCII for old clients, with the exact name beside it.
+pub fn content_disposition(kind: str, name: str) -> str {
+    let bytes: [u8] = name
+    let plain = ""
+    let exact = ""
+    for i in 0..bytes.len() {
+        let byte = bytes[i]
+        if byte == '%' || (byte >= 0x80 && byte < 0xC0) {
+            // Dropped from the plain name: `%` confuses clients, and one `_` stands for a whole character.
+        } else if byte < 0x20 || byte >= 0x7F || byte == '"' || byte == '\\' || byte == '/' {
+            plain.push("_")
+        } else { plain.push(name[i..i + 1]) }
+        if is_attribute_char(byte) { exact.push(name[i..i + 1]) } else {
+            exact.push("%")
+            exact.push_hex_u64_upper(byte.to_u64(), 2)
+        }
+    }
+    let value = "$kind; filename=\"$plain\""
+    if plain != name { value.push("; filename*=UTF-8''$exact") }
+    value
+}
+
+priv fn is_attribute_char(byte: u8) -> bool {
+    std.text.is_ascii_alnum(byte) || byte == '!' || byte == '#' || byte == '$' || byte == '&' || byte == '+'
+        || byte == '-' || byte == '.' || byte == '^' || byte == '_' || byte == '`' || byte == '|' || byte == '~'
+}

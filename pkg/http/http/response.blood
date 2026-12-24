@@ -1,0 +1,221 @@
+/// The response a handler returns.
+namespace laravel.http
+
+/// What a response sends.
+@derive(Eq, Show)
+pub enum Content {
+    Empty
+    Text { value: str }
+    Bytes { value: Vec<u8> }
+    /// A file, which the `ServeFiles` layer reads.
+    File { file: FileContent }
+    /// Chunks the application's [[Streams]] layer writes, by name.
+    Stream { stream: StreamContent }
+}
+
+/// Where a redirect goes. The kernel works it out as it sends the response.
+@derive(Eq, Show)
+pub enum Location {
+    /// Not a redirect.
+    None
+    Url { url: str }
+    /// The page the client came from, or the site's root.
+    Back
+    /// A route by name, with its parameters in order, or by name when they have one.
+    Route { name: str, params: Vec<(str, str)> }
+}
+
+/// A response. Build one with [[Response.text]], [[Response.html]], [[Response.json]], [[Redirect.to]]
+/// or [[Response.download]], and add to it with the `with_` methods.
+@derive(Eq, Show)
+pub struct Response {
+    pub status: u16 = 200
+    /// Header names are lowercase.
+    pub headers: Vec<(str, str)> = []
+    pub cookies: Vec<Cookie> = []
+    pub content: Content = .Empty
+    pub location: Location = .None
+    /// Query parameters and a fragment to add to `location`.
+    pub location_query: Vec<(str, str)> = []
+    pub location_fragment: Option<str> = .None
+    /// Session values for the next request only.
+    pub flash: Vec<(str, std.json.Value)> = []
+    /// The error this response reports, which the kernel turns into an error page.
+    pub error: Option<laravel.Error> = .None
+}
+
+/// A plain text response.
+pub fn Response.text(text: str) -> Response {
+    Response { content: .Text { value: text.clone() }, headers: [("content-type", "text/plain; charset=utf-8")] }
+}
+
+/// An HTML response. `html` is sent as it is, so escape what users wrote.
+pub fn Response.html(html: str) -> Response {
+    Response { content: .Text { value: html.clone() }, headers: [("content-type", "text/html; charset=utf-8")] }
+}
+
+/// A JSON response.
+pub fn Response.json<T: std.Json>(value: T) -> Response {
+    Response { content: .Text { value: std.json.encode(value) }, headers: [("content-type", "application/json")] }
+}
+
+/// A 201 with what was created, as JSON.
+pub fn Response.created<T: std.Json>(value: T) -> Response { Response.json(value).with_status(201) }
+
+/// A 204 with no body.
+pub fn Response.no_content() -> Response { Response { status: 204 } }
+
+/// A response with only a status.
+pub fn Response.empty(status: u16) -> Response { Response { status } }
+
+/// Raw bytes of type `content_type`.
+pub fn Response.bytes(content_type: str, move bytes: Vec<u8>) -> Response {
+    Response { content: .Bytes { value: bytes }, headers: [("content-type", content_type.clone())] }
+}
+
+/// The response for an error. The kernel renders it as the application's error page or JSON.
+pub fn Response.failed(move error: laravel.Error) -> Response { Response { status: error.status, error: .Some(error) } }
+
+/// Changes the status.
+pub fn Response.with_status(move response: Response, status: u16) -> Response {
+    response.status = status
+    response
+}
+
+/// Adds a header, in place of any with the same name. A name or value that isn't valid in HTTP
+/// fails the response.
+pub fn Response.with_header(move response: Response, name: str, value: str) -> Response {
+    response.set_header(name, value)
+    response
+}
+
+/// Adds several headers.
+pub fn Response.with_headers(move response: Response, headers: Vec<(str, str)>) -> Response {
+    for (name, value) in headers { response.set_header(name, value) }
+    response
+}
+
+/// Sets a header, in place of any with the same name.
+pub fn Response.set_header(mut response: Response, name: str, value: str) {
+    if !is_token(name) {
+        response.fail_with(laravel.Error.msg("a header name isn't valid"))
+        return
+    }
+    if !is_header_value(value) {
+        response.fail_with(laravel.Error.msg("the `$name` header's value isn't valid"))
+        return
+    }
+    response.remove_header(name)
+    response.headers.push((name.ascii_lower_str(), value.clone()))
+}
+
+/// Removes every header named `name`.
+pub fn Response.remove_header(mut response: Response, name: str) {
+    response.headers.retain { h => !h.0.eq_ignore_ascii_case(name) }
+}
+
+/// The first header named `name`, ignoring case.
+pub fn Response.header(response: Response, name: str) -> Option<view str> {
+    for i in 0..response.headers.len() {
+        if response.headers[i].0.eq_ignore_ascii_case(name) { return .Some(response.headers[i].1) }
+    }
+    .None
+}
+
+/// Adds `name` to the `Vary` header unless it's there.
+pub fn Response.vary(mut response: Response, name: str) {
+    let vary = ""
+    if response.header("vary") is .Some(current) { vary = current.to_owned() }
+    for part in vary.split(",") { if part.trim().eq_ignore_ascii_case(name) || part.trim() == "*" { return } }
+    response.set_header("vary", if vary.len() == 0 { name.clone() } else { "$vary, $name" })
+}
+
+/// Replaces the response with an error.
+pub fn Response.fail_with(mut response: Response, move error: laravel.Error) { response = Response.failed(move error) }
+
+/// Whether a header may hold `value`.
+pub fn is_header_value(value: str) -> bool {
+    let bytes: [u8] = value
+    for byte in bytes { if (byte < 0x20 && byte != '\t') || byte == 0x7F { return false } }
+    true
+}
+
+/// Sets a cookie, in place of one with the same name, path and domain.
+pub fn Response.with_cookie(move response: Response, move cookie: Cookie) -> Response {
+    response.set_cookie(move cookie)
+    response
+}
+
+/// Sets a cookie, in place of one with the same name, path and domain.
+pub fn Response.set_cookie(mut response: Response, move cookie: Cookie) {
+    response.cookies.retain { c => c.name != cookie.name || c.path != cookie.path || c.domain != cookie.domain }
+    response.cookies.push(move cookie)
+}
+
+/// Drops the browser's cookie named `name`. For a cookie with its own path or domain, pass
+/// [[Cookie.removal]] to [[Response.with_cookie]].
+pub fn Response.without_cookie(move response: Response, name: str) -> Response {
+    response.set_cookie(Cookie.new(name, "").removal())
+    response
+}
+
+/// The value the response gives the cookie `name`.
+pub fn Response.cookie(response: Response, name: str) -> Option<view str> {
+    for i in 0..response.cookies.len() {
+        if response.cookies[i].name == name { return .Some(response.cookies[i].value) }
+    }
+    .None
+}
+
+/// Keeps a value in the session for the next request only.
+pub fn Response.with<T: std.Json>(move response: Response, key: str, value: T) -> Response {
+    response.with_value(key, std.json.Value.parse(std.json.encode(value)) ?? .Null)
+}
+
+/// Keeps a JSON value in the session for the next request only.
+pub fn Response.with_value(move response: Response, key: str, move value: std.json.Value) -> Response {
+    response.flash.retain { f => f.0 != key }
+    response.flash.push((key.clone(), move value))
+    response
+}
+
+/// Flashes messages for each invalid field, which the next page reads as `errors`.
+pub fn Response.with_errors(move response: Response, errors: Vec<(str, Vec<str>)>) -> Response {
+    response.with_form_errors("default", errors)
+}
+
+/// Flashes the messages of one form on a page with several.
+pub fn Response.with_form_errors(move response: Response, form: str, errors: Vec<(str, Vec<str>)>) -> Response {
+    let forms = std.json.object()
+    for (key, value) in response.flash {
+        if key != "errors" { continue }
+        if value is .Object { keys, values } {
+            for i in 0..keys.len() { if keys.get(i) != form { forms.push(keys.get(i), values.get(i)) } }
+        }
+    }
+    forms.push(form, errors_json(errors))
+    response.with_value("errors", forms.finish())
+}
+
+/// Field messages as a JSON object of lists.
+pub fn errors_json(errors: Vec<(str, Vec<str>)>) -> std.json.Value {
+    let fields = std.json.object()
+    for (field, messages) in errors { fields.push(field, json_list([json_text(message) for message in messages])) }
+    fields.finish()
+}
+
+/// Whether the status is 2xx.
+pub fn Response.is_successful(response: Response) -> bool { response.status >= 200 && response.status < 300 }
+
+/// The body as text. `None` for files, streams and bytes that aren't UTF-8.
+pub fn Response.body_text(response: Response) -> Option<str> {
+    match response.content {
+        .Empty => .Some("")
+        .Text { value } => .Some(value.clone())
+        .Bytes { value } => {
+            let text = std.text.from_utf8_slice(value) ?? return .None
+            .Some(text)
+        }
+        .File { .. } | .Stream { .. } => .None
+    }
+}

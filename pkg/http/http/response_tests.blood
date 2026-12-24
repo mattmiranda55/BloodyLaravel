@@ -1,0 +1,94 @@
+namespace laravel.http
+
+@derive(std.Json)
+@derive(Copy) priv struct Saved { saved: bool }
+
+test "responses carry their type" {
+    assert Response.text("hi").header("Content-Type") == .Some("text/plain; charset=utf-8")
+    assert Response.html("<p>").header("content-type") == .Some("text/html; charset=utf-8")
+    let json = Response.created(Saved { saved: true })
+    assert json.status == 201
+    assert json.header("content-type") == .Some("application/json")
+    assert json.body_text() == .Some("{\"saved\":true}")
+    assert Response.no_content().status == 204
+}
+
+test "headers replace earlier ones" {
+    let response = Response.text("").with_header("X-Frame", "a").with_headers([("x-frame", "b")])
+    assert response.header("x-frame") == .Some("b")
+    assert response.headers.len() == 2
+}
+
+test "headers that aren't valid fail the response" {
+    let split = Response.text("saved").with_header("x-name", "a\r\nset-cookie: b=1")
+    assert split.status == 500
+    assert split.error is .Some(_)
+    assert split.header("x-name") is .None
+    assert Response.text("").with_header("bad name", "a").status == 500
+}
+
+test "vary lists each header once" {
+    let response = Response.text("")
+    response.vary("Origin")
+    response.vary("Accept")
+    response.vary("origin")
+    assert response.header("vary") == .Some("Origin, Accept")
+}
+
+test "replacing a cookie keeps other names, paths and domains" {
+    let response = Response.text("")
+        .with_cookie(Cookie.new("theme", "light"))
+        .with_cookie(Cookie { name: "theme", value: "admin", path: .Some("/admin") })
+        .with_cookie(Cookie { name: "theme", value: "other", domain: .Some("other.com") })
+        .with_cookie(Cookie.new("theme", "dark"))
+    assert [cookie.value.clone() for cookie in response.cookies] == ["admin", "other", "dark"]
+    let removed = response.without_cookie("theme")
+    assert removed.cookies.len() == 3
+    assert removed.cookies[2].max_age == .Some(0)
+}
+
+test "redirects change their query and fragment" {
+    let redirect = Redirect.to("/posts/1?tab=comments#top")
+    assert redirect.status == 302
+    assert redirect.finish_location("/posts/1?tab=comments#top") == "/posts/1?tab=comments#top"
+    let query = Redirect.back().with_query([("page", "2"), ("q", "a b")])
+    assert query.finish_location("/a#x") == "/a?page=2&q=a+b#x"
+    assert query.finish_location("/a?b=1") == "/a?b=1&page=2&q=a+b"
+    let fragment = Redirect.back().with_fragment("#\u{43a}\u{43e} 3").permanent()
+    assert fragment.status == 301
+    assert fragment.finish_location("/a#top") == "/a#%D0%BA%D0%BE%203"
+    assert Redirect.back().with_fragment("caf%C3%A9-menu").finish_location("/docs") == "/docs#caf%C3%A9-menu"
+}
+
+test "flashed values and errors replace earlier ones" {
+    let response = Redirect.back().with("status", "saved").with("status", 3u64)
+        .with_errors([("name", ["Required."])])
+        .with_form_errors("login", [("email", ["Invalid."])])
+        .with_errors([("name", ["Too long."])])
+    assert response.flash.len() == 2
+    assert response.flash[0].1.encode() == "3"
+    assert response.flash[1].1.encode() == "{\"login\":{\"email\":[\"Invalid.\"]},\"default\":{\"name\":[\"Too long.\"]}}"
+}
+
+test "downloads name their file" {
+    let csv = Response.download("users.csv", "a,b")
+    assert csv.header("content-disposition") == .Some("attachment; filename=\"users.csv\"")
+    assert (csv.header("content-type") ?? "").starts_with("text/csv")
+    assert content_disposition("inline", "R\u{e9}sum\u{e9} \"final\".pdf") == "inline; filename=\"R_sum_ _final_.pdf\"; filename*=UTF-8''R%C3%A9sum%C3%A9%20%22final%22.pdf"
+    assert content_disposition("attachment", "Gr\u{f6}\u{df}e 100%/2.csv") == "attachment; filename=\"Gr__e 100_2.csv\"; filename*=UTF-8''Gr%C3%B6%C3%9Fe%20100%25%2F2.csv"
+}
+
+test "file responses keep their options" {
+    let response = Response.download_file("reports/1.pdf").named("June.pdf").delete_after_send()
+    assert response.content == .File { file: FileContent { path: "reports/1.pdf", download: true, name: .Some("June.pdf"), delete_after_send: true } }
+    assert Response.text("a").named("b").body_text() == .Some("a")
+}
+
+test "events are written line by line" {
+    let chunk = ""
+    push_event(mut chunk, Event { data: "one\r\ntwo", id: "7" })?
+    push_event(mut chunk, Event { name: "", data: "" })?
+    assert chunk == "event: update\ndata: one\ndata: two\nid: 7\n\ndata: \n\n"
+    let message = try { push_event(mut chunk, Event { name: "a\nb", data: "" })?; "" } catch { e => e.message }
+    assert message.contains("can't contain line breaks")
+}

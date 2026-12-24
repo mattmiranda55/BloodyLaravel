@@ -116,11 +116,11 @@ pub fn Request.bearer_token(request: Request) -> Option<str> {
     if token.len() == 0 { .None } else { .Some(token) }
 }
 
-/// The cookie named `name`, as sent.
+/// The cookie named `name`, decoded.
 pub fn Request.cookie(request: Request, name: str) -> Option<str> {
     for (header, value) in request.headers {
         if header == "cookie" {
-            if http.Cookie.get(value, name) is .Some(found) { return .Some(found) }
+            if http.Cookie.get(value, name) is .Some(found) { return .Some(decode_cookie(found)) }
         }
     }
     .None
