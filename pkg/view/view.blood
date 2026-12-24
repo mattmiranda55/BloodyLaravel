@@ -1,2 +1,0 @@
-/// Jinja-style templates and document head tags.
-namespace laravel.view

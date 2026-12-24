@@ -1,0 +1,64 @@
+/// Markup, and escaping text into it.
+namespace laravel.view
+
+/// Markup that's displayed as written, such as the HTML of a rendered Markdown page.
+@derive(Eq)
+pub struct Html {
+    pub markup: str
+}
+
+/// Marks HTML as safe to display without escaping. Never pass a visitor's own text.
+pub fn Html.raw(move markup: str) -> Html { Html { markup } }
+
+/// Whether there's no markup.
+pub fn Html.is_empty(html: Html) -> bool { html.markup.len() == 0 }
+
+impl std.Show for Html {
+    fn show(x: Self, mut s: str) { s.push(x.markup) }
+}
+
+/// Escapes text for HTML content and quoted attributes.
+pub fn escape(text: str) -> str {
+    let out: str = std.text.with_capacity(text.len())
+    escape_into(mut out, text)
+    out
+}
+
+/// Escapes text onto the end of some markup.
+pub fn escape_into(mut out: str, text: str) {
+    let start: u64 = 0
+    for i in 0..text.len() {
+        let entity: view str = match text.byte(i) {
+            '&' => "&amp;"
+            '<' => "&lt;"
+            '>' => "&gt;"
+            '"' => "&quot;"
+            '\'' => "&#039;"
+            _ => ""
+        }
+        if entity.len() == 0 { continue }
+        if start < i {
+            let plain: view str = text[start..i]
+            out.push(plain)
+        }
+        out.push(entity)
+        start = i + 1
+    }
+    if start < text.len() {
+        let rest: view str = text[start..]
+        out.push(rest)
+    }
+}
+
+/// Whether a name can be written as an attribute's name. Names can't be escaped, so one with a
+/// space or a quote could add attributes of its own.
+pub fn is_attribute_name(name: str) -> bool {
+    if name.len() == 0 { return false }
+    for c in name.chars() {
+        let control: bool = c < 32 || (c >= 127 && c < 160)
+        let quoting: bool = c == ' ' || c == '"' || c == '\'' || c == '>' || c == '/' || c == '='
+        let noncharacter: bool = (c >= 0xFDD0 && c <= 0xFDEF) || (c & 0xFFFE) == 0xFFFE
+        if control || quoting || noncharacter { return false }
+    }
+    true
+}

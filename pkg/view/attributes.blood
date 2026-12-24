@@ -1,0 +1,184 @@
+/// The attributes of an element, such as the attributes a component receives.
+namespace laravel.view
+
+/// The value of one of an element's `Attributes`.
+@derive(Eq)
+pub enum AttributeValue {
+    /// Text, escaped when it's displayed.
+    Text(str)
+    /// Markup, displayed as written, except for `"`, which can't appear in a quoted attribute.
+    Html(str)
+    /// A flag. `true` displays the attribute's bare name, such as `disabled`, and `false` leaves
+    /// the attribute out.
+    Flag(bool)
+}
+
+/// An attribute's name and value.
+@derive(Eq)
+pub struct Attribute {
+    pub name: str
+    pub value: AttributeValue
+}
+
+/// An element's attributes, in order. They display as HTML, with each value escaped unless it's
+/// markup. In templates, the function is `attributes(..)`.
+@derive(Eq)
+pub struct Attributes {
+    pub entries: Vec<Attribute> = []
+}
+
+/// An empty set of attributes.
+pub fn Attributes.new() -> Attributes { Attributes {} }
+
+/// Sets an attribute. An existing attribute keeps its position, and a new one is added last.
+/// Fails when the name isn't a valid attribute name, such as a name with a space or a quote.
+pub fn Attributes.insert(mut a: Attributes, name: str, move value: AttributeValue) fails { laravel.Error } {
+    if !is_attribute_name(name) {
+        fail laravel.Error.msg("`$name` isn't a valid attribute name")
+    }
+    a.put(name, move value)
+}
+
+priv fn Attributes.put(mut a: Attributes, name: str, move value: AttributeValue) {
+    for entry in mut a.entries {
+        if entry.name == name {
+            entry.value = move value
+            return
+        }
+    }
+    a.entries.push(Attribute { name: name.clone(), value: move value })
+}
+
+/// The value of the attribute `name`, or `.None` when the attribute isn't set.
+pub fn Attributes.get(a: Attributes, name: str) -> Option<view AttributeValue> {
+    for i in 0..a.entries.len() {
+        if a.entries[i].name == name { return .Some(a.entries[i].value) }
+    }
+    .None
+}
+
+/// Whether an attribute with this name is set.
+pub fn Attributes.has(a: Attributes, name: str) -> bool {
+    for entry in a.entries {
+        if entry.name == name { return true }
+    }
+    false
+}
+
+/// Whether there are no attributes.
+pub fn Attributes.is_empty(a: Attributes) -> bool { a.entries.len() == 0 }
+
+/// Only the attributes with the given names.
+pub fn Attributes.only(a: Attributes, names: Vec<str>) -> Attributes {
+    let kept: Attributes = Attributes.new()
+    for entry in a.entries {
+        if names.contains(entry.name) { kept.entries.push(entry.clone()) }
+    }
+    kept
+}
+
+/// The attributes except those with the given names.
+pub fn Attributes.except(a: Attributes, names: Vec<str>) -> Attributes {
+    let kept: Attributes = Attributes.new()
+    for entry in a.entries {
+        if !names.contains(entry.name) { kept.entries.push(entry.clone()) }
+    }
+    kept
+}
+
+/// These attributes merged with a component's defaults.
+///
+/// A given `class` or `style` is added to its default. Given classes follow the default classes,
+/// skipping any that are already there. Given styles follow the default styles, and each style
+/// ends with `;`. Other given attributes replace their defaults. The defaults come first, in their
+/// order, followed by the remaining given attributes.
+pub fn Attributes.merge(a: Attributes, move defaults: Attributes) -> Attributes {
+    for given in a.entries {
+        let adds: bool = given.name == "class" || given.name == "style"
+        let value: AttributeValue = given.value.clone()
+        if adds && defaults.get(given.name) is .Some(default) {
+            value = joined_values(given.name, default, given.value)
+        }
+        defaults.put(given.name, move value)
+    }
+    defaults
+}
+
+priv fn joined_values(name: str, default: AttributeValue, given: AttributeValue) -> AttributeValue {
+    match given {
+        .Flag(on) => { return if on { .Flag(true) } else { default.clone() } }
+        _ => ()
+    }
+    if default is .Flag(_) { return given.clone() }
+    if default is .Text(a) && given is .Text(b) { return .Text(join_words(name, a, b)) }
+    .Html(join_words(name, attribute_markup(default), attribute_markup(given)))
+}
+
+priv fn attribute_markup(value: AttributeValue) -> str {
+    match value {
+        .Text(text) => escape(text)
+        .Html(markup) => markup.clone()
+        .Flag(_) => ""
+    }
+}
+
+priv fn join_words(name: str, default: str, given: str) -> str {
+    let parts: Vec<str> = []
+    if name == "class" {
+        push_words(mut parts, default)
+        push_words(mut parts, given)
+    } else {
+        push_style(mut parts, default)
+        push_style(mut parts, given)
+    }
+    std.text.join(parts, " ")
+}
+
+/// Pushes the words of a string that aren't in the list yet.
+priv fn push_words(mut words: Vec<str>, text: str) {
+    let word: str = ""
+    for c in text.chars() {
+        if !std.text.is_whitespace(std.text.Char(c)) {
+            word.push_scalar(c)
+            continue
+        }
+        let done: str = std.mem.replace(mut word, "")
+        if done.len() > 0 && !words.contains(done) { words.push(move done) }
+    }
+    if word.len() > 0 && !words.contains(word) { words.push(move word) }
+}
+
+priv fn push_style(mut styles: Vec<str>, text: str) {
+    let style: str = text.trim()
+    if style.len() == 0 { return }
+    if !style.ends_with(";") { style.push(";") }
+    styles.push(move style)
+}
+
+/// The attributes as HTML, without the ones that are off.
+pub fn Attributes.markup(a: Attributes) -> str {
+    let out: str = ""
+    for entry in a.entries {
+        if entry.value is .Flag(on) && !on { continue }
+        if out.len() > 0 { out.push(" ") }
+        out.push(entry.name)
+        match entry.value {
+            .Flag(_) => ()
+            .Text(text) => {
+                out.push("=\"")
+                escape_into(mut out, text)
+                out.push("\"")
+            }
+            .Html(markup) => {
+                out.push("=\"")
+                out.push(markup.replace("\"", "&quot;"))
+                out.push("\"")
+            }
+        }
+    }
+    out
+}
+
+impl std.Show for Attributes {
+    fn show(x: Self, mut s: str) { s.push(x.markup()) }
+}
