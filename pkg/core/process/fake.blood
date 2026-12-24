@@ -1,0 +1,161 @@
+/// Faking processes in tests.
+namespace laravel.process
+
+/// The processes that [[Runner.Fake]] was asked to run.
+pub service Ran {
+    fn all() -> Vec<Process> from {}
+}
+
+/// What a faked command does.
+@derive(Eq)
+pub struct FakeResult {
+    output: str = ""
+    error_output: str = ""
+    exit_code: u8 = 0
+    ending: Ending = .Exits
+}
+
+@derive(Eq, Copy)
+priv enum Ending { Exits, TimesOut, NotStarted }
+
+/// A successful result that writes this to standard output.
+pub fn result(output: str) -> FakeResult { FakeResult { output: output.clone() } }
+
+/// Sets what the process writes to standard error.
+pub fn FakeResult.error_output(move r: FakeResult, text: str) -> FakeResult {
+    r.error_output = text.clone()
+    r
+}
+
+/// Sets the exit code.
+pub fn FakeResult.exit_code(move r: FakeResult, code: u8) -> FakeResult {
+    r.exit_code = code
+    r
+}
+
+/// Fails as a process that ran out of time does.
+pub fn FakeResult.timed_out(move r: FakeResult) -> FakeResult {
+    r.ending = .TimesOut
+    r
+}
+
+/// Fails as a process whose program isn't installed does.
+pub fn FakeResult.failed_to_start(move r: FakeResult) -> FakeResult {
+    r.ending = .NotStarted
+    r
+}
+
+/// The results of the commands that match a pattern, from [[when]], [[sequence]] or [[stray]].
+@derive(Eq)
+pub struct Rule {
+    pattern: str
+    results: Vec<FakeResult>
+    /// Whether the results are used up one by one.
+    once: bool = false
+}
+
+/// Gives every command that matches a pattern this result. `*` stands for any characters.
+pub fn when(pattern: str, move result: FakeResult) -> Rule { Rule { pattern: pattern.clone(), results: [result] } }
+
+/// Gives the commands that match a pattern these results in turn, and fails once there are none left.
+pub fn sequence(pattern: str, move results: Vec<FakeResult>) -> Rule { Rule { pattern: pattern.clone(), results, once: true } }
+
+/// Fails every command that no rule before this one matches, instead of giving it an empty result.
+pub fn stray() -> Rule { Rule { pattern: "*", results: [] } }
+
+priv struct Recording {
+    rules: Vec<Rule>
+    ran: Vec<Process> = []
+}
+
+priv fn new_recording(rules: Vec<Rule>) -> std.sync.Shared<std.sync.Mutex<Recording>> {
+    std.sync.Shared.new_mutex<Recording>(Recording { rules: rules.clone() })
+}
+
+/// Records processes instead of running them. The first rule that matches a command line answers it,
+/// and a command without a rule succeeds and writes nothing.
+///
+/// It provides both services: `provide { Runner.Fake([when("git *", result("main\n"))]) } { .. }`.
+pub layer Runner.Fake(rules: Vec<Rule>): Runner, Ran {
+    let state: std.sync.Shared<std.sync.Mutex<Recording>> = new_recording(rules)
+
+    fn run(process: Process) -> ProcessResult fails { laravel.Error } {
+        let answer = std.sync.Shared.with_mutex(state) { mut seen => next_result(mut seen, process) }
+        let faked = match answer {
+            .Ok(found) => found.clone()
+            .Err(message) => fail laravel.Error.msg(message)
+        }
+        let done = ProcessResult { command: process.command.clone(), exit_code: .Some(faked.exit_code), output: faked.output, error_output: faked.error_output }
+        match faked.ending {
+            .Exits => done
+            .TimesOut => fail timed_out(process, done)
+            .NotStarted => fail not_started(process, "no such file or directory")
+        }
+    }
+
+    fn all() -> Vec<Process> { std.sync.Shared.with_mutex(state) { mut seen => seen.ran.clone() } }
+}
+
+priv fn next_result(mut seen: Recording, process: Process) -> Result<FakeResult, str> {
+    let found = result("")
+    for index in 0..seen.rules.len() {
+        if !laravel.str.resembles(process.command, seen.rules[index].pattern) { continue }
+        if seen.rules[index].results.is_empty() {
+            if !seen.rules[index].once { return .Err("attempted to run `${process.command}` without a matching process fake") }
+            return .Err("the process fake sequence for `${seen.rules[index].pattern}` has no results left for `${process.command}`")
+        }
+        found = seen.rules[index].results[0].clone()
+        if seen.rules[index].once { let _ = seen.rules[index].results.remove(0) ?? result("") }
+        break
+    }
+    seen.ran.push(process.clone())
+    .Ok(found)
+}
+
+/// The processes that ran, in order.
+pub fn ran() -> Vec<Process> needs { Ran } { Ran.all() }
+
+/// Checks that this exact command line ran.
+pub fn assert_ran(command: str) needs { Ran, std.test.Asserts } {
+    std.test.assert_msg(times(command) > 0, "expected `$command` to run; ran: ${listed()}")
+}
+
+/// Checks that this exact command line didn't run.
+pub fn assert_not_ran(command: str) needs { Ran, std.test.Asserts } { assert_ran_times(command, 0) }
+
+/// Checks how many times this exact command line ran.
+pub fn assert_ran_times(command: str, expected: u64) needs { Ran, std.test.Asserts } {
+    let actual = times(command)
+    std.test.assert_msg(actual == expected, "expected `$command` to run $expected time(s), but it ran $actual time(s)")
+}
+
+/// Checks that exactly these command lines ran, in this order.
+pub fn assert_ran_in_order(commands: Vec<str>) needs { Ran, std.test.Asserts } {
+    std.test.assert_msg(std.text.join(commands, "\n") == std.text.join(command_lines(), "\n"), "expected the processes to run in this order: ${std.text.join(commands, ", ")}; ran: ${listed()}")
+}
+
+/// Checks that a process ran for which `check` is true.
+pub fn assert_ran_where(check: |Process| -> bool) needs { Ran, std.test.Asserts } {
+    let found = false
+    for process in Ran.all() { if check(process) { found = true } }
+    std.test.assert_msg(found, "expected a process matching the predicate to run; ran: ${listed()}")
+}
+
+/// Checks that no process ran.
+pub fn assert_nothing_ran() needs { Ran, std.test.Asserts } {
+    std.test.assert_msg(Ran.all().is_empty(), "expected no processes to run; ran: ${listed()}")
+}
+
+priv fn command_lines() -> Vec<str> needs { Ran } {
+    let lines: Vec<str> = []
+    for process in Ran.all() { lines.push(process.command.clone()) }
+    lines
+}
+
+priv fn times(command: str) -> u64 needs { Ran } {
+    let count: u64 = 0
+    for line in command_lines() { if line == command { count += 1 } }
+    count
+}
+
+priv fn listed() -> str needs { Ran } { std.text.join(command_lines(), ", ") }

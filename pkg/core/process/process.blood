@@ -1,0 +1,292 @@
+/// Running programs, such as `git` or `ffmpeg`, and faking them in tests.
+namespace laravel.process
+
+/// Runs processes. Provide [[Runner.System]] in the application and [[Runner.Fake]] in a test.
+pub service Runner {
+    fn run(process: Process) -> ProcessResult from {} fails { laravel.Error }
+}
+
+/// Runs a command with the default options and waits for its result: `run(["git", "status"])?`.
+///
+/// A nonzero exit code isn't a failure. Call [[ProcessResult.ensure_successful]] when it should be.
+pub fn run(command: [str]) -> ProcessResult needs { Runner } fails { laravel.Error } { process(command).run()? }
+
+/// A command to run, with its options.
+@derive(Eq)
+pub struct Process {
+    /// The command line, with its arguments quoted for a shell, such as `ls -la 'my files'`.
+    pub command: str
+    pub program: str
+    /// The arguments after the program, as given and without quotes.
+    pub arguments: Vec<str> = []
+    /// The working directory. A relative one is inside the application's base path.
+    pub path: str = ""
+    /// How long it may run, or `None` for a process that runs forever.
+    pub timeout: Option<std.time.Duration> = .None
+    /// The variables that were set, and with `None` the ones that were removed.
+    pub env: Vec<(str, Option<str>)> = []
+    pub inherits_env: bool = true
+    /// What it reads from standard input, which is empty without one.
+    pub input: Option<str> = .None
+}
+
+/// A command as a program and its arguments. No shell reads them, so input from a user is safe in them.
+pub fn process(command: [str]) -> Process {
+    let words: Vec<str> = []
+    for word in command { words.push(quote(word)) }
+    let arguments: Vec<str> = []
+    for index in 1..std.num.max(command.len(), 1) { arguments.push(command[index].clone()) }
+    Process {
+        command: std.text.join(words, " "),
+        program: if command.is_empty() { "" } else { command[0].clone() },
+        arguments,
+        timeout: .Some(std.time.seconds(60)),
+    }
+}
+
+/// A command line for the system's shell, for pipes and globs. Never put input from a user in it.
+pub fn shell(script: str) -> Process {
+    let made = process(["sh", "-c", script.clone()])
+    made.command = script.clone()
+    made
+}
+
+/// Sets the working directory. A relative one is inside the application's base path, where a process runs otherwise.
+pub fn Process.path(move p: Process, path: str) -> Process {
+    p.path = path.clone()
+    p
+}
+
+/// Kills the process, and everything it started, once it has run this long. It's 60 seconds otherwise.
+/// Zero is no limit.
+pub fn Process.timeout(move p: Process, limit: std.time.Duration) -> Process {
+    p.timeout = if limit.ns > 0 { .Some(limit) } else { .None }
+    p
+}
+
+/// Lets the process run until it exits.
+pub fn Process.forever(move p: Process) -> Process {
+    p.timeout = .None
+    p
+}
+
+/// Sets an environment variable.
+pub fn Process.env(move p: Process, name: str, value: str) -> Process {
+    p.env.push((name.clone(), .Some(value.clone())))
+    p
+}
+
+/// Removes a variable that the process would inherit.
+pub fn Process.remove_env(move p: Process, name: str) -> Process {
+    p.env.push((name.clone(), .None))
+    p
+}
+
+/// Gives the process only the variables that [[Process.env]] sets, to keep secrets from it.
+pub fn Process.without_inheriting_env(move p: Process) -> Process {
+    p.inherits_env = false
+    p
+}
+
+/// Writes this to the process's standard input.
+pub fn Process.input(move p: Process, input: str) -> Process {
+    p.input = .Some(input.clone())
+    p
+}
+
+/// Runs the process and waits for its result.
+///
+/// Fails when it can't start, which [[has_failed_to_start]] recognizes, and when it runs out of
+/// time, which [[has_timed_out]] recognizes.
+pub fn Process.run(p: Process) -> ProcessResult needs { Runner } fails { laravel.Error } { Runner.run(p)? }
+
+/// The value set for an environment variable, if any.
+pub fn Process.env_value(p: Process, name: str) -> Option<str> {
+    let found: Option<str> = .None
+    for (key, value) in p.env { if key == name { found = value.clone() } }
+    found
+}
+
+/// What a finished process wrote, and how it exited.
+@derive(Eq)
+pub struct ProcessResult {
+    pub command: str
+    /// The exit code, or `None` when the process was killed.
+    pub exit_code: Option<u8>
+    /// Standard output, with invalid UTF-8 replaced.
+    pub output: str = ""
+    /// Standard error, with invalid UTF-8 replaced.
+    pub error_output: str = ""
+}
+
+/// Whether the process exited with code 0.
+pub fn ProcessResult.successful(r: ProcessResult) -> bool { r.exit_code == .Some(0) }
+
+/// Whether the process exited with another code, or was killed.
+pub fn ProcessResult.failed(r: ProcessResult) -> bool { !r.successful() }
+
+/// Returns the result of a successful process, and fails for another one, with the end of its output.
+pub fn ProcessResult.ensure_successful(move r: ProcessResult) -> ProcessResult fails { laravel.Error } {
+    if r.successful() { return r }
+    let how = match r.exit_code {
+        .Some(code) => "failed with exit code $code"
+        .None => "was killed by a signal"
+    }
+    fail laravel.Error.msg("the command `${r.command}` $how${output_tail(r)}").with_kind("ProcessFailed")
+}
+
+/// Whether an error is a process that ran out of time.
+pub fn has_timed_out(e: laravel.Error) -> bool { e.kind == "ProcessTimedOut" }
+
+/// Whether an error is a process that couldn't start, such as a program that isn't installed.
+pub fn has_failed_to_start(e: laravel.Error) -> bool { e.kind == "ProcessNotStarted" }
+
+/// The error for a process that was killed when its time was up, with what it wrote until then.
+priv fn timed_out(p: Process, r: ProcessResult) -> laravel.Error {
+    let limit = laravel.time.ExactDuration.from_micros((p.timeout ?? std.time.seconds(0)).ns / 1000)
+    laravel.Error.msg("the command `${p.command}` exceeded its timeout of $limit and was killed${output_tail(r)}").with_kind("ProcessTimedOut")
+}
+
+priv fn not_started(p: Process, reason: str) -> laravel.Error {
+    let hint = if p.program.contains(" ") { "; pass its arguments as separate items, such as `[\"node\", \"report.js\"]`" } else { "" }
+    laravel.Error.msg(reason).context("failed to start `${p.command}` in `${p.path}`$hint").with_kind("ProcessNotStarted")
+}
+
+/// How much of each stream an error shows.
+priv const TAIL: u64 = 2000
+
+priv fn output_tail(r: ProcessResult) -> str {
+    let out = ""
+    for (title, text) in [("Output", r.output.clone()), ("Error output", r.error_output.clone())] {
+        let shown = text.trim_end()
+        if shown.is_empty() { continue }
+        let start = shown.len().saturating_sub(TAIL)
+        while start < shown.len() && (shown.byte(start) & 0xc0) == 0x80 { start += 1 }
+        out.push("\n\n$title:\n${if start > 0 { "…" } else { "" }}${shown[start..]}")
+    }
+    out
+}
+
+/// A word as a shell reads it back, quoted only when it has to be.
+priv fn quote(word: str) -> str {
+    let plain = !word.is_empty()
+    for byte in std.bytes.of_str(word) {
+        let safe = (byte >= 'a' && byte <= 'z') || (byte >= 'A' && byte <= 'Z') || (byte >= '0' && byte <= '9')
+        if !safe && std.bytes.find_byte("+-./:@]_", 0, 8, byte) == 8 { plain = false }
+    }
+    if plain { word.clone() } else { std.os.shell_quote(word) }
+}
+
+/// Runs processes on this machine, in this base path unless they name another directory.
+pub layer Runner.System(move base_path: str): Runner needs { std.sys.Process, std.sys.Env, std.sys.Clock } {
+    fn run(process: Process) -> ProcessResult fails { laravel.Error } {
+        let p = resolved(process, base_path)
+        if p.program.is_empty() { fail laravel.Error.msg("a process needs a program to run") }
+        let command = std.sys.command(p.program)
+        command.args = p.arguments.clone()
+        command.cwd = p.path.clone()
+        command.env = child_env(p)
+        run_child(p, mut command)?
+    }
+}
+
+/// How much longer the system's own limit is than the process's. The system's limit drops the
+/// output, so it only ends a process whose children keep its output open.
+priv const GRACE: u64 = 1_000_000_000
+
+/// Runs a command to its end, writing its input while reading its output, so neither side waits for the other.
+priv fn run_child(p: Process, mut command: std.sys.Command) -> ProcessResult needs { std.sys.Process, std.sys.Clock } fails { laravel.Error } {
+    let limit: u64 = match p.timeout {
+        .Some(time) => time.ns.to_u64()
+        .None => 0
+    }
+    if limit > 0 { command.timeout_ns = limit.saturating_add(GRACE) }
+    let options = std.sys.SpawnOptions.piped()
+    if p.input is .None { options.stdin = .Null }
+    let started = std.sys.Clock.now()
+    let child = try { std.sys.spawn_io(command, options)? } catch { e => fail not_started(p, "$e") }
+    let deadline = if limit > 0 { started.saturating_add(limit) } else { std.u64.MAX }
+    let ended: Result<bool, std.sys.IoError> = try { .Ok(finish(mut child, p.input ?? "", deadline)?) } catch {
+        std.sys.IoError { kind, path } => .Err(std.sys.io(kind, path))
+    }
+    if !(ended is .Ok(true)) {
+        let result = ProcessResult { command: p.command.clone(), exit_code: .None, output: written(mut child, false), error_output: written(mut child, true) }
+        child.abort()
+        match ended {
+            .Err(e) => fail broken(p, e, result)
+            .Ok(_) => fail timed_out(p, result)
+        }
+    }
+    let done = try { child.close()? } catch {
+        std.sys.IoError { kind, path } => fail broken(p, std.sys.io(kind, path), ProcessResult { command: p.command.clone(), exit_code: .None })
+    }
+    let code: Option<u8> = match done.status {
+        .Code { code } => .Some(code)
+        _ => .None
+    }
+    ProcessResult { command: p.command.clone(), exit_code: code, output: done.stdout, error_output: done.stderr }
+}
+
+priv fn broken(p: Process, e: std.sys.IoError, r: ProcessResult) -> laravel.Error {
+    if e.kind is .TimedOut { return timed_out(p, r) }
+    laravel.Error.msg("$e").context("failed to run `${p.command}`")
+}
+
+/// Writes the input and waits for the process to exit. Returns whether it did before the deadline.
+priv fn finish(mut child: std.sys.IoChild, input: str, deadline: u64) -> bool needs { std.sys.Process, std.sys.Clock } fails { std.sys.IoError } {
+    let bytes: [u8] = input
+    let sent: u64 = 0
+    while sent < bytes.len {
+        if std.sys.Clock.now() >= deadline { return false }
+        let full = false
+        let wrote: u64 = try { child.write_some(bytes[sent..])? } catch {
+            std.sys.IoError { kind, path } => match kind {
+                .WouldBlock => {
+                    full = true
+                    0
+                }
+                // A process may exit without reading its input, which isn't a failure.
+                .BrokenPipe => break
+                _ => fail std.sys.io(kind, path)
+            }
+        }
+        sent += wrote
+        // The pipe is full, so this reads what the process wrote until it reads more.
+        if full && child.wait_within(1_000_000)? is .Some(_) { break }
+    }
+    child.close_stdin()
+    child.wait_within(deadline.saturating_sub(std.sys.Clock.now()))? is .Some(_)
+}
+
+/// What a process that ran out of time had written so far.
+priv fn written(mut child: std.sys.IoChild, errors: bool) -> str {
+    let bytes = std.bytes.Bytes.new()
+    let read = if errors { try child.read_stderr_within(mut bytes, 0) } else { try child.read_stdout_within(mut bytes, 0) }
+    if read is .Err(_) { return "" }
+    std.text.from_utf8_lossy(bytes)
+}
+
+/// The process with its directory inside the base path.
+priv fn resolved(p: Process, base_path: str) -> Process {
+    let found = p.clone()
+    found.path = if p.path.is_empty() { base_path.clone() } else if p.path.starts_with("/") { p.path.clone() } else { std.path.join(base_path, p.path) }
+    found
+}
+
+/// The child's variables, or `None` when it inherits all of them unchanged.
+priv fn child_env(p: Process) -> Option<Vec<str>> needs { std.sys.Env } {
+    if p.inherits_env && p.env.is_empty() { return .None }
+    let entries: Vec<(str, str)> = []
+    if p.inherits_env {
+        for entry in std.sys.Env.vars_bytes() { entries.push((std.text.from_utf8_lossy(entry.key), std.text.from_utf8_lossy(entry.value))) }
+    }
+    for (name, value) in p.env {
+        let kept: Vec<(str, str)> = []
+        for (key, old) in entries { if key != name { kept.push((key.clone(), old.clone())) } }
+        if value is .Some(text) { kept.push((name.clone(), text.clone())) }
+        entries = kept
+    }
+    let out: Vec<str> = []
+    for (key, value) in entries { out.push("$key=$value") }
+    .Some(out)
+}

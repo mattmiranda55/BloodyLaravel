@@ -1,0 +1,133 @@
+/// Real processes, and faked ones.
+namespace laravel.process
+
+priv fn message(answer: Result<ProcessResult, laravel.Error>) -> str {
+    match answer {
+        .Ok(r) => "ok ${r.output}"
+        .Err(e) => e.describe()
+    }
+}
+
+test "running returns output and exit codes without failing" {
+    provide { std.sys.SystemProcess, std.sys.SystemEnv, std.sys.Clock.Live, Runner.System("/tmp") } {
+        let done = run(["sh", "-c", "echo out; echo err >&2; exit 3"])?
+        assert done.command == "sh -c 'echo out; echo err >&2; exit 3'"
+        assert done.output == "out\n"
+        assert done.error_output == "err\n"
+        assert done.exit_code == .Some(3)
+        assert done.failed()
+        let failure = message(try done.ensure_successful())
+        assert failure == "the command `sh -c 'echo out; echo err >&2; exit 3'` failed with exit code 3\n\nOutput:\nout\n\nError output:\nerr"
+        let piped = shell("echo laravel | tr a-z A-Z").run()?
+        assert piped.command == "echo laravel | tr a-z A-Z"
+        assert piped.ensure_successful()?.output == "LARAVEL\n"
+        assert run(["sh", "-c", "kill -9 $$$$"])?.exit_code == .None
+    }
+}
+
+test "processes run in the base path and inherit the environment unless told not to" {
+    provide { std.sys.SystemProcess, std.sys.SystemEnv, std.sys.Clock.Live, Runner.System("/usr") } {
+        assert run(["pwd"])?.output == "/usr\n"
+        assert process(["pwd"]).path("share").run()?.output == "/usr/share\n"
+        assert process(["pwd"]).path("/").run()?.output == "/\n"
+        let inherited = process(["env"]).env("GREETING", "old").env("GREETING", "hello").run()?.output
+        assert inherited.contains("GREETING=hello\n") && !inherited.contains("GREETING=old")
+        assert inherited.contains("PATH=")
+        let removed = process(["/usr/bin/env"]).remove_env("PATH").run()?.output
+        assert !"\n$removed".contains("\nPATH=")
+        assert process(["/usr/bin/env"]).env("GREETING", "hello").without_inheriting_env().run()?.output == "GREETING=hello\n"
+    }
+}
+
+test "timeouts kill the process and keep its output" {
+    provide { std.sys.SystemProcess, std.sys.SystemEnv, std.sys.Clock.Live, Runner.System("/tmp") } {
+        match try process(["sh", "-c", "echo started; sleep 20"]).timeout(std.time.millis(300)).run() {
+            .Ok(_) => assert false
+            .Err(e) => {
+                assert has_timed_out(e)
+                assert e.message == "the command `sh -c 'echo started; sleep 20'` exceeded its timeout of 300ms and was killed\n\nOutput:\nstarted"
+            }
+        }
+        let input = ""
+        for _ in 0..20000 { input.push("a line of input\n") }
+        assert message(try process(["sleep", "20"]).input(input).timeout(std.time.millis(200)).run()).contains("exceeded its timeout of 200ms")
+        assert process(["sleep", "0.1"]).timeout(std.time.millis(10)).forever().run()?.successful()
+        assert process(["sleep", "0.1"]).timeout(std.time.seconds(0)).run()?.successful()
+    }
+}
+
+test "input larger than a pipe is written while output is read" {
+    let input = ""
+    for _ in 0..20000 { input.push("a line of input\n") }
+    provide { std.sys.SystemProcess, std.sys.SystemEnv, std.sys.Clock.Live, Runner.System("/tmp") } {
+        assert process(["cat"]).input(input).run()?.output == input
+        assert process(["true"]).input(input).run()?.successful()
+        assert run(["cat"])?.output == ""
+    }
+}
+
+test "missing programs fail to start" {
+    provide { std.sys.SystemProcess, std.sys.SystemEnv, std.sys.Clock.Live, Runner.System("/tmp") } {
+        match try run(["laravel-no-such-program"]) {
+            .Ok(_) => assert false
+            .Err(e) => {
+                assert has_failed_to_start(e)
+                assert e.describe().starts_with("failed to start `laravel-no-such-program` in `/tmp`")
+            }
+        }
+        assert message(try run(["laravel-no-such-program --force"])).contains("pass its arguments as separate items")
+        assert message(try run([])) == "a process needs a program to run"
+    }
+}
+
+test "fakes give results and sequences and record what ran" {
+    let rules: Vec<Rule> = [
+        when("bash import.sh", result("partial\ndone\n").error_output("boom\n").exit_code(1)),
+        sequence("ls *", [result("first\n"), result("second\n")]),
+    ]
+    provide { Runner.Fake(rules) } {
+        let imported = run(["bash", "import.sh"])?
+        assert imported.exit_code == .Some(1) && imported.error_output == "boom\n"
+        assert run(["ls", "a"])?.output == "first\n"
+        assert run(["ls", "b"])?.output == "second\n"
+        assert message(try run(["ls", "c"])).contains("has no results left for `ls c`")
+        let unmatched = run(["rm", "-rf", "storage"])?
+        assert unmatched.successful() && unmatched.output == ""
+        assert_ran_in_order(["bash import.sh", "ls a", "ls b", "rm -rf storage"])
+        assert_ran("ls a")
+        assert_ran_times("ls a", 1)
+        assert_not_ran("git status")
+    }
+}
+
+test "fakes can time out or fail to start" {
+    let rules: Vec<Rule> = [
+        when("ffmpeg *", result("frame=1\n").timed_out()),
+        when("convert *", result("").failed_to_start()),
+        sequence("rsync *", [result("").timed_out(), result("synced\n")]),
+    ]
+    provide { Runner.Fake(rules) } {
+        assert message(try run(["ffmpeg", "-i", "in.mp4"])) == "the command `ffmpeg -i in.mp4` exceeded its timeout of 1m and was killed\n\nOutput:\nframe=1"
+        assert message(try run(["convert", "a.png"])).starts_with("failed to start `convert a.png`")
+        assert (try run(["rsync", "a", "b"])) is .Err(e) && has_timed_out(e)
+        assert run(["rsync", "a", "b"])?.output == "synced\n"
+        assert_ran_times("rsync a b", 2)
+    }
+}
+
+test "stray processes fail when prevented" {
+    provide { Runner.Fake([stray()]) } {
+        assert message(try run(["git", "status"])) == "attempted to run `git status` without a matching process fake"
+        assert_nothing_ran()
+    }
+}
+
+test "recorded processes keep their exact arguments and options" {
+    provide { Runner.Fake([]) } {
+        let _ = run(["convert", "my photo.png", "it's", ""])?
+        let _ = process(["bash", "import.sh"]).path("scripts").timeout(std.time.seconds(300)).env("DRY_RUN", "1").run()?
+        assert_ran("convert 'my photo.png' 'it'\\''s' ''")
+        assert_ran_where { p => p.program == "convert" && p.arguments == ["my photo.png", "it's", ""] }
+        assert_ran_where { p => p.path == "scripts" && p.timeout == .Some(std.time.seconds(300)) && p.env_value("DRY_RUN") == .Some("1") }
+    }
+}
