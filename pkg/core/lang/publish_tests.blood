@@ -1,0 +1,49 @@
+namespace laravel.lang
+
+priv fn file_text(name: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    std.sys.Fs.read_text("/app/lang/$name")?
+}
+
+test "publish makes a language file with every message" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/app")?
+        let done = publish("/app/lang", "cs", ["The :attribute field is required."])?
+        assert done == Published { file: "cs.json", added: TEXTS.len() + PLURALS.len() + 1 }
+
+        let json = file_text("cs.json")?
+        let start = "{\n    \"(and :count more errors)\": {\n        \"one\": \"\",\n        \"few\": \"\",\n        \"many\": \"\",\n        \"other\": \"\"\n    },\n    \"All rights reserved.\": \"\",\n"
+        assert json.starts_with(start)
+        assert json.contains("    \"The :attribute field is required.\": \"\",\n")
+        assert json.ends_with("\"Your login has expired. Please log in again.\": \"\"\n}\n")
+        // Every message starts out untranslated, and the file is valid.
+        let translations = Translations.load("/app/lang")?
+        assert translations.find("Next", Languages { locale: "cs" }) == .None
+    }
+}
+
+test "publish keeps and sorts the translations in the file" {
+    provide { std.sys.MemFs } {
+        let json = r#"{"next": "x", "Next": "Próximo", "Zebra": "é", "a": {"other": "n", "=10": "ten", "one": "1", "=2": "two"}}"#
+        write_files([("pt_BR.json", json)])?
+        let done = publish("/app/lang", "pt-br", [])?
+        assert done == Published { file: "pt_BR.json", added: TEXTS.len() - 1 + PLURALS.len() }
+
+        let text = file_text("pt_BR.json")?
+        assert text.contains("    \"a\": {\n        \"=2\": \"two\",\n        \"=10\": \"ten\",\n        \"one\": \"1\",\n        \"other\": \"n\"\n    },\n    \"All rights")
+        assert text.contains("    \"Next\": \"Próximo\",\n    \"next\": \"x\",\n")
+        assert text.ends_with("    \"Zebra\": \"é\"\n}\n")
+
+        assert publish("/app/lang", "pt_BR", [])?.added == 0
+        assert file_text("pt_BR.json")? == text
+    }
+}
+
+test "publish refuses names that aren't language codes" {
+    provide { std.sys.MemFs } {
+        for name in ["spanish", "../es", "", "es/../../x"] {
+            assert (try publish("/app/lang", name, [])) is .Err(e) && e.message == "expected a language code, such as `es` or `pt_BR`"
+        }
+        write_files([("es.json", "[]")])?
+        assert (try publish("/app/lang", "es", [])) is .Err(e) && e.causes == ["failed to read `lang/es.json`"]
+    }
+}

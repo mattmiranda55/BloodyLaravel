@@ -1,0 +1,147 @@
+/// Adding Laravel's own messages to a language file, for the `lang:publish` command.
+namespace laravel.lang
+
+/// The English text that the framework translates, besides the validation messages.
+pub const TEXTS: [str; 18] = [
+    "All rights reserved."
+    "If the button doesn't work, paste this URL into your browser:"
+    "Next"
+    "Previous"
+    "Reset password"
+    "Reset your password"
+    "The given data was invalid."
+    "The provided password is incorrect."
+    "The provided two-factor authentication code was invalid."
+    "These credentials do not match our records."
+    "This link expires in :minutes minutes. If you didn't ask to reset your password, you can ignore this email."
+    "This link expires in :minutes minutes. If you didn't create an account, you can ignore this email."
+    "This password reset token is invalid."
+    "Use the button below to verify the email address for your :app account."
+    "Verify email address"
+    "Verify your email address"
+    "We received a request to reset the password for your :app account. Use the button below to choose a new password."
+    "Your login has expired. Please log in again."
+]
+
+/// The plural text of each message that depends on a count.
+pub const PLURALS: [str; 3] = [
+    "(and :count more errors)"
+    "Too many attempts. Please try again in :seconds seconds."
+    "Too many login attempts. Please try again in :seconds seconds."
+]
+
+/// What [[publish]] did.
+@derive(Eq, Show)
+pub struct Published {
+    /// The language's file in the directory, such as `es.json`.
+    pub file: str
+    /// How many messages it didn't have.
+    pub added: u64
+}
+
+/// Adds Laravel's messages to the language's file in `directory`, with an empty translation for each
+/// to fill in. It makes the file when there's none, sorts it, and never changes a translation.
+///
+/// `texts` are other messages to add, such as the validation messages. It fails when `locale` isn't a
+/// language code.
+pub fn publish(directory: str, locale: str, texts: [str]) -> Published needs { std.sys.Fs } fails { laravel.Error } {
+    let .Some(forms) = plural_forms(locale) else {
+        fail laravel.Error.msg("expected a language code, such as `es` or `pt_BR`")
+    }
+    let file = file_for(locale, directory) catch { e => fail laravel.Error.from_show(e).context("failed to read `lang`") }
+    let path = "$directory/$file"
+    let entries = read_entries(path) catch { e => fail e.context("failed to read `lang/$file`") }
+
+    let before = entries.len()
+    let known: Set<str> = Set.new<str>()
+    for (text, _) in entries { known.insert(text.clone()) }
+    for text in texts { add_entry(mut entries, mut known, text, "\"\"") }
+    for text in TEXTS { add_entry(mut entries, mut known, text, "\"\"") }
+    let empty_forms: Vec<str> = []
+    for form in forms { empty_forms.push("\"$form\":\"\"") }
+    for text in PLURALS { add_entry(mut entries, mut known, text, "{${std.text.join(empty_forms, ",")}}") }
+
+    let added = entries.len() - before
+    let json = sorted_json(move entries)
+    std.sys.Fs.make_dir_all(directory) catch { e => fail laravel.Error.from_show(e).context("failed to create `lang`") }
+    std.sys.Fs.write(path, std.bytes.of_str(json)) catch {
+        e => fail laravel.Error.from_show(e).context("failed to write `lang/$file`")
+    }
+    Published { file, added }
+}
+
+/// The language's file, as the directory already spells it, such as `pt_BR.json` for `pt-br`.
+priv fn file_for(locale: str, directory: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let found = std.sys.Fs.list(directory) catch {
+        std.sys.IoError { kind: .NotFound, .. } => return "$locale.json"
+        std.sys.IoError { kind, path } => fail std.sys.IoError { kind, path }
+    }
+    for entry in found {
+        if locale_of(entry.name) is .Some(name) && normalize(name) == normalize(locale) { return entry.name.clone() }
+    }
+    "$locale.json"
+}
+
+/// Each text of the file with its translation as JSON.
+priv fn read_entries(path: str) -> Vec<(str, str)> needs { std.sys.Fs } fails { laravel.Error } {
+    let bytes = std.sys.Fs.read(path) catch {
+        std.sys.IoError { kind: .NotFound, .. } => return []
+        std.sys.IoError { kind, path: at } => fail laravel.Error.from_show(std.sys.IoError { kind, path: at })
+    }
+    let value = std.json.Value.parse_bytes(bytes) catch { e => fail laravel.Error.msg(e.format_in(bytes)) }
+    let .Object { keys, values } = value else { fail laravel.Error.msg("expected a JSON object") }
+    let entries: Vec<(str, str)> = []
+    for i in 0..keys.len() { entries.push((keys[i].clone(), encoded_translation(values[i]))) }
+    entries
+}
+
+/// A translation as JSON, with its plural forms in the order that people count in.
+priv fn encoded_translation(value: std.json.Value) -> str {
+    let .Object { keys, values } = value else { return value.encode() }
+    let forms: Vec<(str, str)> = []
+    for i in 0..keys.len() { forms.push((keys[i].clone(), values[i].encode())) }
+    forms.sort_by({ a, b => compare_forms(a.0, b.0) })
+    object_json(forms)
+}
+
+/// Exact numbers such as `=0` come first, and then the categories from `zero` to `other`.
+priv fn compare_forms(a: str, b: str) -> Ordering {
+    match (exact_number(a), exact_number(b)) {
+        (.Some(first), .Some(second)) => first.cmp(second)
+        (.Some(_), .None) => .Less
+        (.None, .Some(_)) => .Greater
+        (.None, .None) => category_place(a).cmp(category_place(b))
+    }
+}
+
+priv fn exact_number(form: str) -> Option<laravel.numeric.Decimal> {
+    if form.starts_with("=") { (try laravel.numeric.Decimal.parse(form[1..])).ok() } else { .None }
+}
+
+/// An unknown form comes first, so a mistake is easy to see.
+priv fn category_place(form: str) -> u64 {
+    for i in 0..PLURAL_CATEGORIES.len() { if PLURAL_CATEGORIES[i] == form { return i + 1 } }
+    0
+}
+
+priv fn add_entry(mut entries: Vec<(str, str)>, mut known: Set<str>, text: str, translation: str) {
+    if known.contains(text) { return }
+    known.insert(text.clone())
+    entries.push((text.clone(), translation.clone()))
+}
+
+/// The entries in alphabetical order whatever their case, as an indented JSON file.
+priv fn sorted_json(move entries: Vec<(str, str)>) -> str {
+    entries.sort_by({ a, b =>
+        let order = a.0.lower().cmp(b.0.lower())
+        if order == .Equal { a.0.cmp(b.0) } else { order }
+    })
+    let json = object_json(entries)
+    "${std.json.format_pretty_with(json, std.json.PrettyOptions { indent: 4 }) ?? json}\n"
+}
+
+priv fn object_json(entries: Vec<(str, str)>) -> str {
+    let members: Vec<str> = []
+    for (key, json) in entries { members.push("${std.json.encode(key)}:$json") }
+    "{${std.text.join(members, ",")}}"
+}
