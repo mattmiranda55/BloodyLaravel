@@ -1,0 +1,83 @@
+/// The `database` session driver.
+namespace laravel.session
+
+/// Keeps sessions in a table of the SQLite or PostgreSQL database in scope, with each visitor's user,
+/// address and browser. The table comes from [[create_table]].
+pub layer Store.Database(move table: str): Store needs { sql.Db, std.sys.Clock } fails { laravel.Error } {
+    let sessions: sql.Query = sessions_table(table)?
+
+    fn read(id: str, lifetime: std.time.Duration) -> Option<str> fails { laravel.Error } {
+        let since = active_since(lifetime)
+        try { sql"SELECT payload FROM $sessions WHERE id = $id AND last_activity >= $since".scalar_opt<str>()? } catch { e => fail database_error(e) }
+    }
+
+    fn write(id: str, payload: str, lifetime: std.time.Duration, identity: Identity, fresh: bool) fails { laravel.Error } {
+        let user = user_expression(identity.user_id)
+        let (address, agent) = (identity.ip_address.clone(), identity.user_agent.clone())
+        let now = laravel.now().to_sql()
+        let query = if fresh {
+            sql"INSERT INTO $sessions (id, user_id, ip_address, user_agent, payload, last_activity) VALUES ($id, $user, $address, $agent, $payload, $now) ON CONFLICT (id) DO UPDATE SET user_id = excluded.user_id, ip_address = excluded.ip_address, user_agent = excluded.user_agent, payload = excluded.payload, last_activity = excluded.last_activity"
+        } else {
+            sql"UPDATE $sessions SET user_id = $user, ip_address = $address, user_agent = $agent, payload = $payload, last_activity = $now WHERE id = $id"
+        }
+        run_statement(query)?
+    }
+
+    fn destroy(id: str) fails { laravel.Error } { run_statement(sql"DELETE FROM $sessions WHERE id = $id")? }
+
+    fn destroy_others(user_id: std.json.Value, except: str) fails { laravel.Error } {
+        let user = user_expression(.Some(user_id.clone()))
+        run_statement(sql"DELETE FROM $sessions WHERE user_id = $user AND id <> $except")?
+    }
+
+    fn collect_garbage(lifetime: std.time.Duration) fails { laravel.Error } {
+        let since = active_since(lifetime)
+        run_statement(sql"DELETE FROM $sessions WHERE last_activity < $since")?
+    }
+}
+
+/// Creates the table of [[Store.Database]]. Call it from a migration.
+pub fn create_table(table: str = "sessions") needs { sql.Db } fails { laravel.Error } {
+    let sessions = sessions_table(table)?
+    let (id, time) = match sql.Db.dialect() {
+        .Sqlite => (sql.unsafe_raw("integer"), sql.unsafe_raw("datetime"))
+        _ => (sql.unsafe_raw("bigint"), sql.unsafe_raw("timestamp(6) without time zone"))
+    }
+    run_statement(sql"CREATE TABLE $sessions (id varchar(255) NOT NULL PRIMARY KEY, user_id $id, ip_address varchar(45), user_agent text, payload text NOT NULL, last_activity $time NOT NULL)")?
+    let prefix = table.replace(".", "_")
+    for column in ["user_id", "last_activity"] {
+        let index = laravel.db.TableName.parse(table)
+        let statement = match sql.Db.dialect() {
+            .Sqlite => "CREATE INDEX ${index.in_schema(.Sqlite, "${prefix}_${column}_index")} ON ${laravel.db.quote(.Sqlite, index.name)} ($column)"
+            _ => "CREATE INDEX ${laravel.db.quote(.Postgres, "${prefix}_${column}_index")} ON ${index.quoted(.Postgres)} ($column)"
+        }
+        run_statement(sql.unsafe_raw(statement))?
+    }
+}
+
+priv fn sessions_table(table: str) -> sql.Query needs { sql.Db } fails { laravel.Error } {
+    let driver = laravel.db.driver()?
+    if driver.is_mysql_family() { fail laravel.Error.msg("the database session driver supports SQLite and PostgreSQL") }
+    if !laravel.db.is_identifier_path(table) {
+        fail laravel.Error.msg("the session table `$table` must be letters, digits and underscores, optionally schema-qualified")
+    }
+    sql.unsafe_raw(laravel.db.quote(driver, table))
+}
+
+// A guest's ID is a literal NULL, which fits whatever type the column has.
+priv fn user_expression(user_id: Option<std.json.Value>) -> sql.Query {
+    let .Some(value) = user_id else { return sql"NULL" }
+    if laravel.http.json_as<i64>(value) is .Some(number) { return sql"$number" }
+    let text = laravel.http.json_as<str>(value) ?? value.encode()
+    sql"$text"
+}
+
+priv fn active_since(lifetime: std.time.Duration) -> str needs { std.sys.Clock } {
+    laravel.time.Timestamp.from_std(std.time.Timestamp { ns: idle_since(lifetime) }).to_sql()
+}
+
+priv fn run_statement(query: sql.Query) needs { sql.Db } fails { laravel.Error } {
+    let _ = try { query.exec()? } catch { e => fail database_error(e) }
+}
+
+priv fn database_error(e: sql.Error) -> laravel.Error { laravel.Error.from_show(e).context("the database session driver failed") }
