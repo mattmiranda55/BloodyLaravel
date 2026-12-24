@@ -1,0 +1,253 @@
+/// The tags that load an application's scripts and stylesheets, which Vite builds.
+///
+/// While `npm run dev` runs, it keeps its URL in `public/hot` and the tags load from it. Otherwise
+/// they load the files that `npm run build` listed in its manifest.
+namespace laravel.view.vite
+
+/// Where Vite's files are.
+@derive(Eq)
+pub struct Options {
+    /// The directory the server serves files from.
+    pub public_dir: str = "public"
+    /// Where the build is, in the public directory.
+    pub build_dir: str = "build"
+    /// The file that holds the dev server's URL, or `""` for `hot` in the public directory.
+    pub hot_file: str = ""
+    /// Whether to look at the files again each time. Otherwise they're read once.
+    pub watch: bool = true
+}
+
+/// The options of an application, whose files are only watched in debug mode.
+pub fn Options.for_app(app: laravel.config.App) -> Options {
+    Options { public_dir: app.public_path(""), watch: app.debug }
+}
+
+/// A file of the build, and what it needs.
+@derive(std.Json, Eq)
+pub struct Chunk {
+    pub file: str
+    pub css: Vec<str> = []
+    pub imports: Vec<str> = []
+    pub integrity: str = ""
+}
+
+/// What `npm run build` made, by the path of each source file.
+pub struct Manifest {
+    pub chunks: Map<str, Chunk>
+    /// A hash of the manifest, which changes with each build.
+    pub hash: str
+    /// The build's directory, for the files' URLs.
+    pub build_dir: str
+}
+
+/// Vite's files. Call [[tags]], [[react_refresh]] and [[hot_url]] rather than its operations.
+pub shareable service Assets {
+    /// The dev server's URL while it runs.
+    fn hot() -> Option<str>
+    /// The build, or why there's none.
+    fn manifest() -> Result<Manifest, str>
+}
+
+priv struct Seen {
+    hot: Option<Option<str>> = .None
+    manifest: Option<Manifest> = .None
+}
+
+/// Reads Vite's files from the public directory.
+pub layer Assets.Files(options: Options): Assets needs { std.sys.Fs } {
+    let seen: Shared<Mutex<Seen>> = nothing_seen()
+
+    fn hot() -> Option<str> {
+        if options.watch { return read_hot(options) }
+        if seen.with_mutex({ mut s => s.hot.clone() }) is .Some(answer) { return answer }
+        let answer: Option<str> = read_hot(options)
+        seen.with_mutex { mut s => s.hot = .Some(answer.clone()) }
+        answer
+    }
+
+    fn manifest() -> Result<Manifest, str> {
+        if options.watch { return read_manifest(options) }
+        if seen.with_mutex({ mut s => s.manifest.clone() }) is .Some(manifest) { return .Ok(manifest) }
+        let answer: Result<Manifest, str> = read_manifest(options)
+        if answer is .Ok(manifest) { seen.with_mutex { mut s => s.manifest = .Some(manifest.clone()) } }
+        answer
+    }
+}
+
+priv fn nothing_seen() -> Shared<Mutex<Seen>> { Shared.new_mutex<Seen>(Seen {}) }
+
+priv fn read_hot(options: Options) -> Option<str> needs { std.sys.Fs } {
+    let path: str = if options.hot_file.len() == 0 { "${options.public_dir}/hot" } else { options.hot_file.clone() }
+    let url: str = (try std.sys.Fs.read_text(path)).ok()?.trim()
+    while url.ends_with("/") { url = url[..url.len() - 1].clone() }
+    .Some(url)
+}
+
+/// The manifest's file: where Vite writes it, or where Laravel's plugin for Vite does.
+pub fn Options.manifest_path(options: Options) -> str needs { std.sys.Fs } {
+    let build: str = trimmed(options.build_dir)
+    let directory: str = if build.len() == 0 { options.public_dir.clone() } else { "${options.public_dir}/$build" }
+    let own: str = "$directory/.vite/manifest.json"
+    let plugin: str = "$directory/manifest.json"
+    if !is_there(own) && is_there(plugin) { plugin } else { own }
+}
+
+priv fn is_there(path: str) -> bool needs { std.sys.Fs } { std.sys.Fs.exists(path) ?? false }
+
+/// A path without the slashes around it.
+priv fn trimmed(path: str) -> str {
+    let out: str = path.clone()
+    while out.starts_with("/") { out = out[1..].clone() }
+    while out.ends_with("/") { out = out[..out.len() - 1].clone() }
+    out
+}
+
+priv fn read_manifest(options: Options) -> Result<Manifest, str> needs { std.sys.Fs } {
+    let path: str = options.manifest_path()
+    let bytes: Vec<u8> = try { std.sys.Fs.read(path)? } catch { e => return .Err("$path: $e") }
+    let text: str = (try std.text.from_utf8(bytes)).ok() ?? return .Err("$path: it isn't a valid manifest: it isn't UTF-8")
+    let chunks: Map<str, Chunk> = try { std.json.decode<Map<str, Chunk>>(text)? } catch {
+        e => return .Err("$path: it isn't a valid manifest: $e")
+    }
+    .Ok(Manifest { chunks: move chunks, hash: fnv1a(bytes), build_dir: trimmed(options.build_dir) })
+}
+
+priv fn fnv1a(bytes: Vec<u8>) -> str {
+    let hash: u64 = 0xcbf29ce484222325
+    for byte in bytes { hash = (hash ^ byte.to_u64()).wrapping_mul(0x100000001b3) }
+    std.text.fmt_hex_u64(hash, 16)
+}
+
+/// The dev server's URL, or `.None` when it isn't running.
+pub fn hot_url() -> Option<str> needs { Assets } { Assets.hot() }
+
+/// A hash that changes with each build, or `.None` when there's no build.
+pub fn manifest_hash() -> Option<str> needs { Assets } { if Assets.manifest() is .Ok(m) { .Some(m.hash) } else { .None } }
+
+/// The tags for some entry points, such as `resources/js/app.tsx`. Each carries `nonce` unless it's
+/// empty.
+pub fn tags(entries: Vec<str>, nonce: str = "") -> str needs { Assets, std.Log } {
+    if Assets.hot() is .Some(url) { return hot_tags(url, entries, nonce) }
+    match Assets.manifest() {
+        .Ok(manifest) => {
+            for entry in entries {
+                if !manifest.chunks.contains(entry) {
+                    std.Log.log(.Warn, "vite", "Vite entry not found in the manifest", [.Str("entry", entry.clone())])
+                }
+            }
+            built_tags(manifest, entries, nonce)
+        }
+        .Err(error) => {
+            std.Log.log(
+                .Error, "vite", "unable to read the Vite manifest; run `npm run build` or `npm run dev`",
+                [.Str("error", error)]
+            )
+            "<!-- Vite manifest not found -->"
+        }
+    }
+}
+
+priv fn hot_tags(url: str, entries: Vec<str>, nonce: str) -> str {
+    let extra: str = extra_attributes("", nonce)
+    let base: str = attribute(url)
+    let tags: Vec<str> = ["<script type=\"module\" src=\"$base/@vite/client\"$extra></script>"]
+    for entry in entries {
+        let source: str = "$base/${attribute(entry)}"
+        tags.push(if is_css(entry) { stylesheet(source, extra) } else { script(source, extra) })
+    }
+    std.text.join(tags, "\n")
+}
+
+/// The files that some entry points need, in the order they're loaded.
+priv struct Needed {
+    stylesheets: Vec<str> = []
+    preloads: Vec<str> = []
+    scripts: Vec<str> = []
+}
+
+priv fn built_tags(manifest: Manifest, entries: Vec<str>, nonce: str) -> str {
+    let needed: Needed = Needed {}
+    for entry in entries {
+        let .Some(chunk) = manifest.chunks.get_view(entry) else { continue }
+        let visited: Vec<str> = []
+        collect(manifest, entry, mut visited, mut needed)
+        if is_css(chunk.file) {
+            push_unique(mut needed.stylesheets, chunk.file)
+        } else {
+            push_unique(mut needed.scripts, chunk.file)
+        }
+    }
+
+    let tags: Vec<str> = []
+    for file in needed.stylesheets { tags.push(stylesheet(manifest.asset(file), manifest.extra(file, nonce))) }
+    for file in needed.preloads {
+        if needed.scripts.contains(file) { continue }
+        tags.push("<link rel=\"modulepreload\" href=\"${manifest.asset(file)}\"${manifest.extra(file, nonce)}>")
+    }
+    for file in needed.scripts { tags.push(script(manifest.asset(file), manifest.extra(file, nonce))) }
+    std.text.join(tags, "\n")
+}
+
+/// Adds what a chunk imports, and then its own stylesheets, which so win over the imported ones.
+priv fn collect(manifest: Manifest, key: str, mut visited: Vec<str>, mut needed: Needed) {
+    if visited.contains(key) { return }
+    visited.push(key.clone())
+    let .Some(chunk) = manifest.chunks.get_cloned(key) else { return }
+    for imported in chunk.imports {
+        if manifest.chunks.get_view(imported) is .Some(found) { push_unique(mut needed.preloads, found.file) }
+        collect(manifest, imported, mut visited, mut needed)
+    }
+    for file in chunk.css { push_unique(mut needed.stylesheets, file) }
+}
+
+/// A built file's URL, escaped.
+priv fn Manifest.asset(m: Manifest, file: str) -> str {
+    // Without a build directory, `//file` would be a file on another host...
+    attribute(if m.build_dir.len() == 0 { "/$file" } else { "/${m.build_dir}/$file" })
+}
+
+priv fn Manifest.extra(m: Manifest, file: str, nonce: str) -> str {
+    for (_, chunk) in m.chunks.entries() {
+        if chunk.file == file && chunk.integrity.len() > 0 { return extra_attributes(chunk.integrity, nonce) }
+    }
+    extra_attributes("", nonce)
+}
+
+priv fn stylesheet(source: str, extra: str) -> str { "<link rel=\"stylesheet\" href=\"$source\"$extra>" }
+
+priv fn script(source: str, extra: str) -> str { "<script type=\"module\" src=\"$source\"$extra></script>" }
+
+/// What a React application needs before its tags while the dev server runs, or `""`.
+pub fn react_refresh(nonce: str = "") -> str needs { Assets } {
+    let .Some(url) = Assets.hot() else { return "" }
+    let lines: Vec<str> = [
+        "<script type=\"module\"${extra_attributes("", nonce)}>",
+        "import RefreshRuntime from '${attribute(url)}/@react-refresh'",
+        "RefreshRuntime.injectIntoGlobalHook(window)",
+        "window.$$RefreshReg$$ = () => {}",
+        "window.$$RefreshSig$$ = () => (type) => type",
+        "window.__vite_plugin_react_preamble_installed__ = true",
+        "</script>",
+    ]
+    std.text.join(lines, "\n")
+}
+
+priv fn extra_attributes(integrity: str, nonce: str) -> str {
+    let extra: str = ""
+    if integrity.len() > 0 { extra.push(" integrity=\"${attribute(integrity)}\"") }
+    if nonce.len() > 0 { extra.push(" nonce=\"${attribute(nonce)}\"") }
+    extra
+}
+
+priv fn is_css(path: str) -> bool {
+    for extension in [".css", ".scss", ".sass", ".less", ".styl", ".pcss"] {
+        if path.ends_with(extension) { return true }
+    }
+    false
+}
+
+priv fn push_unique(mut items: Vec<str>, item: str) { if !items.contains(item) { items.push(item.clone()) } }
+
+priv fn attribute(value: str) -> str {
+    value.replace("&", "&amp;").replace("\"", "&quot;").replace("<", "&lt;").replace(">", "&gt;")
+}

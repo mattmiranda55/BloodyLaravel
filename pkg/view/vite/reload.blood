@@ -1,0 +1,46 @@
+/// Reloading a page once the application restarts with new code.
+namespace laravel.view.vite
+
+/// Where the page listens for the application's restarts. The application answers with an event
+/// stream that sends one `boot` event with its boot's id, and stays open.
+pub const RELOAD_PATH: str = "/_laravel/reload"
+
+/// The script that reloads the page once an application with another `boot` answers. Before that, it
+/// dispatches a cancelable `laravel:restarted` event on the document.
+pub fn reload_script(boot: str, nonce: str = "") -> str {
+    let script: str = "<script type=\"module\"${extra_attributes("", nonce)}>"
+    script.push(RELOAD_START)
+    script.push("    let boot = \"$boot\";\n")
+    script.push(RELOAD_REST)
+    script
+}
+
+const RELOAD_START: str = r#"
+if (!window.__laravelReload) {
+    window.__laravelReload = true;
+"#
+
+const RELOAD_REST: str = r#"    let source;
+    let retry;
+    const connect = () => {
+        source = new EventSource("/_laravel/reload");
+        source.addEventListener("boot", (event) => {
+            if (event.data === boot) return;
+            boot = event.data;
+            if (document.dispatchEvent(new Event("laravel:restarted", { cancelable: true }))) location.reload();
+        });
+        source.onerror = () => {
+            source.close();
+            retry = setTimeout(connect, 500);
+        };
+    };
+    addEventListener("pagehide", () => {
+        clearTimeout(retry);
+        source.close();
+    });
+    addEventListener("pageshow", (event) => {
+        if (event.persisted) connect();
+    });
+    connect();
+}
+</script>"#

@@ -1,0 +1,140 @@
+namespace laravel.view.vite
+
+const ENTRY: str = "resources/js/app.tsx"
+
+priv fn write_file(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(laravel.str.before_last(path, "/"))?
+    std.sys.write_text(path, text)?
+}
+
+priv fn write_build(file: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    write_file("/public/build/.vite/manifest.json", "{\"$ENTRY\": {\"file\": \"assets/$file\"}}")?
+}
+
+priv fn options(build_dir: str = "build", watch: bool = true) -> Options {
+    Options { public_dir: "/public", build_dir: build_dir.clone(), watch }
+}
+
+priv fn entry_tags(nonce: str = "") -> str needs { Assets, std.Log } { tags([ENTRY], nonce) }
+
+test "a watched manifest is read again when it changes" {
+    provide { std.Log.Null, std.sys.MemFs, Assets.Files(options()) } {
+        write_build("app-1.js")?
+        assert entry_tags().contains("assets/app-1.js")
+        write_build("app-2.js")?
+        assert entry_tags().contains("assets/app-2.js")
+        assert hot_url() is .None
+        write_file("/public/hot", "http://localhost:5173/\n")?
+        assert hot_url() == .Some("http://localhost:5173")
+    }
+}
+
+test "unwatched files are read once" {
+    provide { std.Log.Null, std.sys.MemFs, Assets.Files(options("build", false)) } {
+        assert entry_tags() == "<!-- Vite manifest not found -->"
+        write_build("app-1.js")?
+        let version = manifest_hash()
+        assert version is .Some(_)
+        assert entry_tags().contains("assets/app-1.js")
+        write_build("app-2.js")?
+        write_file("/public/hot", "http://localhost:5173")?
+        assert entry_tags().contains("assets/app-1.js")
+        assert manifest_hash() == version
+    }
+}
+
+test "manifests are found where Laravel's plugin writes them" {
+    provide { std.Log.Null, std.sys.MemFs, Assets.Files(options()) } {
+        write_file("/public/build/manifest.json", "{\"$ENTRY\": {\"file\": \"assets/app-plugin.js\"}}")?
+        assert options().manifest_path() == "/public/build/manifest.json"
+        assert entry_tags().contains("assets/app-plugin.js")
+    }
+}
+
+test "imported stylesheets come before the entry's own" {
+    provide { std.Log.Null, std.sys.MemFs, Assets.Files(options()) } {
+        write_file("/public/build/.vite/manifest.json", r#"{
+            "resources/js/app.tsx": {"file": "assets/app.js", "src": "x", "isEntry": true, "css": ["assets/app.css"], "imports": ["_vendor.js"]},
+            "_vendor.js": {"file": "assets/vendor.js", "css": ["assets/vendor.css"], "imports": ["_shared.js"]},
+            "_shared.js": {"file": "assets/shared.js", "css": ["assets/shared.css"], "imports": ["_vendor.js"]}
+        }"#)?
+        assert entry_tags() == r#"<link rel="stylesheet" href="/build/assets/shared.css">
+<link rel="stylesheet" href="/build/assets/vendor.css">
+<link rel="stylesheet" href="/build/assets/app.css">
+<link rel="modulepreload" href="/build/assets/vendor.js">
+<link rel="modulepreload" href="/build/assets/shared.js">
+<script type="module" src="/build/assets/app.js"></script>"#
+        assert tags(["missing.js"]) == ""
+    }
+}
+
+test "the build directory ignores slashes around it, and may be the public directory" {
+    provide { std.Log.Null, std.sys.MemFs } {
+        write_build("app-1.js")?
+        write_file("/public/.vite/manifest.json", "{\"$ENTRY\": {\"file\": \"assets/app.js\"}}")?
+        provide { Assets.Files(options("/build/")) } {
+            assert entry_tags() == r#"<script type="module" src="/build/assets/app-1.js"></script>"#
+        }
+        provide { Assets.Files(options("")) } {
+            assert entry_tags() == r#"<script type="module" src="/assets/app.js"></script>"#
+        }
+    }
+}
+
+test "tag attributes are escaped" {
+    provide { std.Log.Null, std.sys.MemFs, Assets.Files(options()) } {
+        write_file("/public/hot", "http://localhost:5173")?
+        let shown = tags([r#"x"></script><script>alert(1)</script>"#])
+        assert !shown.contains("<script>alert")
+        assert shown.contains("x&quot;&gt;&lt;/script&gt;")
+    }
+}
+
+test "integrity and nonces are on built tags" {
+    provide { std.Log.Null, std.sys.MemFs, Assets.Files(options()) } {
+        write_file("/public/build/.vite/manifest.json", r#"{
+            "resources/js/app.tsx": {"file": "assets/app.js", "css": ["assets/app.css"], "imports": ["_vendor.js"], "integrity": "sha384-appjs"},
+            "_vendor.js": {"file": "assets/vendor.js", "integrity": "sha384-vendorjs"},
+            "resources/css/app.css": {"file": "assets/app.css", "integrity": "sha384-appcss"}
+        }"#)?
+        assert entry_tags("n1") == r#"<link rel="stylesheet" href="/build/assets/app.css" integrity="sha384-appcss" nonce="n1">
+<link rel="modulepreload" href="/build/assets/vendor.js" integrity="sha384-vendorjs" nonce="n1">
+<script type="module" src="/build/assets/app.js" integrity="sha384-appjs" nonce="n1"></script>"#
+        assert entry_tags().contains(r#"<script type="module" src="/build/assets/app.js" integrity="sha384-appjs"></script>"#)
+        assert react_refresh("n1") == ""
+    }
+}
+
+test "nonces are escaped, and are on the dev server's tags" {
+    provide { std.Log.Null, std.sys.MemFs, Assets.Files(options()) } {
+        write_file("/public/hot", "http://localhost:5173")?
+        assert tags(["resources/css/app.css", ENTRY], "1\"2") == r#"<script type="module" src="http://localhost:5173/@vite/client" nonce="1&quot;2"></script>
+<link rel="stylesheet" href="http://localhost:5173/resources/css/app.css" nonce="1&quot;2">
+<script type="module" src="http://localhost:5173/resources/js/app.tsx" nonce="1&quot;2"></script>"#
+        assert react_refresh("1\"2") == r#"<script type="module" nonce="1&quot;2">
+import RefreshRuntime from 'http://localhost:5173/@react-refresh'
+RefreshRuntime.injectIntoGlobalHook(window)
+window.$RefreshReg$ = () => {}
+window.$RefreshSig$ = () => (type) => type
+window.__vite_plugin_react_preamble_installed__ = true
+</script>"#
+    }
+}
+
+test "a manifest that isn't valid is reported" {
+    provide { std.Log.Null, std.sys.MemFs, Assets.Files(options()) } {
+        write_file("/public/build/.vite/manifest.json", "[]")?
+        assert entry_tags() == "<!-- Vite manifest not found -->"
+        let .Err(error) = Assets.manifest() else { assert false; return }
+        assert error.contains("it isn't a valid manifest")
+    }
+}
+
+test "the reload script knows its boot, and carries the nonce" {
+    let script = reload_script("0a1b", "1\"2")
+    assert script.starts_with("<script type=\"module\" nonce=\"1&quot;2\">\nif (!window.__laravelReload) {\n")
+    assert script.contains("let boot = \"0a1b\";\n    let source;")
+    assert script.contains("new EventSource(\"$RELOAD_PATH\")")
+    assert script.contains("laravel:restarted") && script.contains("addEventListener(\"pageshow\"")
+    assert script.ends_with("    connect();\n}\n</script>")
+}
