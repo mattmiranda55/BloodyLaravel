@@ -1,0 +1,186 @@
+namespace laravel.rate_limit
+
+priv const SECOND: u64 = 1_000_000_000
+
+priv fn travel(seconds: i64) needs { std.sys.Clock.TestControl } { std.sys.Clock.Test.advance(std.time.seconds(seconds)) }
+
+priv fn remaining(outcome: Result<Quota, TooManyAttempts>) -> Option<u32> {
+    match outcome {
+        .Ok(quota) => .Some(quota.remaining)
+        .Err(_) => .None
+    }
+}
+
+priv fn waits(outcome: Result<Quota, TooManyAttempts>) -> u64 {
+    match outcome {
+        .Ok(_) => 0
+        .Err(too_many) => too_many.retry_after_seconds()
+    }
+}
+
+/// How many attempts in a row a limit allows, and how long the next one waits.
+priv fn burst(rate: Rate, mut stored: Option<u64>, at: u64) -> (u64, u64) {
+    let allowed: u64 = 0
+    while wait_for(rate, stored, at) == 0 {
+        stored = .Some(after_taking(rate, stored, at))
+        allowed += 1
+    }
+    (allowed, wait_for(rate, stored, at))
+}
+
+test "a full bucket allows a burst of the limit then one attempt each interval" {
+    let rate = rate_of(per_minute(60))?
+    let stored: Option<u64> = .None
+    assert burst(rate, mut stored, 0) == (60, SECOND)
+    assert quota_of(rate, stored, 0).remaining == 0
+    assert burst(rate, mut stored, SECOND) == (1, SECOND)
+    // A quiet minute fills the bucket again...
+    assert quota_of(rate, stored, 62 * SECOND).remaining == 60
+}
+
+test "a limit of one waits exactly its span" {
+    let rate = rate_of(per_hour(1))?
+    let stored: Option<u64> = .None
+    assert burst(rate, mut stored, 0) == (1, 3_600 * SECOND)
+    assert wait_for(rate, stored, 3_600 * SECOND - 1) == 1
+    assert wait_for(rate, stored, 3_600 * SECOND) == 0
+}
+
+test "limits that don't divide their span still allow exactly the limit" {
+    for max in [3u32, 7, 1_000] {
+        let stored: Option<u64> = .None
+        assert burst(rate_of(per_second(max))?, mut stored, 0).0 == max.to_u64()
+    }
+}
+
+test "attempts over the limit are rejected until one becomes available" {
+    provide { std.sys.Clock.Test, laravel.cache.Store.Memory } {
+        let limit = per_minute(3)
+        for left in [2u32, 1, 0] { assert remaining(attempt("three", limit)?) == .Some(left) }
+        // Three a minute gives one attempt back every 20 seconds...
+        assert waits(attempt("three", limit)?) == 20
+        // Rejected attempts don't count, so retrying doesn't make the wait longer...
+        travel(19)
+        assert waits(attempt("three", limit)?) == 1
+        travel(1)
+        assert remaining(attempt("three", limit)?) == .Some(0)
+        assert waits(attempt("three", limit)?) == 20
+        assert remaining(attempt("another", limit)?) == .Some(2)
+    }
+}
+
+test "attempts become available one at a time rather than all at once" {
+    provide { std.sys.Clock.Test, laravel.cache.Store.Memory } {
+        for _ in 0..10 { assert waits(attempt("ten", per_minute(10))?) == 0 }
+        assert waits(attempt("ten", per_minute(10))?) > 0
+        let allowed: u64 = 0
+        for _ in 0..120 {
+            travel(1)
+            if attempt("ten", per_minute(10))?.is_ok() { allowed += 1 }
+        }
+        assert allowed == 20
+    }
+}
+
+test "check, hit and clear count only the attempts the caller chooses" {
+    provide { std.sys.Clock.Test, laravel.cache.Store.Memory } {
+        let limit = per_minute(3)
+        assert remaining(check("login:taylor", limit)?) == .Some(3)
+        for _ in 0..3 { hit("login:taylor", limit)? }
+        assert check("login:taylor", limit)? == .Err(TooManyAttempts { limit: 3, retry_after: std.time.seconds(20) })
+        // A hit counts even over the limit...
+        hit("login:taylor", limit)?
+        assert waits(check("login:taylor", limit)?) == 40
+        assert check("login:other", limit)?.is_ok()
+        clear("login:taylor")?
+        assert remaining(check("login:taylor", limit)?) == .Some(3)
+        assert attempt("login:taylor", limit)? == .Ok(Quota { limit: 3, remaining: 2 })
+    }
+}
+
+test "throttle fails with a 429 and the headers of the limit" {
+    provide { std.sys.Clock.Test, laravel.cache.Store.Memory } {
+        travel(1_793_188_800)
+        assert throttle("imports", per_minute(3))?.remaining == 2
+        for _ in 0..2 { let _ = throttle("imports", per_minute(3))? }
+        let e = try { throttle("imports", per_minute(3))?; laravel.Error {} } catch { e => e }
+        assert e.status == 429
+        assert e.message == "Too Many Attempts."
+        assert e.headers == [
+            ("retry-after", "20"),
+            ("x-ratelimit-limit", "3"),
+            ("x-ratelimit-remaining", "0"),
+            ("x-ratelimit-reset", "1793188820"),
+        ]
+    }
+}
+
+test "each span waits for its share of the limit" {
+    provide { std.sys.Clock.Test, laravel.cache.Store.Memory } {
+        let expected: Vec<(Limit, u64)> = [
+            (per_second(1), 1), (per_minute(2), 30), (per_hour(1), 3_600), (per_day(1), 86_400),
+            (per(1, std.time.seconds(300)), 300),
+        ]
+        for (limit, wait) in expected {
+            let key = "${limit.millis}"
+            for _ in 0..limit.max { assert attempt(key, limit)?.is_ok() }
+            assert waits(attempt(key, limit)?) == wait
+        }
+    }
+}
+
+test "a bucket keeps the share of its limit used when the limit changes" {
+    provide { std.sys.Clock.Test, laravel.cache.Store.Memory } {
+        for _ in 0..2 { assert attempt("plan", per_minute(4))?.is_ok() }
+        assert remaining(attempt("plan", per_minute(2))?) == .Some(0)
+        assert waits(attempt("plan", per_minute(2))?) > 0
+    }
+}
+
+test "give_back takes back a counted attempt" {
+    provide { std.sys.Clock.Test, laravel.cache.Store.Memory } {
+        let requests = bucket("route", per_minute(2))
+        requests.give_back()?
+        assert remaining(requests.attempt()?) == .Some(1)
+        assert remaining(requests.attempt()?) == .Some(0)
+        requests.give_back()?
+        assert remaining(requests.attempt()?) == .Some(0)
+        // The attempts are kept under a digest of the key...
+        assert laravel.cache.has("rate_limit:${std.enc.hex_str(std.crypto.sha256(std.bytes.of_str("route"))[..16])}")?
+    }
+}
+
+/// Lets another attempt change the bucket before each of the first swaps.
+priv layer Contended(races: u64): laravel.cache.Store needs { laravel.cache.Store } {
+    let left: Shared<Mutex<u64>> = Shared.new_mutex(races)
+
+    fn compare_and_swap(key: str, current: Option<str>, new: str, ttl: std.time.Duration) -> bool fails { laravel.cache.StoreError } {
+        let lose = Shared.with_mutex(left) { mut n =>
+            if n == 0 { return false }
+            n -= 1
+            true
+        }
+        if lose { let _ = laravel.cache.Store.compare_and_swap(key, current, new, ttl)? }
+        laravel.cache.Store.compare_and_swap(key, current, new, ttl)?
+    }
+    ..
+}
+
+test "an attempt that loses a race counts after the others" {
+    provide { std.sys.Clock.Test, laravel.cache.Store.Memory, Contended(5) } {
+        assert remaining(attempt("imports", per_minute(10))?) == .Some(4)
+    }
+    provide { std.sys.Clock.Test, laravel.cache.Store.Memory, Contended(1_000) } {
+        let message = try { attempt("imports", per_day(100_000))?; "" } catch { e => e.message }
+        assert message.contains("kept changing while it was counted")
+    }
+}
+
+test "a limit allows at least one attempt" {
+    provide { std.sys.Clock.Test, laravel.cache.Store.Memory } {
+        let message = try { attempt("key", per_minute(0))?; "" } catch { e => e.message }
+        assert message == "a rate limit must allow at least one attempt"
+        let span = try { attempt("key", per(1, std.time.seconds(0)))?; "" } catch { e => e.message }
+        assert span == "a rate limit's span must be at least a millisecond"
+    }
+}

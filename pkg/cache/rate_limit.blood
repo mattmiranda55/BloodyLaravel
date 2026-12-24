@@ -1,0 +1,219 @@
+/// Limits how often something may happen, such as logging in or calling an expensive API.
+///
+/// The counts are kept in the cache [[laravel.cache.Store]] in scope, so every process that shares
+/// the store shares them. An allowance fills up steadily rather than all at once: a limit of 60 a
+/// minute allows a burst of 60, then one attempt a second.
+///
+/// ```blood
+/// let _ = rate_limit.throttle("import:${user.id}", rate_limit.per_minute(5))?
+/// ```
+namespace laravel.rate_limit
+
+/// How many attempts a span of time allows. A limit must allow at least one attempt over at least a
+/// millisecond, or using it fails.
+@derive(Eq, Show, Copy)
+pub struct Limit {
+    pub max: u32
+    pub millis: u64
+}
+
+pub fn per_second(max: u32) -> Limit { Limit { max, millis: 1_000 } }
+pub fn per_minute(max: u32) -> Limit { Limit { max, millis: 60_000 } }
+pub fn per_hour(max: u32) -> Limit { Limit { max, millis: 3_600_000 } }
+pub fn per_day(max: u32) -> Limit { Limit { max, millis: 86_400_000 } }
+
+/// `max` attempts in any span, such as `rate_limit.per(10, std.time.seconds(300))`.
+pub fn per(max: u32, span: std.time.Duration) -> Limit {
+    Limit { max, millis: if span.ns < 0 { 0 } else { (span.ns / 1_000_000).to_u64() } }
+}
+
+/// How many attempts are left.
+@derive(Eq, Show, Copy)
+pub struct Quota {
+    /// The most attempts the limit allows at once.
+    pub limit: u32
+    /// How many more attempts would be allowed right now.
+    pub remaining: u32
+}
+
+/// An attempt over the limit.
+@derive(Eq, Show, Copy)
+pub struct TooManyAttempts {
+    pub limit: u32
+    /// How long until an attempt would be allowed.
+    pub retry_after: std.time.Duration
+}
+
+/// The seconds until an attempt would be allowed, rounded up, for a `Retry-After` header.
+pub fn TooManyAttempts.retry_after_seconds(e: TooManyAttempts) -> u64 {
+    let ns = e.retry_after.ns
+    if ns <= 1_000_000_000 { return 1 }
+    ((ns - 1) / 1_000_000_000 + 1).to_u64()
+}
+
+/// The `Retry-After` and `X-RateLimit-*` headers of the response.
+pub fn TooManyAttempts.headers(e: TooManyAttempts) -> Vec<(str, str)> needs { std.sys.Clock } {
+    let seconds = e.retry_after_seconds()
+    let reset = std.u64.saturating_add(now() / 1_000_000_000, seconds)
+    [
+        ("retry-after", "$seconds"),
+        ("x-ratelimit-limit", "${e.limit}"),
+        ("x-ratelimit-remaining", "0"),
+        ("x-ratelimit-reset", "$reset"),
+    ]
+}
+
+/// The `429 Too Many Requests` error, with [[TooManyAttempts.headers]].
+pub fn TooManyAttempts.to_error(e: TooManyAttempts) -> laravel.Error needs { std.sys.Clock } {
+    laravel.Error { status: 429, message: "Too Many Attempts.", headers: e.headers(), kind: "TooManyAttempts" }
+}
+
+/// Counts an attempt when the limit allows it. An attempt over the limit doesn't count, so retrying
+/// doesn't make the wait longer.
+pub fn attempt(key: str, limit: Limit) -> Result<Quota, TooManyAttempts> needs { laravel.cache.Store, std.sys.Clock } fails { laravel.Error } {
+    bucket(key, limit).attempt()?
+}
+
+/// Like [[attempt]], but an attempt over the limit fails with `429 Too Many Requests`.
+pub fn throttle(key: str, limit: Limit) -> Quota needs { laravel.cache.Store, std.sys.Clock } fails { laravel.Error } {
+    match attempt(key, limit)? {
+        .Ok(quota) => quota
+        .Err(too_many) => fail too_many.to_error()
+    }
+}
+
+/// Whether the limit would allow an attempt, without counting one.
+pub fn check(key: str, limit: Limit) -> Result<Quota, TooManyAttempts> needs { laravel.cache.Store, std.sys.Clock } fails { laravel.Error } {
+    take(bucket(key, limit), .Never)?
+}
+
+/// Counts an attempt even when it's over the limit, such as a failed login.
+pub fn hit(key: str, limit: Limit) needs { laravel.cache.Store, std.sys.Clock } fails { laravel.Error } {
+    let _ = take(bucket(key, limit), .Always)?
+}
+
+/// Forgets every attempt, such as after a login that succeeds.
+pub fn clear(key: str) needs { laravel.cache.Store } fails { laravel.Error } {
+    let _ = laravel.cache.forget(cache_key(key))?
+}
+
+/// The attempts counted under one key, for middleware that gives an attempt back when a later limit
+/// rejects the request.
+@derive(Eq, Show)
+pub struct Bucket {
+    priv key: str
+    priv limit: Limit
+}
+
+pub fn bucket(key: str, limit: Limit) -> Bucket { Bucket { key: cache_key(key), limit } }
+
+/// Counts an attempt when the limit allows it.
+pub fn Bucket.attempt(b: Bucket) -> Result<Quota, TooManyAttempts> needs { laravel.cache.Store, std.sys.Clock } fails { laravel.Error } {
+    take(b, .IfAllowed)?
+}
+
+/// Takes back an attempt that [[Bucket.attempt]] counted.
+pub fn Bucket.give_back(b: Bucket) needs { laravel.cache.Store, std.sys.Clock } fails { laravel.Error } {
+    let rate = rate_of(b.limit)?
+    for lost in 0..TRIES {
+        let at = now()
+        let .Some(stored) = laravel.cache.get<u64>(b.key)? else { return }
+        let full_at = std.num.max<u64>(std.u64.saturating_sub(stored, rate.interval), at)
+        if swap(b.key, .Some(stored), full_at, at)? { return }
+        back_off(lost)
+    }
+    fail kept_changing(b.key)
+}
+
+/// Where a key's bucket is in the cache. The digest keeps any key short and free of characters a
+/// store can't take.
+priv fn cache_key(key: str) -> str {
+    let digest = std.crypto.sha256(std.bytes.of_str(key))
+    "rate_limit:${std.enc.hex_str(digest[..16])}"
+}
+
+/// How often an attempt reads the bucket again after another attempt changed it first.
+priv const TRIES: u64 = 100
+
+@derive(Copy)
+priv enum Take { IfAllowed, Never, Always }
+
+priv fn take(b: Bucket, how: Take) -> Result<Quota, TooManyAttempts> needs { laravel.cache.Store, std.sys.Clock } fails { laravel.Error } {
+    let rate = rate_of(b.limit)?
+    for lost in 0..TRIES {
+        let at = now()
+        let stored = laravel.cache.get<u64>(b.key)?
+        let wait = wait_for(rate, stored, at)
+        let taken = match how {
+            .IfAllowed => wait == 0
+            .Never => false
+            .Always => true
+        }
+        let full_at: Option<u64> = if taken { .Some(after_taking(rate, stored, at)) } else { stored }
+        if !taken || swap(b.key, stored, full_at ?? at, at)? {
+            if wait > 0 {
+                let retry_after = std.time.Duration { ns: clamped(wait) }
+                return .Err(TooManyAttempts { limit: rate.max, retry_after })
+            }
+            return .Ok(quota_of(rate, full_at, at))
+        }
+        back_off(lost)
+    }
+    fail kept_changing(b.key)
+}
+
+priv fn swap(key: str, stored: Option<u64>, full_at: u64, at: u64) -> bool needs { laravel.cache.Store } fails { laravel.Error } {
+    let current: Option<str> = match stored {
+        .Some(value) => .Some("$value")
+        .None => .None
+    }
+    let lifetime = std.time.Duration { ns: clamped(std.num.max<u64>(std.u64.saturating_sub(full_at, at), 1_000_000)) }
+    try { laravel.cache.Store.compare_and_swap(key, current, "$full_at", lifetime)? } catch { e => fail e.into_error() }
+}
+
+priv fn kept_changing(key: str) -> laravel.Error { laravel.Error.msg("the rate limit `$key` kept changing while it was counted") }
+
+/// Waits a moment after losing a race, up to 64 milliseconds, and differently in each process.
+priv fn back_off(lost: u64) needs { std.sys.Clock } {
+    let longest: u64 = 1 << std.num.min<u64>(lost, 6)
+    std.sys.Clock.sleep(std.time.millis((std.sys.Clock.now() / 1_000 % longest).to_i64()))
+}
+
+/// A limit as a bucket that fills up steadily. What's stored is the time the bucket will be full
+/// again, in nanoseconds since the Unix epoch, and each attempt moves that later by `interval`.
+@derive(Copy)
+priv struct Rate {
+    max: u32
+    interval: u64
+    span: u64
+}
+
+priv fn rate_of(limit: Limit) -> Rate fails { laravel.Error } {
+    if limit.max == 0 { fail laravel.Error.msg("a rate limit must allow at least one attempt") }
+    if limit.millis == 0 { fail laravel.Error.msg("a rate limit's span must be at least a millisecond") }
+    let span = std.u64.saturating_mul(limit.millis, 1_000_000)
+    Rate { max: limit.max, interval: std.num.max<u64>(span / limit.max.to_u64(), 1), span }
+}
+
+priv fn after_taking(rate: Rate, stored: Option<u64>, at: u64) -> u64 {
+    std.u64.saturating_add(std.num.max<u64>(stored ?? 0, at), rate.interval)
+}
+
+/// How long an attempt has to wait in nanoseconds, which is zero when it's allowed.
+priv fn wait_for(rate: Rate, stored: Option<u64>, at: u64) -> u64 {
+    std.u64.saturating_sub(after_taking(rate, stored, at), std.u64.saturating_add(at, rate.span))
+}
+
+priv fn quota_of(rate: Rate, stored: Option<u64>, at: u64) -> Quota {
+    let used = std.u64.saturating_sub(stored ?? 0, at)
+    let left = std.u64.saturating_sub(rate.span, used) / rate.interval
+    Quota { limit: rate.max, remaining: std.num.min<u64>(left, rate.max.to_u64()).to_u32() }
+}
+
+/// Nanoseconds since the Unix epoch.
+priv fn now() -> u64 needs { std.sys.Clock } {
+    let ns = std.time.wall_ns()
+    if ns < 0 { 0 } else { ns.to_u64() }
+}
+
+priv fn clamped(ns: u64) -> i64 { if ns > std.i64.MAX.to_u64() { std.i64.MAX } else { ns.to_i64() } }
