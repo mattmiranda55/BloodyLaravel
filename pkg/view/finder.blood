@@ -1,0 +1,153 @@
+/// Finding views by name.
+namespace laravel.view
+
+/// Where a namespace's views come from.
+pub enum Source {
+    /// A directory of templates.
+    Directory(str)
+    /// Templates in the program itself, by their path in the package's views, such as
+    /// `invoice.html`.
+    Embedded(Map<str, str>)
+}
+
+/// A view that was found.
+@derive(Eq)
+pub struct File {
+    /// The file, which for an embedded view is only what it's called.
+    pub path: str
+    /// The extension it was found with, such as `html`.
+    pub extension: str
+    /// The template of an embedded view, or `.None` when it's read from its file.
+    pub embedded: Option<str> = .None
+}
+
+/// Why there's no view with a name.
+@derive(Eq)
+pub enum FindError {
+    /// There's no file for the name. `tried` are the paths that were looked for.
+    NotFound { name: str, tried: Vec<str> }
+    InvalidName(str)
+    UnknownNamespace { name: str, package: str }
+}
+
+impl std.Show for FindError {
+    fn show(x: Self, mut s: str) {
+        match x {
+            .NotFound { name, tried } => s.push("the view `$name` doesn't exist: there's no ${either_path(tried)}")
+            .InvalidName(name) => s.push("`$name` isn't a view name: names are like `users.index`")
+            .UnknownNamespace { name, package } => {
+                s.push("the view `$name` is in the namespace `$package`, which isn't registered")
+            }
+        }
+    }
+}
+
+priv fn either_path(paths: Vec<str>) -> str {
+    let out: str = ""
+    for i in 0..paths.len() {
+        if i > 0 { out.push(if i + 1 == paths.len() { " or " } else { ", " }) }
+        out.push(paths[i])
+    }
+    if out.len() == 0 { "file for it" } else { out }
+}
+
+/// Finds views by name in the application's views and its packages'.
+///
+/// `users.index` is `users/index.html` in the directory. `billing::invoice` is `invoice.html` in the
+/// namespace `billing`, unless the application has its own in `vendor/billing`.
+pub struct Finder {
+    /// The application's views, `resources/views`.
+    pub directory: str
+    pub namespaces: Map<str, Source> = Map.new<str, Source>()
+    /// The extensions of view files, in the order they're looked for.
+    pub extensions: Vec<str> = ["html"]
+}
+
+/// The file of a view.
+pub fn Finder.find(finder: Finder, name: str) -> File needs { std.sys.Fs } fails { FindError } {
+    finder.find_with(name, finder.extensions)?
+}
+
+/// The file of a view, with one of the given extensions.
+pub fn Finder.find_with(finder: Finder, name: str, extensions: Vec<str>) -> File
+    needs { std.sys.Fs } fails { FindError }
+{
+    let view: str = name.clone()
+    let package: str = ""
+    if (try std.text.split_once(name, "::")).ok() is .Some(parts) {
+        package = parts.before
+        view = parts.after
+        if !finder.namespaces.contains(package) {
+            fail .UnknownNamespace { name: name.clone(), package: move package }
+        }
+    }
+    let candidates: Vec<(str, str)> = view_paths(view, extensions) ?? fail .InvalidName(name.clone())
+
+    let tried: Vec<str> = []
+    let own: str = if package.len() == 0 { finder.directory.clone() } else { "${finder.directory}/vendor/$package" }
+    if in_directory(own, candidates, mut tried) is .Some(file) { return file }
+    if finder.namespaces.get_cloned(package) is .Some(source) {
+        match source {
+            .Directory(directory) => {
+                if in_directory(directory, candidates, mut tried) is .Some(file) { return file }
+            }
+            .Embedded(files) => {
+                for candidate in candidates {
+                    let path: str = "$package::${candidate.0}"
+                    if files.get_cloned(candidate.0) is .Some(source) {
+                        return File { path: move path, extension: candidate.1.clone(), embedded: .Some(source) }
+                    }
+                    tried.push(move path)
+                }
+            }
+        }
+    }
+    fail .NotFound { name: name.clone(), tried: move tried }
+}
+
+priv fn in_directory(directory: str, candidates: Vec<(str, str)>, mut tried: Vec<str>) -> Option<File>
+    needs { std.sys.Fs }
+{
+    for candidate in candidates {
+        let path: str = "$directory/${candidate.0}"
+        if (try std.sys.Fs.stat(path)).ok() is .Some(stat) && !(stat.kind is .Dir) {
+            return .Some(File { path: move path, extension: candidate.1.clone() })
+        }
+        tried.push(move path)
+    }
+    .None
+}
+
+/// The paths a view may be at, with each one's extension. A name that ends with an extension is a
+/// path already, as in `users/index.html`.
+priv fn view_paths(view: str, extensions: Vec<str>) -> Option<Vec<(str, str)>> {
+    let paths: Vec<(str, str)> = []
+    for extension in extensions {
+        if (try std.text.strip_suffix(view, ".$extension")).ok() is .Some(stem) {
+            let relative: str = relative_path(stem, "/")?
+            return .Some([("$relative.$extension", extension.clone())])
+        }
+    }
+    let relative: str = relative_path(view, ".")?
+    for extension in extensions { paths.push(("$relative.$extension", extension.clone())) }
+    .Some(move paths)
+}
+
+/// The path that a name's parts make, or `.None` when one could lead out of the directory.
+priv fn relative_path(name: str, separator: str) -> Option<str> {
+    let parts: Vec<str> = name.split(separator)
+    for part in parts {
+        if part.len() == 0 || part.starts_with(".") { return .None }
+        for i in 0..part.len() {
+            if part.byte(i) is '/' | '\\' | ':' | 0 { return .None }
+        }
+    }
+    .Some(std.text.join(parts, "/"))
+}
+
+/// What the file of a view holds.
+pub fn File.source(file: File) -> str needs { std.sys.Fs } fails { laravel.Error } {
+    if file.embedded is .Some(source) { return source.clone() }
+    let bytes: Vec<u8> = try { std.sys.Fs.read(file.path)? } catch { e => fail laravel.Error.from_show(e) }
+    (try std.text.from_utf8(bytes)).ok() ?? fail laravel.Error.msg("the file isn't valid UTF-8")
+}
