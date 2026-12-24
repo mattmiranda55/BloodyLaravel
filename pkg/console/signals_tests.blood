@@ -1,0 +1,49 @@
+/// Trapping signals.
+namespace laravel.console
+
+test "a command stops at the next checkpoint after a signal" {
+    provide { std.sys.Signals.Test } {
+        let pages: u64 = 0
+        let code: u8 = trap_shutdown { mut stop =>
+            let code: u8 = 0
+            for page in 0u64..5 {
+                pages += 1
+                if page == 2 { std.sys.Signals.Test.inject(std.sys.Signal.Term) }
+                if stop.is_requested() {
+                    code = 130
+                    break
+                }
+            }
+            code
+        }?
+        assert code == 130
+        assert pages == 3
+        assert std.sys.Signals.Test.open_count() == 0
+    }
+}
+
+test "a trap tells its signals apart and stays set" {
+    provide { std.sys.Signals.Test } {
+        trap([std.sys.Signal.Hup, std.sys.Signal.Usr1]) { mut signals =>
+            assert !signals.is_requested()
+            assert !signals.wait(std.time.seconds(1))
+            std.sys.Signals.Test.inject(std.sys.Signal.Hup)
+            std.sys.Signals.Test.inject(std.sys.Signal.Int)
+            assert signals.is_requested() && signals.is_requested()
+            assert signals.wait(std.time.seconds(1))
+            assert !signals.take(std.sys.Signal.Usr1)
+            assert signals.take(std.sys.Signal.Hup)
+            assert !signals.take(std.sys.Signal.Hup)
+        }?
+    }
+}
+
+test "a trap ends when its work fails and needs a signal" {
+    provide { std.sys.Signals.Test } {
+        let failed: Result<u8, laravel.Error> = try trap_shutdown { _ => fail laravel.Error.msg("sync failed") }
+        assert failed is .Err(e) && e.message == "sync failed"
+        assert std.sys.Signals.Test.open_count() == 0
+        let empty: Result<u8, laravel.Error> = try trap([]) { _ => 0 }
+        assert empty is .Err(e) && e.message == "a trap requires at least one signal"
+    }
+}

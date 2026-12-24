@@ -1,0 +1,69 @@
+/// Handling signals, such as Ctrl+C, in a command.
+///
+/// Laravel for Rust calls a closure when a signal arrives. Blood stores no closures, so a command
+/// asks a trap whether one has arrived, at a point where it can stop.
+namespace laravel.console
+
+/// The signals a command traps, from [[trap]] or [[trap_shutdown]].
+pub linear struct Trap {
+    priv watcher: std.sys.SignalWatcher
+    priv seen: Vec<std.sys.Signal>
+}
+
+/// Traps signals while `work` runs. They no longer stop the process until it returns.
+///
+/// Fails when there is nothing to trap.
+pub fn trap<T>(signals: Vec<std.sys.Signal>, work: |mut Trap| -> T fails E) -> T needs { std.sys.Signals } fails { laravel.Error, E } {
+    if signals.is_empty() { fail laravel.Error.msg("a trap requires at least one signal") }
+    let trapped = Trap { watcher: open_watcher(signals)?, seen: [] }
+    defer { end_trap(move trapped) }
+    work(mut trapped)?
+}
+
+/// Traps Ctrl+C and `SIGTERM` while `work` runs, so that it can finish what it's doing.
+///
+/// Check [[Trap.is_requested]] after each unit of work. Trapping changes no exit status: return 130
+/// from the command when it stopped early.
+pub fn trap_shutdown<T>(work: |mut Trap| -> T fails E) -> T needs { std.sys.Signals } fails { laravel.Error, E } {
+    trap([std.sys.Signal.Int, std.sys.Signal.Term], work)?
+}
+
+/// Whether any trapped signal has arrived since the trap was set.
+pub fn Trap.is_requested(mut trap: Trap) -> bool needs { std.sys.Signals } {
+    collect(mut trap)
+    !trap.seen.is_empty()
+}
+
+/// Whether this signal has arrived since the last time this was asked for it.
+pub fn Trap.take(mut trap: Trap, signal: std.sys.Signal) -> bool needs { std.sys.Signals } {
+    collect(mut trap)
+    for index in 0..trap.seen.len() {
+        if trap.seen[index] == signal {
+            let _ = trap.seen.remove(index) ?? signal
+            return true
+        }
+    }
+    false
+}
+
+/// Waits until a trapped signal arrives, or this long. Returns whether one has arrived.
+pub fn Trap.wait(mut trap: Trap, at_most: std.time.Duration) -> bool needs { std.sys.Signals } {
+    if trap.is_requested() { return true }
+    let nanos: u64 = std.num.max(at_most.ns, 0).to_u64()
+    let received = std.sys.Signals.wait(trap.watcher, .Some(nanos)) ?? .None
+    if received is .Some(signal) { trap.seen.push(signal) }
+    !trap.seen.is_empty()
+}
+
+priv fn collect(mut trap: Trap) needs { std.sys.Signals } {
+    while (std.sys.Signals.try_recv(trap.watcher) ?? .None) is .Some(signal) { trap.seen.push(signal) }
+}
+
+priv fn open_watcher(signals: Vec<std.sys.Signal>) -> std.sys.SignalWatcher needs { std.sys.Signals } fails { laravel.Error } {
+    try { std.sys.Signals.open(signals)? } catch { e => fail laravel.Error.from_show(e).context("can't trap signals") }
+}
+
+priv fn end_trap(move trapped: Trap) needs { std.sys.Signals } {
+    let Trap { watcher, seen: _ } = move trapped
+    std.sys.Signals.close(move watcher) ?? ()
+}
