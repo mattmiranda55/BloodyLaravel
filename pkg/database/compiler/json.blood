@@ -1,0 +1,340 @@
+/// The compiler's reads and writes inside JSON columns.
+namespace laravel.db.compiler
+
+pub fn Compiler.json_read(mut c: Compiler, column: laravel.db.ColumnRef, keys: Vec<laravel.db.JsonKey>, jsonb: bool) fails { laravel.Error } {
+    match c.driver {
+        // `->` reads a JSON null as the `jsonb` value `null`, which compares like any other value,
+        // so `nullif` reads it as NULL, as `->>` does.
+        .Postgres => {
+            if jsonb { c.push("nullif(") }
+            c.column(column)
+            if jsonb { c.push("::jsonb") }
+            c.json_arrows(keys, !jsonb)?
+            if jsonb { c.push(", 'null'::jsonb)") }
+        }
+        // `json_unquote` reads a JSON null as the text "null". Comparing JSON types works under any
+        // collation.
+        .MySql | .MariaDb => {
+            c.push("case when json_type(")
+            c.json_extract(column, keys)?
+            c.push(") <> json_type('null') then json_unquote(")
+            c.json_extract(column, keys)?
+            c.push(") end")
+        }
+        .Sqlite => c.json_extract(column, keys)?
+    }
+}
+
+pub fn Compiler.json_extract(mut c: Compiler, column: laravel.db.ColumnRef, keys: Vec<laravel.db.JsonKey>) fails { laravel.Error } {
+    c.push("json_extract(")
+    c.column(column)
+    c.push(", ")
+    c.json_path(keys)?
+    c.push(")")
+}
+
+/// `key` when it's safe to write into a JSON path as it is.
+priv fn json_key(key: str) -> str fails { laravel.Error } {
+    if key.is_empty() || !only_has(key, "_-") {
+        fail refuse("JSON path key `$key` must contain only letters, digits, `_`, and `-`")
+    }
+    key.clone()
+}
+
+/// `->'a'->>'b'`, PostgreSQL's way into a document.
+pub fn Compiler.json_arrows(mut c: Compiler, keys: Vec<laravel.db.JsonKey>, text_last: bool) fails { laravel.Error } {
+    for i in 0..keys.len() {
+        c.push(if text_last && i + 1 == keys.len() { "->>" } else { "->" })
+        match keys[i] {
+            .Key(key) => c.push("'${json_key(key)?}'")
+            .Index(index) => c.push("$index")
+        }
+    }
+}
+
+/// `'$."a"[0]'`, the other databases' path.
+pub fn Compiler.json_path(mut c: Compiler, keys: Vec<laravel.db.JsonKey>) fails { laravel.Error } {
+    c.push("'$$")
+    for key in keys {
+        match key {
+            .Key(key) => c.push(".\"${json_key(key)?}\"")
+            .Index(index) => c.push("[$index]")
+        }
+    }
+    c.push("'")
+}
+
+/// `'{"a",0}'`, the path that PostgreSQL's functions take.
+pub fn Compiler.postgres_json_path(mut c: Compiler, keys: Vec<laravel.db.JsonKey>) fails { laravel.Error } {
+    c.push("'{")
+    for i in 0..keys.len() {
+        c.separate(i, ",")
+        match keys[i] {
+            .Key(key) => c.push("\"${json_key(key)?}\"")
+            .Index(index) => c.push("$index")
+        }
+    }
+    c.push("}'")
+}
+
+/// The keys that lead into the document a condition is about.
+priv fn json_keys(e: laravel.db.Expr) -> Vec<laravel.db.JsonKey> {
+    match e {
+        .Json { keys, .. } => keys.clone()
+        _ => []
+    }
+}
+
+/// The column that holds the document, without the keys into it.
+pub fn Compiler.json_document(mut c: Compiler, expr: laravel.db.Expr) fails { laravel.Error } {
+    if expr is .Json { column, .. } { return c.column(column) }
+    c.expr(expr)?
+}
+
+pub fn Compiler.jsonb_at(mut c: Compiler, expr: laravel.db.Expr, keys: Vec<laravel.db.JsonKey>) fails { laravel.Error } {
+    c.push("(")
+    c.json_document(expr)?
+    c.json_arrows(keys, false)?
+    c.push(")::jsonb")
+}
+
+pub fn Compiler.json_document_and_path(mut c: Compiler, expr: laravel.db.Expr) fails { laravel.Error } {
+    c.json_document(expr)?
+    let keys = json_keys(expr)
+    if !keys.is_empty() {
+        c.push(", ")
+        c.json_path(keys)?
+    }
+}
+
+/// A missing path makes containment NULL, which `not` keeps NULL. `coalesce` makes it false, so the
+/// negation matches those rows, as it does on SQLite.
+pub fn Compiler.json_contains(mut c: Compiler, expr: laravel.db.Expr, value: laravel.db.Expr, group: Group) fails { laravel.Error } {
+    let .Value(wanted) = value else { fail refuse("`json_contains` takes a value, not a column or SQL") }
+    match c.driver {
+        .Postgres => {
+            c.push("coalesce(")
+            c.jsonb_at(expr, json_keys(expr))?
+            c.push(" @> ")
+            c.bind(.Json(wanted.to_json()))
+            c.push(", false)")
+        }
+        .MySql | .MariaDb => {
+            c.push("coalesce(json_contains(")
+            if expr is .Json { column, keys } { c.json_extract(column, keys)? } else { c.expr(expr)? }
+            c.push(", ")
+            c.bind(.Text(wanted.to_json()))
+            c.push("), 0)")
+        }
+        .Sqlite => c.sqlite_json_contains(expr, json_elements(wanted)?, group)?
+    }
+}
+
+/// SQLite has no containment operator, so an array needs each of its elements in the document.
+pub fn Compiler.sqlite_json_contains(mut c: Compiler, expr: laravel.db.Expr, elements: Vec<laravel.db.Value>, group: Group) fails { laravel.Error } {
+    // Every array contains an empty list, and nothing else does.
+    if elements.is_empty() {
+        c.push("json_type(")
+        c.json_document_and_path(expr)?
+        return c.push(") is 'array'")
+    }
+    let nested = elements.len() > 1 && group is .Or
+    if nested { c.push("(") }
+    for i in 0..elements.len() {
+        c.separate(i, " and ")
+        c.push("exists (select 1 from json_each(")
+        c.json_document_and_path(expr)?
+        c.push(") where ")
+        c.name("json_each")
+        c.push(".")
+        c.name("value")
+        c.push(" is ")
+        c.bind(elements[i].clone())
+        c.push(")")
+    }
+    if nested { c.push(")") }
+}
+
+/// The elements of a JSON array, or the one value, as SQLite's `json_each` reads them.
+priv fn json_elements(value: laravel.db.Value) -> Vec<laravel.db.Value> fails { laravel.Error } {
+    let document = std.json.decode<std.json.Value>(value.to_json()) catch { e => fail laravel.Error.from_show(e) }
+    let out: Vec<laravel.db.Value> = []
+    match document {
+        .List { items } => { for i in 0..items.len() { out.push(json_element(items[i])?) } }
+        one => out.push(json_element(one)?)
+    }
+    out
+}
+
+priv fn json_element(element: std.json.Value) -> laravel.db.Value fails { laravel.Error } {
+    match element {
+        .Null => .Null
+        .Bool { value } => .Boolean(value)
+        .Number { value } => json_number(value.text)
+        .Str { value } => .Text(value.clone())
+        .List { .. } | .Object { .. } => fail refuse("`json_contains` on SQLite checks only scalars and arrays of scalars")
+    }
+}
+
+priv fn json_number(text: str) -> laravel.db.Value {
+    let whole: Option<i64> = try { .Some(std.text.parse_i64(text)?) } catch { std.Malformed | std.Overflow => .None }
+    if whole is .Some(n) { return .Integer(n) }
+    .Double(std.num.parse_f64(text) catch { std.Malformed => 0.0 })
+}
+
+pub fn Compiler.json_has_key(mut c: Compiler, expr: laravel.db.Expr) fails { laravel.Error } {
+    let keys = json_keys(expr)
+    if keys.is_empty() {
+        fail refuse("`json_has_key` needs a column with a JSON path, such as `col(\"options->theme\")`")
+    }
+    match c.driver {
+        .Postgres => {
+            let parent = keys_between(keys, 0, keys.len() - 1)
+            let last = keys[keys.len() - 1].clone()
+            let (kind, function) = if last is .Key(_) { ("object", "jsonb_exists") } else { ("array", "jsonb_array_length") }
+            c.push("case when jsonb_typeof(")
+            c.jsonb_at(expr, parent)?
+            c.push(") = '$kind' then $function(")
+            c.jsonb_at(expr, parent)?
+            match last {
+                .Key(key) => c.push(", '${json_key(key)?}')")
+                .Index(index) => c.push(") > $index")
+            }
+            c.push(" else false end")
+        }
+        .MySql | .MariaDb => {
+            c.push("ifnull(json_contains_path(")
+            c.json_document(expr)?
+            c.push(", 'one', ")
+            c.json_path(keys)?
+            c.push("), 0)")
+        }
+        .Sqlite => {
+            c.push("json_type(")
+            c.json_document_and_path(expr)?
+            c.push(") is not null")
+        }
+    }
+}
+
+pub fn Compiler.json_length(mut c: Compiler, expr: laravel.db.Expr) fails { laravel.Error } {
+    match c.driver {
+        .Postgres => {
+            c.push("jsonb_array_length(")
+            c.jsonb_at(expr, json_keys(expr))?
+        }
+        .MySql | .MariaDb => {
+            c.push("json_length(")
+            c.json_document_and_path(expr)?
+        }
+        .Sqlite => {
+            c.push("json_array_length(")
+            c.json_document_and_path(expr)?
+        }
+    }
+    c.push(")")
+}
+
+/// The keys from `from` up to `to`.
+priv fn keys_between(keys: Vec<laravel.db.JsonKey>, from: u64, to: u64) -> Vec<laravel.db.JsonKey> {
+    let out: Vec<laravel.db.JsonKey> = []
+    for i in from..to { out.push(keys[i].clone()) }
+    out
+}
+
+/// A value for one path inside a JSON column that an update sets.
+pub struct JsonWrite { keys: Vec<laravel.db.JsonKey>, value: laravel.db.Expr }
+
+/// Writes the document `column` holds after `writes`, which all share the first `depth` keys.
+pub fn Compiler.json_write(mut c: Compiler, column: laravel.db.ColumnRef, depth: u64, writes: Vec<JsonWrite>) fails { laravel.Error } {
+    // A write to the whole document replaces the writes before it.
+    let whole: Option<u64> = .None
+    for i in 0..writes.len() {
+        if writes[i].keys.len() == depth { whole = .Some(i) }
+    }
+    let children: Vec<Vec<JsonWrite>> = []
+    let start = if whole is .Some(i) { i + 1 } else { 0 }
+    for i in start..writes.len() {
+        let found: Option<u64> = .None
+        for at in 0..children.len() {
+            if children[at][0].keys[depth] == writes[i].keys[depth] { found = .Some(at) }
+        }
+        match found {
+            .Some(at) => children[at].push(writes[i].clone())
+            .None => children.push([writes[i].clone()])
+        }
+    }
+    let postgres = c.driver is .Postgres
+    for _ in 0..children.len() { c.push(if postgres { "jsonb_set(" } else { "json_set(" }) }
+    match whole {
+        .Some(i) => c.json_value(writes[i].value)?
+        .None => c.json_container(column, keys_between(writes[0].keys, 0, depth), writes[0].keys[depth])?
+    }
+    for child in children {
+        let key = keys_between(child[0].keys, depth, depth + 1)
+        c.push(", ")
+        if postgres { c.postgres_json_path(key)? } else { c.json_path(key)? }
+        c.push(", ")
+        c.json_write(column, depth + 1, child)?
+        c.push(")")
+    }
+}
+
+/// What the document holds at `keys`, or an empty object or array when it holds nothing.
+pub fn Compiler.json_container(mut c: Compiler, column: laravel.db.ColumnRef, keys: Vec<laravel.db.JsonKey>, next: laravel.db.JsonKey) fails { laravel.Error } {
+    let empty = if next is .Key(_) { "{}" } else { "[]" }
+    match c.driver {
+        .Postgres => {
+            c.push("coalesce(nullif(")
+            c.column(column)
+            c.push("::jsonb #> ")
+            c.postgres_json_path(keys)?
+            c.push(", 'null'::jsonb), '$empty'::jsonb)")
+        }
+        .Sqlite => {
+            c.push("coalesce(nullif(")
+            c.column(column)
+            c.push(" -> ")
+            c.json_path(keys)?
+            c.push(", 'null'), '$empty')")
+        }
+        .MySql | .MariaDb => {
+            c.push("case when json_type(")
+            c.json_extract(column, keys)?
+            c.push(") <> json_type('null') then ")
+            c.json_extract(column, keys)?
+            c.push(" else json_extract('$empty', '$$') end")
+        }
+    }
+}
+
+/// `value` as a JSON document inside a larger one.
+pub fn Compiler.json_value(mut c: Compiler, value: laravel.db.Expr) fails { laravel.Error } {
+    match c.driver {
+        .Postgres => {
+            if value is .Value(known) { return c.bind(.Json(known.to_json())) }
+            c.push("coalesce(to_jsonb(")
+            c.expr(value)?
+            c.push("), 'null'::jsonb)")
+        }
+        .Sqlite => {
+            let .Value(known) = value else { return c.expr(value)? }
+            c.push("json(")
+            c.bind(.Text(known.to_json()))
+            c.push(")")
+        }
+        .MySql | .MariaDb => match value {
+            // They read a fraction in JSON text as a double, so a decimal is a literal to keep its
+            // exact digits.
+            .Value(.Decimal(d)) => c.push(d.to_str())
+            // A bound value would be converted from its SQL type, which turns dates into datetimes
+            // and bytes into base64 strings.
+            .Value(known) => {
+                c.push("json_extract(")
+                c.bind(.Text(known.to_json()))
+                c.push(", '$$')")
+            }
+            _ => c.expr(value)?
+        }
+    }
+}

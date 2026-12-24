@@ -1,0 +1,129 @@
+/// What converts to an expression, a condition, a column, or a value.
+namespace laravel.db
+
+/// Anything usable as a value in a query: a number, text, a date, `None`, a [[Value]], an
+/// expression, raw SQL, a condition, or a subquery. Implement it for a type of your own that a
+/// column stores.
+pub trait IntoExpr {
+    fn into_expr(v: Self) -> Expr
+}
+
+impl IntoExpr for bool { fn into_expr(v: bool) -> Expr { .Value(.Boolean(v)) } }
+impl IntoExpr for i8 { fn into_expr(v: i8) -> Expr { .Value(.Integer(v.to_i64())) } }
+impl IntoExpr for i16 { fn into_expr(v: i16) -> Expr { .Value(.Integer(v.to_i64())) } }
+impl IntoExpr for i32 { fn into_expr(v: i32) -> Expr { .Value(.Integer(v.to_i64())) } }
+impl IntoExpr for i64 { fn into_expr(v: i64) -> Expr { .Value(.Integer(v)) } }
+impl IntoExpr for u8 { fn into_expr(v: u8) -> Expr { .Value(.Integer(v.to_i64())) } }
+impl IntoExpr for u16 { fn into_expr(v: u16) -> Expr { .Value(.Integer(v.to_i64())) } }
+impl IntoExpr for u32 { fn into_expr(v: u32) -> Expr { .Value(.Integer(v.to_i64())) } }
+impl IntoExpr for u64 {
+    fn into_expr(v: u64) -> Expr {
+        .Value(if v <= std.i64.MAX.to_u64() { .Integer(v.to_i64()) } else { .Unsigned(v) })
+    }
+}
+impl IntoExpr for f32 { fn into_expr(v: f32) -> Expr { .Value(.Double(v.to_f64())) } }
+impl IntoExpr for f64 { fn into_expr(v: f64) -> Expr { .Value(.Double(v)) } }
+impl IntoExpr for str { fn into_expr(v: str) -> Expr { .Value(.Text(v.clone())) } }
+impl IntoExpr for Vec<u8> { fn into_expr(v: Vec<u8>) -> Expr { .Value(.Binary(v.clone())) } }
+impl IntoExpr for std.Uuid { fn into_expr(v: std.Uuid) -> Expr { .Value(.Uuid(v)) } }
+impl IntoExpr for std.json.Value { fn into_expr(v: std.json.Value) -> Expr { .Value(json(v)) } }
+impl IntoExpr for decimal.Decimal { fn into_expr(v: decimal.Decimal) -> Expr { .Value(.Decimal(v)) } }
+impl IntoExpr for laravel.time.Date { fn into_expr(v: laravel.time.Date) -> Expr { .Value(.Date(v)) } }
+impl IntoExpr for laravel.time.Time { fn into_expr(v: laravel.time.Time) -> Expr { .Value(.Time(v)) } }
+impl IntoExpr for laravel.time.DateTime { fn into_expr(v: laravel.time.DateTime) -> Expr { .Value(.DateTime(v)) } }
+impl IntoExpr for laravel.time.Timestamp { fn into_expr(v: laravel.time.Timestamp) -> Expr { .Value(.Timestamp(v)) } }
+impl IntoExpr for Value { fn into_expr(v: Value) -> Expr { .Value(v.clone()) } }
+impl IntoExpr for Expr { fn into_expr(v: Expr) -> Expr { v.clone() } }
+impl IntoExpr for Raw { fn into_expr(v: Raw) -> Expr { .Raw(v.clone()) } }
+impl IntoExpr for Condition { fn into_expr(v: Condition) -> Expr { .Condition(v.clone()) } }
+impl IntoExpr for Query { fn into_expr(v: Query) -> Expr { .Subquery(v.clone()) } }
+impl<T: IntoExpr> IntoExpr for Option<T> {
+    fn into_expr(v: Option<T>) -> Expr {
+        match v {
+            .Some(value) => T.into_expr(value)
+            .None => .Value(.Null)
+        }
+    }
+}
+
+/// Anything usable as a condition: a [[Condition]], raw SQL, a search, a boolean column, or an
+/// `Option` of one, where `None` adds no condition.
+pub trait IntoCondition {
+    fn into_condition(v: Self) -> Option<Condition>
+}
+
+impl IntoCondition for Condition { fn into_condition(v: Condition) -> Option<Condition> { .Some(v.clone()) } }
+impl IntoCondition for Expr { fn into_condition(v: Expr) -> Option<Condition> { .Some(.Expr(v.clone())) } }
+impl IntoCondition for Raw { fn into_condition(v: Raw) -> Option<Condition> { .Some(.Expr(.Raw(v.clone()))) } }
+impl IntoCondition for Search { fn into_condition(v: Search) -> Option<Condition> { .Some(.Search(v.clone())) } }
+impl<T: IntoCondition> IntoCondition for Option<T> {
+    fn into_condition(v: Option<T>) -> Option<Condition> {
+        match v {
+            .Some(c) => T.into_condition(c)
+            .None => .None
+        }
+    }
+}
+
+/// Anything that names a column: `"users.email"`, or an expression.
+pub trait IntoColumn {
+    fn into_column(v: Self) -> Expr
+}
+
+impl IntoColumn for str { fn into_column(v: str) -> Expr { col(v) } }
+impl IntoColumn for Expr { fn into_column(v: Expr) -> Expr { v.clone() } }
+impl IntoColumn for Raw { fn into_column(v: Raw) -> Expr { .Raw(v.clone()) } }
+
+/// One item of a select list, from [[Expr.alias]], [[sel]], or a name.
+pub struct Selection {
+    pub expr: Expr
+    pub alias: Option<str> = .None
+}
+
+/// Anything that a query can select: `"id"`, `"users.name as author"`, or an expression.
+pub trait IntoSelection {
+    fn into_selection(v: Self) -> Selection
+}
+
+impl IntoSelection for str {
+    fn into_selection(v: str) -> Selection {
+        let (name, alias) = split_alias(v)
+        Selection { expr: col(name), alias }
+    }
+}
+impl IntoSelection for Selection { fn into_selection(v: Selection) -> Selection { v.clone() } }
+impl IntoSelection for Expr { fn into_selection(v: Expr) -> Selection { Selection { expr: v.clone() } } }
+impl IntoSelection for Raw { fn into_selection(v: Raw) -> Selection { Selection { expr: .Raw(v.clone()) } } }
+
+/// One item of a select list. A list holds items of one type, so wrap the names in it to mix them
+/// with expressions: `select([sel("user_id"), col("total").sum().alias("spent")])`.
+pub fn sel<T: IntoSelection>(item: T) -> Selection { T.into_selection(item) }
+
+/// The name the selected column has in a row, when its SQL says so.
+pub fn Selection.output_name(s: Selection) -> Option<str> {
+    if s.alias is .Some(alias) { return .Some(alias.clone()) }
+    match s.expr {
+        .Column(column) if !column.is_star() => .Some(column.name.clone())
+        _ => .None
+    }
+}
+
+/// One item of `order by`.
+pub struct Order {
+    pub expr: Expr
+    pub direction: Direction = .Asc
+    /// Whether the column holds `NULL`, which cursor pagination compares separately.
+    pub nullable: bool = false
+}
+
+/// Anything to order by: a name or an expression, lowest first, an [[Order]], or a search, with the
+/// most relevant rows first.
+pub trait IntoOrder {
+    fn into_order(v: Self) -> Order
+}
+
+impl IntoOrder for str { fn into_order(v: str) -> Order { col(v).asc() } }
+impl IntoOrder for Order { fn into_order(v: Order) -> Order { v.clone() } }
+impl IntoOrder for Expr { fn into_order(v: Expr) -> Order { v.clone().asc() } }
+impl IntoOrder for Raw { fn into_order(v: Raw) -> Order { v.clone().asc() } }
+impl IntoOrder for Search { fn into_order(v: Search) -> Order { v.relevance().desc() } }

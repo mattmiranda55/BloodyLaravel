@@ -1,0 +1,40 @@
+/// Full-text searches.
+namespace laravel.db
+
+@derive(Copy, Eq, Show)
+pub enum SearchMode { Natural, Phrase, Websearch, Boolean, Expanded }
+
+/// A full-text search, from [[search]]. It's a condition, and an ordering by relevance.
+pub struct Search {
+    pub columns: Vec<Expr> = []
+    pub terms: str = ""
+    pub language: str = "english"
+    pub mode: SearchMode = .Natural
+}
+
+/// Rows whose `columns` have the words of `terms`, on PostgreSQL, MySQL and MariaDB. They need a
+/// full-text index on exactly these columns.
+pub fn search<T: IntoColumn>(columns: [T], terms: str) -> Search {
+    let out: Vec<Expr> = []
+    for column in columns { out.push(T.into_column(column)) }
+    Search { columns: out, terms: terms.clone() }
+}
+
+/// The text search configuration, on PostgreSQL.
+pub fn Search.language(move s: Search, language: str) -> Search { s.language = language.clone(); s }
+/// The words next to each other and in order, on PostgreSQL.
+pub fn Search.phrase(move s: Search) -> Search { s.mode = .Phrase; s }
+/// Search engine syntax: quotes for a phrase, `or`, and `-` to exclude a word. PostgreSQL only.
+pub fn Search.websearch(move s: Search) -> Search { s.mode = .Websearch; s }
+/// `+` before a required word, `-` before an excluded one, `*` after a prefix. MySQL and MariaDB.
+pub fn Search.boolean(move s: Search) -> Search { s.mode = .Boolean; s }
+/// Also finds words from the best matches, on MySQL and MariaDB.
+pub fn Search.expanded(move s: Search) -> Search { s.mode = .Expanded; s }
+/// How well a row matches, to select it.
+pub fn Search.relevance(s: Search) -> Expr { .Relevance(s.clone()) }
+/// Both conditions.
+pub fn Search.and<T: IntoCondition>(move s: Search, other: T) -> Condition { Condition.Search(s).and(other) }
+/// Either condition.
+pub fn Search.or<T: IntoCondition>(move s: Search, other: T) -> Condition { Condition.Search(s).or(other) }
+/// The rows that don't match.
+pub fn Search.not(move s: Search) -> Condition { Condition.Search(s).not() }

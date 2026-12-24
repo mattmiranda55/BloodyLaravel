@@ -1,0 +1,274 @@
+/// The compiler's expressions.
+namespace laravel.db.compiler
+
+pub fn Compiler.expr(mut c: Compiler, expr: laravel.db.Expr) fails { laravel.Error } {
+    match expr {
+        .Column(column) => c.column(column)
+        .Json { column, keys } => c.json_read(column, keys, false)?
+        .Value(.Vector(embedding)) | .Vector(embedding) => c.vector(embedding)?
+        .Value(value) => c.bind(value.clone())
+        // MySQL names the incoming row with the alias the insert gives it, and MariaDB has no alias.
+        .Excluded(column) => {
+            if c.driver is .MariaDb {
+                c.push("values(")
+                c.name(column)
+                c.push(")")
+            } else {
+                c.name("excluded")
+                c.push(".")
+                c.name(column)
+            }
+        }
+        .Binary { left, operator, right } => {
+            c.arithmetic(left, operator, false)?
+            c.push(match operator {
+                .Add => " + "
+                .Subtract => " - "
+                .Multiply => " * "
+                .Divide => " / "
+                .Remainder => " % "
+            })
+            c.arithmetic(right, operator, true)?
+        }
+        .DatePart { part, of } => c.date_part(part, of)?
+        .Aggregate { function, of } => c.aggregate(function, of)?
+        .Subquery(query) => c.subselect(query)?
+        .Condition(condition) => {
+            c.push("(")
+            c.condition(condition, .Top)?
+            c.push(")")
+        }
+        .JsonLength(of) => c.json_length(of)?
+        .Relevance(search) => c.search(search, true)?
+        .Null => c.push("null")
+        .CosineDistance { left, right } => {
+            if c.driver is .MySql | .Sqlite { fail vectors_unsupported() }
+            let postgres = c.driver is .Postgres
+            c.push(if postgres { "(" } else { "vec_distance_cosine(" })
+            c.expr(left)?
+            c.push(if postgres { " <=> " } else { ", " })
+            c.expr(right)?
+            c.push(")")
+        }
+        .Random => c.push(if c.driver.is_mysql_family() { "rand()" } else { "random()" })
+        .Sequence(matches) => {
+            c.push("case")
+            for i in 0..matches.len() {
+                c.push(" when ")
+                c.condition(matches[i], .Top)?
+                c.push(" then $i")
+            }
+            c.push(" else ${matches.len()} end")
+        }
+        .RowNumber { partition, order } => {
+            c.push("row_number() over (partition by ")
+            c.list(partition)?
+            c.order_by(order, false)?
+            c.push(")")
+        }
+        .Raw(raw) => c.raw(raw)?
+        .List(items) => {
+            if items.is_empty() { fail refuse("a list in raw SQL is empty") }
+            c.list(items)?
+        }
+    }
+}
+
+pub fn Compiler.list(mut c: Compiler, items: Vec<laravel.db.Expr>) fails { laravel.Error } {
+    for i in 0..items.len() {
+        c.separate(i, ", ")
+        c.expr(items[i])?
+    }
+}
+
+pub fn Compiler.name_or_star(mut c: Compiler, name: str) {
+    if name == "*" { c.push("*") } else { c.name(name) }
+}
+
+pub fn Compiler.column(mut c: Compiler, column: laravel.db.ColumnRef) {
+    for qualifier in column.qualifiers {
+        c.name(qualifier)
+        c.push(".")
+    }
+    c.name_or_star(column.name)
+}
+
+priv fn precedence(operator: laravel.db.Arithmetic) -> u8 { if operator is .Add | .Subtract { 1 } else { 2 } }
+
+pub fn Compiler.arithmetic(mut c: Compiler, expr: laravel.db.Expr, parent: laravel.db.Arithmetic, right: bool) fails { laravel.Error } {
+    let nested = match expr {
+        .Binary { operator, .. } => precedence(operator) < precedence(parent) || right && precedence(operator) == precedence(parent)
+        .Raw(_) => true
+        _ => false
+    }
+    if nested { c.push("(") }
+    c.expr(expr)?
+    if nested { c.push(")") }
+}
+
+/// The databases average integers and decimals as different types, so every one of them averages as
+/// a float.
+pub fn Compiler.aggregate(mut c: Compiler, function: laravel.db.Aggregate, of: laravel.db.Expr) fails { laravel.Error } {
+    c.push(match function {
+        .Count => "count("
+        .CountDistinct => "count(distinct "
+        .Sum => "sum("
+        .SumOrZero => "coalesce(sum("
+        .Avg => "cast(avg("
+        .Min => "min("
+        .Max => "max("
+    })
+    c.expr(of)?
+    c.push(match function {
+        .SumOrZero => "), 0)"
+        .Avg => match c.driver {
+            .Postgres => ") as double precision)"
+            .MySql | .MariaDb => ") as double)"
+            .Sqlite => ") as real)"
+        }
+        _ => ")"
+    })
+}
+
+/// An operand that a cast follows, in parentheses unless it's a column.
+pub fn Compiler.cast_operand(mut c: Compiler, expr: laravel.db.Expr) fails { laravel.Error } {
+    if expr is .Column(column) { return c.column(column) }
+    c.push("(")
+    c.expr(expr)?
+    c.push(")")
+}
+
+pub fn Compiler.date_part(mut c: Compiler, part: laravel.db.DatePart, of: laravel.db.Expr) fails { laravel.Error } {
+    let name = match part {
+        .Date => "date"
+        .Time => "time"
+        .Year => "year"
+        .Month => "month"
+        .Day => "day"
+    }
+    let number = !(part is .Date | .Time)
+    match c.driver {
+        .Postgres => {
+            if number {
+                c.push("extract($name from ")
+                c.expr(of)?
+                c.push(")::integer")
+            } else {
+                c.cast_operand(of)?
+                c.push("::$name")
+            }
+        }
+        .MySql | .MariaDb => {
+            c.push("$name(")
+            c.expr(of)?
+            c.push(")")
+        }
+        .Sqlite => {
+            let format = match part {
+                .Date => "%Y-%m-%d"
+                .Time => "%H:%M:%S"
+                .Year => "%Y"
+                .Month => "%m"
+                .Day => "%d"
+            }
+            c.push(if number { "cast(strftime('$format', " } else { "strftime('$format', " })
+            c.expr(of)?
+            c.push(if number { ") as integer)" } else { ")" })
+        }
+    }
+}
+
+pub fn Compiler.search(mut c: Compiler, search: laravel.db.Search, relevance: bool) fails { laravel.Error } {
+    if search.columns.is_empty() { fail refuse("`db::search` needs at least one column") }
+    match c.driver {
+        .Postgres => {
+            let query = match search.mode {
+                .Natural => "plainto_tsquery"
+                .Phrase => "phraseto_tsquery"
+                .Websearch => "websearch_to_tsquery"
+                .Boolean => fail refuse("`boolean` full-text search runs only on MySQL")
+                .Expanded => fail refuse("`expanded` full-text search runs only on MySQL")
+            }
+            let language = sql_name(search.language)?
+            c.push(if relevance { "ts_rank(" } else { "(" })
+            for i in 0..search.columns.len() {
+                c.separate(i, " || ")
+                // A NULL column would make the whole vector NULL.
+                c.push("to_tsvector('$language', coalesce(")
+                c.expr(search.columns[i])?
+                c.push(", ''))")
+            }
+            c.push(if relevance { ", " } else { ") @@ " })
+            c.push("$query('$language', ")
+            c.bind(.Text(search.terms.clone()))
+            c.push(if relevance { "))" } else { ")" })
+        }
+        .MySql | .MariaDb => {
+            let mode = match search.mode {
+                .Natural => " in natural language mode"
+                .Boolean => " in boolean mode"
+                .Expanded => " in natural language mode with query expansion"
+                .Phrase => fail refuse("`phrase` full-text search runs only on PostgreSQL")
+                .Websearch => fail refuse("`websearch` full-text search runs only on PostgreSQL")
+            }
+            c.push("match (")
+            c.list(search.columns)?
+            c.push(") against (")
+            c.bind(.Text(search.terms.clone()))
+            c.push(mode)
+            c.push(")")
+        }
+        .Sqlite => fail refuse("full-text search runs only on PostgreSQL and MySQL, not SQLite")
+    }
+}
+
+/// `name` when it's safe to write into SQL as it is.
+pub fn sql_name(name: str) -> str fails { laravel.Error } {
+    if name.is_empty() || !only_has(name, "_") { fail refuse("`$name` must contain only letters, digits, and `_`") }
+    name.clone()
+}
+
+/// Whether `text` has only ASCII letters, digits, and the characters of `others`.
+priv fn only_has(text: str, others: str) -> bool {
+    for i in 0..text.len {
+        let b = std.text.byte(text, i)
+        if !std.text.is_ascii_alnum(b) && !(b < 128 && others.contains(text[i..i + 1])) { return false }
+    }
+    true
+}
+
+priv fn vectors_unsupported() -> laravel.Error {
+    refuse("vectors run only on PostgreSQL with pgvector and on MariaDB 11.7 or later")
+}
+
+pub fn Compiler.vector(mut c: Compiler, embedding: Vec<f32>) fails { laravel.Error } {
+    let text = laravel.db.vector_text(embedding)
+    match c.driver {
+        .Postgres => {
+            c.bind(.Text(text))
+            c.push("::vector")
+        }
+        .MariaDb => {
+            c.push("vec_fromtext(")
+            c.bind(.Text(text))
+            c.push(")")
+        }
+        .MySql | .Sqlite => fail vectors_unsupported()
+    }
+}
+
+pub fn Compiler.raw(mut c: Compiler, raw: laravel.db.Raw) fails { laravel.Error } {
+    for part in raw.parts {
+        match part {
+            .Sql(text) => c.push(text)
+            // An operator beside one of these could split it.
+            .Expr(expr) => if expr is .Binary { .. } | .Json { .. } | .Raw(_) {
+                c.push("(")
+                c.expr(expr)?
+                c.push(")")
+            } else {
+                c.expr(expr)?
+            }
+        }
+    }
+}

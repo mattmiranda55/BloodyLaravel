@@ -1,0 +1,48 @@
+/// SQL you write yourself, with its values bound.
+namespace laravel.db
+
+/// A part of [[Raw]].
+pub enum RawPart { Sql(str), Expr(Expr) }
+
+/// Raw SQL, from [[raw]]. It goes wherever the builder takes a condition, a value, a selected
+/// column, an ordering, or a table.
+pub struct Raw {
+    pub parts: Vec<RawPart> = []
+}
+
+/// `sql` as it is, with nothing bound. Use it only for text that has no user input; to bind values,
+/// write `laravel.db.raw"votes > $minimum"` instead.
+pub fn laravel.db.raw(text: str) -> Raw { Raw { parts: [.Sql(text.clone())] } }
+
+/// Starts `laravel.db.raw"score * $multiplier > ${col("minimum")}"`: each hole is bound as a value,
+/// or written as the column, condition or subquery that it is.
+@interpolator
+pub fn laravel.db.raw.begin(_holes: u64, _bytes: u64) -> Raw { Raw {} }
+
+pub fn Raw.lit(mut r: Raw, text: str) {
+    if !text.is_empty() { r.parts.push(.Sql(text.clone())) }
+}
+
+pub fn Raw.val<T: IntoExpr>(mut r: Raw, value: T) { r.parts.push(.Expr(T.into_expr(value))) }
+
+pub fn Raw.finish(move r: Raw) -> Raw { r }
+
+/// Several values or expressions separated by commas: `raw"season in (${list(seasons)})"`.
+pub fn list<T: IntoExpr>(items: [T]) -> Expr {
+    let out: Vec<Expr> = []
+    for item in items { out.push(T.into_expr(item)) }
+    .List(out)
+}
+
+/// Both conditions.
+pub fn Raw.and<T: IntoCondition>(move r: Raw, other: T) -> Condition { Condition.Expr(.Raw(r)).and(other) }
+/// Either condition.
+pub fn Raw.or<T: IntoCondition>(move r: Raw, other: T) -> Condition { Condition.Expr(.Raw(r)).or(other) }
+/// The rows this condition doesn't match.
+pub fn Raw.not(move r: Raw) -> Condition { Condition.Expr(.Raw(r)).not() }
+/// Names the SQL in a select list.
+pub fn Raw.alias(move r: Raw, alias: str) -> Selection { Expr.Raw(r).alias(alias) }
+/// Lowest first.
+pub fn Raw.asc(move r: Raw) -> Order { Expr.Raw(r).asc() }
+/// Highest first.
+pub fn Raw.desc(move r: Raw) -> Order { Expr.Raw(r).desc() }

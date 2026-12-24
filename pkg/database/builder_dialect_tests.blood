@@ -1,0 +1,261 @@
+namespace laravel.db
+
+test "full-text searches follow each dialect" {
+    let posts = table("posts")
+    assert_sql(
+        posts.clone().filter(search(["body"], "rust -java").websearch().language("simple"))
+        .Postgres
+        r#"select * from "posts" where (to_tsvector('simple', coalesce("body", ''))) @@ websearch_to_tsquery('simple', $1)"#
+        [.Text("rust -java")]
+    )?
+    assert_sql(
+        posts.clone().filter(search(["title", "body"], "web developer").language("german"))
+        .MySql
+        "select * from `posts` where match (`title`, `body`) against (? in natural language mode)"
+        [.Text("web developer")]
+    )?
+    assert_sql(
+        posts.clone().filter(col("draft").eq(false).and(search(["body"], "database").expanded().not()))
+        .MySql
+        "select * from `posts` where `draft` = ? and not (match (`body`) against (? in natural language mode with query expansion))"
+        [.Boolean(false), .Text("database")]
+    )?
+    assert_sql(
+        posts.clone().filter(search(["body"], "rust").and(col("draft").eq(false)).or(search(["title"], "java").not()))
+        .MySql
+        "select * from `posts` where (match (`body`) against (? in natural language mode) and `draft` = ?) or not (match (`title`) against (? in natural language mode))"
+        [.Text("rust"), .Boolean(false), .Text("java")]
+    )?
+    assert_sql(
+        posts.clone().order_by(search(["body"], "rust"))
+        .Postgres
+        r#"select * from "posts" order by ts_rank(to_tsvector('english', coalesce("body", '')), plainto_tsquery('english', $1)) desc"#
+        [.Text("rust")]
+    )?
+}
+
+priv fn refusal(q: Query, driver: Driver) -> str { message_of(try q.to_sql(driver)) }
+
+test "a search a database can't run fails" {
+    let none: Vec<str> = []
+    let posts = table("posts")
+    assert refusal(posts.clone().filter(search(["body"], "+rust").boolean()), .Postgres) == "`boolean` full-text search runs only on MySQL"
+    assert refusal(posts.clone().filter(search(["body"], "rust").websearch()), .MySql) == "`websearch` full-text search runs only on PostgreSQL"
+    assert refusal(posts.clone().filter(search(["body"], "rust").language("english') or ('1")), .Postgres) == "`english') or ('1` must contain only letters, digits, and `_`"
+    assert refusal(posts.clone().filter(search(none, "rust")), .Postgres) == "`db::search` needs at least one column"
+    assert refusal(posts.clone().filter(search(["body"], "rust")), .Sqlite) == "full-text search runs only on PostgreSQL and MySQL, not SQLite"
+}
+
+test "vector distances follow each dialect" {
+    let distance = col("embedding").cosine_distance([0.5f32, -1.0, 0.25])
+    let near = table("documents").select([sel("title"), distance.clone().alias("distance")]).filter(distance.le(0.3f64))
+    let vector: Value = .Text("[0.5,-1,0.25]")
+    assert_sql(
+        near
+        .MariaDb
+        "select `title`, vec_distance_cosine(`embedding`, vec_fromtext(?)) as `distance` from `documents` where vec_distance_cosine(`embedding`, vec_fromtext(?)) <= ?"
+        [vector.clone(), vector, .Double(0.3)]
+    )?
+    let nearest = table("documents").order_by(col("embedding").cosine_distance([1.0f32, 0.0]).desc())
+    assert_sql(
+        nearest
+        .MariaDb
+        "select * from `documents` order by vec_distance_cosine(`embedding`, vec_fromtext(?)) is null, vec_distance_cosine(`embedding`, vec_fromtext(?)) desc"
+        [.Text("[1,0]"), .Text("[1,0]")]
+    )?
+    assert_sql(nearest, .Postgres, r#"select * from "documents" order by ("embedding" <=> $1::vector) desc nulls last"#, [.Text("[1,0]")])?
+    let same = table("documents").filter(col("embedding").eq(laravel.db.vector([1.0f32, 0.0])))
+    assert_sql(same, .MariaDb, "select * from `documents` where `embedding` = vec_fromtext(?)", [.Text("[1,0]")])?
+    let unsupported = "vectors run only on PostgreSQL with pgvector and on MariaDB 11.7 or later"
+    assert message_of(try nearest.to_sql(.MySql)) == unsupported
+    assert message_of(try nearest.to_sql(.Sqlite)) == unsupported
+    assert message_of(try same.to_sql(.MySql)) == unsupported
+    assert message_of(try same.to_sql(.Sqlite)) == unsupported
+}
+
+test "JSON path keys outside the safe characters fail" {
+    for key in ["a'b", "a\"))#", "a b", ""] {
+        let query = table("users").filter(col("options->$key").eq(1i64))
+        assert message_of(try query.to_sql(.Sqlite)) == "JSON path key `$key` must contain only letters, digits, `_`, and `-`"
+    }
+    let query = table("users").filter(col("options").json_has_key())
+    assert message_of(try query.to_sql(.Sqlite)) == "`json_has_key` needs a column with a JSON path, such as `col(\"options->theme\")`"
+}
+
+priv fn nested_conditions() -> Query {
+    table("users")
+        .filter(col("tenant_id").eq(1i64))
+        .filter(any([
+            col("roles").json_contains(json_list(["admin", "editor"]))
+            col("preferences->notifications->email").is_null()
+            col("team_id").is_distinct_from(10i64)
+            col("name").starts_with("100%")
+            col("preferences->theme").ends_with("_dark")
+        ]))
+        .filter(col("name").contains("test_user").or(col("roles").json_contains(json_list(["banned", "spam"]))).not())
+        .filter(
+            col("created_at").year().eq(2026i64).and(col("created_at").month().ge(6i64))
+                .or(col("team_id").is_distinct_from(20i64).not().and(col("preferences->languages[0]").eq("rust")))
+        )
+}
+
+test "conditions group safely in nested expressions on SQLite" {
+    let expected = "select * from `users` where `tenant_id` = ? and ("
+        .concat("(exists (select 1 from json_each(`roles`) where `json_each`.`value` is ?) ")
+        .concat("and exists (select 1 from json_each(`roles`) where `json_each`.`value` is ?)) ")
+        .concat(r#"or json_extract(`preferences`, '$."notifications"."email"') is null "#)
+        .concat("or `team_id` is not ? ")
+        .concat("or `name` like ? escape '\\' ")
+        .concat(r#"or json_extract(`preferences`, '$."theme"') like ? escape '\') "#)
+        .concat("and not (`name` like ? escape '\\' ")
+        .concat("or (exists (select 1 from json_each(`roles`) where `json_each`.`value` is ?) ")
+        .concat("and exists (select 1 from json_each(`roles`) where `json_each`.`value` is ?))) ")
+        .concat("and ((cast(strftime('%Y', `created_at`) as integer) = ? ")
+        .concat("and cast(strftime('%m', `created_at`) as integer) >= ?) ")
+        .concat(r#"or (`team_id` is ? and json_extract(`preferences`, '$."languages"[0]') = ?))"#)
+    assert_sql(nested_conditions(), .Sqlite, expected, [
+        .Integer(1), .Text("admin"), .Text("editor"), .Integer(10), .Text("100\\%%"), .Text("%\\_dark")
+        .Text("%test\\_user%"), .Text("banned"), .Text("spam"), .Integer(2026), .Integer(6), .Integer(20), .Text("rust")
+    ])?
+}
+
+test "conditions group safely in nested expressions on PostgreSQL" {
+    let expected = r#"select * from "users" where "tenant_id" = $1 and ("#
+        .concat(r#"coalesce(("roles")::jsonb @> $2, false) "#)
+        .concat(r#"or "preferences"->'notifications'->>'email' is null "#)
+        .concat(r#"or "team_id" is distinct from $3 "#)
+        .concat(r#"or "name"::text ilike $4 "#)
+        .concat(r#"or ("preferences"->>'theme')::text ilike $5) "#)
+        .concat(r#"and not ("name"::text ilike $6 "#)
+        .concat(r#"or coalesce(("roles")::jsonb @> $7, false)) "#)
+        .concat(r#"and ((extract(year from "created_at")::integer = $8 "#)
+        .concat(r#"and extract(month from "created_at")::integer >= $9) "#)
+        .concat(r#"or ("team_id" is not distinct from $10 and "preferences"->'languages'->>0 = $11))"#)
+    assert_sql(nested_conditions(), .Postgres, expected, [
+        .Integer(1), .Json(r#"["admin","editor"]"#), .Integer(10), .Text("100\\%%"), .Text("%\\_dark")
+        .Text("%test\\_user%"), .Json(r#"["banned","spam"]"#), .Integer(2026), .Integer(6), .Integer(20), .Text("rust")
+    ])?
+}
+
+priv fn read(path: str) -> str {
+    "case when json_type(json_extract(`preferences`, '$path')) <> json_type('null') then json_unquote(json_extract(`preferences`, '$path')) end"
+}
+
+test "conditions group safely in nested expressions on MySQL and MariaDB" {
+    let expected = "select * from `users` where `tenant_id` = ? and ("
+        .concat("coalesce(json_contains(`roles`, ?), 0) ")
+        .concat("or ${read(r#"$."notifications"."email""#)} is null ")
+        .concat("or not (`team_id` <=> ?) ")
+        .concat("or `name` like ? ")
+        .concat("or ${read(r#"$."theme""#)} collate utf8mb4_unicode_ci like ?) ")
+        .concat("and not (`name` like ? ")
+        .concat("or coalesce(json_contains(`roles`, ?), 0)) ")
+        .concat("and ((year(`created_at`) = ? and month(`created_at`) >= ?) ")
+        .concat("or (`team_id` <=> ? and ${read(r#"$."languages"[0]"#)} = ?))")
+    for driver in [Driver.MySql, Driver.MariaDb] {
+        assert_sql(nested_conditions(), driver, expected, [
+            .Integer(1), .Text(r#"["admin","editor"]"#), .Integer(10), .Text("100\\%%"), .Text("%\\_dark")
+            .Text("%test\\_user%"), .Text(r#"["banned","spam"]"#), .Integer(2026), .Integer(6), .Integer(20), .Text("rust")
+        ])?
+    }
+}
+
+test "negations keep their parentheses on every dialect" {
+    let team: Option<i64> = .None
+    let query = table("users")
+        .filter(col("name").starts_with("bot_").not().or(col("roles").json_contains(json_list(["guest", "anon"])).not()))
+        .filter(col("tenant_id").eq(1i64))
+        .filter(col("preferences->notifications->email").is_null().not().or(col("team_id").is_distinct_from(team).not()))
+    assert_sql(
+        query
+        .Sqlite
+        "select * from `users` where (`name` not like ? escape '\\' "
+            .concat("or not (exists (select 1 from json_each(`roles`) where `json_each`.`value` is ?) ")
+            .concat("and exists (select 1 from json_each(`roles`) where `json_each`.`value` is ?))) ")
+            .concat("and `tenant_id` = ? ")
+            .concat(r#"and (json_extract(`preferences`, '$."notifications"."email"') is not null "#)
+            .concat("or `team_id` is null)")
+        [.Text("bot\\_%"), .Text("guest"), .Text("anon"), .Integer(1)]
+    )?
+    assert_sql(
+        query
+        .Postgres
+        r#"select * from "users" where ("name"::text not ilike $1 "#
+            .concat(r#"or not (coalesce(("roles")::jsonb @> $2, false))) "#)
+            .concat(r#"and "tenant_id" = $3 "#)
+            .concat(r#"and ("preferences"->'notifications'->>'email' is not null or "team_id" is null)"#)
+        [.Text("bot\\_%"), .Json(r#"["guest","anon"]"#), .Integer(1)]
+    )?
+    let near = table("documents")
+        .filter(col("tenant_id").eq(1i64))
+        .filter(col("embedding").cosine_distance([0.1f32, 0.2]).le(0.3f64).or(col("title").contains("urgent")))
+    let bindings: Vec<Value> = [.Integer(1), .Text("[0.1,0.2]"), .Double(0.3), .Text("%urgent%")]
+    assert_sql(
+        near
+        .Postgres
+        r#"select * from "documents" where "tenant_id" = $1 and (("embedding" <=> $2::vector) <= $3 or "title"::text ilike $4)"#
+        bindings
+    )?
+    assert_sql(
+        near
+        .MariaDb
+        "select * from `documents` where `tenant_id` = ? and (vec_distance_cosine(`embedding`, vec_fromtext(?)) <= ? or `title` like ?)"
+        bindings
+    )?
+}
+
+test "a MariaDB upsert reads the new values with values()" {
+    let row = values().set("email", "a@example.com").set("name", "A")
+    let updates = values().set("name", excluded("name"))
+    let conflict: laravel.db.compiler.Conflict = .Update { unique_by: [col("email")], updates }
+    let mismatch = "exp(1000 + length('duplicate entry outside the unique columns of the upsert'))"
+    let into = "insert into `users` (`email`, `name`) values (?, ?)"
+    assert laravel.db.compiler.insert_sql(.MariaDb, table("users").source, [row.clone()], conflict, .Nothing)?.text
+        == "$into on duplicate key update `name` = case when `users`.`email` = values(`email`) or $mismatch then values(`name`) end"
+    assert laravel.db.compiler.insert_sql(.MySql, table("users").source, [row.clone()], conflict, .Nothing)?.text
+        == "$into as `excluded` on duplicate key update `name` = case when `users`.`email` = `excluded`.`email` or $mismatch then `excluded`.`name` end"
+    assert laravel.db.compiler.insert_sql(.Postgres, table("users").source, [row.clone()], conflict, .Nothing)?.text
+        == r#"insert into "users" ("email", "name") values ($1, $2) on conflict ("email") do update set "name" = "excluded"."name""#
+}
+
+priv fn updated(driver: Driver, set: Values) -> str fails { laravel.Error } {
+    laravel.db.compiler.update_sql(driver, table("users"), .None, set, false)?.text
+}
+
+test "JSON path writes start a null column from an empty document" {
+    let options = values().set("options->theme", "dark").set("options->size", 5i64)
+    let tags = values().set("tags->[0]", "a")
+    assert updated(.Sqlite, options)? == r#"update `users` set `options` = json_set(json_set(coalesce(nullif(`options` -> '$', 'null'), '{}'), '$."theme"', json(?)), '$."size"', json(?))"#
+    assert updated(.Sqlite, tags)? == "update `users` set `tags` = json_set(coalesce(nullif(`tags` -> '$$', 'null'), '[]'), '$$[0]', json(?))"
+    assert updated(.Postgres, options)? == r#"update "users" set "options" = jsonb_set(jsonb_set(coalesce(nullif("options"::jsonb #> '{}', 'null'::jsonb), '{}'::jsonb), '{"theme"}', $1), '{"size"}', $2)"#
+    assert updated(.Postgres, tags)? == r#"update "users" set "tags" = jsonb_set(coalesce(nullif("tags"::jsonb #> '{}', 'null'::jsonb), '[]'::jsonb), '{0}', $1)"#
+    for driver in [Driver.MySql, Driver.MariaDb] {
+        assert updated(driver, options)? == r#"update `users` set `options` = json_set(json_set(case when json_type(json_extract(`options`, '$')) <> json_type('null') then json_extract(`options`, '$') else json_extract('{}', '$') end, '$."theme"', json_extract(?, '$')), '$."size"', json_extract(?, '$'))"#
+        assert updated(driver, tags)? == r#"update `users` set `tags` = json_set(case when json_type(json_extract(`tags`, '$')) <> json_type('null') then json_extract(`tags`, '$') else json_extract('[]', '$') end, '$[0]', json_extract(?, '$'))"#
+    }
+}
+
+priv fn insert_error(rows: [Values], conflict: laravel.db.compiler.Conflict) -> str {
+    message_of(try laravel.db.compiler.insert_sql(.Sqlite, table("users").source, rows, conflict, .Nothing))
+}
+
+priv fn update_error(q: Query) -> str {
+    message_of(try laravel.db.compiler.update_sql(.Sqlite, q, .None, values().set("name", "b"), false))
+}
+
+priv fn delete_error(q: Query) -> str { message_of(try laravel.db.compiler.delete_sql(.Sqlite, q)) }
+
+test "invalid writes fail before running" {
+    let users = table("users")
+    let none: Vec<Expr> = []
+    let email = values().set("email", "a")
+    assert insert_error([email.clone(), values().set("name", "b")], .Fail) == "row 2 of the insert has different columns than row 1"
+    assert insert_error([email.clone()], .Update { unique_by: none, updates: email.clone() }) == "`upsert` needs at least one `unique_by` column"
+    assert insert_error([email.clone()], .Update { unique_by: [col("email")], updates: values() }) == "`upsert` needs at least one column to update"
+    assert update_error(users.clone().limit(1)) == "`update` can't use `limit`; filter with a subquery instead"
+    assert delete_error(users.clone().join("posts", col("posts.user_id").eq(col("users.id")))) == "`delete` can't use a join; filter with a subquery instead"
+    assert delete_error(users.clone().group_by(["team_id"]).having(col("*").count().gt(1i64))) == "`delete` can't use `having`; filter with a subquery instead"
+    assert update_error(union([users, table("admins")])) == "`update` needs a table, not a subquery, a union, or raw SQL"
+    let using = try laravel.db.compiler.insert_select_sql(.Sqlite, table("users").source, [Expr.Raw(raw("upper(name)"))], table("people"))
+    assert message_of(using) == "`insert_using` columns must be column names"
+}

@@ -1,0 +1,335 @@
+/// The compiler's conditions.
+namespace laravel.db.compiler
+
+/// How the values compared with an expression are written, which depends on that expression.
+@derive(Copy, Eq)
+pub enum Operand {
+    Plain
+    /// As `jsonb`, beside a JSON path on PostgreSQL.
+    Jsonb
+    /// A boolean as the text `true`, which is what MySQL reads from a JSON path.
+    BooleanText
+    CastJson
+    NormalizedJson
+    /// A decimal cast to a number, beside an expression that SQLite gives no type.
+    Numeric
+}
+
+pub fn Compiler.condition(mut c: Compiler, condition: laravel.db.Condition, group: Group) fails { laravel.Error } {
+    match condition {
+        .All(conditions) => c.group(conditions, .And, group)?
+        .Any(conditions) => c.group(conditions, .Or, group)?
+        .Not(inner) => c.negation(inner)?
+        .Compare { left, operator, right } => c.compare(left, operator, right)?
+        .CompareRow { pairs, operator } => c.compare_row(pairs, operator, group)?
+        .In { expr, list } => c.is_in(expr, list, false)?
+        .InQuery { expr, query } => c.in_query(expr, query, false)?
+        .Null(expr) => c.is_null(expr, false)?
+        .Distinct { left, right } => c.distinct(left, right, false)?
+        .Between { expr, low, high } => c.between(expr, low, high, false)?
+        .Like { .. } => c.like(condition, false)?
+        .Exists(query) => { c.push("exists "); c.subselect(query)? }
+        .JsonContains { expr, value } => c.json_contains(expr, value, group)?
+        .JsonHasKey(expr) => c.json_has_key(expr)?
+        .Search(search) => c.search(search, false)?
+        .Expr(.Raw(raw)) if group != .Top => {
+            c.push("(")
+            c.raw(raw)?
+            c.push(")")
+        }
+        .Expr(expr) => c.expr(expr)?
+    }
+}
+
+pub fn Compiler.group(mut c: Compiler, conditions: Vec<laravel.db.Condition>, connective: Group, parent: Group) fails { laravel.Error } {
+    let both = connective is .And
+    if conditions.is_empty() {
+        c.push(if both { "1 = 1" } else { "0 = 1" })
+        return
+    }
+    if conditions.len() == 1 { return c.condition(conditions[0], parent)? }
+    let nested = parent != .Top && parent != connective
+    if nested { c.push("(") }
+    for i in 0..conditions.len() {
+        c.separate(i, if both { " and " } else { " or " })
+        c.condition(conditions[i], connective)?
+    }
+    if nested { c.push(")") }
+}
+
+pub fn Compiler.negation(mut c: Compiler, inner: laravel.db.Condition) fails { laravel.Error } {
+    match inner {
+        .In { expr, list } => c.is_in(expr, list, true)?
+        .InQuery { expr, query } => c.in_query(expr, query, true)?
+        .Null(expr) => c.is_null(expr, true)?
+        .Distinct { left, right } => c.distinct(left, right, true)?
+        .Between { expr, low, high } => c.between(expr, low, high, true)?
+        .Like { .. } => c.like(inner, true)?
+        .Exists(query) => { c.push("not exists "); c.subselect(query)? }
+        _ => {
+            c.push("not (")
+            c.condition(inner, .Top)?
+            c.push(")")
+        }
+    }
+}
+
+priv fn operator_sql(operator: laravel.db.Operator) -> str {
+    match operator {
+        .Eq => " = "
+        .Ne => " <> "
+        .Lt => " < "
+        .Le => " <= "
+        .Gt => " > "
+        .Ge => " >= "
+    }
+}
+
+pub fn Compiler.compare(mut c: Compiler, left: laravel.db.Expr, operator: laravel.db.Operator, right: laravel.db.Expr) fails { laravel.Error } {
+    let operand = c.compared(left, Beside.of(right))?
+    c.push(operator_sql(operator))
+    c.operand(right, operand)?
+}
+
+/// Compares rows of values, which MySQL would do without using an index on the columns.
+pub fn Compiler.compare_row(mut c: Compiler, pairs: Vec<(laravel.db.Expr, laravel.db.Expr)>, operator: laravel.db.Operator, group: Group) fails { laravel.Error } {
+    if pairs.is_empty() { return c.push("1 = 1") }
+    if pairs.len() == 1 { return c.compare(pairs[0].0, operator, pairs[0].1)? }
+    if c.driver.is_mysql_family() { return c.compare_row_expanded(pairs, 0, operator, group)? }
+    let operands: Vec<Operand> = []
+    c.push("(")
+    for i in 0..pairs.len() {
+        c.separate(i, ", ")
+        operands.push(c.compared(pairs[i].0, Beside.of(pairs[i].1))?)
+    }
+    c.push(")")
+    c.push(operator_sql(operator))
+    c.push("(")
+    for i in 0..pairs.len() {
+        c.separate(i, ", ")
+        c.operand(pairs[i].1, operands[i])?
+    }
+    c.push(")")
+}
+
+pub fn Compiler.compare_row_expanded(mut c: Compiler, pairs: Vec<(laravel.db.Expr, laravel.db.Expr)>, from: u64, operator: laravel.db.Operator, parent: Group) fails { laravel.Error } {
+    let (left, right) = pairs[from]
+    if from + 1 == pairs.len() { return c.compare(left, operator, right)? }
+    let strict = match operator {
+        .Le => laravel.db.Operator.Lt
+        .Ge => laravel.db.Operator.Gt
+        other => other
+    }
+    let nested = parent is .And
+    if nested { c.push("(") }
+    c.compare(left, strict, right)?
+    c.push(" or (")
+    c.compare(left, .Eq, right)?
+    c.push(" and ")
+    c.compare_row_expanded(pairs, from + 1, operator, .And)?
+    c.push(")")
+    if nested { c.push(")") }
+}
+
+pub fn Compiler.is_null(mut c: Compiler, expr: laravel.db.Expr, negated: bool) fails { laravel.Error } {
+    c.expr(expr)?
+    c.push(if negated { " is not null" } else { " is null" })
+}
+
+pub fn Compiler.distinct(mut c: Compiler, left: laravel.db.Expr, right: laravel.db.Expr, negated: bool) fails { laravel.Error } {
+    if right.is_null_value() { return c.is_null(left, !negated)? }
+    let wrapped = c.driver.is_mysql_family() && !negated
+    if wrapped { c.push("not (") }
+    let operand = c.compared(left, Beside.of(right))?
+    c.push(match c.driver {
+        .Postgres => if negated { " is not distinct from " } else { " is distinct from " }
+        .Sqlite => if negated { " is " } else { " is not " }
+        .MySql | .MariaDb => " <=> "
+    })
+    c.operand(right, operand)?
+    if wrapped { c.push(")") }
+}
+
+pub fn Compiler.is_in(mut c: Compiler, expr: laravel.db.Expr, list: Vec<laravel.db.Expr>, negated: bool) fails { laravel.Error } {
+    if list.is_empty() { return c.push(if negated { "1 = 1" } else { "0 = 1" }) }
+    let beside = Beside.of(list[0])
+    for item in list { beside = beside.and(Beside.of(item)) }
+    // MariaDB servers without the fix for MDEV-37640 crash on `json_normalize` in an `in` list.
+    if beside.json && c.driver is .MariaDb {
+        c.push("(")
+        for i in 0..list.len() {
+            c.separate(i, if negated { " and " } else { " or " })
+            c.compare(expr, if negated { .Ne } else { .Eq }, list[i])?
+        }
+        return c.push(")")
+    }
+    let operand = c.compared(expr, beside)?
+    c.push(if negated { " not in (" } else { " in (" })
+    for i in 0..list.len() {
+        c.separate(i, ", ")
+        c.operand(list[i], operand)?
+    }
+    c.push(")")
+}
+
+pub fn Compiler.in_query(mut c: Compiler, expr: laravel.db.Expr, query: laravel.db.Query, negated: bool) fails { laravel.Error } {
+    c.expr(expr)?
+    c.push(if negated { " not in " } else { " in " })
+    c.subselect(query)?
+}
+
+pub fn Compiler.between(mut c: Compiler, expr: laravel.db.Expr, low: laravel.db.Expr, high: laravel.db.Expr, negated: bool) fails { laravel.Error } {
+    let operand = c.compared(expr, Beside.of(low).and(Beside.of(high)))?
+    c.push(if negated { " not between " } else { " between " })
+    c.operand(low, operand)?
+    c.push(" and ")
+    c.operand(high, operand)?
+}
+
+pub fn Compiler.like(mut c: Compiler, condition: laravel.db.Condition, negated: bool) fails { laravel.Error } {
+    let .Like { expr, pattern, escaped, case_sensitive } = condition else { fail refuse("expected a `like` condition") }
+    let not = if negated { " not" } else { "" }
+    match c.driver {
+        .Postgres => {
+            c.cast_operand(expr)?
+            c.push("::text$not ${if case_sensitive { "like" } else { "ilike" }} ")
+            c.expr(pattern)?
+        }
+        .MySql | .MariaDb => {
+            c.expr(expr)?
+            // A JSON path reads as binary text, which would tell case apart.
+            if !case_sensitive && expr is .Json { .. } { c.push(" collate utf8mb4_unicode_ci") }
+            c.push("$not like ")
+            c.expr(pattern)?
+            if case_sensitive { c.push(" collate utf8mb4_bin") }
+        }
+        .Sqlite => {
+            if case_sensitive { return c.glob(expr, pattern, escaped, not)? }
+            c.expr(expr)?
+            c.push("$not like ")
+            c.expr(pattern)?
+            if escaped { c.push(" escape '\\'") }
+        }
+    }
+}
+
+pub fn Compiler.glob(mut c: Compiler, expr: laravel.db.Expr, pattern: laravel.db.Expr, escaped: bool, not: str) fails { laravel.Error } {
+    let value: laravel.db.Value = match pattern {
+        .Value(.Text(text)) => .Text(glob_pattern(text, escaped))
+        .Value(.Null) => .Null
+        _ => fail refuse("a case-sensitive `like` on SQLite needs a text pattern, not a column or SQL")
+    }
+    c.expr(expr)?
+    c.push("$not glob ")
+    c.bind(value)
+}
+
+/// A `like` pattern as a SQLite `glob` pattern.
+priv fn glob_pattern(pattern: str, escaped: bool) -> str {
+    let out = ""
+    let from: u64 = 0
+    let i: u64 = 0
+    // Every byte that matters is ASCII, so the text between them is copied whole.
+    while i < pattern.len {
+        let b = std.text.byte(pattern, i)
+        let escape = escaped && b == '\\'
+        if escape || b == '%' || b == '_' || b == '*' || b == '?' || b == '[' {
+            out.push(pattern[from..i])
+            if escape {
+                i = i + 1
+                if i == pattern.len {
+                    out.push("\\")
+                } else {
+                    let next = std.text.byte(pattern, i)
+                    if next == '*' || next == '?' || next == '[' {
+                        out.push("[")
+                        out.push(pattern[i..i + 1])
+                        out.push("]")
+                    } else {
+                        from = i
+                        i = i + 1
+                        continue
+                    }
+                }
+            } else {
+                match b {
+                    '%' => out.push("*")
+                    '_' => out.push("?")
+                    _ => { out.push("["); out.push(pattern[i..i + 1]); out.push("]") }
+                }
+            }
+            from = std.num.min(i + 1, pattern.len)
+        }
+        i = i + 1
+    }
+    if from < pattern.len { out.push(pattern[from..pattern.len]) }
+    out
+}
+
+/// What the values beside an expression in a comparison have in common.
+@derive(Copy, Eq)
+pub struct Beside {
+    /// Whether every one of them is a JSON document.
+    pub json: bool
+    /// Whether every one of them is a value that isn't text, which compares with JSON as what it is.
+    pub scalars: bool
+}
+
+priv fn Beside.of(e: laravel.db.Expr) -> Beside { Beside { json: is_json(e), scalars: is_json_scalar(e) } }
+
+priv fn Beside.and(a: Beside, b: Beside) -> Beside { Beside { json: a.json && b.json, scalars: a.scalars && b.scalars } }
+
+priv fn is_json_scalar(e: laravel.db.Expr) -> bool {
+    match e {
+        .Value(.Null) | .Value(.Text(_)) => false
+        .Value(_) => true
+        _ => false
+    }
+}
+
+/// Writes the left side of a comparison, and says how to write the values beside it.
+pub fn Compiler.compared(mut c: Compiler, left: laravel.db.Expr, beside: Beside) -> Operand fails { laravel.Error } {
+    if left is .Json { column, keys } {
+        let operand: Operand = match c.driver {
+            .Postgres => if beside.scalars { .Jsonb } else { .Plain }
+            .MySql | .MariaDb => .BooleanText
+            .Sqlite => .Plain
+        }
+        c.json_read(column, keys, operand is .Jsonb)?
+        return operand
+    }
+    let operand: Operand = match c.driver {
+        .MySql => .CastJson
+        .MariaDb => if beside.json { .NormalizedJson } else { .Plain }
+        .Sqlite => if left is .Column(_) { .Plain } else { .Numeric }
+        .Postgres => .Plain
+    }
+    if operand is .NormalizedJson { c.normalized_json(left)? } else { c.expr(left)? }
+    operand
+}
+
+pub fn Compiler.operand(mut c: Compiler, expr: laravel.db.Expr, operand: Operand) fails { laravel.Error } {
+    match operand {
+        .Jsonb => if expr is .Value(value) { return c.bind(.Json(value.to_json())) }
+        .BooleanText => if expr is .Value(.Boolean(b)) { return c.bind(.Text(if b { "true" } else { "false" })) }
+        .CastJson => if expr is .Value(.Json(json)) { return c.cast_value(.Json(json.clone()), "json") }
+        .Numeric => if expr is .Value(.Decimal(d)) { return c.cast_value(.Decimal(d), "numeric") }
+        .NormalizedJson => return c.normalized_json(expr)?
+        .Plain => {}
+    }
+    c.expr(expr)?
+}
+
+pub fn Compiler.cast_value(mut c: Compiler, move value: laravel.db.Value, type_name: str) {
+    c.push("cast(")
+    c.bind(value)
+    c.push(" as $type_name)")
+}
+
+pub fn Compiler.normalized_json(mut c: Compiler, expr: laravel.db.Expr) fails { laravel.Error } {
+    c.push("json_normalize(")
+    c.expr(expr)?
+    c.push(")")
+}
+
+priv fn is_json(e: laravel.db.Expr) -> bool { e is .Value(.Json(_)) }

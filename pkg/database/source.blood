@@ -1,0 +1,119 @@
+/// What a query reads from, and the values it writes.
+namespace laravel.db
+
+/// What a query reads from: a table, a subquery, a union, or raw SQL.
+pub enum Source {
+    Table { name: TableName, alias: Option<str> }
+    Subquery { query: Query, alias: str }
+    Union { all: bool, queries: Vec<Query> }
+    Raw(Raw)
+}
+
+/// Anything a query can read from: `"users"`, `"users as u"`, [[sub]], or raw SQL.
+pub trait IntoSource {
+    fn into_source(v: Self) -> Source
+}
+
+impl IntoSource for str {
+    fn into_source(v: str) -> Source {
+        let (name, alias) = split_alias(v)
+        .Table { name: TableName.parse(name), alias }
+    }
+}
+impl IntoSource for Source { fn into_source(v: Source) -> Source { v.clone() } }
+impl IntoSource for Raw { fn into_source(v: Raw) -> Source { .Raw(v.clone()) } }
+
+/// A query to read from as if it were a table named `alias`.
+pub fn sub(query: Query, alias: str) -> Source { .Subquery { query: query.clone(), alias: alias.clone() } }
+
+/// The name that qualifies the source's columns. Raw SQL has none.
+pub fn Source.qualifier(s: Source) -> Option<str> {
+    match s {
+        .Table { alias: .Some(alias), .. } => .Some(alias.clone())
+        .Table { name, .. } => .Some(name.path())
+        .Subquery { alias, .. } => .Some(alias.clone())
+        .Union { queries, .. } => .Some(union_alias(queries))
+        .Raw(_) => .None
+    }
+}
+
+/// The alias a union gets when more clauses read from it: its first query's table.
+pub fn union_alias(queries: Vec<Query>) -> str {
+    if queries.is_empty() { return "union" }
+    match queries[0].source {
+        .Table { alias: .Some(alias), .. } => alias.clone()
+        .Table { name, .. } => name.name.clone()
+        .Subquery { alias, .. } => alias.clone()
+        .Union { queries: inner, .. } => union_alias(inner)
+        .Raw(_) => "union"
+    }
+}
+
+/// A row to insert, or the columns to update, from [[values]].
+pub struct Values {
+    pub entries: Vec<(Target, Expr)> = []
+}
+
+/// No columns yet: `values().set("name", "Taylor").set("votes", 0i64)`.
+pub fn values() -> Values { Values {} }
+
+/// Gives `column` a value, or replaces the one it has. `options->theme` updates one key of a JSON
+/// column.
+pub fn Values.set<T: IntoExpr>(move v: Values, column: str, value: T) -> Values {
+    v.put(Target.parse(column), T.into_expr(value))
+    v
+}
+
+/// [[Values.set]] when there is a value, so an update leaves the column alone when there is none.
+pub fn Values.set_if_some<T: IntoExpr>(move v: Values, column: str, value: Option<T>) -> Values {
+    match value {
+        .Some(present) => v.set(column, present)
+        .None => v
+    }
+}
+
+/// Gives `target` a value, or replaces the one it has.
+pub fn Values.put(mut v: Values, move target: Target, move value: Expr) {
+    for i in 0..v.entries.len() {
+        if v.entries[i].0 == target {
+            v.entries[i].1 = value
+            return
+        }
+    }
+    v.entries.push((target, value))
+}
+
+/// Adds the columns of `other`, whose values win.
+pub fn Values.merge(mut v: Values, other: Values) {
+    for (target, value) in other.entries { v.put(target.clone(), value.clone()) }
+}
+
+/// How many columns there are.
+pub fn Values.len(v: Values) -> u64 { v.entries.len() }
+
+/// Whether there are no columns.
+pub fn Values.is_empty(v: Values) -> bool { v.entries.is_empty() }
+
+/// The value of the unqualified column `name`.
+pub fn Values.get(v: Values, name: str) -> Option<Expr> {
+    for (target, value) in v.entries {
+        if target is .Column(column) && column.qualifiers.is_empty() && column.name == name { return .Some(value.clone()) }
+    }
+    .None
+}
+
+/// Whether the two rows give values to the same columns in the same order.
+pub fn Values.same_columns(v: Values, other: Values) -> bool {
+    if v.entries.len() != other.entries.len() { return false }
+    for i in 0..v.entries.len() {
+        if v.entries[i].0 != other.entries[i].0 { return false }
+    }
+    true
+}
+
+/// Each column equal to its value.
+pub fn Values.conditions(v: Values) -> Vec<Condition> {
+    let out: Vec<Condition> = []
+    for (target, value) in v.entries { out.push(Expr.from_target(target.clone()).eq(value)) }
+    out
+}

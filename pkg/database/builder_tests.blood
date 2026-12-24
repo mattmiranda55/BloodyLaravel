@@ -1,0 +1,389 @@
+namespace laravel.db
+
+/// Checks the SQL and bindings of a query.
+priv fn assert_sql(q: Query, driver: Driver, text: str, bindings: [Value]) fails { laravel.Error } {
+    let compiled = q.to_sql(driver)?
+    if compiled.text != text { fail laravel.Error.msg("expected: $text\n     got: ${compiled.text}") }
+    if compiled.bindings.len() != bindings.len { fail laravel.Error.msg("bindings: ${compiled.bindings}") }
+    for i in 0..bindings.len {
+        if compiled.bindings[i] != bindings[i] { fail laravel.Error.msg("binding $i: ${compiled.bindings[i]}") }
+    }
+}
+
+priv fn a() -> Condition { col("a").eq(1i64) }
+priv fn b() -> Condition { col("b").eq(2i64) }
+priv fn c() -> Condition { col("c").eq(3i64) }
+
+test "select lists keep names, aliases and expressions" {
+    let names = ["id", "users.name as author"]
+    assert_sql(
+        table("users").select(names).add_select(["email"]).add_select([col("votes").sum().alias("total")])
+        .Sqlite
+        "select `id`, `users`.`name` as `author`, `email`, sum(`votes`) as `total` from `users`"
+        []
+    )?
+}
+
+test "filters, order and limit compile for SQLite" {
+    assert_sql(
+        table("users").filter(col("active").eq(true).and(col("votes").gt(100i64))).order_by(col("created_at").desc()).order_by("name").limit(10)
+        .Sqlite
+        "select * from `users` where `active` = ? and `votes` > ? order by `created_at` desc, `name` asc limit 10"
+        [.Boolean(true), .Integer(100)]
+    )?
+    assert_sql(
+        table("orders").order_by(raw("total - discount").desc()).order_by(raw("id").asc())
+        .Sqlite
+        "select * from `orders` order by total - discount desc, id asc"
+        []
+    )?
+    assert_sql(
+        table("threads").latest(raw("coalesce(last_reply_at, created_at)")).oldest(col("id"))
+        .Sqlite
+        "select * from `threads` order by coalesce(last_reply_at, created_at) desc, `id` asc"
+        []
+    )?
+    assert_sql(
+        table("users").order_by(col("created_at").desc()).unordered().order_by(random())
+        .Sqlite
+        "select * from `users` order by random() asc"
+        []
+    )?
+}
+
+test "in_order_of orders by each value's position" {
+    assert_sql(
+        table("issues").filter(col("votes").gt(1i64)).in_order_of("status", ["open", "closed"]).order_by("id")
+        .Sqlite
+        "select * from `issues` where `votes` > ? order by case when `status` = ? then 0 when `status` = ? then 1 else 2 end asc, `id` asc"
+        [.Integer(1), .Text("open"), .Text("closed")]
+    )?
+    let none: Vec<str> = []
+    assert_sql(table("issues").in_order_of("status", none), .Sqlite, "select * from `issues`", [])?
+    assert_sql(
+        table("issues").in_order_of("status", ["open"]).unordered().order_by(random())
+        .Sqlite
+        "select * from `issues` order by random() asc"
+        []
+    )?
+    let assignees: Vec<Option<i64>> = [.None, .Some(7)]
+    assert_sql(
+        table("issues").in_order_of("assignee_id", assignees)
+        .Sqlite
+        "select * from `issues` order by case when `assignee_id` is null then 0 when `assignee_id` = ? then 1 else 2 end asc"
+        [.Integer(7)]
+    )?
+}
+
+test "conditions group with SQL's precedence" {
+    let users = table("users")
+    assert_sql(users.clone().filter(a().and(b()).or(c())), .Sqlite, "select * from `users` where (`a` = ? and `b` = ?) or `c` = ?", [.Integer(1), .Integer(2), .Integer(3)])?
+    assert_sql(users.clone().filter(a().and(b().or(c()))), .Sqlite, "select * from `users` where `a` = ? and (`b` = ? or `c` = ?)", [.Integer(1), .Integer(2), .Integer(3)])?
+    assert_sql(users.clone().filter(a().or(b())).filter(c()), .Sqlite, "select * from `users` where (`a` = ? or `b` = ?) and `c` = ?", [.Integer(1), .Integer(2), .Integer(3)])?
+    assert_sql(users.clone().filter(a().or(b()).not()), .Sqlite, "select * from `users` where not (`a` = ? or `b` = ?)", [.Integer(1), .Integer(2)])?
+    assert_sql(users.clone().filter(a().not().not()), .Sqlite, "select * from `users` where `a` = ?", [.Integer(1)])?
+    assert_sql(users.clone().filter(a().or(b().and(c().not()))), .Sqlite, "select * from `users` where `a` = ? or (`b` = ? and not (`c` = ?))", [.Integer(1), .Integer(2), .Integer(3)])?
+    let views = 5i64
+    assert_sql(
+        users.clone().filter(laravel.db.raw"views > $views".or(raw("hidden").not()).and(a()))
+        .Sqlite
+        "select * from `users` where ((views > ?) or not (hidden)) and `a` = ?"
+        [.Integer(5), .Integer(1)]
+    )?
+    assert_sql(
+        users.clone().filter(a().or(raw("b = 2")).and(col("active")).or(raw("c = 3")))
+        .Sqlite
+        "select * from `users` where ((`a` = ? or (b = 2)) and `active`) or (c = 3)"
+        [.Integer(1)]
+    )?
+    assert_sql(
+        users.clone().filter(raw("a = 1 or b = 2")).filter(c())
+        .Sqlite
+        "select * from `users` where (a = 1 or b = 2) and `c` = ?"
+        [.Integer(3)]
+    )?
+}
+
+test "any and all skip what is absent" {
+    let users = table("users")
+    let none: Vec<Condition> = []
+    let absent: Vec<Option<Condition>> = [.None, .None]
+    assert_sql(users.clone().filter(any(none)), .Sqlite, "select * from `users` where 0 = 1", [])?
+    assert_sql(
+        users.clone().filter(all([a(), b()]).or(any([c()])))
+        .Sqlite
+        "select * from `users` where (`a` = ? and `b` = ?) or `c` = ?"
+        [.Integer(1), .Integer(2), .Integer(3)]
+    )?
+    let some: Vec<Option<Condition>> = [.Some(a()), .None, .Some(c())]
+    assert_sql(users.clone().filter(any(some)), .Sqlite, "select * from `users` where `a` = ? or `c` = ?", [.Integer(1), .Integer(3)])?
+    assert_sql(users.clone().filter(a()).filter(any_present(absent)), .Sqlite, "select * from `users` where `a` = ?", [.Integer(1)])?
+    let zero: Option<i64> = .Some(0)
+    let missing: Option<i64> = .None
+    let no: Option<bool> = .Some(false)
+    assert_sql(
+        users.clone().filter(a()).filter(any_present([col("b").eq_if_some(zero), col("c").eq_if_some(missing), col("d").eq_if_some(no)]))
+        .Sqlite
+        "select * from `users` where `a` = ? and (`b` = ? or `d` = ?)"
+        [.Integer(1), .Integer(0), .Boolean(false)]
+    )?
+    assert_sql(users.clone().filter(absent[0]).filter(all(absent)), .Sqlite, "select * from `users` where 1 = 1", [])?
+}
+
+test "null values compare with is null" {
+    let users = table("users")
+    let number: Option<i64> = .None
+    let text: Option<str> = .None
+    assert_sql(users.clone().filter(col("deleted_at").eq(number)), .Sqlite, "select * from `users` where `deleted_at` is null", [])?
+    assert_sql(users.clone().filter(col("deleted_at").ne(text)), .Sqlite, "select * from `users` where `deleted_at` is not null", [])?
+    assert_sql(
+        users.clone().filter(col("deleted_at").eq(number).not().and(col("verified_at").is_null().not()))
+        .Sqlite
+        "select * from `users` where `deleted_at` is not null and `verified_at` is not null"
+        []
+    )?
+    let team: Option<i64> = .Some(4)
+    assert_sql(users.clone().filter(col("team_id").eq(team)), .Sqlite, "select * from `users` where `team_id` = ?", [.Integer(4)])?
+}
+
+test "in lists handle empty and negated lists" {
+    let users = table("users")
+    let none: Vec<i64> = []
+    assert_sql(users.clone().filter(col("id").is_in([3i64, 7])), .Sqlite, "select * from `users` where `id` in (?, ?)", [.Integer(3), .Integer(7)])?
+    assert_sql(users.clone().filter(col("id").is_in(["a", "b"]).not()), .Sqlite, "select * from `users` where `id` not in (?, ?)", [.Text("a"), .Text("b")])?
+    assert_sql(users.clone().filter(col("id").is_in(none)), .Sqlite, "select * from `users` where 0 = 1", [])?
+    assert_sql(
+        users.clone().filter(col("id").is_not_in(none).and(col("active").eq(true)))
+        .Sqlite
+        "select * from `users` where 1 = 1 and `active` = ?"
+        [.Boolean(true)]
+    )?
+}
+
+test "between, like, dates and arithmetic compile for SQLite" {
+    let users = table("users")
+    assert_sql(
+        users.clone().filter(col("votes").between(1i64, col("max_votes")).and(col("age").between(18i64, 65i64).not()))
+        .Sqlite
+        "select * from `users` where `votes` between ? and `max_votes` and `age` not between ? and ?"
+        [.Integer(1), .Integer(18), .Integer(65)]
+    )?
+    assert_sql(
+        users.clone().filter(col("name").like("%tay%").and(col("email").like("%@spam%").not()))
+        .Sqlite
+        "select * from `users` where `name` like ? and `email` not like ?"
+        [.Text("%tay%"), .Text("%@spam%")]
+    )?
+    assert_sql(
+        users.clone().filter(col("created_at").date().eq("2024-02-29").and(col("created_at").day().eq(5i64)))
+        .Sqlite
+        "select * from `users` where strftime('%Y-%m-%d', `created_at`) = ? and cast(strftime('%d', `created_at`) as integer) = ?"
+        [.Text("2024-02-29"), .Integer(5)]
+    )?
+    assert_sql(
+        users.clone().filter(col("price").plus(1i64).times(col("quantity")).minus(col("tax").minus(2i64)).gt(0i64))
+        .Sqlite
+        "select * from `users` where (`price` + ?) * `quantity` - (`tax` - ?) > ?"
+        [.Integer(1), .Integer(2), .Integer(0)]
+    )?
+    let rate = 0.2f64
+    assert_sql(
+        users.clone().select([col("total").times(laravel.db.raw"1 - $rate").alias("net")])
+        .Sqlite
+        "select `total` * (1 - ?) as `net` from `users`"
+        [.Double(0.2)]
+    )?
+    let plan = table("plans").select(["name"]).filter(col("plans.id").eq(col("users.plan_id")))
+    assert_sql(
+        users.clone().filter(expr(plan).eq("Pro").and(expr(100i64).between(col("min_price"), col("max_price"))))
+        .Sqlite
+        "select * from `users` where (select `name` from `plans` where `plans`.`id` = `users`.`plan_id`) = ? and ? between `min_price` and `max_price`"
+        [.Text("Pro"), .Integer(100)]
+    )?
+}
+
+test "like and date parts follow each dialect" {
+    let query = table("users").filter(col("name").like("%tay%").and(col("created_at").date().eq("2024-02-29")).and(col("created_at").day().eq(5i64)))
+    let bindings: Vec<Value> = [.Text("%tay%"), .Text("2024-02-29"), .Integer(5)]
+    assert_sql(
+        query
+        .Postgres
+        r#"select * from "users" where "name"::text ilike $1 and "created_at"::date = $2 and extract(day from "created_at")::integer = $3"#
+        bindings
+    )?
+    assert_sql(
+        query
+        .MySql
+        "select * from `users` where `name` like ? and date(`created_at`) = ? and day(`created_at`) = ?"
+        bindings
+    )?
+}
+
+test "a case-sensitive like on SQLite needs a text pattern" {
+    let query = table("coupons").filter(col("code").like_case_sensitive(col("prefix")))
+    assert message_of(try query.to_sql(.Sqlite)) == "a case-sensitive `like` on SQLite needs a text pattern, not a column or SQL"
+    assert_sql(
+        table("coupons").filter(col("code").like_case_sensitive("S[%_*"))
+        .Sqlite
+        "select * from `coupons` where `code` glob ?"
+        [.Text("S[[]*?[*]")]
+    )?
+}
+
+test "a subquery's bindings follow their placeholders across clauses" {
+    let following = table("follows").select(["followed_id"]).filter(col("follower_id").eq(7i64))
+    let comments = table("comments").select(["post_id"]).filter(col("spam").eq(false))
+    let posts = table("posts")
+        .join("users", col("users.id").eq(col("posts.user_id")).and(col("users.kind").eq("author")))
+        .join(sub(comments, "c"), col("c.post_id").eq(col("posts.id")))
+        .filter(col("posts.user_id").is_in_query(following))
+        .filter(col("posts.votes").gt(10i64))
+        .group_by(["posts.id"])
+        .having(col("*").count().gt(2i64))
+    let query = union([posts, table("archived_posts").filter(col("year").eq(2020i64))]).order_by(col("votes").desc()).limit(5)
+    let expected = r#"(select * from "posts" inner join "users" on "users"."id" = "posts"."user_id" and "users"."kind" = $1 "#
+        .concat(r#"inner join (select "post_id" from "comments" where "spam" = $2) as "c" on "c"."post_id" = "posts"."id" "#)
+        .concat(r#"where "posts"."user_id" in (select "followed_id" from "follows" where "follower_id" = $3) and "posts"."votes" > $4 "#)
+        .concat(r#"group by "posts"."id" having count(*) > $5) "#)
+        .concat(r#"union (select * from "archived_posts" where "year" = $6) order by "votes" desc limit 5"#)
+    assert_sql(query, .Postgres, expected, [.Text("author"), .Boolean(false), .Integer(7), .Integer(10), .Integer(2), .Integer(2020)])?
+
+    assert_sql(
+        table(sub(table("users").filter(col("id").eq(1i64)), "u"))
+            .filter(exists(table("posts").filter(col("posts.user_id").eq(col("u.id")))).and(col("u.votes").gt(2i64)))
+        .Postgres
+        r#"select * from (select * from "users" where "id" = $1) as "u" where exists (select * from "posts" where "posts"."user_id" = "u"."id") and "u"."votes" > $2"#
+        [.Integer(1), .Integer(2)]
+    )?
+}
+
+test "raw SQL numbers PostgreSQL's placeholders in order" {
+    let factor = 2i64
+    let minimum = 100i64
+    let query = table("orders")
+        .select([sel("id"), laravel.db.raw"total * $factor".alias("doubled")])
+        .filter(col("region").eq("eu"))
+        .filter(laravel.db.raw"total * $factor > $minimum and status in (${list(["paid", "shipped"])})")
+        .filter(raw("tags ? 'gift'"))
+    assert_sql(
+        query
+        .Postgres
+        r#"select "id", total * $1 as "doubled" from "orders" where "region" = $2 and (total * $3 > $4 and status in ($5, $6)) and (tags ? 'gift')"#
+        [.Integer(2), .Text("eu"), .Integer(2), .Integer(100), .Text("paid"), .Text("shipped")]
+    )?
+    let none: Vec<str> = []
+    let empty = table("orders").filter(laravel.db.raw"status in (${list(none)})")
+    assert message_of(try empty.to_sql(.Postgres)) == "a list in raw SQL is empty"
+}
+
+test "raw SQL captures expressions" {
+    let pattern = "^t"
+    assert_sql(
+        table("users").filter(laravel.db.raw"${col("users.email")} regexp $pattern")
+        .Sqlite
+        "select * from `users` where `users`.`email` regexp ?"
+        [.Text("^t")]
+    )?
+    // Only an expression that an operator beside it could split gets parentheses.
+    let total = col("total").plus(1i64)
+    let half = raw("price / 2")
+    let active = col("active").eq(true)
+    let newest = table("users").select([raw("max(id)")])
+    let names = list([col("first"), col("last")])
+    assert_sql(
+        table("users").filter(laravel.db.raw"$total * 2 > $half and not $active and id < $newest and concat($names) <> ''")
+        .Sqlite
+        "select * from `users` where (`total` + ?) * 2 > (price / 2) and not (`active` = ?) and id < (select max(id) from `users`) and concat(`first`, `last`) <> ''"
+        [.Integer(1), .Boolean(true)]
+    )?
+}
+
+test "limits and offsets follow each dialect, and can be removed" {
+    let users = table("users")
+    assert_sql(users.clone().offset(5), .Sqlite, "select * from `users` limit -1 offset 5", [])?
+    assert_sql(users.clone().offset(5), .Postgres, r#"select * from "users" offset 5"#, [])?
+    assert_sql(users.clone().offset(5), .MySql, "select * from `users` limit 18446744073709551615 offset 5", [])?
+    assert_sql(users.clone().for_page(3, 15), .Sqlite, "select * from `users` limit 15 offset 30", [])?
+    let page = users.order_by("id").for_page(3, 15)
+    assert_sql(page.clone().without_limit(), .Sqlite, "select * from `users` order by `id` asc limit -1 offset 30", [])?
+    assert_sql(page.clone().without_offset(), .Sqlite, "select * from `users` order by `id` asc limit 15", [])?
+    assert_sql(page.clone().without_limit().without_offset(), .Sqlite, "select * from `users` order by `id` asc", [])?
+    assert_sql(page.clone().without_limit().limit(5), .Sqlite, "select * from `users` order by `id` asc limit 5 offset 30", [])?
+}
+
+test "locks follow each dialect, and SQLite omits them" {
+    let accounts = table("accounts").filter(col("id").eq(1i64))
+    let postgres = r#"select * from "accounts" where "id" = $1"#
+    let other = "select * from `accounts` where `id` = ?"
+    assert_sql(accounts.clone().lock_for_update(), .Postgres, postgres.concat(" for update"), [.Integer(1)])?
+    assert_sql(accounts.clone().shared_lock(), .Postgres, postgres.concat(" for share"), [.Integer(1)])?
+    assert_sql(accounts.clone().lock_for_update(), .MySql, other.concat(" for update"), [.Integer(1)])?
+    assert_sql(accounts.clone().shared_lock(), .MySql, other.concat(" lock in share mode"), [.Integer(1)])?
+    assert_sql(accounts.clone().lock_for_update(), .Sqlite, other, [.Integer(1)])?
+    assert_sql(accounts.clone().skip_locked(), .Postgres, postgres.concat(" for update skip locked"), [.Integer(1)])?
+    assert_sql(accounts.clone().skip_locked(), .MySql, other.concat(" for update skip locked"), [.Integer(1)])?
+    assert_sql(accounts.clone().skip_locked(), .Sqlite, other, [.Integer(1)])?
+    assert_sql(accounts.clone().shared_lock().no_wait(), .Postgres, postgres.concat(" for share nowait"), [.Integer(1)])?
+    assert_sql(accounts.clone().shared_lock().skip_locked(), .MySql, other.concat(" for share skip locked"), [.Integer(1)])?
+    assert_sql(accounts.clone().shared_lock().skip_locked(), .MariaDb, other.concat(" lock in share mode skip locked"), [.Integer(1)])?
+    assert_sql(
+        accounts.clone().lock_for_no_key_update().lock_only(["accounts"]).no_wait()
+        .Postgres
+        postgres.concat(r#" for no key update of "accounts" nowait"#)
+        [.Integer(1)]
+    )?
+    assert_sql(accounts.clone().lock_for_no_key_update(), .MySql, other.concat(" for update"), [.Integer(1)])?
+    assert_sql(accounts.clone().shared_lock().lock_only(["accounts", "users"]), .MySql, other.concat(" for share of `accounts`, `users`"), [.Integer(1)])?
+    assert_sql(accounts.clone().shared_lock().lock_only(["accounts"]), .MariaDb, other.concat(" lock in share mode"), [.Integer(1)])?
+    let both = union([accounts, table("accounts")]).lock_for_update()
+    assert message_of(try both.to_sql(.Postgres)) == "a query with a `union` can't lock rows"
+}
+
+test "unions follow each dialect" {
+    let one = table("users").select(["name"]).filter(col("id").eq(1i64))
+    let two = table("users").select(["name"]).filter(col("id").eq(2i64))
+    let member = "select * from (select `name` from `users` where `id` = ?)"
+    assert_sql(union([one.clone(), two.clone()]), .Sqlite, "$member union $member", [.Integer(1), .Integer(2)])?
+    assert_sql(
+        union_all([table("users").select(["name"]).order_by("id").limit(2), two.clone()]).order_by("name").limit(5)
+        .Sqlite
+        "select * from (select `name` from `users` order by `id` asc limit 2) union all $member order by `name` asc limit 5"
+        [.Integer(2)]
+    )?
+    assert_sql(
+        union([one.clone(), two.clone()]).filter(col("users.name").ne("Taylor"))
+        .Sqlite
+        "select * from ($member union $member) as `users` where `users`.`name` <> ?"
+        [.Integer(1), .Integer(2), .Text("Taylor")]
+    )?
+    let all = union_all([one, table("admins").select(["name"]).limit(3)]).order_by("name").limit(5)
+    assert_sql(
+        all
+        .Postgres
+        r#"(select "name" from "users" where "id" = $1) union all (select "name" from "admins" limit 3) order by "name" asc limit 5"#
+        [.Integer(1)]
+    )?
+    assert_sql(
+        all
+        .MySql
+        "(select `name` from `users` where `id` = ?) union all (select `name` from `admins` limit 3) order by `name` asc limit 5"
+        [.Integer(1)]
+    )?
+}
+
+test "identifiers escape quote characters" {
+    assert_sql(table(r#"we"ird"#).select([r#"a"b as c"d"#]), .Postgres, r#"select "a""b" as "c""d" from "we""ird""#, [])?
+    assert_sql(table("we`ird").select(["a`b as c`d"]), .MySql, "select `a``b` as `c``d` from `we``ird`", [])?
+    assert_sql(
+        table("users").order_by("name` desc; drop table users; --")
+        .Sqlite
+        "select * from `users` order by `name`` desc; drop table users; --` asc"
+        []
+    )?
+}
+
+test "directions parse from text in any case" {
+    assert Direction.parse("DESC")? == .Desc
+    assert Direction.parse("asc")? == .Asc
+    assert message_of(try Direction.parse("sideways")) == "The sort direction must be asc or desc."
+}

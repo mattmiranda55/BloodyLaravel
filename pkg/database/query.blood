@@ -1,0 +1,245 @@
+/// The query builder.
+namespace laravel.db
+
+/// A query built a clause at a time. It's an ordinary value: store it, return it, clone it. Nothing
+/// reaches the database until you call a method that needs `sql.Db`, such as [[Query.get]], and
+/// running a query leaves it as it was.
+pub struct Query {
+    pub source: Source
+    /// Whether it returns each different row once.
+    pub is_distinct: bool = false
+    /// The select list. Empty selects `*`.
+    pub columns: Vec<Selection> = []
+    pub joins: Vec<Join> = []
+    /// Every one of them has to hold.
+    pub filters: Vec<Condition> = []
+    pub groups: Vec<Expr> = []
+    pub havings: Vec<Condition> = []
+    pub orders: Vec<Order> = []
+    pub row_limit: Option<u64> = .None
+    pub row_offset: Option<u64> = .None
+    pub lock: Option<Lock> = .None
+}
+
+@derive(Copy, Eq, Show)
+pub enum JoinKind { Inner, Left, Right, Cross }
+
+/// A joined source and its condition.
+pub struct Join {
+    pub source: Source
+    pub kind: JoinKind
+    pub on: Condition
+}
+
+@derive(Copy, Eq, Show)
+pub enum LockStrength { Update, NoKeyUpdate, Share }
+
+/// What a query does about rows another transaction has locked.
+@derive(Copy, Eq, Show)
+pub enum LockWait { Block, Fail, SkipLocked }
+
+/// The lock a query takes on the rows it reads.
+@derive(Eq, Show)
+pub struct Lock {
+    pub strength: LockStrength
+    pub wait: LockWait = .Block
+    pub tables: Vec<str> = []
+}
+
+/// Starts a query on a table: `table("users")`, `table("users as u")`, or `table(sub(query, "u"))`.
+pub fn table<T: IntoSource>(source: T) -> Query { Query { source: T.into_source(source) } }
+
+/// The rows of every query, without duplicates. Clauses you add apply to the combined rows.
+pub fn union(queries: [Query]) -> Query { combine(queries, false) }
+
+/// The rows of every query, duplicates included.
+pub fn union_all(queries: [Query]) -> Query { combine(queries, true) }
+
+priv fn combine(queries: [Query], all: bool) -> Query {
+    let out: Vec<Query> = []
+    for q in queries { out.push(q.clone()) }
+    Query { source: .Union { all, queries: out } }
+}
+
+/// The columns to return, in place of any before: `select(["id", "name as author"])`.
+pub fn Query.select<T: IntoSelection>(move q: Query, columns: [T]) -> Query {
+    q.columns = []
+    for c in columns { q.columns.push(T.into_selection(c)) }
+    q
+}
+
+/// More columns to return. Adding a subquery to a query that selects nothing keeps the columns of
+/// its table.
+pub fn Query.add_select<T: IntoSelection>(move q: Query, columns: [T]) -> Query {
+    let added: Vec<Selection> = []
+    let subquery = false
+    for c in columns {
+        let selection = T.into_selection(c)
+        if selection.expr is .Subquery(_) { subquery = true }
+        added.push(selection)
+    }
+    if q.columns.is_empty() && subquery {
+        let every = match q.source.qualifier() {
+            .Some(table) => col("$table.*")
+            .None => col("*")
+        }
+        q.columns.push(Selection { expr: every })
+    }
+    for selection in added { q.columns.push(selection.clone()) }
+    q
+}
+
+/// Returns each different row once.
+pub fn Query.distinct(move q: Query) -> Query { q.is_distinct = true; q }
+
+/// Joins the rows of `source` that match the condition.
+pub fn Query.join<S: IntoSource, C: IntoCondition>(move q: Query, source: S, on: C) -> Query {
+    q.push_join(S.into_source(source), .Inner, condition(on))
+}
+
+/// [[Query.join]] that keeps the rows of this query that match nothing.
+pub fn Query.left_join<S: IntoSource, C: IntoCondition>(move q: Query, source: S, on: C) -> Query {
+    q.push_join(S.into_source(source), .Left, condition(on))
+}
+
+/// [[Query.join]] that keeps the rows of `source` that match nothing.
+pub fn Query.right_join<S: IntoSource, C: IntoCondition>(move q: Query, source: S, on: C) -> Query {
+    q.push_join(S.into_source(source), .Right, condition(on))
+}
+
+/// Joins every row of `source` to every row of this query.
+pub fn Query.cross_join<S: IntoSource>(move q: Query, source: S) -> Query {
+    q.push_join(S.into_source(source), .Cross, always())
+}
+
+priv fn Query.push_join(move q: Query, move source: Source, kind: JoinKind, move on: Condition) -> Query {
+    q.joins.push(Join { source, kind, on })
+    q
+}
+
+/// Only the rows that match, as well as any filter before: `filter(col("votes").gt(100i64))`. An
+/// `or` inside one filter never escapes it. `None` adds nothing.
+pub fn Query.filter<T: IntoCondition>(move q: Query, condition: T) -> Query {
+    if T.into_condition(condition) is .Some(c) { q.filters.push(c.clone()) }
+    q
+}
+
+/// Groups the rows that share `columns`.
+pub fn Query.group_by<T: IntoColumn>(move q: Query, columns: [T]) -> Query {
+    for c in columns { q.groups.push(T.into_column(c)) }
+    q
+}
+
+/// Only the groups that match.
+pub fn Query.having<T: IntoCondition>(move q: Query, condition: T) -> Query {
+    if T.into_condition(condition) is .Some(c) { q.havings.push(c.clone()) }
+    q
+}
+
+/// Orders by a column or expression, after any ordering before.
+pub fn Query.order_by<T: IntoOrder>(move q: Query, order: T) -> Query {
+    q.orders.push(T.into_order(order))
+    q
+}
+
+/// Newest first by a date column.
+pub fn Query.latest<T: IntoColumn>(move q: Query, column: T) -> Query { q.order_by(T.into_column(column).desc()) }
+
+/// Oldest first by a date column.
+pub fn Query.oldest<T: IntoColumn>(move q: Query, column: T) -> Query { q.order_by(T.into_column(column).asc()) }
+
+/// Orders rows by the position their value has in `values`. Rows with another value come last.
+pub fn Query.in_order_of<C: IntoColumn, T: IntoExpr>(move q: Query, column: C, values: [T]) -> Query {
+    let matches: Vec<Condition> = []
+    for v in values { matches.push(C.into_column(column).eq(v)) }
+    if !matches.is_empty() { q.orders.push(Expr.Sequence(matches).asc()) }
+    q
+}
+
+/// Removes every ordering.
+pub fn Query.unordered(move q: Query) -> Query { q.orders = []; q }
+
+/// At most this many rows.
+pub fn Query.limit(move q: Query, limit: u64) -> Query { q.row_limit = .Some(limit); q }
+
+/// Skips this many rows.
+pub fn Query.offset(move q: Query, offset: u64) -> Query { q.row_offset = .Some(offset); q }
+
+/// Removes the limit.
+pub fn Query.without_limit(move q: Query) -> Query { q.row_limit = .None; q }
+
+/// Removes the offset.
+pub fn Query.without_offset(move q: Query) -> Query { q.row_offset = .None; q }
+
+/// The rows of page `page`, counted from 1.
+pub fn Query.for_page(move q: Query, page: u64, per_page: u64) -> Query {
+    let before = if page > 1 { page - 1 } else { 0 }
+    q.offset(std.u64.saturating_mul(before, per_page)).limit(per_page)
+}
+
+/// Locks the rows until the transaction ends, so no other one changes or locks them.
+pub fn Query.lock_for_update(move q: Query) -> Query { q.locked(.Update) }
+
+/// [[Query.lock_for_update]] that still lets other rows refer to these, on PostgreSQL.
+pub fn Query.lock_for_no_key_update(move q: Query) -> Query { q.locked(.NoKeyUpdate) }
+
+/// Lets other transactions read the rows, but not change them, until this one ends.
+pub fn Query.shared_lock(move q: Query) -> Query { q.locked(.Share) }
+
+/// Locks only the rows of these tables or aliases. MariaDB locks them all.
+pub fn Query.lock_only(move q: Query, tables: [str]) -> Query {
+    let lock = q.current_lock()
+    lock.tables = []
+    for t in tables { lock.tables.push(t.clone()) }
+    q.lock = .Some(lock)
+    q
+}
+
+/// Leaves out rows that another transaction has locked.
+pub fn Query.skip_locked(move q: Query) -> Query {
+    q.lock = .Some(Lock { wait: .SkipLocked, ..q.current_lock() })
+    q
+}
+
+/// Fails at once when another transaction has locked a row.
+pub fn Query.no_wait(move q: Query) -> Query {
+    q.lock = .Some(Lock { wait: .Fail, ..q.current_lock() })
+    q
+}
+
+priv fn Query.locked(move q: Query, strength: LockStrength) -> Query { q.lock = .Some(Lock { strength }); q }
+
+priv fn Query.current_lock(q: Query) -> Lock {
+    match q.lock {
+        .Some(lock) => lock.clone()
+        .None => Lock { strength: .Update }
+    }
+}
+
+/// Only rows whose embedding is at least `min_similarity` like this one, the closest first.
+pub fn Query.similar_to<C: IntoColumn>(move q: Query, column: C, embedding: [f32], min_similarity: f64) -> Query {
+    let distance = C.into_column(column).cosine_distance(embedding)
+    q.filter(distance.clone().le(1.0 - min_similarity)).order_by(distance)
+}
+
+/// Adds clauses when `condition` holds: `when(admin, { move q => q.filter(..) })`.
+pub fn Query.when(move q: Query, condition: bool, clauses: |move Query| -> Query from { clauses }) -> Query {
+    if condition { clauses(move q) } else { q }
+}
+
+/// Adds clauses that use a value, when there is one.
+pub fn Query.when_some<T>(move q: Query, value: Option<T>, clauses: |move Query, T| -> Query from { clauses }) -> Query {
+    match value {
+        .Some(v) => clauses(move q, v)
+        .None => q
+    }
+}
+
+/// Names the query's value in a select list.
+pub fn Query.alias(q: Query, alias: str) -> Selection { Expr.Subquery(q.clone()).alias(alias) }
+
+/// Orders by the query's value, lowest first.
+pub fn Query.asc(q: Query) -> Order { Expr.Subquery(q.clone()).asc() }
+
+/// Orders by the query's value, highest first.
+pub fn Query.desc(q: Query) -> Order { Expr.Subquery(q.clone()).desc() }

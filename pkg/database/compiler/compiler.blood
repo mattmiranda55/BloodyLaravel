@@ -1,0 +1,209 @@
+/// The compiler that turns queries into SQL and bindings. Each difference between databases is a
+/// `match` on the driver.
+namespace laravel.db.compiler
+
+/// A statement being written.
+pub struct Compiler {
+    pub driver: laravel.db.Driver
+    pub text: str = ""
+    pub bindings: Vec<laravel.db.Value> = []
+}
+
+/// What surrounds a condition, which decides whether it needs parentheses.
+@derive(Copy, Eq)
+pub enum Group { Top, And, Or }
+
+/// An empty statement for `driver`.
+pub fn Compiler.new(driver: laravel.db.Driver) -> Compiler { Compiler { driver } }
+
+/// `select exists(..)` for the query.
+pub fn exists_sql(driver: laravel.db.Driver, q: laravel.db.Query) -> laravel.db.Sql fails { laravel.Error } {
+    let c = Compiler { driver }
+    c.push("select exists(")
+    c.select(q)?
+    c.push(") as ")
+    c.name("exists")
+    c.finish()
+}
+
+/// The statement, once everything is written.
+pub fn Compiler.finish(move c: Compiler) -> laravel.db.Sql { laravel.db.Sql { text: c.text, bindings: c.bindings } }
+
+pub fn Compiler.push(mut c: Compiler, text: str) { c.text.push(text) }
+
+/// Adds `separator` before every item but the first.
+pub fn Compiler.separate(mut c: Compiler, index: u64, separator: str) {
+    if index > 0 { c.text.push(separator) }
+}
+
+pub fn Compiler.name(mut c: Compiler, name: str) { laravel.db.push_quoted(mut c.text, c.driver, name) }
+
+pub fn Compiler.bind(mut c: Compiler, move value: laravel.db.Value) {
+    c.bindings.push(value)
+    if c.driver is .Postgres { c.text.push("$$${c.bindings.len()}") } else { c.text.push("?") }
+}
+
+priv fn refuse(message: str) -> laravel.Error { laravel.Error.msg(message) }
+
+pub fn Compiler.select(mut c: Compiler, q: laravel.db.Query) fails { laravel.Error } {
+    let as_union = false
+    if q.source is .Union { all, queries } {
+        if q.lock is .Some(_) { fail refuse("a query with a `union` can't lock rows") }
+        if only_reads(q) {
+            as_union = true
+            c.union(all, queries)?
+        }
+    }
+    if !as_union { c.select_body(q)? }
+    c.order_by(q.orders, as_union)?
+    c.limit_offset(q.row_limit, q.row_offset)
+    if q.lock is .Some(lock) { c.lock(lock) }
+}
+
+pub fn Compiler.union(mut c: Compiler, all: bool, queries: Vec<laravel.db.Query>) fails { laravel.Error } {
+    if queries.is_empty() { fail refuse("a `union` needs at least one query") }
+    for i in 0..queries.len() {
+        c.separate(i, if all { " union all " } else { " union " })
+        if c.driver is .Sqlite { c.push("select * from ") }
+        c.subselect(queries[i])?
+    }
+}
+
+/// The query in parentheses.
+pub fn Compiler.subselect(mut c: Compiler, q: laravel.db.Query) fails { laravel.Error } {
+    c.push("(")
+    c.select(q)?
+    c.push(")")
+}
+
+pub fn Compiler.select_body(mut c: Compiler, q: laravel.db.Query) fails { laravel.Error } {
+    c.push(if q.is_distinct { "select distinct " } else { "select " })
+    if q.columns.is_empty() { c.push("*") }
+    for i in 0..q.columns.len() {
+        c.separate(i, ", ")
+        c.expr(q.columns[i].expr)?
+        if q.columns[i].alias is .Some(alias) {
+            c.push(" as ")
+            c.name(alias)
+        }
+    }
+    c.push(" from ")
+    c.source(q.source)?
+    for join in q.joins {
+        c.push(match join.kind {
+            .Inner => " inner join "
+            .Left => " left join "
+            .Right => " right join "
+            .Cross => " cross join "
+        })
+        c.source(join.source)?
+        if !(join.kind is .Cross) {
+            c.push(" on ")
+            c.condition(join.on, .Top)?
+        }
+    }
+    c.filter(" where ", q.filters)?
+    if !q.groups.is_empty() {
+        c.push(" group by ")
+        c.list(q.groups)?
+    }
+    c.filter(" having ", q.havings)?
+}
+
+pub fn Compiler.order_by(mut c: Compiler, orders: Vec<laravel.db.Order>, as_union: bool) fails { laravel.Error } {
+    for i in 0..orders.len() {
+        c.push(if i == 0 { " order by " } else { ", " })
+        let by = orders[i].expr
+        let distance = by is .CosineDistance { .. }
+        if distance && c.driver is .MariaDb {
+            c.expr(by)?
+            c.push(" is null, ")
+        }
+        match by {
+            // The rows of a union have no table to qualify a column with.
+            .Column(column) if as_union => c.name_or_star(column.name)
+            _ => c.expr(by)?
+        }
+        c.push(if orders[i].direction is .Asc { " asc" } else { " desc" })
+        if distance && c.driver is .Postgres { c.push(" nulls last") }
+    }
+}
+
+pub fn Compiler.limit_offset(mut c: Compiler, limit: Option<u64>, offset: Option<u64>) {
+    if limit is .Some(n) {
+        c.push(" limit $n")
+    } else if offset is .Some(_) {
+        match c.driver {
+            .Postgres => {}
+            .Sqlite => c.push(" limit -1")
+            .MySql | .MariaDb => c.push(" limit 18446744073709551615")
+        }
+    }
+    if offset is .Some(n) { c.push(" offset $n") }
+}
+
+pub fn Compiler.lock(mut c: Compiler, lock: laravel.db.Lock) {
+    let named = !lock.tables.is_empty() && !(c.driver is .MariaDb)
+    let plain = lock.wait is .Block && !named
+    let share = lock.strength is .Share
+    match c.driver {
+        .Sqlite => return
+        .Postgres => c.push(match lock.strength {
+            .Update => " for update"
+            .NoKeyUpdate => " for no key update"
+            .Share => " for share"
+        })
+        .MySql => c.push(if !share { " for update" } else if plain { " lock in share mode" } else { " for share" })
+        .MariaDb => c.push(if share { " lock in share mode" } else { " for update" })
+    }
+    if named {
+        for i in 0..lock.tables.len() {
+            c.push(if i == 0 { " of " } else { ", " })
+            c.name(lock.tables[i])
+        }
+    }
+    match lock.wait {
+        .Block => {}
+        .Fail => c.push(" nowait")
+        .SkipLocked => c.push(" skip locked")
+    }
+}
+
+pub fn Compiler.source(mut c: Compiler, source: laravel.db.Source) fails { laravel.Error } {
+    match source {
+        .Table { name, alias } => {
+            c.push(name.quoted(c.driver))
+            if alias is .Some(alias) {
+                c.push(" as ")
+                c.name(alias)
+            }
+        }
+        .Subquery { query, alias } => {
+            c.subselect(query)?
+            c.push(" as ")
+            c.name(alias)
+        }
+        .Union { all, queries } => {
+            c.push("(")
+            c.union(all, queries)?
+            c.push(") as ")
+            c.name(laravel.db.union_alias(queries))
+        }
+        .Raw(raw) => c.raw(raw)?
+    }
+}
+
+pub fn Compiler.filter(mut c: Compiler, keyword: str, conditions: Vec<laravel.db.Condition>) fails { laravel.Error } {
+    if conditions.is_empty() { return }
+    c.push(keyword)
+    let group: Group = if conditions.len() == 1 { .Top } else { .And }
+    for i in 0..conditions.len() {
+        c.separate(i, " and ")
+        c.condition(conditions[i], group)?
+    }
+}
+
+/// Whether the query only reads its source, so a union needs no wrapping select.
+priv fn only_reads(q: laravel.db.Query) -> bool {
+    !q.is_distinct && q.columns.is_empty() && q.joins.is_empty() && q.filters.is_empty() && q.groups.is_empty() && q.havings.is_empty()
+}

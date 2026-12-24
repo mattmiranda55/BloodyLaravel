@@ -1,0 +1,91 @@
+/// Column names, and the paths into JSON columns that follow them.
+namespace laravel.db
+
+/// A column, with the table or alias that qualifies it. A `name` of `*` is every column.
+@derive(Eq, Show)
+pub struct ColumnRef {
+    pub qualifiers: Vec<str> = []
+    pub name: str
+}
+
+/// One step into a JSON document: a key of an object, or an index of an array.
+@derive(Eq, Show)
+pub enum JsonKey { Key(str), Index(u64) }
+
+/// What a name such as `users.email` or `options->theme` refers to.
+@derive(Eq, Show)
+pub enum Target {
+    Column(ColumnRef)
+    Json { column: ColumnRef, keys: Vec<JsonKey> }
+}
+
+/// Reads `users.options->languages[0]`: dots qualify the column, `->` goes to a key, and `[n]` goes
+/// to an array element.
+pub fn Target.parse(text: str) -> Target {
+    let arrow = std.text.find(text, "->") ?? text.len
+    let column = ColumnRef.parse(text[0..arrow])
+    let keys: Vec<JsonKey> = []
+    let from = arrow
+    while from < text.len {
+        let start = from + 2
+        let end = std.text.find_from(text, "->", start) ?? text.len
+        push_keys(mut keys, text[start..end].clone())
+        from = end
+    }
+    if keys.is_empty() || column.is_star() { .Column(column) } else { .Json { column, keys } }
+}
+
+/// The column that the target is, or that holds the JSON document.
+pub fn Target.column(t: Target) -> ColumnRef {
+    match t {
+        .Column(column) => column.clone()
+        .Json { column, .. } => column.clone()
+    }
+}
+
+priv fn ColumnRef.parse(text: str) -> ColumnRef {
+    let qualifiers: Vec<str> = []
+    let from: u64 = 0
+    loop {
+        let dot = std.text.find_from(text, ".", from) ?? text.len
+        if dot == text.len { break }
+        qualifiers.push(text[from..dot].clone())
+        from = dot + 1
+    }
+    ColumnRef { qualifiers, name: text[from..text.len].clone() }
+}
+
+/// Whether this is `*`.
+pub fn ColumnRef.is_star(c: ColumnRef) -> bool { c.name == "*" }
+
+/// Adds the keys of one segment: `tags[0]` is the key `tags` and the index 0. A segment with
+/// anything else in brackets is one key, which the compiler then refuses.
+priv fn push_keys(mut keys: Vec<JsonKey>, segment: str) {
+    let bracket = std.text.find(segment, "[") ?? segment.len
+    let found: Vec<JsonKey> = []
+    if bracket > 0 { found.push(.Key(segment[0..bracket].clone())) }
+    let at = bracket
+    while at < segment.len && std.text.byte(segment, at) == '[' {
+        let close = std.text.find_from(segment, "]", at) ?? 0
+        if close == 0 { break }
+        let digits = segment[at + 1..close]
+        let index: Option<u64> = try { .Some(std.text.parse_u64(digits)?) } catch { std.Malformed | std.Overflow => .None }
+        let .Some(index) = index else { break }
+        found.push(.Index(index))
+        at = close + 1
+    }
+    if found.is_empty() || at < segment.len {
+        keys.push(.Key(segment.clone()))
+    } else {
+        for key in found { keys.push(key.clone()) }
+    }
+}
+
+/// Splits `users as u` into the name and its alias. `as` is found in either case.
+priv fn split_alias(text: str) -> (str, Option<str>) {
+    let lower = std.text.ascii_lower_str(text)
+    match std.text.rfind(lower, " as ") catch { std.NotFound => std.u64.MAX } {
+        std.u64.MAX => (std.text.trim(text), .None)
+        at => (std.text.trim(text[0..at]), .Some(std.text.trim(text[at + 4..text.len])))
+    }
+}

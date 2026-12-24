@@ -13,10 +13,10 @@ pub enum Value {
     Double(f64)
     Text(str)
     Binary(Vec<u8>)
-    Date(std.time.Date)
-    Time(std.time.TimeOfDay)
-    DateTime(std.time.DateTime)
-    Timestamp(std.time.Timestamp)
+    Date(laravel.time.Date)
+    Time(laravel.time.Time)
+    DateTime(laravel.time.DateTime)
+    Timestamp(laravel.time.Timestamp)
     Decimal(decimal.Decimal)
     /// An encoded JSON document.
     Json(str)
@@ -53,6 +53,19 @@ pub fn binary(bytes: [u8]) -> Value {
     .Binary(out)
 }
 
+/// The value a parameter of another package holds.
+pub fn Value.of(v: sql.Val) -> Value fails { laravel.Error } {
+    match v {
+        .Null => .Null
+        .Bool(b) => .Boolean(b)
+        .Int(n) => .Integer(n)
+        .Real(n) => .Double(n)
+        .Text(s) => .Text(s.clone())
+        .Bytes(b) => .Binary(b.clone())
+        .Ext { binary, bytes, .. } => if binary { fail laravel.Error.msg("can't bind a value in PostgreSQL's binary format") } else { .Text(std.text.from_utf8_lossy(bytes)) }
+    }
+}
+
 /// The value as `driver` receives it.
 pub fn Value.to_val(v: Value, driver: Driver) -> sql.Val fails { laravel.Error } {
     match v {
@@ -63,10 +76,10 @@ pub fn Value.to_val(v: Value, driver: Driver) -> sql.Val fails { laravel.Error }
         .Double(n) => .Real(n)
         .Text(s) => .Text(s.clone())
         .Binary(b) => .Bytes(b.clone())
-        .Date(d) => typed(driver, PG_DATE, std.time.format_date(d))
-        .Time(t) => typed(driver, PG_TIME, time_text(t))
-        .DateTime(d) => typed(driver, PG_TIMESTAMP, datetime_text(d))
-        .Timestamp(t) => if driver.is_mysql_family() { .Text(datetime_text(std.time.utc(t))) } else { typed(driver, PG_TIMESTAMPTZ, timestamp_text(t)) }
+        .Date(d) => typed(driver, PG_DATE, "$d")
+        .Time(t) => typed(driver, PG_TIME, t.to_sql())
+        .DateTime(d) => typed(driver, PG_TIMESTAMP, d.to_sql())
+        .Timestamp(t) => if driver.is_mysql_family() { .Text(t.to_sql().replace("T", " ").replace("+00:00", "")) } else { typed(driver, PG_TIMESTAMPTZ, t.to_sql()) }
         .Decimal(d) => typed(driver, PG_NUMERIC, d.to_str())
         .Json(s) => .Text(s.clone())
         .Uuid(u) => typed(driver, PG_UUID, u.text())
@@ -92,10 +105,10 @@ pub fn Value.to_json(v: Value) -> str {
         .Double(n) => std.json.encode(n)
         .Text(s) => std.json.encode(s)
         .Binary(b) => std.json.encode(b)
-        .Date(d) => std.json.encode(std.time.format_date(d))
-        .Time(t) => std.json.encode(time_text(t))
-        .DateTime(d) => std.json.encode(std.text.replace(datetime_text(d), " ", "T"))
-        .Timestamp(t) => std.json.encode(std.time.format_rfc3339(t))
+        .Date(d) => std.json.encode(d)
+        .Time(t) => std.json.encode(t)
+        .DateTime(d) => std.json.encode(d)
+        .Timestamp(t) => std.json.encode(t)
         .Decimal(d) => d.to_str()
         .Json(s) => s.clone()
         .Uuid(u) => std.json.encode(u.text())

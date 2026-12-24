@@ -1,0 +1,269 @@
+/// The columns, values and expressions that you pass to a query.
+namespace laravel.db
+
+/// Part of a statement that has a value. Start one with [[col]] or [[expr]].
+pub enum Expr {
+    Column(ColumnRef)
+    /// Text or a scalar read from inside a JSON column.
+    Json { column: ColumnRef, keys: Vec<JsonKey> }
+    Value(Value)
+    /// The value an upsert tried to insert.
+    Excluded(str)
+    Binary { left: Expr, operator: Arithmetic, right: Expr }
+    DatePart { part: DatePart, of: Expr }
+    Aggregate { function: Aggregate, of: Expr }
+    Subquery(Query)
+    Condition(Condition)
+    JsonLength(Expr)
+    Relevance(Search)
+    Null
+    Vector(Vec<f32>)
+    CosineDistance { left: Expr, right: Expr }
+    Random
+    /// The position of the first condition that holds, for [[Query.in_order_of]].
+    Sequence(Vec<Condition>)
+    RowNumber { partition: Vec<Expr>, order: Vec<Order> }
+    Raw(Raw)
+    /// Items with commas between them, for [[list]].
+    List(Vec<Expr>)
+}
+
+@derive(Copy, Eq, Show)
+pub enum Arithmetic { Add, Subtract, Multiply, Divide, Remainder }
+
+@derive(Copy, Eq, Show)
+pub enum DatePart { Date, Time, Year, Month, Day }
+
+@derive(Copy, Eq, Show)
+pub enum Aggregate { Count, CountDistinct, Sum, SumOrZero, Avg, Min, Max }
+
+@derive(Copy, Eq, Show)
+pub enum Operator { Eq, Ne, Lt, Le, Gt, Ge }
+
+@derive(Copy, Eq, Show)
+pub enum Direction { Asc, Desc }
+
+/// Reads `asc` or `desc` in any case, such as from a query string.
+pub fn Direction.parse(text: str) -> Direction fails { laravel.Error } {
+    if std.text.eq_ignore_ascii_case(text, "asc") { return .Asc }
+    if std.text.eq_ignore_ascii_case(text, "desc") { return .Desc }
+    fail laravel.abort_with(400, "The sort direction must be asc or desc.")
+}
+
+/// A column: `col("votes")`, `col("users.email")`, `col("options->theme")`, or `col("*")`.
+pub fn col(name: str) -> Expr { Expr.from_target(Target.parse(name)) }
+
+/// The column, or the value inside a JSON column, that `target` names.
+pub fn Expr.from_target(move target: Target) -> Expr {
+    match move target {
+        .Column(column) => .Column(column)
+        .Json { column, keys } => .Json { column, keys }
+    }
+}
+
+/// A column of `table`, whatever characters its name has.
+pub fn column_of(table: str, column: str) -> Expr {
+    .Column(ColumnRef { qualifiers: [table.clone()], name: column.clone() })
+}
+
+/// A value, a subquery or raw SQL as an expression, to put it on the left of a comparison:
+/// `expr(plan).eq("Pro")`.
+pub fn expr<T: IntoExpr>(value: T) -> Expr { T.into_expr(value) }
+
+/// A value of any type that binds to a SQL parameter.
+pub fn bind<T: sql.ToVal>(value: T) -> Expr fails { laravel.Error } {
+    let val = sql.ToVal.to_val<T>(value) catch { e => fail laravel.Error.from_show(e) }
+    .Value(Value.of(val)?)
+}
+
+/// An embedding to store or to compare with [[Expr.cosine_distance]].
+pub fn vector(embedding: [f32]) -> Expr {
+    let out: Vec<f32> = []
+    for x in embedding { out.push(x) }
+    .Vector(out)
+}
+
+/// A random number, to order rows randomly.
+pub fn random() -> Expr { .Random }
+
+/// The value an upsert tried to insert into `column`.
+pub fn excluded(column: str) -> Expr { .Excluded(column.clone()) }
+
+/// `row_number()` over each group of rows that share `partition`.
+pub fn row_number(move partition: Vec<Expr>, move order: Vec<Order>) -> Expr { .RowNumber { partition, order } }
+
+/// Whether this is `NULL` itself.
+pub fn Expr.is_null_value(e: Expr) -> bool { e is .Null | .Value(.Null) }
+
+/// `=`, or `is null` when `other` is `None`.
+pub fn Expr.eq<T: IntoExpr>(move e: Expr, other: T) -> Condition { compare(move e, .Eq, T.into_expr(other)) }
+
+/// [[Expr.eq]] when there is a value, and no condition when there is none.
+pub fn Expr.eq_if_some<T: IntoExpr>(move e: Expr, value: Option<T>) -> Option<Condition> {
+    match value {
+        .Some(v) => .Some(compare(move e, .Eq, T.into_expr(v)))
+        .None => .None
+    }
+}
+
+/// `<>`, or `is not null` when `other` is `None`.
+pub fn Expr.ne<T: IntoExpr>(move e: Expr, other: T) -> Condition { compare(move e, .Ne, T.into_expr(other)) }
+/// `<`
+pub fn Expr.lt<T: IntoExpr>(move e: Expr, other: T) -> Condition { compare(move e, .Lt, T.into_expr(other)) }
+/// `<=`
+pub fn Expr.le<T: IntoExpr>(move e: Expr, other: T) -> Condition { compare(move e, .Le, T.into_expr(other)) }
+/// `>`
+pub fn Expr.gt<T: IntoExpr>(move e: Expr, other: T) -> Condition { compare(move e, .Gt, T.into_expr(other)) }
+/// `>=`
+pub fn Expr.ge<T: IntoExpr>(move e: Expr, other: T) -> Condition { compare(move e, .Ge, T.into_expr(other)) }
+
+/// `left` compared with `right`. Equality with `NULL` is written `is null`.
+pub fn compare(move left: Expr, operator: Operator, move right: Expr) -> Condition {
+    if right.is_null_value() {
+        if operator is .Eq { return .Null(left) }
+        if operator is .Ne { return .Not(.Null(left)) }
+    }
+    .Compare { left, operator, right }
+}
+
+/// `in (...)`. An empty list matches no rows.
+pub fn Expr.is_in<T: IntoExpr>(move e: Expr, values: [T]) -> Condition {
+    let items: Vec<Expr> = []
+    for v in values { items.push(T.into_expr(v)) }
+    .In { expr: e, list: items }
+}
+
+/// `not in (...)`. An empty list matches every row.
+pub fn Expr.is_not_in<T: IntoExpr>(move e: Expr, values: [T]) -> Condition { e.is_in(values).not() }
+
+/// `in` the rows of a query that selects one column.
+pub fn Expr.is_in_query(move e: Expr, query: Query) -> Condition { .InQuery { expr: e, query: query.clone() } }
+
+/// `not in` the rows of a query that selects one column.
+pub fn Expr.is_not_in_query(move e: Expr, query: Query) -> Condition { e.is_in_query(query).not() }
+
+/// `is null`
+pub fn Expr.is_null(move e: Expr) -> Condition { .Null(e) }
+
+/// `is not null`
+pub fn Expr.is_not_null(move e: Expr) -> Condition { .Not(.Null(e)) }
+
+/// Like [[Expr.ne]], but `NULL` is a value of its own, distinct from every other.
+pub fn Expr.is_distinct_from<T: IntoExpr>(move e: Expr, other: T) -> Condition {
+    .Distinct { left: e, right: T.into_expr(other) }
+}
+
+/// `between`, both bounds included.
+pub fn Expr.between<L: IntoExpr, H: IntoExpr>(move e: Expr, low: L, high: H) -> Condition {
+    .Between { expr: e, low: L.into_expr(low), high: H.into_expr(high) }
+}
+
+/// Matches a pattern where `%` is any text and `_` any character, ignoring case with each
+/// database's defaults.
+pub fn Expr.like<T: IntoExpr>(move e: Expr, pattern: T) -> Condition {
+    .Like { expr: e, pattern: T.into_expr(pattern), escaped: false, case_sensitive: false }
+}
+
+/// [[Expr.like]] that tells case apart on every database. On SQLite the pattern must be text.
+pub fn Expr.like_case_sensitive<T: IntoExpr>(move e: Expr, pattern: T) -> Condition {
+    .Like { expr: e, pattern: T.into_expr(pattern), escaped: false, case_sensitive: true }
+}
+
+/// Matches text that starts with `text`, whose `%` and `_` are ordinary characters.
+pub fn Expr.starts_with(move e: Expr, text: str) -> Condition { e.like_text("", text, "%") }
+
+/// Matches text that ends with `text`.
+pub fn Expr.ends_with(move e: Expr, text: str) -> Condition { e.like_text("%", text, "") }
+
+/// Matches text that has `text` in it.
+pub fn Expr.contains(move e: Expr, text: str) -> Condition { e.like_text("%", text, "%") }
+
+/// [[Expr.contains]] when there is text, and no condition when there is none.
+pub fn Expr.contains_if_some(move e: Expr, text: Option<str>) -> Option<Condition> {
+    match text {
+        .Some(part) => .Some(e.contains(part))
+        .None => .None
+    }
+}
+
+/// `like` with `text` escaped between `prefix` and `suffix`, which may have wildcards.
+pub fn Expr.like_text(move e: Expr, prefix: str, text: str, suffix: str) -> Condition {
+    let pattern = prefix.clone()
+    pattern.push(text.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_"))
+    pattern.push(suffix)
+    .Like { expr: e, pattern: .Value(.Text(pattern)), escaped: true, case_sensitive: false }
+}
+
+/// Whether a JSON document or array contains a value, or every element of a [[json_list]].
+pub fn Expr.json_contains<T: IntoExpr>(move e: Expr, value: T) -> Condition {
+    .JsonContains { expr: e, value: T.into_expr(value) }
+}
+
+/// Whether a JSON path exists, even when it holds null: `col("options->theme").json_has_key()`.
+pub fn Expr.json_has_key(move e: Expr) -> Condition { .JsonHasKey(e) }
+
+/// The length of a JSON array.
+pub fn Expr.json_length(move e: Expr) -> Expr { .JsonLength(e) }
+
+/// How far apart two embeddings point, from 0 (the same way) to 2 (opposite ways).
+pub fn Expr.cosine_distance(move e: Expr, embedding: [f32]) -> Expr {
+    .CosineDistance { left: e, right: vector(embedding) }
+}
+
+/// The date of a timestamp.
+pub fn Expr.date(move e: Expr) -> Expr { .DatePart { part: .Date, of: e } }
+/// The time of day of a timestamp.
+pub fn Expr.time(move e: Expr) -> Expr { .DatePart { part: .Time, of: e } }
+/// The year of a date.
+pub fn Expr.year(move e: Expr) -> Expr { .DatePart { part: .Year, of: e } }
+/// The month of a date, from 1 to 12.
+pub fn Expr.month(move e: Expr) -> Expr { .DatePart { part: .Month, of: e } }
+/// The day of the month of a date.
+pub fn Expr.day(move e: Expr) -> Expr { .DatePart { part: .Day, of: e } }
+
+/// Before now, by the clock in scope.
+pub fn Expr.is_past(move e: Expr) -> Condition needs { std.sys.Clock } { e.lt(laravel.now()) }
+/// After now, by the clock in scope.
+pub fn Expr.is_future(move e: Expr) -> Condition needs { std.sys.Clock } { e.gt(laravel.now()) }
+/// Today, in UTC.
+pub fn Expr.is_today(move e: Expr) -> Condition needs { std.sys.Clock } { e.date().eq(laravel.time.today()) }
+/// Before today, in UTC.
+pub fn Expr.is_before_today(move e: Expr) -> Condition needs { std.sys.Clock } { e.date().lt(laravel.time.today()) }
+/// After today, in UTC.
+pub fn Expr.is_after_today(move e: Expr) -> Condition needs { std.sys.Clock } { e.date().gt(laravel.time.today()) }
+
+/// How many rows have a value here. `col("*").count()` counts every row.
+pub fn Expr.count(move e: Expr) -> Expr { e.aggregate(.Count) }
+/// How many different values there are.
+pub fn Expr.count_distinct(move e: Expr) -> Expr { e.aggregate(.CountDistinct) }
+pub fn Expr.sum(move e: Expr) -> Expr { e.aggregate(.Sum) }
+/// The sum, or 0 when there are no rows.
+pub fn Expr.sum_or_zero(move e: Expr) -> Expr { e.aggregate(.SumOrZero) }
+/// The average as a floating-point number.
+pub fn Expr.avg(move e: Expr) -> Expr { e.aggregate(.Avg) }
+pub fn Expr.min(move e: Expr) -> Expr { e.aggregate(.Min) }
+pub fn Expr.max(move e: Expr) -> Expr { e.aggregate(.Max) }
+
+/// `function` over this expression.
+pub fn Expr.aggregate(move e: Expr, function: Aggregate) -> Expr { .Aggregate { function, of: e } }
+
+/// `+`
+pub fn Expr.plus<T: IntoExpr>(move e: Expr, other: T) -> Expr { .Binary { left: e, operator: .Add, right: T.into_expr(other) } }
+/// `-`
+pub fn Expr.minus<T: IntoExpr>(move e: Expr, other: T) -> Expr { .Binary { left: e, operator: .Subtract, right: T.into_expr(other) } }
+/// `*`
+pub fn Expr.times<T: IntoExpr>(move e: Expr, other: T) -> Expr { .Binary { left: e, operator: .Multiply, right: T.into_expr(other) } }
+/// `/`
+pub fn Expr.divided_by<T: IntoExpr>(move e: Expr, other: T) -> Expr { .Binary { left: e, operator: .Divide, right: T.into_expr(other) } }
+/// `%`
+pub fn Expr.modulo<T: IntoExpr>(move e: Expr, other: T) -> Expr { .Binary { left: e, operator: .Remainder, right: T.into_expr(other) } }
+
+/// Names the expression in a select list.
+pub fn Expr.alias(move e: Expr, alias: str) -> Selection { Selection { expr: e, alias: .Some(alias.clone()) } }
+
+/// Lowest first.
+pub fn Expr.asc(move e: Expr) -> Order { Order { expr: e, direction: .Asc } }
+/// Highest first.
+pub fn Expr.desc(move e: Expr) -> Order { Order { expr: e, direction: .Desc } }
+/// In `direction`.
+pub fn Expr.order(move e: Expr, direction: Direction) -> Order { Order { expr: e, direction } }

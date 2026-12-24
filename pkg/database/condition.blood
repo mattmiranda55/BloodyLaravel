@@ -1,0 +1,113 @@
+/// The conditions of `filter`, `having` and joins.
+namespace laravel.db
+
+/// Something a row matches or doesn't. Combine conditions with [[Condition.and]],
+/// [[Condition.or]] and [[Condition.not]], [[any]] and [[all]].
+pub enum Condition {
+    All(Vec<Condition>)
+    Any(Vec<Condition>)
+    Not(Condition)
+    Compare { left: Expr, operator: Operator, right: Expr }
+    /// Compares several columns at once, the first deciding unless it's equal.
+    CompareRow { pairs: Vec<(Expr, Expr)>, operator: Operator }
+    In { expr: Expr, list: Vec<Expr> }
+    InQuery { expr: Expr, query: Query }
+    Null(Expr)
+    Distinct { left: Expr, right: Expr }
+    Between { expr: Expr, low: Expr, high: Expr }
+    /// `escaped` says a backslash in the pattern makes the next character ordinary.
+    Like { expr: Expr, pattern: Expr, escaped: bool, case_sensitive: bool }
+    Exists(Query)
+    JsonContains { expr: Expr, value: Expr }
+    JsonHasKey(Expr)
+    Search(Search)
+    Expr(Expr)
+}
+
+/// Both conditions.
+pub fn Condition.and<T: IntoCondition>(move c: Condition, other: T) -> Condition {
+    let .Some(added) = T.into_condition(other) else { return c }
+    let conditions: Vec<Condition> = match move c {
+        .All(conditions) => conditions
+        one => [one]
+    }
+    match move added {
+        .All(more) => { for one in more { conditions.push(one.clone()) } }
+        one => conditions.push(one)
+    }
+    .All(conditions)
+}
+
+/// Either condition.
+pub fn Condition.or<T: IntoCondition>(move c: Condition, other: T) -> Condition {
+    let .Some(added) = T.into_condition(other) else { return c }
+    let conditions: Vec<Condition> = match move c {
+        .Any(conditions) => conditions
+        one => [one]
+    }
+    match move added {
+        .Any(more) => { for one in more { conditions.push(one.clone()) } }
+        one => conditions.push(one)
+    }
+    .Any(conditions)
+}
+
+/// The rows the condition doesn't match.
+pub fn Condition.not(move c: Condition) -> Condition {
+    match move c {
+        .Not(inner) => inner
+        one => .Not(one)
+    }
+}
+
+/// A condition from anything that can be one, such as raw SQL or a search.
+pub fn condition<T: IntoCondition>(c: T) -> Condition { T.into_condition(c) ?? always() }
+
+/// Matches every row.
+priv fn always() -> Condition { .All([]) }
+
+/// Matches when any condition does, and never for an empty list. A `None` is skipped.
+pub fn any<T: IntoCondition>(conditions: [T]) -> Condition { any_present(conditions) ?? .Any([]) }
+
+/// [[any]], or no condition when the list is empty or all `None`, as for a blank search form.
+pub fn any_present<T: IntoCondition>(conditions: [T]) -> Option<Condition> {
+    let out: Option<Condition> = .None
+    for c in conditions {
+        if T.into_condition(c) is .Some(c) {
+            out = match move out {
+                .Some(sofar) => .Some(sofar.or(c))
+                .None => .Some(c.clone())
+            }
+        }
+    }
+    out
+}
+
+/// Matches when every condition does, as it does for an empty list. A `None` is skipped.
+pub fn all<T: IntoCondition>(conditions: [T]) -> Condition {
+    let out = always()
+    for c in conditions { out = out.and(c) }
+    out
+}
+
+/// Whether a query has any row. It may refer to the outer query's columns.
+pub fn exists(query: Query) -> Condition { .Exists(query.clone()) }
+
+/// Compares the rows of `pairs` as tuples, which pages of a query ordered by several columns need.
+pub fn compare_row(move pairs: Vec<(Expr, Expr)>, operator: Operator) -> Condition { .CompareRow { pairs, operator } }
+
+/// The columns the condition says are equal to a value, for the attributes of a row made from it.
+pub fn Condition.equalities(c: Condition) -> Vec<(ColumnRef, Value)> {
+    let out: Vec<(ColumnRef, Value)> = []
+    match c {
+        .All(conditions) => {
+            for one in conditions {
+                for pair in one.equalities() { out.push(pair.clone()) }
+            }
+        }
+        .Compare { left: .Column(column), operator: .Eq, right: .Value(value) } => out.push((column.clone(), value.clone()))
+        .Null(.Column(column)) => out.push((column.clone(), Value.Null))
+        _ => {}
+    }
+    out
+}

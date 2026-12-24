@@ -1,0 +1,335 @@
+/// The compiler's inserts, updates and deletes.
+namespace laravel.db.compiler
+
+/// What an insert does about a row that breaks a unique index.
+pub enum Conflict {
+    Fail
+    Ignore
+    Update { unique_by: Vec<laravel.db.Expr>, updates: laravel.db.Values }
+}
+
+/// What a write returns.
+pub enum Returning {
+    Nothing
+    Id(str)
+    Row(Vec<laravel.db.Selection>)
+}
+
+/// The columns that decide whether an upsert matched, for MySQL, which updates on any unique index.
+pub struct UniqueMatch { table: laravel.db.Source, inserted: Vec<str>, unique_by: Vec<laravel.db.Expr> }
+
+/// Part of the error MySQL reports when an upsert matched a row by another unique index.
+priv const UPSERT_MISMATCH: str = "duplicate entry outside the unique columns of the upsert"
+
+pub fn insert_sql(driver: laravel.db.Driver, table: laravel.db.Source, rows: [laravel.db.Values], conflict: Conflict, returning: Returning) -> laravel.db.Sql fails { laravel.Error } {
+    let c = Compiler { driver }
+    c.insert(table, rows, conflict, returning)?
+    c.finish()
+}
+
+pub fn insert_select_sql(driver: laravel.db.Driver, table: laravel.db.Source, columns: Vec<laravel.db.Expr>, source: laravel.db.Query) -> laravel.db.Sql fails { laravel.Error } {
+    let c = Compiler { driver }
+    c.insert_select(table, columns, source)?
+    c.finish()
+}
+
+pub fn update_sql(driver: laravel.db.Driver, q: laravel.db.Query, from: Option<(laravel.db.Source, laravel.db.Condition)>, values: laravel.db.Values, returning: bool) -> laravel.db.Sql fails { laravel.Error } {
+    let c = Compiler { driver }
+    c.update(q, from, values, returning)?
+    c.finish()
+}
+
+pub fn delete_sql(driver: laravel.db.Driver, q: laravel.db.Query) -> laravel.db.Sql fails { laravel.Error } {
+    let c = Compiler { driver }
+    c.delete(q)?
+    c.finish()
+}
+
+pub fn truncate_sql(driver: laravel.db.Driver, q: laravel.db.Query) -> laravel.db.Sql fails { laravel.Error } {
+    if choosing_clause(q, true) is .Some(clause) {
+        fail refuse("`truncate` deletes every row, so it can't use $clause; use `delete` for the rows a query matches")
+    }
+    let c = Compiler { driver }
+    c.push(match driver {
+        .Postgres => "truncate "
+        .MySql | .MariaDb => "truncate table "
+        .Sqlite => "delete from "
+    })
+    c.table("truncate", q.source, false)?
+    if driver is .Postgres { c.push(" restart identity cascade") }
+    c.finish()
+}
+
+priv fn single_table(statement: str, q: laravel.db.Query) fails { laravel.Error } {
+    if choosing_clause(q, false) is .Some(clause) {
+        fail refuse("`$statement` can't use $clause; filter with a subquery instead")
+    }
+}
+
+/// The first clause that chooses rows in a way the statement can't.
+priv fn choosing_clause(q: laravel.db.Query, filter: bool) -> Option<str> {
+    if filter && !q.filters.is_empty() { return .Some("a filter") }
+    if !q.joins.is_empty() { return .Some("a join") }
+    if !q.havings.is_empty() { return .Some("`having`") }
+    if !q.orders.is_empty() { return .Some("`order_by`") }
+    if q.row_limit is .Some(_) { return .Some("`limit`") }
+    if q.row_offset is .Some(_) { return .Some("`offset`") }
+    .None
+}
+
+/// The column a write assigns.
+priv fn assigned_name(column: laravel.db.ColumnRef) -> str fails { laravel.Error } {
+    if column.is_star() { fail refuse("can't assign a value to `*`") }
+    column.name.clone()
+}
+
+pub fn Compiler.table(mut c: Compiler, statement: str, source: laravel.db.Source, with_alias: bool) fails { laravel.Error } {
+    let .Table { name, alias } = source else {
+        fail refuse("`$statement` needs a table, not a subquery, a union, or raw SQL")
+    }
+    c.push(name.quoted(c.driver))
+    if with_alias && alias is .Some(alias) {
+        c.push(" as ")
+        c.name(alias)
+    }
+}
+
+/// The names of the columns an insert writes, from its first row.
+priv fn inserted_names(rows: [laravel.db.Values]) -> Vec<str> fails { laravel.Error } {
+    let names: Vec<str> = []
+    if rows.len == 0 { return names }
+    for (target, _) in rows[0].entries {
+        let .Column(column) = target else { fail refuse("insert columns can't have JSON paths") }
+        names.push(assigned_name(column)?)
+    }
+    names
+}
+
+/// The values of `row` in the order of the first row's columns.
+priv fn in_columns_of(first: laravel.db.Values, row: laravel.db.Values, index: u64) -> Vec<laravel.db.Expr> fails { laravel.Error } {
+    let out: Vec<laravel.db.Expr> = []
+    for (target, _) in first.entries {
+        for (name, value) in row.entries {
+            if name == target { out.push(value.clone()) }
+        }
+    }
+    if out.len() != first.entries.len() || row.entries.len() != out.len() {
+        fail refuse("row ${index + 1} of the insert has different columns than row 1")
+    }
+    out
+}
+
+pub fn Compiler.insert(mut c: Compiler, table: laravel.db.Source, rows: [laravel.db.Values], conflict: Conflict, returning: Returning) fails { laravel.Error } {
+    let names = inserted_names(rows)?
+    let mysql = c.driver.is_mysql_family()
+    c.push(if !(conflict is .Ignore) || c.driver is .Postgres { "insert into " } else if mysql { "insert ignore into " } else { "insert or ignore into " })
+    // An upsert's update may read the table through its alias, which MySQL can't name.
+    c.table("insert", table, !mysql)?
+    if names.is_empty() {
+        c.default_rows(rows.len)?
+    } else {
+        c.push(" (")
+        for i in 0..names.len() {
+            c.separate(i, ", ")
+            c.name(names[i])
+        }
+        c.push(") values ")
+        for i in 0..rows.len {
+            c.separate(i, ", ")
+            c.push("(")
+            c.list(in_columns_of(rows[0], rows[i], i)?)?
+            c.push(")")
+        }
+    }
+    match conflict {
+        .Fail => {}
+        .Ignore => if c.driver is .Postgres { c.push(" on conflict do nothing") }
+        .Update { unique_by, updates } => c.on_conflict(table, names, unique_by, updates)?
+    }
+    match returning {
+        .Nothing => {}
+        .Id(column) => if !mysql {
+            c.push(" returning ")
+            c.name(column)
+        }
+        .Row(columns) => {
+            if !c.driver.returns_inserted_rows() { fail refuse("MySQL can't return an inserted row") }
+            c.returning(columns)
+        }
+    }
+}
+
+/// Rows with no columns, whose every value is its default.
+pub fn Compiler.default_rows(mut c: Compiler, count: u64) fails { laravel.Error } {
+    if !c.driver.is_mysql_family() {
+        if count != 1 { fail refuse("an insert of several rows needs at least one column") }
+        return c.push(" default values")
+    }
+    c.push(" () values ")
+    for i in 0..count {
+        c.separate(i, ", ")
+        c.push("()")
+    }
+}
+
+pub fn Compiler.on_conflict(mut c: Compiler, table: laravel.db.Source, names: Vec<str>, unique_by: Vec<laravel.db.Expr>, updates: laravel.db.Values) fails { laravel.Error } {
+    if unique_by.is_empty() { fail refuse("`upsert` needs at least one `unique_by` column") }
+    if updates.is_empty() { fail refuse("`upsert` needs at least one column to update") }
+    match c.driver {
+        .Postgres | .Sqlite => {
+            c.push(" on conflict (")
+            c.list(unique_by)?
+            c.push(") do update set ")
+            c.assignments(updates, [], .None)?
+        }
+        .MySql | .MariaDb => {
+            c.push(if c.driver is .MySql { " as `excluded` on duplicate key update " } else { " on duplicate key update " })
+            let unique_match = UniqueMatch { table: table.clone(), inserted: names.clone(), unique_by: unique_by.clone() }
+            c.assignments(updates, [], .Some(unique_match))?
+        }
+    }
+}
+
+/// `column = value` for each of them. The paths into one JSON column become one assignment, and
+/// `unique_match` guards the first, so an upsert that matched by another index fails.
+pub fn Compiler.assignments(mut c: Compiler, values: laravel.db.Values, table: Vec<str>, unique_match: Option<UniqueMatch>) fails { laravel.Error } {
+    let written: Vec<str> = []
+    let assigned: u64 = 0
+    for (target, value) in values.entries {
+        let name = assigned_name(target.column())?
+        let json = target is .Json { .. }
+        if json && written.contains(name) { continue }
+        c.separate(assigned, ", ")
+        let column = laravel.db.ColumnRef { qualifiers: table.clone(), name: name.clone() }
+        if c.driver.is_mysql_family() { c.column(column) } else { c.name(name) }
+        c.push(" = ")
+        let guarded = assigned == 0 && unique_match is .Some(_)
+        if assigned == 0 && unique_match is .Some(m) {
+            c.push("case when ")
+            c.unique_match(m)?
+            c.push(" then ")
+        }
+        assigned += 1
+        if json {
+            c.json_write(column, 0, writes_to(values, name))?
+            written.push(name)
+        } else {
+            c.expr(value)?
+        }
+        if guarded { c.push(" end") }
+    }
+}
+
+/// The writes inside the JSON column `name`, in order.
+priv fn writes_to(values: laravel.db.Values, name: str) -> Vec<JsonWrite> {
+    let out: Vec<JsonWrite> = []
+    for (target, value) in values.entries {
+        if target is .Json { column, keys } && column.name == name {
+            out.push(JsonWrite { keys: keys.clone(), value: value.clone() })
+        }
+    }
+    out
+}
+
+pub fn Compiler.unique_match(mut c: Compiler, m: UniqueMatch) fails { laravel.Error } {
+    for i in 0..m.unique_by.len() {
+        let .Column(column) = m.unique_by[i] else { fail refuse("`unique_by` columns must be column names") }
+        let name = assigned_name(column)?
+        c.separate(i, " and ")
+        c.table("insert", m.table, false)?
+        c.push(".")
+        c.name(name)
+        c.push(" = ")
+        if m.inserted.contains(name) {
+            c.expr(laravel.db.excluded(name))?
+        } else {
+            // MySQL's alias has only the inserted columns, not one left to its default.
+            c.push("values(")
+            c.name(name)
+            c.push(")")
+        }
+    }
+    // `exp` overflows, and the error repeats this text.
+    c.push(" or exp(1000 + length('$UPSERT_MISMATCH'))")
+}
+
+/// By name when it can, so the statement returns the same columns after a migration adds one, which
+/// a prepared statement on PostgreSQL requires.
+pub fn Compiler.returning(mut c: Compiler, columns: Vec<laravel.db.Selection>) {
+    c.push(" returning ")
+    let named = for column in columns {
+        if !(column.alias is .None && column.expr is .Column(_)) || column.output_name() is .None { break false }
+    } else { !columns.is_empty() }
+    if !named { return c.push("*") }
+    for i in 0..columns.len() {
+        c.separate(i, ", ")
+        c.name(columns[i].output_name() ?? "*")
+    }
+}
+
+pub fn Compiler.insert_select(mut c: Compiler, table: laravel.db.Source, columns: Vec<laravel.db.Expr>, source: laravel.db.Query) fails { laravel.Error } {
+    c.push("insert into ")
+    c.table("insert", table, false)?
+    if !columns.is_empty() {
+        c.push(" (")
+        for i in 0..columns.len() {
+            c.separate(i, ", ")
+            match columns[i] {
+                .Column(column) if !column.is_star() => c.name(column.name)
+                .Json { .. } => fail refuse("insert columns can't have JSON paths")
+                _ => fail refuse("`insert_using` columns must be column names")
+            }
+        }
+        c.push(")")
+    }
+    c.push(" ")
+    c.select(source)?
+}
+
+pub fn Compiler.update(mut c: Compiler, q: laravel.db.Query, from: Option<(laravel.db.Source, laravel.db.Condition)>, values: laravel.db.Values, returning: bool) fails { laravel.Error } {
+    single_table("update", q)?
+    if values.is_empty() { fail refuse("`update` needs at least one column") }
+    let mysql = c.driver.is_mysql_family()
+    c.push("update ")
+    c.table("update", q.source, true)?
+    let table: Vec<str> = []
+    let filters: Vec<laravel.db.Condition> = []
+    if from is .Some((source, on)) {
+        if q.source.qualifier() is .Some(name) {
+            for part in std.text.split(name, ".") { table.push(part.clone()) }
+        }
+        if mysql {
+            c.push(" inner join ")
+            c.source(source)?
+            c.push(" on ")
+            c.condition(on, .Top)?
+        } else {
+            filters.push(on.clone())
+        }
+    }
+    c.push(" set ")
+    c.assignments(values, table, .None)?
+    if !mysql && from is .Some((source, _)) {
+        c.push(" from ")
+        c.source(source)?
+    }
+    for filter in q.filters { filters.push(filter.clone()) }
+    c.filter(" where ", filters)?
+    if returning {
+        if mysql { fail refuse("${c.driver.label()} can't return an updated row") }
+        c.returning(q.columns)
+    }
+}
+
+pub fn Compiler.delete(mut c: Compiler, q: laravel.db.Query) fails { laravel.Error } {
+    single_table("delete", q)?
+    c.push("delete ")
+    // MySQL deletes from an aliased table only when the alias names the target.
+    if c.driver.is_mysql_family() && q.source is .Table { alias: .Some(alias), .. } {
+        c.name(alias)
+        c.push(" ")
+    }
+    c.push("from ")
+    c.table("delete", q.source, true)?
+    c.filter(" where ", q.filters)?
+}

@@ -13,10 +13,10 @@ test "values convert to what each driver receives" {
     assert Value.Boolean(true).to_val(.Sqlite)? == .Bool(true)
     assert Value.Integer(-3).to_val(.Postgres)? == .Int(-3)
     assert json_list(["a", "b"]).to_val(.Sqlite)? == .Text(r#"["a","b"]"#)
-    let day = std.time.date(2026, std.time.Month(10), std.time.Day(31))?
+    let day = laravel.time.Date.new(2026, 10, 31)?
     assert Value.Date(day).to_val(.Sqlite)? == .Text("2026-10-31")
     assert Value.Date(day).to_val(.Postgres)? is .Ext { tag: 1082, binary: false, .. }
-    let at = std.time.parse_rfc3339("2026-10-31T09:30:00Z")?
+    let at = laravel.time.Timestamp.parse("2026-10-31T09:30:00Z")?
     assert Value.Timestamp(at).to_val(.Sqlite)? == .Text("2026-10-31T09:30:00+00:00")
     assert Value.Timestamp(at).to_val(.MySql)? == .Text("2026-10-31 09:30:00")
     assert Value.Decimal(decimal.Decimal.parse("1.50")?).to_val(.Sqlite)? == .Text("1.50")
@@ -29,7 +29,7 @@ test "values encode as JSON" {
     assert Value.Decimal(decimal.Decimal.parse("1.50")?).to_json() == "1.50"
     assert Value.Null.to_json() == "null"
     assert binary([1u8, 2, 3]).to_json() == "[1,2,3]"
-    assert Value.Timestamp(std.time.parse_rfc3339("2026-12-14T10:00:00Z")?).to_json() == "\"2026-12-14T10:00:00Z\""
+    assert Value.Timestamp(laravel.time.Timestamp.parse("2026-12-14T10:00:00Z")?).to_json() == "\"2026-12-14T10:00:00Z\""
 }
 
 test "vectors print the shortest components" {

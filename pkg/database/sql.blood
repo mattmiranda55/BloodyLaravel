@@ -1,0 +1,44 @@
+/// The SQL that queries compile to.
+namespace laravel.db
+
+/// A statement and the values bound to its placeholders, in order.
+@derive(Eq, Show)
+pub struct Sql {
+    pub text: str
+    pub bindings: Vec<Value> = []
+}
+
+/// The bindings as the driver receives them.
+pub fn Sql.params(s: Sql, driver: Driver) -> Vec<sql.Val> fails { laravel.Error } {
+    let out: Vec<sql.Val> = []
+    for v in s.bindings { out.push(v.to_val(driver)?) }
+    out
+}
+
+/// The SQL and bindings of the query for one database, without running it.
+pub fn Query.to_sql(q: Query, driver: Driver) -> Sql fails { laravel.Error } {
+    let c = laravel.db.compiler.Compiler.new(driver)
+    c.select(q)?
+    c.finish()
+}
+
+/// An expression's SQL and bindings on its own.
+pub fn Expr.to_sql(e: Expr, driver: Driver) -> Sql fails { laravel.Error } {
+    let c = laravel.db.compiler.Compiler.new(driver)
+    c.expr(e)?
+    c.finish()
+}
+
+/// A condition's SQL and bindings on its own.
+pub fn Condition.to_sql(condition: Condition, driver: Driver) -> Sql fails { laravel.Error } {
+    let c = laravel.db.compiler.Compiler.new(driver)
+    c.condition(condition, .Top)?
+    c.finish()
+}
+
+/// The SQL and bindings of a raw statement.
+pub fn Raw.to_sql(r: Raw, driver: Driver) -> Sql fails { laravel.Error } {
+    let c = laravel.db.compiler.Compiler.new(driver)
+    c.raw(r)?
+    c.finish()
+}
