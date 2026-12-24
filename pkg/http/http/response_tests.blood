@@ -1,7 +1,7 @@
 namespace laravel.http
 
-@derive(std.Json)
-@derive(Copy) priv struct Saved { saved: bool }
+@derive(std.Json, Copy)
+priv struct Saved { saved: bool }
 
 test "responses carry their type" {
     assert Response.text("hi").header("Content-Type") == .Some("text/plain; charset=utf-8")
