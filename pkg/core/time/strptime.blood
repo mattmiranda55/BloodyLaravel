@@ -6,7 +6,6 @@
 namespace laravel.time
 
 /// What a text says, a field at a time.
-@derive(Copy)
 priv struct Fields {
     year: Option<i64> = .None
     month: Option<i64> = .None

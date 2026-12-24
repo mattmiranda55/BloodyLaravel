@@ -1,0 +1,232 @@
+/// English plurals and singulars, for table names and the string helpers.
+///
+/// Rules adapted from Doctrine Inflector 2.1.1. See LICENSE-Doctrine.
+namespace laravel.inflector
+
+/// The English plural of the last word in a name.
+pub fn plural(value: str) -> str { inflect(value, true) }
+
+/// The English singular of the last word in a name.
+pub fn singular(value: str) -> str { inflect(value, false) }
+
+/// Changes a word's ending. The first rule that fits is the only one that applies.
+priv struct Rule {
+    /// What comes before the ending and stays, separated by `|`. `^` starts a whole word.
+    kept: str = ""
+    /// Any one character but these also comes before the ending and stays.
+    unless: str = ""
+    /// The endings the rule replaces, separated by `|`.
+    cut: str = ""
+    add: str = ""
+}
+
+priv const PLURAL: [Rule; 23] = [
+    Rule { kept: "?ware|?media|trivia|people|children|feet|men|criteria|indices|vertices|matrices|menus" }
+    Rule { cut: "quiz", add: "quizzes" }
+    Rule { kept: "m|l", cut: "ouse", add: "ice" }
+    Rule { kept: "matr|vert|ind", cut: "ix|ex", add: "ices" }
+    Rule { kept: "x|ch|ss|sh", add: "es" }
+    Rule { kept: "qu", unless: "aeiouy", cut: "y", add: "ies" }
+    Rule { kept: "hive|gulf", add: "s" }
+    Rule { unless: "f", cut: "fe", add: "ves" }
+    Rule { kept: "l|r", cut: "f", add: "ves" }
+    Rule { cut: "sis", add: "ses" }
+    Rule { kept: "t|i", cut: "um", add: "a" }
+    Rule { cut: "taxon", add: "taxa" }
+    Rule { cut: "criterion", add: "criteria" }
+    Rule { cut: "person", add: "people" }
+    Rule { cut: "man", add: "men" }
+    Rule { cut: "child", add: "children" }
+    Rule { cut: "foot", add: "feet" }
+    Rule { kept: "buffal|her|potat|tomat|volcan", cut: "o", add: "oes" }
+    Rule { kept: "alumn|bacill|cact|foc|fung|nucle|radi|stimul|syllab|termin|vir", cut: "us", add: "i" }
+    Rule { kept: "us|alias", add: "es" }
+    Rule { kept: "analys|ax|cris|test|thes", cut: "is", add: "es" }
+    Rule { cut: "s", add: "s" }
+    Rule { add: "s" }
+]
+
+priv const SINGULAR: [Rule; 34] = [
+    Rule { kept: "ss|?media|status|campus|alias|series|news|regatta|sis" }
+    Rule { kept: "^clothes|^fascia|^fuchsia|^galleria|^mafia|^militia|^pants|^petunia|^sepia|^trivia|^utopia|^tights|^shorts" }
+    Rule { cut: "statuses", add: "status" }
+    Rule { cut: "menus", add: "menu" }
+    Rule { cut: "^monies", add: "money" }
+    Rule { cut: "quizzes", add: "quiz" }
+    Rule { cut: "matrices", add: "matrix" }
+    Rule { kept: "vert|ind", cut: "ices", add: "ex" }
+    Rule { cut: "aliases", add: "alias" }
+    Rule { kept: "buffal|her|potat|tomat|volcan", cut: "oes", add: "o" }
+    Rule { kept: "alumn|bacill|cact|foc|fung|nucle|radi|stimul|syllab|termin|viri|vir", cut: "i", add: "us" }
+    Rule { kept: "fax|tax|wax", cut: "es" }
+    Rule { kept: "analys|ax|cris|test|thes", cut: "es", add: "is" }
+    Rule { kept: "shoe|slave|ouse", cut: "s" }
+    Rule { cut: "oes", add: "o" }
+    Rule { unless: "a", cut: "uses", add: "us" }
+    Rule { kept: "m|l", cut: "ice", add: "ouse" }
+    Rule { kept: "x|ch|ss|sh", cut: "es" }
+    Rule { cut: "movies", add: "movie" }
+    Rule { kept: "qu", unless: "aeiouy", cut: "ies", add: "y" }
+    Rule { kept: "l|r", cut: "ves", add: "f" }
+    Rule { kept: "tive|hive|drive|dive|olive", cut: "s" }
+    Rule { unless: "fo", cut: "ves", add: "fe" }
+    Rule { kept: "analy|diagno|^ba|parenthe|progno|synop|the", cut: "ses", add: "sis" }
+    Rule { cut: "taxa", add: "taxon" }
+    Rule { cut: "criteria", add: "criterion" }
+    Rule { kept: "t|i", cut: "a", add: "um" }
+    Rule { cut: "people", add: "person" }
+    Rule { cut: "men", add: "man" }
+    Rule { cut: "children", add: "child" }
+    Rule { cut: "feet", add: "foot" }
+    Rule { cut: "eaus", add: "eau" }
+    Rule { cut: "s" }
+    Rule {}
+]
+
+/// The word with this rule's ending, when the rule fits.
+priv fn Rule.change(rule: Rule, word: str) -> Option<str> {
+    for ending in rule.cut.split("|") {
+        let length = if ending.starts_with("^") { ending.len() - 1 } else { ending.len() }
+        if !fits(word, ending) { continue }
+        let stem = word[0..word.len() - length]
+        let free = rule.kept.is_empty() && rule.unless.is_empty()
+        if free || other_character(stem, rule.unless) || fits_any(stem, rule.kept) { return .Some("$stem${rule.add}") }
+    }
+    .None
+}
+
+priv fn fits_any(stem: str, endings: str) -> bool {
+    if endings.is_empty() { return false }
+    for ending in endings.split("|") {
+        if fits(stem, ending) { return true }
+    }
+    false
+}
+
+/// Whether `word` ends with `ending`. `^` asks for the whole word, and `?` for something before it.
+priv fn fits(word: str, ending: str) -> bool {
+    if ending.starts_with("^") { return word == ending[1..] }
+    if ending.starts_with("?") { return word.len() >= ending.len() && word.ends_with(ending[1..]) }
+    word.ends_with(ending)
+}
+
+/// Whether `stem` ends with a character that isn't in `excluded`.
+priv fn other_character(stem: str, excluded: str) -> bool {
+    if stem.is_empty() || excluded.is_empty() { return false }
+    let last = stem.byte(stem.len() - 1)
+    for i in 0..excluded.len() {
+        if excluded.byte(i) == last { return false }
+    }
+    true
+}
+
+priv fn listed(word: str, many: bool) -> Option<str> {
+    // Either spelling works as input. The first singular wins for a plural that has two, like axes.
+    for (one, other) in WORDS {
+        if one == word || other == word { return .Some(if many { other.clone() } else { one.clone() }) }
+    }
+    .None
+}
+
+priv fn change(word: str, many: bool) -> str {
+    if listed(word, many) is .Some(found) { return found }
+    if many {
+        for rule in PLURAL { if rule.change(word) is .Some(changed) { return changed } }
+    } else {
+        for rule in SINGULAR { if rule.change(word) is .Some(changed) { return changed } }
+    }
+    word.clone()
+}
+
+priv fn inflect(value: str, many: bool) -> str {
+    let compound = value.contains("-") || value.contains(" ")
+    let start = if compound && listed(lower(value), many) is .Some(_) { 0 } else { last_word(value) }
+    let stem = value[0..start]
+    let word = value[start..]
+    if word.is_empty() || !is_ascii_alphanumeric(word.byte(word.len() - 1)) { return value.clone() }
+
+    if word.ends_with("s") && is_acronym(word[0..word.len() - 1]) {
+        return if many { value.clone() } else { value[0..value.len() - 1].clone() }
+    }
+    let small = lower(word)
+    let changed = change(small, many)
+    if changed == small { return value.clone() }
+    if is_acronym(word) {
+        if many && has_lowercase(value) && changed == "${small}s" { return "$stem${word}s" }
+        return "$stem${upper(changed)}"
+    }
+    let first = std.text.decode_char(word, 0)
+    if is_upper(first.c) {
+        let capital = std.text.decode_char(changed, 0)
+        return "$stem${std.text.from_scalar(std.text.upper_char(capital.c))}${changed[capital.len..]}"
+    }
+    "$stem$changed"
+}
+
+priv fn is_ascii_alphanumeric(b: u8) -> bool {
+    b >= 'a' && b <= 'z' || b >= 'A' && b <= 'Z' || b >= '0' && b <= '9'
+}
+
+priv fn is_upper(c: u32) -> bool {
+    let char = std.text.Char(c)
+    std.text.lower_char(char) != char && std.text.upper_char(char) == char
+}
+
+priv fn lower(text: str) -> str {
+    let out = ""
+    for c in text.chars() { std.text.push_char(mut out, std.text.lower_char(std.text.Char(c))) }
+    out
+}
+
+priv fn upper(text: str) -> str {
+    let out = ""
+    for c in text.chars() { std.text.push_char(mut out, std.text.upper_char(std.text.Char(c))) }
+    out
+}
+
+priv fn has_lowercase(text: str) -> bool {
+    for c in text.chars() {
+        let char = std.text.Char(c)
+        if std.text.upper_char(char) != char { return true }
+    }
+    false
+}
+
+/// Whether the word is two or more capitals.
+priv fn is_acronym(word: str) -> bool {
+    let count: u64 = 0
+    for c in word.chars() {
+        if !is_upper(c) { return false }
+        count += 1
+    }
+    count >= 2
+}
+
+/// Where the last word starts: after a separator, or at a capital. Capitals in a row, with or
+/// without an `s` after them, are one word.
+priv fn last_word(value: str) -> u64 {
+    let start: u64 = 0
+    let last_capital: Option<u64> = .None
+    let run: u64 = 0
+    let in_run = false
+    let tail: u64 = 0
+    let at: u64 = 0
+    while at < value.len() {
+        let c = std.text.decode_char(value, at)
+        if !std.text.is_alphanumeric(c.c) {
+            start = at + c.len
+            last_capital = .None
+            in_run = false
+        } else if is_upper(c.c) {
+            if !in_run { run = at }
+            last_capital = .Some(at)
+            in_run = true
+            tail = at + c.len
+        } else {
+            in_run = false
+        }
+        at += c.len
+    }
+    let .Some(capital) = last_capital else { return start }
+    if tail < value.len() && value[tail..] != "s" { capital } else { run }
+}
