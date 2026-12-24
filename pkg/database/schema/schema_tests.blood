@@ -1,0 +1,275 @@
+/// Schema changes on a real SQLite database.
+namespace laravel.db.schema
+
+priv fn rows(name: str) -> laravel.db.Query { laravel.db.table(name) }
+priv fn row() -> laravel.db.Values { laravel.db.values() }
+
+priv fn add_user(name: str, email: str) needs { sql.Db } fails { laravel.Error } {
+    let _ = rows("users").insert([row().set("name", name).set("email", email)])?
+}
+
+priv fn add_post(user: i64, title: str) needs { sql.Db } fails { laravel.Error } {
+    let _ = rows("posts").insert([row().set("user_id", user).set("title", title).set("price", 3i64).set("quantity", 4i64)])?
+}
+
+priv fn create_users_and_posts() needs { sql.Db } fails { laravel.Error } {
+    create("users", |table| [
+        table.id()
+        table.string("name").comment("Shown on posts")
+        table.string("email").unique()
+        table.string("motto").default("a, (b")
+        table.text("bio").default("it's \"mine\"")
+        table.enumeration("role", ["admin", "member"]).default("member")
+        table.integer("votes").default(0i64)
+        table.boolean("admin").default(false)
+        table.json("settings").nullable()
+        table.timestamps()
+        table.check("users_votes_check", laravel.db.col("votes").ge(0i64))
+        table.check("users_name_check", laravel.db.col("name").ne("it's nobody"))
+    ])?
+    create("posts", |table| [
+        table.id()
+        table.foreign_id("user_id").references("users").cascade_on_delete().deferrable()
+        table.string("title")
+        table.text("body").nullable()
+        table.integer("price")
+        table.integer("quantity").default(1i64)
+        table.integer("total").stored_as(laravel.db.col("price").times(laravel.db.col("quantity")))
+        table.timestamps()
+        table.index(["user_id", "created_at"]).online()
+    ])?
+    let _ = laravel.db.raw("pragma foreign_keys = on").execute()?
+    add_user("Taylor", "taylor@example.com")?
+    add_post(1, "Hello")?
+}
+
+priv fn column_names(table: str) -> Vec<str> needs { sql.Db } fails { laravel.Error } {
+    let out: Vec<str> = []
+    for one in columns(table)? { out.push(one.name.clone()) }
+    out
+}
+
+test "created tables keep their defaults, checks and generated columns" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        create_users_and_posts()?
+        assert rows("users").select(["motto", "bio", "role", "votes"]).sole<(str, str, str, i64)>()? == ("a, (b", "it's \"mine\"", "member", 0i64)
+        let negative = row().set("name", "Negative").set("email", "n@example.com").set("votes", -1i64)
+        assert (try rows("users").insert([negative])) is .Err(_)
+        assert (try add_user("it's nobody", "nobody@example.com")) is .Err(_)
+        assert rows("posts").value<i64>("total")? == .Some(12)
+        assert (try add_post(404, "Orphan")) is .Err(e) && laravel.db.is_foreign_key_violation(e)
+    }
+}
+
+test "tables, columns and views are inspected" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        create_users_and_posts()?
+        assert has_table("users")? && !has_table("missing")? && has_table("main.USERS")?
+        assert tables()? == [Table { name: "posts", schema: "main" }, Table { name: "users", schema: "main" }]
+        assert has_column("users", "EMAIL")? && !has_column("missing", "email")?
+        assert has_columns("posts", ["TITLE", "body"])? && !has_columns("posts", ["title", "subtitle"])?
+        assert column_names("users")? == ["id", "name", "email", "motto", "bio", "role", "votes", "admin", "settings", "created_at", "updated_at"]
+        let all = columns("users")?
+        assert all[0].auto_increment && !all[1].auto_increment
+        assert !all[1].nullable && all[8].nullable
+        assert all[3].default is .Some(_) && all[1].default is .None
+        let _ = laravel.db.raw("create view titles as select title from posts").execute()?
+        assert views()? == [View { name: "titles", schema: "main", definition: "CREATE VIEW titles as select title from posts" }]
+        assert has_view("TITLES")? && !has_view("posts")?
+        assert message_of(try types()) == "only PostgreSQL has user-defined types"
+    }
+}
+
+test "indexes and foreign keys are inspected" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        create_users_and_posts()?
+        assert has_index_named("users", "users_email_unique")? && has_unique("users", ["email"])?
+        assert has_index("posts", ["user_id", "created_at"])? && !has_index("posts", ["created_at", "user_id"])?
+        assert !has_unique("posts", ["user_id", "created_at"])?
+        assert indexes("posts")? == [
+            Index { name: "posts_user_id_created_at_index", columns: ["user_id", "created_at"], unique: false, primary: false }
+            Index { name: "primary", columns: ["id"], unique: true, primary: true }
+        ]
+        assert foreign_keys("posts")? == [ForeignKey {
+            name: .None
+            columns: ["user_id"]
+            foreign_schema: "main"
+            foreign_table: "users"
+            foreign_columns: ["id"]
+            on_update: .NoAction
+            on_delete: .Cascade
+        }]
+    }
+}
+
+test "changing a column rebuilds its table and keeps the rows that reference it" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        create_users_and_posts()?
+        alter("users", |table| [table.string("name").length(100).nullable().change()])?
+        assert rows("posts").count()? == 1
+        assert (try add_post(404, "Orphan")) is .Err(_)
+        assert columns("users")?[1].nullable
+        assert rows("users").value<str>("motto")? == .Some("a, (b")
+        assert has_index_named("users", "users_email_unique")?
+        assert (try rows("users").insert([row().set("name", "Negative").set("email", "n@example.com").set("votes", -1i64)])) is .Err(_)
+        let missing = try alter("users", |table| [table.string("nope").change()])
+        assert message_of(missing) == "table `users` has no column `nope` to change"
+    }
+}
+
+test "altering adds, renames and drops in place or by a rebuild" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        create_users_and_posts()?
+        alter("users", |table| [
+            table.string("nickname").nullable().instant()
+            table.integer("rank").default(-1i64).instant()
+            table.rename_column("motto", "tagline")
+            table.rename_index("users_email_unique", "users_mail_unique")
+        ])?
+        assert rows("users").pluck<i64>("rank")? == [-1]
+        assert has_column("users", "tagline")? && !has_column("users", "motto")?
+        assert has_index_named("users", "users_mail_unique")? && !has_index_named("users", "users_email_unique")?
+        alter("users", |table| [
+            table.timestamp("seen_at").nullable().use_current()
+            table.integer("double_votes").stored_as(laravel.db.col("votes").times(2i64))
+            table.string("source").default(laravel.db.raw("lower('WEB')"))
+            table.string("code").nullable().unique()
+            table.index(["name", "code"]).lock(.None)
+        ])?
+        assert has_index("users", ["name", "code"])? && has_unique("users", ["code"])?
+        assert rows("users").select(["source", "double_votes"]).sole<(str, i64)>()? == ("web", 0i64)
+        alter("users", |table| [table.drop_column(["seen_at", "double_votes", "source", "code"])])?
+        assert !has_column("users", "code")?
+        alter("users", |table| [
+            table.drop_unique_named("users_mail_unique")
+            table.drop_column(["nickname"])
+            table.drop_check("users_votes_check")
+        ])?
+        assert !has_column("users", "nickname")?
+        assert rows("users").insert([row().set("name", "Negative").set("email", "n@example.com").set("votes", -1i64)])? == 1
+    }
+}
+
+test "foreign keys are dropped and added, and a failed change leaves the table alone" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        create_users_and_posts()?
+        alter("posts", |table| [table.drop_foreign(["user_id"])])?
+        add_post(404, "Orphan")?
+        let constrain = try alter("posts", |table| [table.foreign(["user_id"], "users", ["id"])])
+        assert message_of(constrain) == "the change leaves rows in `posts` that reference missing rows in `users`"
+        assert foreign_keys("posts")?.is_empty() && rows("posts").count()? == 2
+        assert (try add_post(405, "Another")) is .Ok(_)
+        assert message_of(try alter("posts", |table| [table.drop_foreign_named("nope")])) == "table `posts` has no foreign key or check named `nope`"
+        rename("posts", "articles")?
+        assert has_table("articles")? && !has_table("posts")?
+        drop("articles")?
+        drop_if_exists("articles")?
+        assert (try drop("articles")) is .Err(_)
+        alter("users", |table| [table.foreign_id("owner_id").nullable().references("users"), table.index(["owner_id"])])?
+        assert has_index("users", ["owner_id"])?
+        alter("users", |table| [table.drop_constrained_foreign_id("owner_id")])?
+        assert !has_column("users", "owner_id")? && !has_index("users", ["owner_id"])? && foreign_keys("users")?.is_empty()
+    }
+}
+
+test "enumerations gain values and keys widen" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        create("tickets", |table| [table.increments("id"), table.enumeration("status", ["open", "closed"]).default("open")])?
+        let _ = rows("tickets").insert([row().set("status", "closed")])?
+        alter("tickets", |table| [
+            table.big_increments("id").change()
+            table.enumeration("status", ["open", "closed", "archived"]).default("open").change()
+        ])?
+        let _ = rows("tickets").insert([row().set("status", "archived")])?
+        assert (try rows("tickets").insert([row().set("status", "lost")])) is .Err(_)
+        assert rows("tickets").pluck<i64>("id")? == [1, 2]
+        alter("tickets", |table| [table.integer("urgent").default(1i64)])?
+        alter("tickets", |table| [table.boolean("urgent").default(false).change().using(laravel.db.raw("urgent <> 0"))])?
+        let _ = rows("tickets").insert([row().set("status", "open")])?
+        assert rows("tickets").filter(laravel.db.col("urgent").eq(true)).count()? == 2
+        assert rows("tickets").filter(laravel.db.col("status").eq("open")).value<bool>("urgent")? == .Some(false)
+    }
+}
+
+test "rebuilds keep views, sequences and keys" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        create("receipts", |table| [table.id(), table.string("number")])?
+        let _ = laravel.db.raw("create view receipt_numbers as select number from receipts").execute()?
+        let _ = laravel.db.raw("create table log (number text)").execute()?
+        let _ = laravel.db.raw("create trigger logged after insert on receipts begin insert into log (number) values (new.number); end").execute()?
+        let _ = rows("receipts").insert([row().set("number", "1"), row().set("number", "2"), row().set("number", "3")])?
+        let _ = rows("receipts").filter(laravel.db.col("id").eq(3i64)).delete()?
+        alter("receipts", |table| [table.string("number").length(20).change()])?
+        assert rows("receipt_numbers").count()? == 2
+        assert rows("receipts").insert_get_id(row().set("number", "4"))? == 4
+        assert rows("log").pluck<str>("number")? == ["1", "2", "3", "4"]
+        alter("receipts", |table| [table.big_integer("id").change()])?
+        let primary: Vec<Vec<str>> = []
+        for one in indexes("receipts")? { if one.primary { primary.push(one.columns.clone()) } }
+        assert primary == [["id"]]
+    }
+}
+
+test "tables whose definitions have comments are rebuilt" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        let _ = laravel.db.raw("create table notes (\n  id integer primary key, -- the key, (always set)\n  body text /* the note, if any */ -- the last column\n)").execute()?
+        let _ = rows("notes").insert([row().set("id", 1i64).set("body", "Hi")])?
+        alter("notes", |table| [
+            table.string("body").nullable().change()
+            table.integer("votes").default(0i64)
+            table.check("notes_votes_check", laravel.db.col("votes").ge(0i64))
+        ])?
+        let all = columns("notes")?
+        assert all[1].name == "body" && all[1].nullable && all[2].name == "votes" && !all[2].nullable
+        assert rows("notes").value<str>("body")? == .Some("Hi")
+        assert (try rows("notes").insert([row().set("votes", -1i64)])) is .Err(_)
+    }
+}
+
+test "changes in a transaction roll back with it" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory, laravel.db.AfterCommit.None } { provide { laravel.db.Connection } {
+        let failed = try laravel.db.transaction(|| {
+            create("tags", |table| [table.id(), table.string("name")])?
+            let _ = rows("tags").insert([row().set("name", "rust")])?
+            alter("tags", |table| [table.string("name").nullable().change()])?
+            assert has_table("tags")?
+            fail laravel.Error.msg("roll back")
+        })
+        assert message_of(failed) == "roll back"
+        assert !has_table("tags")?
+        create_users_and_posts()?
+        let refused = try laravel.db.transaction(|| { alter("users", |table| [table.string("name").nullable().change()])? })
+        assert message_of(refused).starts_with("SQLite can't rebuild table `users` inside a transaction while rows in `posts` reference it")
+        assert rows("posts").count()? == 1
+    } }
+}
+
+test "related tables fill in any order with foreign key checks off" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory, laravel.db.AfterCommit.None } { provide { laravel.db.Connection } {
+        create_users_and_posts()?
+        without_foreign_key_constraints(|| {
+            add_post(900, "Early")?
+            let _ = rows("users").insert([row().set("id", 900i64).set("name", "Late").set("email", "late@example.com")])?
+        })?
+        assert rows("posts").filter(laravel.db.col("user_id").eq(900i64)).count()? == 1
+        assert (try add_post(901, "Orphan")) is .Err(_)
+        let broken = try without_foreign_key_constraints(|| { add_post(902, "Orphan")? })
+        assert message_of(broken) == "the change leaves rows in `posts` that reference missing rows in `users`"
+        assert rows("posts").filter(laravel.db.col("user_id").eq(902i64)).count()? == 0
+        laravel.db.transaction(|| {
+            without_foreign_key_constraints(|| {
+                add_post(903, "Seeded")?
+                let _ = rows("users").insert([row().set("id", 903i64).set("name", "Seeder").set("email", "seeder@example.com")])?
+            })?
+            let orphan = try laravel.db.transaction(|| { add_post(904, "Orphan")? })
+            assert orphan is .Err(_)
+        })?
+        assert rows("posts").filter(laravel.db.col("user_id").eq(903i64)).count()? == 1
+        without_foreign_key_constraints(|| {
+            rows("users").truncate()?
+            rows("posts").truncate()?
+        })?
+        assert rows("users").count()? == 0 && rows("posts").count()? == 0
+        assert rows("users").insert_get_id(row().set("name", "First").set("email", "first@example.com"))? == 1
+    } }
+}

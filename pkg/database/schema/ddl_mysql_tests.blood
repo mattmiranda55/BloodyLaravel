@@ -1,0 +1,176 @@
+/// The SQL of schema changes on MySQL and MariaDB.
+namespace laravel.db.schema
+
+test "creating a table compiles for mysql and mariadb" {
+    let expected = [
+        "create table `posts` (`id` bigint unsigned not null auto_increment primary key, `user_id` bigint unsigned not null, `title` varchar(255) not null, `slug` varchar(100) not null, `body` text null comment 'The post''s body', `status` varchar(255) not null default _utf8mb4 X'6472616674', `votes` int unsigned not null default 0, `price` decimal(8, 2) not null default -1.5, `featured` tinyint(1) not null default 0, `tags` json null, `quantity` int not null default 1, `total` int generated always as (`price` * `quantity`) stored, `published_at` datetime(6) null default current_timestamp(6), `created_at` datetime(6) null, `updated_at` datetime(6) null, `deleted_at` datetime(6) null, constraint `posts_user_id_foreign` foreign key (`user_id`) references `users` (`id`) on delete cascade, constraint `posts_votes_check` check (`votes` >= 0)) comment = 'Blog posts'",
+        "alter table `posts` add unique `posts_slug_unique`(`slug`)",
+        "alter table `posts` add index `posts_user_id_published_at_index`(`user_id`, `published_at`)",
+    ]
+    assert created(.MySql, "posts", posts(Blueprint {}))? == expected
+    assert created(.MariaDb, "posts", posts(Blueprint {}))? == expected
+}
+
+test "column modifiers compile for mysql and mariadb" {
+    let expected = [
+        "alter table `users` add `nickname` varchar(255) character set utf8mb4 collate utf8mb4_bin null comment 'Shown name' after `name`, algorithm=instant",
+        "alter table `users` add `seen_at` datetime(6) not null default current_timestamp(6) on update current_timestamp(6)",
+        "alter table `users` add `score` int generated always as (`votes` + 1) virtual invisible",
+        "alter table `users` add `code` varchar(255) not null first",
+        "alter table `users` add `legacy_id` int not null default (42), lock=none",
+    ]
+    assert altered(.MySql, "users", added_columns(Blueprint {}))? == expected
+    assert altered(.MariaDb, "users", added_columns(Blueprint {}))? == expected
+}
+
+test "changing columns compiles for mysql and mariadb" {
+    let expected = [
+        "alter table `users` modify `name` varchar(50) null, algorithm=instant",
+        "alter table `users` modify `votes` int not null default 5 comment 'Up minus down'",
+    ]
+    assert altered(.MySql, "users", changed_columns(Blueprint {}))? == expected
+    assert altered(.MariaDb, "users", changed_columns(Blueprint {}))? == expected
+}
+
+priv fn every_type_sql(uuid: str) -> Vec<str> {
+    [
+            "create table `types` (`a` int unsigned not null auto_increment primary key, `b` tinyint not null, `c` smallint not null, `d` mediumint not null, `e` bigint not null, `f` float(53) not null, `g` double not null, `h` char(2) not null, `i` tinytext not null, `j` mediumtext not null, `k` longtext not null, `l` enum('x', 'y') not null, `m` json not null, `n` date not null, `o` datetime(3) not null, `p` datetime(6) not null, `q` time(6) not null, `r` time(6) not null, `s` datetime(6) not null, `t` year not null, `u` blob not null, `v` varbinary(16) not null, `w` $uuid not null, `x` char(26) not null, `y` varchar(45) not null, `z` varchar(17) not null, `aa` $uuid not null, `ab` binary(16) not null, `taggable_type` varchar(255) not null, `taggable_id` bigint unsigned not null, `remember_token` varchar(100) null)",
+            "alter table `types` add index `types_taggable_type_taggable_id_index`(`taggable_type`, `taggable_id`)",
+    ]
+}
+
+test "column types compile for mysql and mariadb" {
+    assert created(.MySql, "types", every_type(Blueprint {}))? == every_type_sql("char(36)")
+    assert created(.MariaDb, "types", every_type(Blueprint {}))? == every_type_sql("uuid")
+}
+
+priv fn dropped_sql(drop_check: str) -> Vec<str> {
+    [
+            "alter table `users` rename column `bio` to `about`",
+            "alter table `users` drop `legacy_flags`, drop `legacy_notes`, algorithm=instant, lock=none",
+            "alter table `users` drop index `users_team_id_index`",
+            "alter table `users` drop index `users_slug_unique`",
+            "alter table `users` drop index `users_name_about_fulltext`",
+            "alter table `users` rename index `users_email_index` to `users_mail_index`",
+            "alter table `users` drop foreign key `users_team_id_foreign`",
+            "alter table `users` $drop_check `users_votes_check`",
+            "alter table `users` drop primary key",
+    ]
+}
+
+test "dropping and renaming compiles for mysql and mariadb" {
+    assert altered(.MySql, "users", dropped(Blueprint {}))? == dropped_sql("drop check")
+    assert altered(.MariaDb, "users", dropped(Blueprint {}))? == dropped_sql("drop constraint")
+}
+
+priv fn keys_sql(empty: str) -> Vec<str> {
+    [
+            "alter table `users` add unique `users_mail_unique`(`email`), lock=none",
+            "alter table `users` add fulltext `users_name_bio_fulltext`(`name`, `bio`)",
+            "alter table `users` add primary key (`id`, `team_id`)",
+            "alter table `users` add constraint `users_team_id_foreign` foreign key (`team_id`) references `teams` (`id`) on delete set null on update cascade, lock=shared",
+            "alter table `users` add constraint `users_name_check` check (`name` <> $empty)",
+            "alter table `users` comment = 'People'",
+    ]
+}
+
+test "indexes and constraints compile for mysql and mariadb" {
+    assert altered(.MySql, "users", keys(Blueprint {}))? == keys_sql("_utf8mb4 X''")
+    assert altered(.MariaDb, "users", keys(Blueprint {}))? == keys_sql("''")
+}
+
+priv fn events(driver: laravel.db.Driver) -> Vec<str> fails { laravel.Error } {
+    let table = Blueprint {}
+    created(driver, "events", [
+        table.id()
+        table.json("payload").default(laravel.db.raw("json_object()"))
+        table.text("note").default("none")
+        table.engine("InnoDB")
+        table.charset("utf8mb4")
+        table.collation("utf8mb4_unicode_ci")
+    ])?
+}
+
+priv fn events_sql(note_default: str) -> Vec<str> {
+    ["create table `events` (`id` bigint unsigned not null auto_increment primary key, `payload` json not null default (json_object()), `note` text not null default $note_default) default character set utf8mb4 collate utf8mb4_unicode_ci engine = InnoDB"]
+}
+
+test "mysql options apply to created tables" {
+    assert events(.MySql)? == events_sql("(_utf8mb4 X'6e6f6e65')")
+    assert events(.MariaDb)? == events_sql("'none'")
+}
+
+test "constrained uses the same english table names as models" {
+    for (column, target) in [("medium_id", "media"), ("feedback_id", "feedback"), ("camera_lens_id", "camera_lenses")] {
+        assert created(.Sqlite, "notes", [Blueprint {}.foreign_id(column).constrained()])? == [
+            "create table `notes` (`$column` integer not null, constraint `notes_${column}_foreign` foreign key (`$column`) references `$target` (`id`))"
+        ]
+    }
+}
+
+test "vectors compile for postgres and mariadb only" {
+    let table = Blueprint {}
+    let extension: Change = .VectorExtension
+    assert extension.to_sql(.Postgres)? == ["create extension if not exists vector"]
+    assert message_of(try extension.to_sql(.MariaDb)) == "the vector extension is a PostgreSQL extension"
+    assert created(.Postgres, "documents", documents(table))? == [
+        r#"create table "documents" ("id" bigserial not null primary key, "embedding" vector(3) not null, "place" geography(geometry, 4326) not null)"#
+        r#"create index "documents_embedding_vectorindex" on "documents" using hnsw ("embedding" vector_cosine_ops)"#
+        r#"create index "documents_place_spatialindex" on "documents" using gist ("place")"#
+    ]
+    assert created(.MariaDb, "documents", documents(table))? == [
+        "create table `documents` (`id` bigint unsigned not null auto_increment primary key, `embedding` vector(3) not null, `place` geometry ref_system_id=4326 not null)"
+        "alter table `documents` add vector index `documents_embedding_vectorindex`(`embedding`) distance=cosine"
+        "alter table `documents` add spatial index `documents_place_spatialindex`(`place`)"
+    ]
+    let refused = "vector columns run only on PostgreSQL with pgvector and on MariaDB 11.7 or later"
+    assert message_of(try created(.MySql, "documents", documents(table))) == refused
+    assert message_of(try created(.Sqlite, "documents", documents(table))) == refused
+}
+
+priv fn moves(driver: laravel.db.Driver) -> Vec<str> fails { laravel.Error } {
+    let changes: Vec<Change> = [
+        .Drop { table: "flights", if_exists: false }
+        .Drop { table: "analytics.flights", if_exists: true }
+        .Rename { from: "flights", to: "trips" }
+    ]
+    let out: Vec<str> = []
+    for change in changes { for one in change.to_sql(driver)? { out.push(one.clone()) } }
+    out
+}
+
+test "tables drop and rename" {
+    assert moves(.Sqlite)? == ["drop table `flights`", "drop table if exists `analytics`.`flights`", "alter table `flights` rename to `trips`"]
+    assert moves(.MySql)? == ["drop table `flights`", "drop table if exists `analytics`.`flights`", "rename table `flights` to `trips`"]
+    assert moves(.Postgres)? == [
+        r#"drop table "flights""#
+        r#"drop table if exists "analytics"."flights""#
+        r#"alter table "flights" rename to "trips""#
+        r#"alter index if exists "flights_pkey" rename to "trips_pkey""#
+    ]
+}
+
+test "misused definitions fail with the fix" {
+    let table = Blueprint {}
+    assert message_of(try created(.Sqlite, "users", [table.string("name").unsigned()])) == "`unsigned` doesn't apply to the string column `name`"
+    assert message_of(try created(.Sqlite, "users", [table.drop_column(["name"])])) == "`drop_column` can't run in `create`; use `alter`"
+    assert message_of(try created(.Sqlite, "users", [table.string("name").change()])) == "`change` can't run in `create`, as on column `name`"
+    assert message_of(try altered(.Sqlite, "users", [table.engine("InnoDB")])) == "`temporary`, `engine`, `charset`, and `collation` apply only to `create`"
+    assert message_of(try created(.Sqlite, "users", [table.full_text(["bio"])])) == "full-text indexes run on PostgreSQL, MySQL, and MariaDB, not SQLite"
+    assert message_of(try altered(.Sqlite, "users", [table.date("birthday").using(laravel.db.raw("birthday::date"))]))
+        == "`using` converts the values of a column that `change` changes; add `change` to column `birthday`"
+    assert message_of(try created(.Sqlite, "users", [table.integer("number").starting_value(1000)]))
+        == "`starting_value` needs an auto-incrementing column; add `auto_increment` to column `number`"
+    assert (try created(.Sqlite, "invoices", [table.integer("number").starting_value(1000).auto_increment()])) is .Ok(_)
+    assert message_of(try created(.Sqlite, "users", [table.string("name").cascade_on_delete()]))
+        == "`on_delete` applies only to foreign keys; call `constrained` or `references` before it"
+    assert message_of(try created(.Sqlite, "users", [table.unique(["name"]).nullable()])) == "`nullable` applies only to columns"
+}
+
+test "mysql comments and mariadb expressions reject backslashes" {
+    let table = Blueprint {}
+    assert message_of(try created(.MySql, "files", [table.string("path").comment(r"C:\files")]))
+        == r"MySQL and MariaDB comments and enumeration values can't contain `\` or NUL, as in `C:\files`"
+    assert message_of(try created(.MariaDb, "files", [table.text("path").default(r"C:\files")]))
+        == r"MariaDB stores checks, generated columns, and the defaults of text and JSON columns as expressions, which can't contain text with `\` or NUL, as in `C:\files`"
+}

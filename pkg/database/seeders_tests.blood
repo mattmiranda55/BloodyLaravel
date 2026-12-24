@@ -1,0 +1,81 @@
+namespace laravel.db
+
+priv fn add_email(email: str) needs { sql.Db } fails { laravel.Error } { let _ = table("users").insert([values().set("email", email)])? }
+
+priv fn admins() needs { sql.Db, Seeding } fails { laravel.Error } { seeder("admins", || { add_email("admin@laravel.com")? })? }
+
+priv fn authors() needs { sql.Db, Seeding } fails { laravel.Error } {
+    seeder("authors", || {
+        admins()?
+        add_email("author@laravel.com")?
+    })?
+}
+
+priv fn everything() needs { sql.Db, Seeding } fails { laravel.Error } {
+    seeder("database", || {
+        admins()?
+        authors()?
+        add_email("taylor@laravel.com")?
+    })?
+}
+
+priv fn broken() needs { sql.Db, Seeding } fails { laravel.Error } {
+    seeder("broken", || {
+        admins()?
+        fail laravel.Error.msg("the import file is missing")
+    })?
+}
+
+priv fn outer() needs { sql.Db, Seeding } fails { laravel.Error } { seeder("outer", || { broken()? })? }
+
+priv layer AppSeeders: Seeders needs { sql.Db, Seeding } {
+    fn names() -> Vec<str> { ["database", "authors", "admins", "broken", "outer"] }
+    fn default_seeder() -> Option<str> { .Some("database") }
+    fn seed(name: str) fails { laravel.Error } {
+        match name {
+            "admins" => admins()?
+            "authors" => authors()?
+            "database" => everything()?
+            "broken" => broken()?
+            "outer" => outer()?
+            _ => ()
+        }
+    }
+}
+
+priv layer NoSeeders: Seeders {
+    fn names() -> Vec<str> { [] }
+    fn default_seeder() -> Option<str> { .None }
+    fn seed(name: str) fails { laravel.Error } { fail laravel.Error.msg("no seeder `$name`") }
+}
+
+priv fn emails() -> Vec<str> needs { sql.Db } fails { laravel.Error } { table("users").order_by("id").pluck<str>("email")? }
+
+test "a run seeds each seeder once, in one transaction" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory, AfterCommit.None } { provide { Connection, Seeding.InMemory } { provide { AppSeeders } {
+        laravel.db.schema.create("users", |table| [table.id(), table.string("email")])?
+        seed()?
+        assert emails()? == ["admin@laravel.com", "author@laravel.com", "taylor@laravel.com"]
+        seed(.Some("admins"))?
+        assert emails()?.len() == 4
+        // Outside of a run, a seeder is a function like any other.
+        authors()?
+        assert emails()?.len() == 6
+    } } }
+}
+
+test "a failed seeder rolls back the whole run and is named once" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory, AfterCommit.None } { provide { Connection, Seeding.InMemory } { provide { AppSeeders } {
+        laravel.db.schema.create("users", |table| [table.id(), table.string("email")])?
+        let .Err(error) = (try seed(.Some("outer"))) else { fail laravel.Error.msg("expected an error") }
+        assert error.describe() == "seeder `broken` failed: the import file is missing"
+        assert emails()?.is_empty()
+        assert message_of(try seed(.Some("admin"))) == "seeder `admin` isn't defined; the seeders are `admins`, `authors`, `broken`, `database`, `outer`"
+    } } }
+}
+
+test "an application without seeders says so" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory, AfterCommit.None } { provide { Connection, Seeding.InMemory, NoSeeders } {
+        assert message_of(try seed()) == "there are no seeders; name one in the application's `Seeders` layer"
+    } }
+}

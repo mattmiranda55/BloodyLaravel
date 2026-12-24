@@ -1,0 +1,89 @@
+/// Transactions with foreign key checks off.
+namespace laravel.db.schema
+
+/// An open transaction, and how to end it.
+@derive(Eq)
+priv struct Unchecked {
+    transaction: u64
+    /// The statement that turns checks back on, after the transaction.
+    restore: str
+    /// Whether to look for references to missing rows before the commit.
+    verify: bool
+}
+
+/// Begins a transaction with foreign key checks off. Inside a transaction SQLite can't turn them
+/// off, so `joined` runs instead, unless it's empty.
+priv fn checks_off(joined: str) -> Unchecked needs { sql.Db } fails { laravel.Error } {
+    let restore = ""
+    let verify = false
+    match laravel.db.driver()? {
+        .Sqlite => if foreign_keys_are_on()? {
+            pragma("pragma foreign_keys = off")?
+            if !foreign_keys_are_on()? {
+                restore = "pragma foreign_keys = on"
+                verify = true
+            } else if joined != "" {
+                pragma(joined)?
+                restore = "pragma defer_foreign_keys = off"
+                verify = true
+            }
+        }
+        .MySql | .MariaDb => {
+            statement("set foreign_key_checks = 0")?
+            restore = "set foreign_key_checks = 1"
+        }
+        .Postgres => ()
+    }
+    let transaction = sql.Db.begin(.Immediate) catch {
+        e => {
+            if restore != "" { let _ = (try statement(restore)).ok() }
+            fail laravel.db.connection_error(e)
+        }
+    }
+    let open = Unchecked { transaction, restore, verify }
+    if laravel.db.driver()? is .Postgres { statement_in(open, "set constraints all deferred")? }
+    open
+}
+
+/// Checks the references, commits, and turns the checks back on.
+priv fn checks_on(ended: Option<Unchecked>) needs { sql.Db } fails { laravel.Error } {
+    let .Some(open) = ended else { return }
+    if (try commit_checked(open)) is .Err(e) {
+        restore_checks(ended)
+        fail e.clone()
+    }
+    if open.restore != "" { statement(open.restore)? }
+}
+
+priv fn commit_checked(open: Unchecked) needs { sql.Db } fails { laravel.Error } {
+    if open.verify { provide { sql.InTx(open.transaction) } { check_foreign_keys()? } }
+    if laravel.db.driver()? is .Postgres { statement_in(open, "set constraints all immediate")? }
+    sql.Db.commit(open.transaction) catch { e => fail laravel.db.connection_error(e) }
+}
+
+/// Rolls back what didn't commit, and turns the checks back on.
+priv fn restore_checks(unfinished: Option<Unchecked>) needs { sql.Db } {
+    let .Some(open) = unfinished else { return }
+    let _ = (try sql.Db.rollback(open.transaction)).ok()
+    if open.restore != "" { let _ = (try statement(open.restore)).ok() }
+}
+
+priv fn statement_in(open: Unchecked, text: str) needs { sql.Db } fails { laravel.Error } {
+    provide { sql.InTx(open.transaction) } { statement(text)? }
+}
+
+/// Runs a pragma as a write, so it reaches the connection that writes.
+priv fn pragma(text: str) needs { sql.Db } fails { laravel.Error } { statement(text)? }
+
+priv fn foreign_keys_are_on() -> bool needs { sql.Db } fails { laravel.Error } {
+    laravel.db.raw("pragma foreign_keys").first<i64>()? == .Some(1)
+}
+
+priv fn check_foreign_keys() needs { sql.Db } fails { laravel.Error } {
+    let violation = laravel.db.raw("pragma foreign_key_check").first<laravel.db.Row>()?
+    if violation is .Some(row) {
+        let table = row.get<str>("table")?
+        let parent = row.get<str>("parent")?
+        fail laravel.Error.msg("the change leaves rows in `$table` that reference missing rows in `$parent`")
+    }
+}

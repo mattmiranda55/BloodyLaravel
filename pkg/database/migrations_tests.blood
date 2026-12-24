@@ -1,0 +1,148 @@
+namespace laravel.db
+
+priv const USERS: str = "2026_01_01_000000_create_users_table"
+priv const AUDITS: str = "2026_01_01_120000_create_audits_table"
+priv const INDEX: str = "2026_01_02_000000_index_users_email"
+priv const RENAMED: str = "2026_02_01_000000_make_user_emails_nullable"
+priv const POSTS: str = "2026_03_01_000000_create_posts_table"
+
+priv fn run_named(name: str) needs { sql.Db } fails { laravel.Error } {
+    match name {
+        "2026_01_01_000000_create_users_table" => laravel.db.schema.create("users", |table| [table.id(), table.string("email")])?
+        "2026_01_01_120000_create_audits_table" => laravel.db.schema.create("audits", |table| [
+            table.id()
+            table.foreign_id("user_id").references("users").cascade_on_delete()
+        ])?
+        "2026_01_02_000000_index_users_email" => laravel.db.schema.alter("users", |table| [table.index(["email"])])?
+        "2026_02_01_000000_make_user_emails_nullable" => laravel.db.schema.alter("users", |table| [table.string("email").nullable().change()])?
+        "2026_03_01_000000_create_posts_table" => {
+            laravel.db.schema.create("posts", |table| [table.id()])?
+            let _ = raw("insert into missing (id) values (1)").execute()?
+        }
+        _ => fail unknown_migration(name)
+    }
+}
+
+/// Lists its migrations out of order.
+priv layer Users: Migrations needs { sql.Db } {
+    fn all() -> Vec<Migration> { [migration(INDEX), migration(USERS)] }
+    fn migrate(name: str) fails { laravel.Error } { run_named(name)? }
+}
+
+priv layer Audited: Migrations needs { sql.Db } {
+    fn all() -> Vec<Migration> { [migration(USERS), migration(INDEX), migration(AUDITS)] }
+    fn migrate(name: str) fails { laravel.Error } { run_named(name)? }
+}
+
+priv layer Changed: Migrations needs { sql.Db } {
+    fn all() -> Vec<Migration> { [migration(USERS), migration(AUDITS), migration(RENAMED)] }
+    fn migrate(name: str) fails { laravel.Error } { run_named(name)? }
+}
+
+priv layer Failing: Migrations needs { sql.Db } {
+    fn all() -> Vec<Migration> { [migration(USERS), migration(POSTS)] }
+    fn migrate(name: str) fails { laravel.Error } { run_named(name)? }
+}
+
+priv layer FailingOutside: Migrations needs { sql.Db } {
+    fn all() -> Vec<Migration> { [migration(USERS), migration(POSTS).without_transaction()] }
+    fn migrate(name: str) fails { laravel.Error } { run_named(name)? }
+}
+
+priv layer Twice: Migrations needs { sql.Db } {
+    fn all() -> Vec<Migration> { [migration(USERS), migration(INDEX), migration(USERS), migration(INDEX)] }
+    fn migrate(name: str) fails { laravel.Error } { run_named(name)? }
+}
+
+priv fn recorded() -> Vec<(str, i64)> needs { sql.Db } fails { laravel.Error } {
+    table("migrations").select(["migration", "batch"]).order_by("id").get<(str, i64)>()?
+}
+
+/// The tables and indexes in the database.
+priv fn objects() -> Vec<str> needs { sql.Db } fails { laravel.Error } {
+    raw(r"select name from sqlite_master where name not like 'sqlite\_%' escape '\' order by name").get<str>()?
+}
+
+priv fn states() -> Vec<str> needs { sql.Db, Migrations } fails { laravel.Error } {
+    let out: Vec<str> = []
+    for one in migration_status()? {
+        let batch = match one.batch { .Some(batch) => " $batch", .None => "" }
+        out.push("${one.name}$batch ${one.state.label()}")
+    }
+    out
+}
+
+test "migrate runs pending migrations in name order as one batch" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory, AfterCommit.None } { provide { Connection } {
+        provide { Users } {
+            assert states()? == ["$USERS pending", "$INDEX pending"]
+            assert objects()?.is_empty()
+            assert migrate()? == [USERS, INDEX]
+            assert recorded()? == [(USERS, 1i64), (INDEX, 1i64)]
+            assert objects()? == ["migrations", "users", "users_email_index"]
+            assert migrate()?.is_empty()
+            assert states()? == ["$USERS 1 ran", "$INDEX 1 ran"]
+        }
+        provide { Audited } {
+            assert states()? == ["$USERS 1 ran", "$AUDITS pending, out of order", "$INDEX 1 ran"]
+            assert migrate()? == [AUDITS]
+            assert recorded()? == [(USERS, 1i64), (INDEX, 1i64), (AUDITS, 2i64)]
+        }
+        provide { Users } { assert states()? == ["$USERS 1 ran", "$AUDITS 2 ran, not registered", "$INDEX 1 ran"] }
+    } }
+}
+
+test "a failed migration rolls back and stops the run" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory, AfterCommit.None } { provide { Connection } {
+        provide { Failing } {
+            let .Err(error) = (try migrate()) else { fail laravel.Error.msg("expected an error") }
+            assert error.describe().starts_with("migration `$POSTS` failed: ")
+            assert error.describe().ends_with("SQL: insert into missing (id) values (1))")
+            assert recorded()? == [(USERS, 1i64)]
+            assert objects()? == ["migrations", "users"]
+            assert !in_transaction()
+        }
+        provide { FailingOutside } {
+            assert (try migrate()) is .Err(_)
+            assert recorded()? == [(USERS, 1i64)]
+            assert objects()? == ["migrations", "posts", "users"]
+        }
+    } }
+}
+
+test "a migration can change a table that rows reference" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory, AfterCommit.None } { provide { Connection } {
+        let _ = raw("pragma foreign_keys = on").execute()?
+        provide { Audited } { let _ = migrate()? }
+        let _ = table("users").insert([values().set("email", "taylor@example.com")])?
+        let _ = table("audits").insert([values().set("user_id", 1i64)])?
+        provide { Changed } { assert migrate()? == [RENAMED] }
+        assert table("audits").count()? == 1
+        assert laravel.db.schema.columns("users")?[1].nullable
+        assert raw("pragma foreign_keys").first<i64>()? == .Some(1)
+    } }
+}
+
+test "fresh drops every table and view, whatever references them" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory, AfterCommit.None } { provide { Connection } {
+        let _ = raw("pragma foreign_keys = on").execute()?
+        provide { Audited } {
+            let _ = migrate()?
+            let _ = table("users").insert([values().set("email", "taylor@example.com")])?
+            let _ = table("audits").insert([values().set("user_id", 1i64)])?
+            unprepared("create table legacy (id integer primary key); create view emails as select email from users")?
+            assert migrate_fresh()? == [USERS, AUDITS, INDEX]
+            assert recorded()? == [(USERS, 1i64), (AUDITS, 1i64), (INDEX, 1i64)]
+            assert objects()? == ["audits", "migrations", "users", "users_email_index"]
+            assert table("users").count()? == 0
+            assert raw("pragma foreign_keys").first<i64>()? == .Some(1)
+        }
+    } }
+}
+
+test "two migrations with the same name fail before anything runs" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory, AfterCommit.None } { provide { Connection } {
+        provide { Twice } { assert message_of(try migrate()) == "migrations are registered more than once: `$USERS`, `$INDEX`" }
+        assert objects()?.is_empty()
+    } }
+}

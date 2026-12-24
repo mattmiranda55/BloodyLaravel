@@ -57,7 +57,7 @@ priv fn describe(e: sql.Error) -> (str, str) {
 }
 
 /// The error for a failure outside any statement, such as a commit.
-priv fn connection_error(e: sql.Error) -> laravel.Error {
+pub fn connection_error(e: sql.Error) -> laravel.Error {
     let (kind, reason) = describe(e)
     laravel.Error.msg(reason).with_kind(kind)
 }

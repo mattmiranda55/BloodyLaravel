@@ -1,0 +1,251 @@
+/// What a change to a table is made of.
+namespace laravel.db.schema
+
+/// Part of a table's definition: a column, an index, a foreign key, or a change to one. The methods
+/// of [[Blueprint]] make them, and the modifiers chain on them:
+///
+/// ```
+/// table.string("nickname").length(50).nullable().comment("Shown next to posts")
+/// table.foreign_id("user_id").constrained().cascade_on_delete()
+/// table.unique(["team_id", "email"]).name("users_team_email_unique")
+/// ```
+///
+/// A modifier that doesn't apply makes the change fail before it runs any SQL.
+pub struct Definition {
+    pub columns: Vec<ColumnSpec> = []
+    pub commands: Vec<Command> = []
+    pub options: TableOptions = .{}
+    pub misuse: Option<str> = .None
+}
+
+/// The options of a whole table.
+pub struct TableOptions {
+    pub temporary: bool = false
+    pub engine: Option<str> = .None
+    pub charset: Option<str> = .None
+    pub collation: Option<str> = .None
+    pub comment: Option<str> = .None
+}
+
+/// A column to add or change.
+pub struct ColumnSpec {
+    pub name: str
+    pub kind: Type
+    pub nullable: bool = false
+    pub value: Option<ColumnValue> = .None
+    pub on_update_current: bool = false
+    pub comment: Option<str> = .None
+    pub charset: Option<str> = .None
+    pub collation: Option<str> = .None
+    pub position: Option<Position> = .None
+    pub invisible: bool = false
+    pub starting_value: Option<u64> = .None
+    pub change: bool = false
+    pub using: Option<laravel.db.Expr> = .None
+    pub instant: bool = false
+    pub lock: Option<Lock> = .None
+    pub indexes: Vec<IndexKind> = []
+    pub foreign: Option<ForeignKeySpec> = .None
+}
+
+/// Where a column's value comes from when a row doesn't give one.
+pub enum ColumnValue {
+    Default(laravel.db.Expr)
+    CurrentTimestamp
+    Stored(laravel.db.Expr)
+    Virtual(laravel.db.Expr)
+}
+
+/// Where MySQL and MariaDB put a column.
+pub enum Position {
+    First
+    After(str)
+}
+
+/// A command that runs after the columns are in place.
+pub enum Command {
+    Index(IndexSpec)
+    Foreign(ForeignKeySpec)
+    Check { name: str, condition: laravel.db.Condition }
+    DropColumns { columns: Vec<str>, instant: bool, lock: Option<Lock> }
+    RenameColumn { from: str, to: str }
+    DropPrimary
+    DropIndex { kind: IndexKind, index: IndexName }
+    DropForeign(IndexName)
+    DropCheck(str)
+    RenameIndex { from: str, to: str }
+}
+
+/// An index by its name, or by the columns that its conventional name comes from.
+pub enum IndexName {
+    Named(str)
+    Of(Vec<str>)
+}
+
+/// An index to create.
+pub struct IndexSpec {
+    pub kind: IndexKind
+    pub columns: Vec<str>
+    pub name: Option<str> = .None
+    pub language: Option<str> = .None
+    pub algorithm: Option<str> = .None
+    pub online: bool = false
+    pub lock: Option<Lock> = .None
+}
+
+@derive(Copy, Eq, Show)
+pub enum IndexKind { Primary, Unique, Index, FullText, Spatial, Vector }
+
+/// A foreign key to create.
+pub struct ForeignKeySpec {
+    pub columns: Vec<str>
+    pub table: str
+    pub references: Vec<str>
+    pub name: Option<str> = .None
+    pub on_delete: Option<ReferentialAction> = .None
+    pub on_update: Option<ReferentialAction> = .None
+    pub deferral: Option<Deferral> = .None
+    pub lock: Option<Lock> = .None
+}
+
+/// The lock that MySQL and MariaDB may take while they change a table.
+@derive(Copy, Eq, Show)
+pub enum Lock {
+    /// Other connections can read and write the table.
+    None
+    /// Other connections can read the table.
+    Shared
+    Exclusive
+}
+
+/// When the database checks a foreign key.
+@derive(Copy, Eq, Show)
+pub enum Deferral { Deferrable, InitiallyDeferred }
+
+/// What happens to a row when the one it references is deleted or changes its key.
+@derive(Copy, Eq, Show)
+pub enum ReferentialAction { Cascade, Restrict, SetNull, SetDefault, NoAction }
+
+/// The action as it's written in SQL.
+pub fn ReferentialAction.name(a: ReferentialAction) -> str {
+    match a {
+        .Cascade => "cascade"
+        .Restrict => "restrict"
+        .SetNull => "set null"
+        .SetDefault => "set default"
+        .NoAction => "no action"
+    }
+}
+
+/// Reads an action as a database reports it.
+pub fn ReferentialAction.parse(text: str) -> Option<ReferentialAction> {
+    match std.text.ascii_lower_str(text) {
+        "cascade" | "c" => .Some(.Cascade)
+        "restrict" | "r" => .Some(.Restrict)
+        "set null" | "n" => .Some(.SetNull)
+        "set default" | "d" => .Some(.SetDefault)
+        "no action" | "a" => .Some(.NoAction)
+        _ => .None
+    }
+}
+
+/// The type of a column.
+pub enum Type {
+    Char(u32)
+    String(u32)
+    Text(TextSize)
+    Integer { size: IntegerSize, unsigned: bool, auto_increment: bool }
+    Float(u8)
+    Double
+    Decimal { total: u8, places: u8 }
+    Boolean
+    Enum(Vec<str>)
+    Set(Vec<str>)
+    Json
+    Jsonb
+    Date
+    DateTime(u8)
+    Time { precision: u8, time_zone: bool }
+    Timestamp { precision: u8, time_zone: bool }
+    Year
+    Binary { length: Option<u32>, fixed: bool }
+    Uuid
+    Ulid
+    IpAddress
+    MacAddress
+    Geometry
+    Geography
+    Vector(u32)
+    Raw(str)
+}
+
+@derive(Copy, Eq, Show)
+pub enum TextSize { Tiny, Text, Medium, Long }
+
+@derive(Copy, Eq, Show)
+pub enum IntegerSize { Tiny, Small, Medium, Integer, Big }
+
+/// The type's name in messages.
+pub fn Type.name(t: Type) -> str {
+    match t {
+        .Char(_) => "char"
+        .String(_) => "string"
+        .Text(_) => "text"
+        .Integer { .. } => "integer"
+        .Float(_) => "float"
+        .Double => "double"
+        .Decimal { .. } => "decimal"
+        .Boolean => "boolean"
+        .Enum(_) => "enumeration"
+        .Set(_) => "set"
+        .Json => "json"
+        .Jsonb => "jsonb"
+        .Date => "date"
+        .DateTime(_) => "date_time"
+        .Time { .. } => "time"
+        .Timestamp { .. } => "timestamp"
+        .Year => "year"
+        .Binary { .. } => "binary"
+        .Uuid => "uuid"
+        .Ulid => "ulid"
+        .IpAddress => "ip_address"
+        .MacAddress => "mac_address"
+        .Geometry => "geometry"
+        .Geography => "geography"
+        .Vector(_) => "vector"
+        .Raw(_) => "raw"
+    }
+}
+
+/// Whether the database numbers new rows in this column.
+pub fn ColumnSpec.auto_increments(c: ColumnSpec) -> bool { c.kind is .Integer { auto_increment: true, .. } }
+
+/// Whether the column's value is computed from other columns.
+pub fn ColumnSpec.is_generated(c: ColumnSpec) -> bool { c.value is .Some(.Stored(_)) || c.value is .Some(.Virtual(_)) }
+
+/// The conventional name of an index or a foreign key, such as `users_email_unique`.
+pub fn index_name(table: str, columns: [str], suffix: str) -> str {
+    let name = table.clone()
+    for one in columns { name.push("_$one") }
+    std.text.lower(name.concat("_$suffix")).replace("-", "_").replace(".", "_")
+}
+
+/// The name's last part, which says what the index is for.
+pub fn IndexKind.suffix(k: IndexKind) -> str {
+    match k {
+        .Primary => "primary"
+        .Unique => "unique"
+        .Index => "index"
+        .FullText => "fulltext"
+        .Spatial => "spatialindex"
+        .Vector => "vectorindex"
+    }
+}
+
+/// The name of an index of `table`, whose conventional name ends in `suffix`.
+pub fn IndexName.resolve(n: IndexName, table: str, suffix: str) -> str {
+    match n {
+        .Named(name) => name.clone()
+        .Of(columns) => index_name(table, columns, suffix)
+    }
+}

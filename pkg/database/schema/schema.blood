@@ -1,0 +1,233 @@
+/// Creates, changes and drops tables without SQL of your own.
+///
+/// ```
+/// laravel.db.schema.create("flights", |table| [
+///     table.id()
+///     table.string("name")
+///     table.string("airline").index()
+///     table.timestamps()
+/// ])?
+/// ```
+namespace laravel.db.schema
+
+/// A change to the database's tables, which [[Change.run]] makes and [[Change.to_sql]] shows.
+pub enum Change {
+    Create(TableChange)
+    Alter(TableChange)
+    Drop { table: str, if_exists: bool }
+    Rename { from: str, to: str }
+    /// Turns on pgvector.
+    VectorExtension
+}
+
+/// The change that [[create]] makes.
+pub fn Change.create(
+    table: str,
+    define: |Blueprint| -> Vec<Definition> from {},
+    time_precision: u8 = 6,
+) -> Change fails { laravel.Error } {
+    .Create(TableChange.new(table, define(Blueprint { time_precision }))?)
+}
+
+/// The change that [[alter]] makes.
+pub fn Change.alter(
+    table: str,
+    define: |Blueprint| -> Vec<Definition> from {},
+    time_precision: u8 = 6,
+) -> Change fails { laravel.Error } {
+    .Alter(TableChange.new(table, define(Blueprint { time_precision }))?)
+}
+
+/// Creates a table from the definitions that `define` returns.
+///
+/// Give the connection's own `time_precision` when it isn't 6 digits.
+pub fn create(
+    table: str,
+    define: |Blueprint| -> Vec<Definition> from {},
+    time_precision: u8 = 6,
+) needs { sql.Db } fails { laravel.Error } {
+    let change: Change = .Create(TableChange.new(table, define(Blueprint { time_precision }))?)
+    change.run()?
+}
+
+/// Changes a table: columns that `define` returns are added, unless they're marked with
+/// [[Definition.change]].
+///
+/// ```
+/// laravel.db.schema.alter("users", |table| [
+///     table.integer("votes").default(0i64)
+///     table.rename_column("bio", "about")
+///     table.drop_column(["legacy_flags"])
+/// ])?
+/// ```
+///
+/// SQLite recreates the table for the changes it can't make in place, and keeps its rows.
+pub fn alter(
+    table: str,
+    define: |Blueprint| -> Vec<Definition> from {},
+    time_precision: u8 = 6,
+) needs { sql.Db } fails { laravel.Error } {
+    let change: Change = .Alter(TableChange.new(table, define(Blueprint { time_precision }))?)
+    change.run()?
+}
+
+/// Drops a table, and fails when it doesn't exist.
+pub fn drop(table: str) needs { sql.Db } fails { laravel.Error } {
+    let change: Change = .Drop { table: table.clone(), if_exists: false }
+    change.run()?
+}
+
+/// Drops a table if it exists.
+pub fn drop_if_exists(table: str) needs { sql.Db } fails { laravel.Error } {
+    let change: Change = .Drop { table: table.clone(), if_exists: true }
+    change.run()?
+}
+
+/// Renames a table. Its indexes and foreign keys keep their names.
+pub fn rename(from: str, to: str) needs { sql.Db } fails { laravel.Error } {
+    let change: Change = .Rename { from: from.clone(), to: to.clone() }
+    change.run()?
+}
+
+/// Turns on pgvector, which has to be installed on the PostgreSQL server.
+pub fn ensure_vector_extension() needs { sql.Db } fails { laravel.Error } {
+    let change: Change = .VectorExtension
+    change.run()?
+}
+
+priv fn Change.steps(c: Change, driver: laravel.db.Driver) -> Vec<Step> fails { laravel.Error } {
+    match c {
+        .Create(t) => create_steps(driver, t)?
+        .Alter(t) => alter_steps(driver, t)?
+        .Drop { table, if_exists } => {
+            let name = laravel.db.TableName.parse(table).quoted(driver)
+            [.Sql(if if_exists { "drop table if exists $name" } else { "drop table $name" })]
+        }
+        .Rename { from, to } => rename_steps(driver, laravel.db.TableName.parse(from), laravel.db.TableName.parse(to))
+        .VectorExtension => {
+            if !(driver is .Postgres) { fail laravel.Error.msg("the vector extension is a PostgreSQL extension") }
+            [.Sql("create extension if not exists vector")]
+        }
+    }
+}
+
+/// The statements that make the change on `driver`. SQLite's changes that recreate a table have
+/// none until they run, so they fail.
+pub fn Change.to_sql(c: Change, driver: laravel.db.Driver) -> Vec<str> fails { laravel.Error } {
+    let out: Vec<str> = []
+    for step in c.steps(driver)? {
+        let .Sql(text) = step else {
+            fail laravel.Error.msg("SQLite makes this change from the table's current definition, so it has no SQL until it runs")
+        }
+        out.push(text.clone())
+    }
+    out
+}
+
+/// Makes the change. On SQLite all of its statements run in one transaction.
+pub fn Change.run(c: Change) needs { sql.Db } fails { laravel.Error } {
+    let steps = c.steps(laravel.db.driver()?)?
+    if !(laravel.db.driver()? is .Sqlite) {
+        for step in steps { if step is .Sql(text) { statement(text)? } }
+        return
+    }
+    let open: Option<Unchecked> = .Some(checks_off("")?)
+    defer restore_checks(open)
+    if open is .Some(unchecked) { provide { sql.InTx(unchecked.transaction) } { sqlite_steps(steps)? } }
+    let ended = open.take()
+    checks_on(ended)?
+}
+
+priv fn statement(text: str) needs { sql.Db } fails { laravel.Error } {
+    let _ = laravel.db.Sql { text: text.clone(), bindings: [] }.execute()?
+}
+
+/// Runs `body` in a transaction with foreign key checks off, so related tables can be emptied or
+/// filled in any order.
+///
+/// On SQLite and PostgreSQL every reference has to be valid again before the end. PostgreSQL only
+/// puts off the checks of [[Definition.deferrable]] keys. Queries in `body` reach the transaction
+/// through [[laravel.db.Connection]].
+@inline
+pub fn without_foreign_key_constraints<T>(body: || -> T from { body } fails E) -> T needs { sql.Db, laravel.db.Transactions } fails { laravel.Error, E } {
+    let open: Option<Unchecked> = .Some(checks_off("pragma defer_foreign_keys = on")?)
+    defer restore_checks(open)
+    let out = body()?
+    let ended = open.take()
+    checks_on(ended)?
+    if laravel.db.Transactions.take_work_error() is .Some(e) { fail e.clone() }
+    out
+}
+
+/// [[laravel.db.transaction]] for schema changes: SQLite turns foreign key checks off before it
+/// starts, so tables that others reference can be recreated in it. Every reference has to be valid
+/// again before it commits.
+@inline
+pub fn transaction<T>(body: || -> T from { body } fails E) -> T needs { sql.Db, laravel.db.Transactions } fails { laravel.Error, E } {
+    let open: Option<Unchecked> = .Some(checks_off("")?)
+    defer restore_checks(open)
+    let out = body()?
+    let ended = open.take()
+    checks_on(ended)?
+    if laravel.db.Transactions.take_work_error() is .Some(e) { fail e.clone() }
+    out
+}
+
+/// Drops every table and view, whatever created them, regardless of foreign keys.
+///
+/// On PostgreSQL it drops them in every schema on the search path, along with the functions, types
+/// and sequences there. Extensions and what they own stay.
+pub fn drop_everything() needs { sql.Db } fails { laravel.Error } {
+    let driver = laravel.db.driver()?
+    let statements: Vec<str> = []
+    match driver {
+        .Postgres => statements = laravel.db.raw(POSTGRES_OBJECTS).get<str>()?
+        .MySql | .MariaDb => fail laravel.Error.msg("dropping every table isn't supported on MySQL and MariaDB")
+        .Sqlite => {
+            for one in views()? { statements.push("drop view ${laravel.db.quote(driver, one.name)}") }
+            for one in tables()? { statements.push("drop table ${laravel.db.quote(driver, one.name)}") }
+        }
+    }
+    let open: Option<Unchecked> = .Some(checks_off("")?)
+    defer restore_checks(open)
+    if open is .Some(unchecked) { for one in statements { statement_in(unchecked, one)? } }
+    let ended = open.take()
+    checks_on(ended)?
+}
+
+/// The statements that drop what a PostgreSQL database holds, dependents first.
+priv const POSTGRES_OBJECTS: str = """
+    SELECT statement || ' CASCADE' AS statement FROM (
+        SELECT CASE c.relkind WHEN 'm' THEN 1 WHEN 'v' THEN 2 WHEN 'r' THEN 3 WHEN 'p' THEN 3 ELSE 4 END AS rank,
+            CASE c.relkind
+                WHEN 'm' THEN 'DROP MATERIALIZED VIEW IF EXISTS '
+                WHEN 'v' THEN 'DROP VIEW IF EXISTS '
+                WHEN 'f' THEN 'DROP FOREIGN TABLE IF EXISTS '
+                ELSE 'DROP TABLE IF EXISTS '
+            END || quote_ident(n.nspname) || '.' || quote_ident(c.relname) AS statement
+        FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+        WHERE c.relkind IN ('m', 'v', 'r', 'p', 'f') AND n.nspname = ANY (current_schemas(false))
+        AND NOT EXISTS (SELECT 1 FROM pg_depend d WHERE d.classid = 'pg_class'::regclass AND d.objid = c.oid AND d.deptype = 'e')
+        UNION ALL
+        SELECT 5, 'DROP ROUTINE IF EXISTS ' || quote_ident(n.nspname) || '.' || quote_ident(p.proname)
+            || '(' || pg_get_function_identity_arguments(p.oid) || ')'
+        FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace
+        WHERE p.prokind IN ('f', 'p', 'a', 'w') AND n.nspname = ANY (current_schemas(false))
+        AND NOT EXISTS (SELECT 1 FROM pg_depend d WHERE d.classid = 'pg_proc'::regclass AND d.objid = p.oid AND d.deptype = 'e')
+        UNION ALL
+        SELECT CASE t.typtype WHEN 'd' THEN 6 ELSE 7 END,
+            CASE t.typtype WHEN 'd' THEN 'DROP DOMAIN IF EXISTS ' ELSE 'DROP TYPE IF EXISTS ' END
+            || quote_ident(n.nspname) || '.' || quote_ident(t.typname)
+        FROM pg_type t JOIN pg_namespace n ON n.oid = t.typnamespace
+        WHERE n.nspname = ANY (current_schemas(false))
+        AND (t.typtype IN ('e', 'd', 'r')
+            OR (t.typtype = 'c' AND (SELECT c.relkind FROM pg_class c WHERE c.oid = t.typrelid) = 'c'))
+        AND NOT EXISTS (SELECT 1 FROM pg_depend d WHERE d.classid = 'pg_type'::regclass AND d.objid = t.oid AND d.deptype = 'e')
+        UNION ALL
+        SELECT 8, 'DROP SEQUENCE IF EXISTS ' || quote_ident(n.nspname) || '.' || quote_ident(c.relname)
+        FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+        WHERE c.relkind = 'S' AND n.nspname = ANY (current_schemas(false))
+        AND NOT EXISTS (SELECT 1 FROM pg_depend d WHERE d.classid = 'pg_class'::regclass AND d.objid = c.oid
+            AND (d.deptype = 'e' OR (d.deptype IN ('a', 'i') AND d.refclassid = 'pg_class'::regclass)))
+    ) objects ORDER BY rank, statement
+    """

@@ -1,0 +1,373 @@
+/// The SQL that schema changes compile to.
+namespace laravel.db.schema
+
+priv fn created(driver: laravel.db.Driver, table: str, definitions: [Definition]) -> Vec<str> fails { laravel.Error } {
+    let change: Change = .Create(TableChange.new(table, definitions)?)
+    change.to_sql(driver)?
+}
+
+priv fn altered(driver: laravel.db.Driver, table: str, definitions: [Definition]) -> Vec<str> fails { laravel.Error } {
+    let change: Change = .Alter(TableChange.new(table, definitions)?)
+    change.to_sql(driver)?
+}
+
+priv fn message_of<T>(result: Result<T, laravel.Error>) -> str { match result { .Ok(_) => "no error", .Err(e) => e.message.clone() } }
+
+priv fn posts(table: Blueprint) -> Vec<Definition> {
+    [
+        table.id()
+        table.foreign_id("user_id").constrained().cascade_on_delete()
+        table.string("title")
+        table.string("slug").length(100).unique()
+        table.text("body").nullable().comment("The post's body")
+        table.string("status").default("draft")
+        table.integer("votes").unsigned().default(0i64)
+        table.decimal("price", 8, 2).default(-1.5f64)
+        table.boolean("featured").default(false)
+        table.json("tags").nullable()
+        table.integer("quantity").default(1i64)
+        table.integer("total").stored_as(laravel.db.col("price").times(laravel.db.col("quantity")))
+        table.timestamp("published_at").nullable().use_current()
+        table.timestamps()
+        table.soft_deletes()
+        table.index(["user_id", "published_at"])
+        table.check("posts_votes_check", laravel.db.col("votes").ge(0i64))
+        table.comment("Blog posts")
+    ]
+}
+
+priv fn every_type(table: Blueprint) -> Vec<Definition> {
+    [
+        table.increments("a")
+        table.tiny_integer("b")
+        table.small_integer("c")
+        table.medium_integer("d")
+        table.big_integer("e")
+        table.float("f")
+        table.double("g")
+        table.char("h").length(2)
+        table.tiny_text("i")
+        table.medium_text("j")
+        table.long_text("k")
+        table.enumeration("l", ["x", "y"])
+        table.jsonb("m")
+        table.date("n")
+        table.date_time("o").precision(3)
+        table.timestamp("p")
+        table.time("q")
+        table.time_tz("r")
+        table.timestamp_tz("s")
+        table.year("t")
+        table.binary("u")
+        table.binary("v").length(16)
+        table.uuid("w")
+        table.ulid("x")
+        table.ip_address("y")
+        table.mac_address("z")
+        table.foreign_uuid("aa")
+        table.binary("ab").length(16).fixed()
+        table.morphs("taggable")
+        table.remember_token()
+    ]
+}
+
+priv fn added_columns(table: Blueprint) -> Vec<Definition> {
+    [
+        table.string("nickname").nullable().after("name").comment("Shown name").charset("utf8mb4").collation("utf8mb4_bin").instant()
+        table.timestamp("seen_at").precision(6).use_current().use_current_on_update()
+        table.integer("score").virtual_as(laravel.db.col("votes").plus(1i64)).invisible()
+        table.string("code").first()
+        table.integer("legacy_id").default(laravel.db.raw("42")).lock(.None)
+    ]
+}
+
+priv fn changed_columns(table: Blueprint) -> Vec<Definition> {
+    [
+        table.string("name").length(50).nullable().instant().change()
+        table.integer("votes").default(5i64).comment("Up minus down").change()
+    ]
+}
+
+priv fn dropped(table: Blueprint) -> Vec<Definition> {
+    [
+        table.rename_column("bio", "about")
+        table.drop_column(["legacy_flags", "legacy_notes"]).instant().lock(.None)
+        table.drop_index(["team_id"])
+        table.drop_unique_named("users_slug_unique")
+        table.drop_full_text(["name", "about"])
+        table.rename_index("users_email_index", "users_mail_index")
+        table.drop_foreign(["team_id"])
+        table.drop_check("users_votes_check")
+        table.drop_primary()
+    ]
+}
+
+priv fn keys(table: Blueprint) -> Vec<Definition> {
+    [
+        table.unique(["email"]).name("users_mail_unique").online().lock(.None)
+        table.full_text(["name", "bio"]).language("simple")
+        table.primary(["id", "team_id"])
+        table.foreign(["team_id"], "teams", ["id"]).null_on_delete().cascade_on_update().initially_deferred().lock(.Shared)
+        table.check("users_name_check", laravel.db.col("name").ne(""))
+        table.comment("People")
+    ]
+}
+
+priv fn documents(table: Blueprint) -> Vec<Definition> {
+    [
+        table.id()
+        table.vector("embedding", 3).index()
+        table.geography("place").spatial_index()
+    ]
+}
+
+test "creating a table compiles for sqlite" {
+    let table = Blueprint {}
+    assert created(.Sqlite, "posts", posts(table))? == [
+            "create table `posts` (`id` integer primary key autoincrement not null, `user_id` integer not null, `title` varchar not null, `slug` varchar not null, `body` text null, `status` varchar not null default 'draft', `votes` integer not null default 0, `price` numeric not null default -1.5, `featured` tinyint(1) not null default 0, `tags` text null, `quantity` integer not null default 1, `total` integer generated always as (`price` * `quantity`) stored, `published_at` datetime null default current_timestamp, `created_at` datetime null, `updated_at` datetime null, `deleted_at` datetime null, constraint `posts_user_id_foreign` foreign key (`user_id`) references `users` (`id`) on delete cascade, constraint `posts_votes_check` check (`votes` >= 0))",
+            "create unique index `posts_slug_unique` on `posts` (`slug`)",
+            "create index `posts_user_id_published_at_index` on `posts` (`user_id`, `published_at`)",
+        ]
+}
+
+test "creating a table compiles for postgres" {
+    let table = Blueprint {}
+    assert created(.Postgres, "posts", posts(table))? == [
+            r#"create table "posts" ("id" bigserial not null primary key, "user_id" bigint not null, "title" varchar(255) not null, "slug" varchar(100) not null, "body" text null, "status" varchar(255) not null default E'draft', "votes" integer not null default 0, "price" decimal(8, 2) not null default -1.5, "featured" boolean not null default FALSE, "tags" json null, "quantity" integer not null default 1, "total" integer generated always as ("price" * "quantity") stored, "published_at" timestamp(6) without time zone null default current_timestamp, "created_at" timestamp(6) without time zone null, "updated_at" timestamp(6) without time zone null, "deleted_at" timestamp(6) without time zone null, constraint "posts_user_id_foreign" foreign key ("user_id") references "users" ("id") on delete cascade, constraint "posts_votes_check" check ("votes" >= 0))"#,
+            r#"comment on column "posts"."body" is E'The post''s body'"#,
+            r#"alter table "posts" add constraint "posts_slug_unique" unique ("slug")"#,
+            r#"create index "posts_user_id_published_at_index" on "posts" ("user_id", "published_at")"#,
+            r#"comment on table "posts" is E'Blog posts'"#,
+        ]
+}
+
+test "column types compile for sqlite" {
+    let table = Blueprint {}
+    assert created(.Sqlite, "types", every_type(table))? == [
+            "create table `types` (`a` integer primary key autoincrement not null, `b` integer not null, `c` integer not null, `d` integer not null, `e` integer not null, `f` float not null, `g` double not null, `h` varchar not null, `i` text not null, `j` text not null, `k` text not null, `l` varchar check (`l` in ('x', 'y')) not null, `m` text not null, `n` date not null, `o` datetime not null, `p` datetime not null, `q` time not null, `r` time not null, `s` datetime not null, `t` integer not null, `u` blob not null, `v` blob not null, `w` varchar not null, `x` varchar not null, `y` varchar not null, `z` varchar not null, `aa` varchar not null, `ab` blob not null, `taggable_type` varchar not null, `taggable_id` integer not null, `remember_token` varchar null)",
+            "create index `types_taggable_type_taggable_id_index` on `types` (`taggable_type`, `taggable_id`)",
+        ]
+}
+
+test "column types compile for postgres" {
+    let table = Blueprint {}
+    assert created(.Postgres, "types", every_type(table))? == [
+            r#"create table "types" ("a" serial not null primary key, "b" smallint not null, "c" smallint not null, "d" integer not null, "e" bigint not null, "f" float(53) not null, "g" double precision not null, "h" char(2) not null, "i" text not null, "j" text not null, "k" text not null, "l" varchar(255) check ("l" in (E'x', E'y')) not null, "m" jsonb not null, "n" date not null, "o" timestamp(3) without time zone not null, "p" timestamp(6) without time zone not null, "q" time(6) without time zone not null, "r" time(6) with time zone not null, "s" timestamp(6) with time zone not null, "t" integer not null, "u" bytea not null, "v" bytea not null, "w" uuid not null, "x" varchar(26) not null, "y" inet not null, "z" varchar(17) not null, "aa" uuid not null, "ab" bytea not null, "taggable_type" varchar(255) not null, "taggable_id" bigint not null, "remember_token" varchar(100) null)"#,
+            r#"create index "types_taggable_type_taggable_id_index" on "types" ("taggable_type", "taggable_id")"#,
+        ]
+}
+
+priv fn raw_columns(table: Blueprint) -> Vec<Definition> {
+    [
+        table.raw_column("path", "varchar(40)").nullable()
+        table.raw_column("code", "varchar(8)").default("none").change()
+    ]
+}
+
+priv fn indexed_column(table: Blueprint) -> Vec<Definition> {
+    [
+        table.rename_index("users_email_unique", "users_mail_unique")
+        table.string("email").unique()
+    ]
+}
+
+priv fn actions(table: Blueprint) -> Vec<Definition> {
+    [
+        table.index(["attributes"]).algorithm("gin")
+        table.foreign_id("plan_id").default(1i64).references("plans").on_delete(.SetDefault).on_update(.Cascade)
+        table.drop_constrained_foreign_id("team_id").instant()
+    ]
+}
+
+test "raw columns write their type into the statement" {
+    let table = Blueprint {}
+    assert altered(.Postgres, "posts", raw_columns(table))? == [
+            r#"alter table "posts" add column "path" varchar(40) null"#,
+            r#"alter table "posts" alter column "code" type varchar(8), alter column "code" set not null, alter column "code" drop default, alter column "code" set default E'none'"#,
+            r#"comment on column "posts"."code" is null"#,
+        ]
+    assert altered(.MySql, "posts", raw_columns(table))? == [
+            "alter table `posts` add `path` varchar(40) null",
+            "alter table `posts` modify `code` varchar(8) not null default _utf8mb4 X'6e6f6e65'",
+        ]
+    assert created(.Sqlite, "posts", [
+        table.raw_column("path", "varchar(40)")
+    ])? == ["create table `posts` (`path` varchar(40) not null)"]
+}
+
+test "timestamps with a time zone compile for postgres" {
+    let table = Blueprint {}
+    assert created(.Postgres, "events", [
+        table.timestamps_tz().precision(3)
+        table.soft_deletes_tz()
+    ])? == [
+            r#"create table "events" ("created_at" timestamp(3) with time zone null, "updated_at" timestamp(3) with time zone null, "deleted_at" timestamp(6) with time zone null)"#,
+        ]
+}
+
+test "timestamps with a time zone are timestamps on sqlite" {
+    let table = Blueprint {}
+    assert created(.Sqlite, "events", [
+        table.timestamps_tz()
+        table.soft_deletes_tz()
+    ])? == ["create table `events` (`created_at` datetime null, `updated_at` datetime null, `deleted_at` datetime null)"]
+}
+
+test "grouped columns and keys compile for mysql" {
+    let table = Blueprint {}
+    assert altered(.MySql, "users", [
+        table.after("password", [
+        table.string("line1")
+        table.string("line2").nullable()
+        table.string("city").first()
+        table.string("zip")
+        ])
+        table.timestamps().precision(6)
+        table.foreign_uuid("team_uuid").references("teams").column("uuid")
+    ])? == [
+            "alter table `users` add `line1` varchar(255) not null after `password`",
+            "alter table `users` add `line2` varchar(255) null after `line1`",
+            "alter table `users` add `city` varchar(255) not null first",
+            "alter table `users` add `zip` varchar(255) not null after `city`",
+            "alter table `users` add `created_at` datetime(6) null",
+            "alter table `users` add `updated_at` datetime(6) null",
+            "alter table `users` add `team_uuid` char(36) not null",
+            "alter table `users` add constraint `users_team_uuid_foreign` foreign key (`team_uuid`) references `teams` (`uuid`)",
+        ]
+}
+
+test "column modifiers compile for postgres" {
+    let table = Blueprint {}
+    assert altered(.Postgres, "users", added_columns(table))? == [
+            r#"alter table "users" add column "nickname" varchar(255) collate "utf8mb4_bin" null"#,
+            r#"alter table "users" add column "seen_at" timestamp(6) without time zone not null default current_timestamp"#,
+            r#"alter table "users" add column "score" integer generated always as ("votes" + 1) virtual"#,
+            r#"alter table "users" add column "code" varchar(255) not null"#,
+            r#"alter table "users" add column "legacy_id" integer not null default (42)"#,
+            r#"comment on column "users"."nickname" is E'Shown name'"#,
+        ]
+}
+
+test "changing columns compiles for postgres" {
+    let table = Blueprint {}
+    assert altered(.Postgres, "users", changed_columns(table))? == [
+            r#"alter table "users" alter column "name" type varchar(50), alter column "name" drop not null, alter column "name" drop default"#,
+            r#"alter table "users" alter column "votes" type integer, alter column "votes" set not null, alter column "votes" drop default, alter column "votes" set default 5"#,
+            r#"comment on column "users"."name" is null"#,
+            r#"comment on column "users"."votes" is E'Up minus down'"#,
+        ]
+    assert altered(.Postgres, "users", [
+        table.date("birthday").change().using(laravel.db.raw("birthday::date"))
+    ])? == [
+            r#"alter table "users" alter column "birthday" type date using birthday::date, alter column "birthday" set not null, alter column "birthday" drop default"#,
+            r#"comment on column "users"."birthday" is null"#,
+        ]
+}
+
+test "starting values restart the sequence in the tables schema" {
+    let table = Blueprint {}
+    assert created(.Postgres, "billing.invoices", [
+        table.id().starting_value(1000)
+    ])? == [
+            r#"create table "billing"."invoices" ("id" bigserial not null primary key)"#,
+            r#"alter sequence "billing"."invoices_id_seq" restart with 1000"#,
+        ]
+}
+
+test "column indexes come before the blueprints commands" {
+    let table = Blueprint {}
+    assert altered(.Postgres, "users", indexed_column(table))? == [
+            r#"alter table "users" add column "email" varchar(255) not null"#,
+            r#"alter table "users" add constraint "users_email_unique" unique ("email")"#,
+            r#"alter index "users_email_unique" rename to "users_mail_unique""#,
+        ]
+}
+
+test "dropping and renaming compiles for postgres" {
+    let table = Blueprint {}
+    assert altered(.Postgres, "users", dropped(table))? == [
+            r#"alter table "users" rename column "bio" to "about""#,
+            r#"alter table "users" drop column "legacy_flags", drop column "legacy_notes""#,
+            r#"drop index "users_team_id_index""#,
+            r#"alter table "users" drop constraint "users_slug_unique""#,
+            r#"drop index "users_name_about_fulltext""#,
+            r#"alter index "users_email_index" rename to "users_mail_index""#,
+            r#"alter table "users" drop constraint "users_team_id_foreign""#,
+            r#"alter table "users" drop constraint "users_votes_check""#,
+            r#"alter table "users" drop constraint "users_pkey""#,
+        ]
+    assert altered(.Postgres, "analytics.events", [
+        table.drop_index_named("events_kind_index")
+        table.rename_index("events_at_index", "events_seen_at_index")
+    ])? == [
+            r#"drop index "analytics"."events_kind_index""#,
+            r#"alter index "analytics"."events_at_index" rename to "events_seen_at_index""#,
+        ]
+}
+
+test "sqlite adds and renames columns in place" {
+    let table = Blueprint {}
+    assert altered(.Sqlite, "users", [
+        table.rename_column("bio", "about")
+        table.drop_index(["team_id"])
+        table.string("nickname").nullable().unique()
+    ])? == [
+            "alter table `users` add column `nickname` varchar null",
+            "create unique index `users_nickname_unique` on `users` (`nickname`)",
+            "alter table `users` rename column `bio` to `about`",
+            "drop index `users_team_id_index`",
+        ]
+}
+
+test "sqlite rebuilds a table from its definition when it runs" {
+    let table = Blueprint {}
+    assert message_of(try altered(.Sqlite, "users", [
+        table.string("name").nullable().change()
+    ]))
+        == "SQLite makes this change from the table's current definition, so it has no SQL until it runs"
+    assert message_of(try altered(.Sqlite, "users", [
+        table.drop_column(["legacy_flags"])
+    ]))
+        == "SQLite makes this change from the table's current definition, so it has no SQL until it runs"
+}
+
+test "indexes and constraints compile for postgres" {
+    let table = Blueprint {}
+    assert altered(.Postgres, "users", keys(table))? == [
+            r#"create unique index concurrently "users_mail_unique" on "users" ("email")"#,
+            r#"alter table "users" add constraint "users_mail_unique" unique using index "users_mail_unique""#,
+            r#"create index "users_name_bio_fulltext" on "users" using gin ((to_tsvector('simple', coalesce("name", '')) || to_tsvector('simple', coalesce("bio", ''))))"#,
+            r#"alter table "users" add primary key ("id", "team_id")"#,
+            r#"alter table "users" add constraint "users_team_id_foreign" foreign key ("team_id") references "teams" ("id") on delete set null on update cascade deferrable initially deferred"#,
+            r#"alter table "users" add constraint "users_name_check" check ("name" <> E'')"#,
+            r#"comment on table "users" is E'People'"#,
+        ]
+}
+
+test "index algorithms actions and constrained drops compile per driver" {
+    let table = Blueprint {}
+    assert altered(.Postgres, "users", actions(table))? == [
+            r#"alter table "users" add column "plan_id" bigint not null default 1"#,
+            r#"alter table "users" add constraint "users_plan_id_foreign" foreign key ("plan_id") references "plans" ("id") on delete set default on update cascade"#,
+            r#"create index "users_attributes_index" on "users" using gin ("attributes")"#,
+            r#"alter table "users" drop constraint "users_team_id_foreign""#,
+            r#"alter table "users" drop column "team_id""#,
+        ]
+    assert altered(.MySql, "users", actions(table))? == [
+            "alter table `users` add `plan_id` bigint unsigned not null default 1",
+            "alter table `users` add constraint `users_plan_id_foreign` foreign key (`plan_id`) references `plans` (`id`) on delete set default on update cascade",
+            "alter table `users` add index `users_attributes_index`(`attributes`) using gin",
+            "alter table `users` drop foreign key `users_team_id_foreign`",
+            "alter table `users` drop `team_id`, algorithm=instant",
+        ]
+    assert message_of(try altered(.Postgres, "users", [
+        table.unique(["email"]).algorithm("hash")
+    ]))
+        == "`algorithm` applies only to `index`, not to `users_email_unique`"
+}
+
+test "sqlite has no vectors" {
+    let table = Blueprint {}
+    assert message_of(try created(.Sqlite, "documents", documents(table)))
+        == "vector columns run only on PostgreSQL with pgvector and on MariaDB 11.7 or later"
+}

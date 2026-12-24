@@ -1,0 +1,238 @@
+/// The SQL of one column.
+namespace laravel.db.schema
+
+priv fn column_sql(driver: laravel.db.Driver, one: ColumnSpec) -> str fails { laravel.Error } {
+    let numbered = one.auto_increments()
+    if one.starting_value is .Some(_) && !numbered {
+        fail laravel.Error.msg("`starting_value` needs an auto-incrementing column; add `auto_increment` to column `${one.name}`")
+    }
+    if one.using is .Some(_) && !one.change {
+        fail laravel.Error.msg("`using` converts the values of a column that `change` changes; add `change` to column `${one.name}`")
+    }
+    let text = "${laravel.db.quote(driver, one.name)} ${column_type(driver, one)?}"
+    let nullability = if one.is_generated() { "" } else if one.nullable { " null" } else { " not null" }
+    match driver {
+        .Postgres => {
+            if one.collation is .Some(name) { text.push(" collate ${laravel.db.quote(driver, name)}") }
+            text.push(nullability)
+            text.push(value_sql(driver, one)?)
+            if numbered { text.push(" primary key") }
+        }
+        .MySql | .MariaDb => {
+            if one.charset is .Some(name) { text.push(" character set ${laravel.db.compiler.sql_name(name)?}") }
+            if one.collation is .Some(name) { text.push(" collate ${laravel.db.compiler.sql_name(name)?}") }
+            text.push(nullability)
+            text.push(value_sql(driver, one)?)
+            if one.on_update_current { text.push(" on update ${current_timestamp(driver, one.kind)}") }
+            if one.invisible { text.push(" invisible") }
+            // A changed column keeps the table's primary key, so naming it again would define two.
+            if numbered { text.push(if one.change { " auto_increment" } else { " auto_increment primary key" }) }
+            if one.comment is .Some(comment) { text.push(" comment ${text_literal(driver, comment)?}") }
+            match one.position {
+                .Some(.First) => text.push(" first")
+                .Some(.After(other)) => text.push(" after ${laravel.db.quote(driver, other)}")
+                .None => ()
+            }
+        }
+        .Sqlite => {
+            if numbered { text.push(" primary key autoincrement") }
+            text.push(nullability)
+            if one.collation is .Some(name) { text.push(" collate ${laravel.db.compiler.sql_name(name)?}") }
+            text.push(value_sql(driver, one)?)
+        }
+    }
+    text
+}
+
+priv fn value_sql(driver: laravel.db.Driver, one: ColumnSpec) -> str fails { laravel.Error } {
+    match one.value {
+        .None => ""
+        .Some(.Stored(e)) => " generated always as (${laravel.db.compiler.literal_expr(driver, e, .Expression)?}) stored"
+        .Some(.Virtual(e)) => " generated always as (${laravel.db.compiler.literal_expr(driver, e, .Expression)?}) virtual"
+        .Some(_) => " default ${default_sql(driver, one)?}"
+    }
+}
+
+/// The column's default, in parentheses when it's an expression.
+priv fn default_sql(driver: laravel.db.Driver, one: ColumnSpec) -> str fails { laravel.Error } {
+    let .Some(.Default(e)) = one.value else { return current_timestamp(driver, one.kind) }
+    let literal = e is .Value(_)
+    let text_like = one.kind is .Text(_) | .Json | .Jsonb | .Binary { length: .None, .. } | .Geometry | .Geography
+    // MariaDB keeps a literal default as the column's value, except on text-like columns.
+    let text = laravel.db.compiler.literal_expr(driver, e, if literal && !text_like { .Default } else { .Expression })?
+    if literal && !(driver is .MySql && text_like) { text } else { "($text)" }
+}
+
+priv fn current_timestamp(driver: laravel.db.Driver, kind: Type) -> str {
+    let mysql = driver.is_mysql_family()
+    match kind {
+        .Date => if mysql { "(curdate())" } else { "current_date" }
+        .Time { .. } => if mysql { "(curtime())" } else { "current_time" }
+        .DateTime(precision) => if mysql { with_precision("current_timestamp", precision) } else { "current_timestamp" }
+        .Timestamp { precision, .. } => if mysql { with_precision("current_timestamp", precision) } else { "current_timestamp" }
+        _ => "current_timestamp"
+    }
+}
+
+priv fn with_precision(name: str, precision: u8) -> str { if precision > 0 { "$name($precision)" } else { name.clone() } }
+
+priv fn column_type(driver: laravel.db.Driver, one: ColumnSpec) -> str fails { laravel.Error } {
+    if one.kind is .Raw(sql_type) { return sql_type.clone() }
+    match driver {
+        .Postgres => postgres_type(one)?
+        .MySql | .MariaDb => mysql_type(driver, one)?
+        .Sqlite => sqlite_type(one)?
+    }
+}
+
+/// The type to change a column to, whose sequence and checks are changed on their own.
+priv fn changed_type(driver: laravel.db.Driver, one: ColumnSpec) -> str fails { laravel.Error } {
+    match one.kind {
+        .Integer { size, .. } => postgres_integer(size)
+        .Enum(_) => "varchar(255)"
+        _ => column_type(driver, one)?
+    }
+}
+
+priv fn postgres_integer(size: IntegerSize) -> str {
+    match size {
+        .Tiny | .Small => "smallint"
+        .Medium | .Integer => "integer"
+        .Big => "bigint"
+    }
+}
+
+priv fn zoned(name: str, precision: u8, time_zone: bool) -> str {
+    if time_zone { "$name($precision) with time zone" } else { "$name($precision) without time zone" }
+}
+
+priv fn postgres_type(one: ColumnSpec) -> str fails { laravel.Error } {
+    match one.kind {
+        .Char(length) => "char($length)"
+        .String(length) => "varchar($length)"
+        .Text(_) => "text"
+        .Integer { size, auto_increment: true, .. } => match size {
+            .Tiny | .Small => "smallserial"
+            .Medium | .Integer => "serial"
+            .Big => "bigserial"
+        }
+        .Integer { size, .. } => postgres_integer(size)
+        .Float(precision) => "float($precision)"
+        .Double => "double precision"
+        .Decimal { total, places } => "decimal($total, $places)"
+        .Boolean => "boolean"
+        .Enum(values) => "varchar(255) check (${laravel.db.quote(.Postgres, one.name)} in (${literal_list(.Postgres, values)?}))"
+        .Set(_) => fail unsupported(one, "PostgreSQL")
+        .Json => "json"
+        .Jsonb => "jsonb"
+        .Date => "date"
+        .DateTime(precision) => zoned("timestamp", precision, false)
+        .Timestamp { precision, time_zone } => zoned("timestamp", precision, time_zone)
+        .Time { precision, time_zone } => zoned("time", precision, time_zone)
+        .Year => "integer"
+        .Binary { .. } => "bytea"
+        .Uuid => "uuid"
+        // A ULID binds as text, and PostgreSQL compares a `char(26)` column with text as text, which
+        // no index on the column serves. A `varchar(26)` uses its index.
+        .Ulid => "varchar(26)"
+        .IpAddress => "inet"
+        .MacAddress => "varchar(17)"
+        .Geometry => "geometry"
+        .Geography => "geography(geometry, 4326)"
+        .Vector(dimensions) => "vector($dimensions)"
+        .Raw(sql_type) => sql_type.clone()
+    }
+}
+
+priv fn mysql_type(driver: laravel.db.Driver, one: ColumnSpec) -> str fails { laravel.Error } {
+    let mariadb = driver is .MariaDb
+    match one.kind {
+        .Char(length) => "char($length)"
+        .String(length) => "varchar($length)"
+        .Text(size) => match size {
+            .Tiny => "tinytext"
+            .Text => "text"
+            .Medium => "mediumtext"
+            .Long => "longtext"
+        }
+        .Integer { size, unsigned, .. } => {
+            let name = match size {
+                .Tiny => "tinyint"
+                .Small => "smallint"
+                .Medium => "mediumint"
+                .Integer => "int"
+                .Big => "bigint"
+            }
+            if unsigned { "$name unsigned" } else { name }
+        }
+        .Float(precision) => "float($precision)"
+        .Double => "double"
+        .Decimal { total, places } => "decimal($total, $places)"
+        .Boolean => "tinyint(1)"
+        .Enum(values) => "enum(${literal_list(driver, values)?})"
+        .Set(values) => "set(${literal_list(driver, values)?})"
+        .Json | .Jsonb => "json"
+        .Date => "date"
+        .DateTime(precision) => with_precision("datetime", precision)
+        .Timestamp { precision, .. } => with_precision("datetime", precision)
+        .Time { precision, .. } => with_precision("time", precision)
+        .Year => "year"
+        .Binary { length: .None, fixed } => {
+            if fixed { fail laravel.Error.msg("`fixed` needs a `length`, as on column `${one.name}`") }
+            "blob"
+        }
+        .Binary { length: .Some(length), fixed } => if fixed { "binary($length)" } else { "varbinary($length)" }
+        .Uuid => if mariadb { "uuid" } else { "char(36)" }
+        .Ulid => "char(26)"
+        .IpAddress => "varchar(45)"
+        .MacAddress => "varchar(17)"
+        .Geometry => "geometry"
+        .Geography => if mariadb { "geometry ref_system_id=4326" } else { "geometry srid 4326" }
+        .Vector(dimensions) => {
+            if !mariadb { fail vector_error() }
+            "vector($dimensions)"
+        }
+        .Raw(sql_type) => sql_type.clone()
+    }
+}
+
+priv fn sqlite_type(one: ColumnSpec) -> str fails { laravel.Error } {
+    match one.kind {
+        .Char(_) | .String(_) | .Uuid | .Ulid | .IpAddress | .MacAddress => "varchar"
+        .Text(_) | .Json | .Jsonb => "text"
+        .Integer { .. } | .Year => "integer"
+        .Float(_) => "float"
+        .Double => "double"
+        .Decimal { .. } => "numeric"
+        .Boolean => "tinyint(1)"
+        .Enum(values) => "varchar check (${laravel.db.quote(.Sqlite, one.name)} in (${literal_list(.Sqlite, values)?}))"
+        .Set(_) => fail unsupported(one, "SQLite")
+        .Date => "date"
+        .DateTime(_) | .Timestamp { .. } => "datetime"
+        .Time { .. } => "time"
+        .Binary { .. } => "blob"
+        .Geometry | .Geography => "geometry"
+        .Vector(_) => fail vector_error()
+        .Raw(sql_type) => sql_type.clone()
+    }
+}
+
+priv fn unsupported(one: ColumnSpec, database: str) -> laravel.Error {
+    laravel.Error.msg("${one.kind.name()} columns don't run on $database, as column `${one.name}`")
+}
+
+priv fn vector_error() -> laravel.Error {
+    laravel.Error.msg("vector columns run only on PostgreSQL with pgvector and on MariaDB 11.7 or later")
+}
+
+priv fn literal_list(driver: laravel.db.Driver, values: [str]) -> str fails { laravel.Error } {
+    let out: Vec<str> = []
+    for one in values { out.push(text_literal(driver, one)?) }
+    std.text.join(out, ", ")
+}
+
+/// A comment or an enumeration's value as a literal.
+priv fn text_literal(driver: laravel.db.Driver, text: str) -> str fails { laravel.Error } {
+    if !driver.is_mysql_family() { return laravel.db.escape(driver, .Text(text.clone()))? }
+    laravel.db.plain_text(text) ?? fail laravel.Error.msg(r"MySQL and MariaDB comments and enumeration values can't contain `\` or NUL, as in `".concat(text).concat("`"))
+}

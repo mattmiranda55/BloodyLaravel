@@ -1,0 +1,122 @@
+/// Seeders, which are named functions that fill a database with rows.
+///
+/// A run calls one seeder in a transaction. Every seeder that it calls runs at most once in the
+/// run, and a failure rolls back the whole run.
+///
+/// ```
+/// fn admins() needs { sql.Db, laravel.db.Seeding } fails { laravel.Error } {
+///     laravel.db.seeder("admins", || {
+///         laravel.db.table("users").insert([laravel.db.values().set("email", "admin@example.com")])?
+///     })?
+/// }
+///
+/// pub layer Seeders: laravel.db.Seeders needs { sql.Db, laravel.db.Seeding } {
+///     fn names() -> Vec<str> { ["admins", "database"] }
+///     fn default_seeder() -> Option<str> { .Some("database") }
+///     fn seed(name: str) fails { laravel.Error } {
+///         match name {
+///             "admins" => admins()?
+///             "database" => database()?
+///             _ => ()
+///         }
+///     }
+/// }
+/// ```
+namespace laravel.db
+
+/// The application's seeders.
+pub service Seeders {
+    fn names() -> Vec<str>
+    /// The seeder that [[seed]] runs when it's given no name.
+    fn default_seeder() -> Option<str>
+    /// Runs the seeder `name`, which is one of [[Seeders.names]].
+    fn seed(name: str) fails { laravel.Error }
+}
+
+/// Which seeders ran in the current run.
+pub service Seeding {
+    fn start()
+    /// Marks the seeder as run, and returns whether it still has to: outside of a run, always.
+    fn enter(name: str) -> bool
+    /// Notes that the seeder ended. The run keeps the name of the first one that failed.
+    fn leave(name: str, failed: bool)
+    /// Ends the run, and returns the seeder that failed.
+    fn finish() -> Option<str>
+}
+
+priv struct SeedRun {
+    active: bool = false
+    failed: Option<str> = .None
+    ran: Vec<str> = []
+}
+
+priv fn new_run() -> std.sync.Mutex<SeedRun> { std.sync.Mutex.new(SeedRun {}) }
+
+/// Keeps the run in memory. Provide one beside each [[Connection]].
+pub layer Seeding.InMemory: Seeding {
+    let current: std.sync.Mutex<SeedRun> = new_run()
+
+    fn start() { current.with(|mut run: SeedRun| -> () { run = SeedRun { active: true } }) }
+
+    fn enter(name: str) -> bool {
+        current.with(|mut run: SeedRun| -> bool {
+            if !run.active { return true }
+            for one in run.ran { if one == name { return false } }
+            run.ran.push(name.clone())
+            true
+        })
+    }
+
+    fn leave(name: str, failed: bool) {
+        current.with(|mut run: SeedRun| -> () { if failed && run.failed is .None { run.failed = .Some(name.clone()) } })
+    }
+
+    fn finish() -> Option<str> {
+        current.with(|mut run: SeedRun| -> Option<str> {
+            let failed = run.failed.clone()
+            run = SeedRun {}
+            failed
+        })
+    }
+}
+
+/// A seeder's body: it runs once in each run, however many seeders call it.
+@inline
+pub fn seeder(name: str, body: || -> () from { body } fails E) needs { Seeding } fails { laravel.Error, E } {
+    if Seeding.enter(name) {
+        let failed = true
+        defer Seeding.leave(name, failed)
+        body()?
+        failed = false
+    }
+}
+
+/// Runs the seeder `name`, or the default one, and every seeder it calls, in one transaction.
+pub fn seed(name: Option<str> = .None) needs { sql.Db, Transactions, Seeders, Seeding } fails { laravel.Error } {
+    let found = find_seeder(name)?
+    Seeding.start()
+    let result = try transaction(|| { Seeders.seed(found)? })
+    let failed = Seeding.finish()
+    if result is .Err(e) {
+        let error = e.clone()
+        // Only the seeder that failed is named, not the ones that called it.
+        if failed is .Some(one) { error = error.context("seeder `$one` failed") }
+        fail error
+    }
+}
+
+/// The seeder to run. An unknown name fails with the names there are.
+pub fn find_seeder(name: Option<str>) -> str needs { Seeders } fails { laravel.Error } {
+    let names = Seeders.names()
+    if names.is_empty() { fail laravel.Error.msg("there are no seeders; name one in the application's `Seeders` layer") }
+    let .Some(wanted) = name else {
+        return Seeders.default_seeder() ?? fail laravel.Error.msg("there's no default seeder; name one in `default_seeder`")
+    }
+    names.sort()
+    let listed: Vec<str> = []
+    for one in names {
+        if one == wanted { return one.clone() }
+        listed.push("`$one`")
+    }
+    fail laravel.Error.msg("seeder `$wanted` isn't defined; the seeders are ${std.text.join(listed, ", ")}")
+}

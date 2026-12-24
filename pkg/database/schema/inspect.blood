@@ -1,0 +1,347 @@
+/// Reads which tables, views, columns, indexes, foreign keys and types a database has.
+namespace laravel.db.schema
+
+/// A table of the database.
+@derive(Eq, Show, laravel.db.FromRow)
+pub struct Table {
+    pub name: str
+    pub schema: str
+}
+
+/// A column of a table. Its type and default are written as the database writes them.
+@derive(Eq, Show)
+pub struct Column {
+    pub name: str
+    pub type_name: str
+    pub nullable: bool
+    pub default: Option<str>
+    pub auto_increment: bool
+    pub comment: Option<str>
+}
+
+/// An index of a table.
+@derive(Eq, Show)
+pub struct Index {
+    pub name: str
+    pub columns: Vec<str>
+    pub unique: bool
+    pub primary: bool
+}
+
+/// A view and the SQL that defines it.
+@derive(Eq, Show, laravel.db.FromRow)
+pub struct View {
+    pub name: str
+    pub schema: str
+    pub definition: str
+}
+
+/// A foreign key of a table. SQLite doesn't report its name.
+@derive(Eq, Show)
+pub struct ForeignKey {
+    pub name: Option<str>
+    pub columns: Vec<str>
+    pub foreign_schema: str
+    pub foreign_table: str
+    pub foreign_columns: Vec<str>
+    pub on_update: ReferentialAction
+    pub on_delete: ReferentialAction
+}
+
+/// A type that a PostgreSQL database defines.
+@derive(Eq, Show)
+pub struct UserType {
+    pub name: str
+    pub schema: str
+    pub kind: TypeKind
+}
+
+@derive(Copy, Eq, Show)
+pub enum TypeKind { Base, Composite, Domain, Enum, Range, Multirange }
+
+/// Whether the table exists.
+pub fn has_table(table: str) -> bool needs { sql.Db } fails { laravel.Error } {
+    let name = laravel.db.TableName.parse(table)
+    match laravel.db.driver()? {
+        .Postgres => {
+            let quoted = name.quoted(.Postgres)
+            laravel.db.raw"select count(*) from pg_class where oid = to_regclass($quoted) and relkind in ('r', 'p')".first<i64>()? != .Some(0)
+        }
+        .MySql | .MariaDb => {
+            let schema = name.schema.clone()
+            let count = laravel.db.raw"select count(*) from information_schema.tables where table_schema = coalesce($schema, database()) and table_name = ${name.name} and table_type in ('BASE TABLE', 'SYSTEM VERSIONED')".first<i64>()?
+            count != .Some(0)
+        }
+        .Sqlite => table_sql(name)? is .Some(_)
+    }
+}
+
+/// Whether the table has the column.
+pub fn has_column(table: str, column: str) -> bool needs { sql.Db } fails { laravel.Error } { has_columns(table, [column.clone()])? }
+
+/// Whether the table has every one of the columns.
+pub fn has_columns(table: str, names: [str]) -> bool needs { sql.Db } fails { laravel.Error } {
+    let existing: Vec<str> = []
+    for one in columns(table)? { existing.push(one.name.clone()) }
+    for name in names { if !has_name(existing, name) { return false } }
+    true
+}
+
+/// Whether the table has an index named `index`.
+pub fn has_index_named(table: str, index: str) -> bool needs { sql.Db } fails { laravel.Error } {
+    for one in indexes(table)? { if std.text.eq_ignore_ascii_case(one.name, index) { return true } }
+    false
+}
+
+/// Whether the table has an index on exactly these columns, in this order.
+pub fn has_index(table: str, names: [str]) -> bool needs { sql.Db } fails { laravel.Error } {
+    for one in indexes(table)? { if same_names(one.columns, names) { return true } }
+    false
+}
+
+/// Whether the table has a unique index or a primary key on exactly these columns, in this order.
+pub fn has_unique(table: str, names: [str]) -> bool needs { sql.Db } fails { laravel.Error } {
+    for one in indexes(table)? { if (one.unique || one.primary) && same_names(one.columns, names) { return true } }
+    false
+}
+
+priv fn same_names(a: [str], b: [str]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() { if a[i] != b[i] { return false } }
+    true
+}
+
+/// Whether the view exists.
+pub fn has_view(view: str) -> bool needs { sql.Db } fails { laravel.Error } {
+    let name = laravel.db.TableName.parse(view)
+    for one in views_in(name.schema)? { if std.text.eq_ignore_ascii_case(one.name, name.name) { return true } }
+    false
+}
+
+/// The database's tables.
+pub fn tables() -> Vec<Table> needs { sql.Db } fails { laravel.Error } {
+    match laravel.db.driver()? {
+        .Postgres => laravel.db.raw("select c.relname as name, n.nspname as schema from pg_class c join pg_namespace n on n.oid = c.relnamespace where c.relkind in ('r', 'p') and n.nspname = any(current_schemas(false)) order by n.nspname, c.relname").get<Table>()?
+        .MySql | .MariaDb => laravel.db.raw("select table_name as `name`, table_schema as `schema` from information_schema.tables where table_schema = database() and table_type in ('BASE TABLE', 'SYSTEM VERSIONED') order by table_name").get<Table>()?
+        .Sqlite => {
+            let rows = laravel.db.raw(r"select name, 'main' as schema, sql from main.sqlite_master where type = 'table' and name not like 'sqlite\_%' escape '\' order by name").get<(str, str, str)>()?
+            let virtuals: Vec<str> = []
+            for (name, _, text) in rows { if has_word(text, "virtual") && text.starts_with("CREATE VIRTUAL") { virtuals.push(name.clone()) } }
+            let out: Vec<Table> = []
+            for (name, schema, _) in rows { if !is_shadow(name, virtuals) { out.push(Table { name: name.clone(), schema: schema.clone() }) } }
+            out
+        }
+    }
+}
+
+/// Whether SQLite keeps the data of one of the virtual tables in this table.
+priv fn is_shadow(name: str, virtuals: [str]) -> bool {
+    for one in virtuals {
+        for suffix in ["config", "content", "data", "docsize", "idx", "node", "parent", "rowid", "segdir", "segments", "stat"] {
+            if name == "${one}_$suffix" { return true }
+        }
+    }
+    false
+}
+
+/// The database's views.
+pub fn views() -> Vec<View> needs { sql.Db } fails { laravel.Error } { views_in(.None)? }
+
+priv fn views_in(schema: Option<str>) -> Vec<View> needs { sql.Db } fails { laravel.Error } {
+    match laravel.db.driver()? {
+        .Postgres => laravel.db.raw"select viewname as name, schemaname as schema, definition from pg_views where coalesce(schemaname = $schema::text, schemaname = any(current_schemas(false))) order by schemaname, viewname".get<View>()?
+        .MySql | .MariaDb => laravel.db.raw"select table_name as `name`, table_schema as `schema`, view_definition as `definition` from information_schema.views where table_schema = coalesce($schema, database()) order by table_name".get<View>()?
+        .Sqlite => {
+            let name = (schema ?? "main").clone()
+            laravel.db.table("$name.sqlite_master")
+                .select([laravel.db.sel("name"), laravel.db.expr(name).alias("schema"), laravel.db.col("sql").alias("definition")])
+                .filter(laravel.db.col("type").eq("view"))
+                .order_by("name")
+                .get<View>()?
+        }
+    }
+}
+
+/// The table's columns, in order.
+pub fn columns(table: str) -> Vec<Column> needs { sql.Db } fails { laravel.Error } {
+    let name = laravel.db.TableName.parse(table)
+    let driver = laravel.db.driver()?
+    let rows = match driver {
+        .Postgres => {
+            let quoted = name.quoted(driver)
+            laravel.db.raw"select a.attname as name, format_type(a.atttypid, a.atttypmod) as type_name, (not a.attnotnull)::int as nullable, case when a.attgenerated = '' then pg_get_expr(d.adbin, d.adrelid) end as default_value, (a.attidentity <> '' or coalesce(pg_get_expr(d.adbin, d.adrelid) like 'nextval(%', false))::int as auto_increment, col_description(a.attrelid, a.attnum) as comment from pg_attribute a left join pg_attrdef d on d.adrelid = a.attrelid and d.adnum = a.attnum where a.attrelid = to_regclass($quoted) and a.attnum > 0 and not a.attisdropped order by a.attnum".get<laravel.db.Row>()?
+        }
+        .MySql | .MariaDb => {
+            let schema = name.schema.clone()
+            laravel.db.raw"select column_name as `name`, column_type as `type_name`, (is_nullable = 'YES') as `nullable`, column_default as `default_value`, (extra like '%auto_increment%') as `auto_increment`, nullif(column_comment, '') as `comment` from information_schema.columns where table_schema = coalesce($schema, database()) and table_name = ${name.name} order by ordinal_position".get<laravel.db.Row>()?
+        }
+        .Sqlite => return sqlite_columns(name)?
+    }
+    let out: Vec<Column> = []
+    for row in rows {
+        let default = row.get<Option<str>>("default_value")?
+        out.push(Column {
+            name: row.get<str>("name")?
+            type_name: row.get<str>("type_name")?
+            nullable: row.get<i64>("nullable")? != 0
+            // MariaDB reports a column without a default as defaulting to NULL.
+            default: if driver is .MariaDb && default == .Some("NULL") { .None } else { default }
+            auto_increment: row.get<Option<i64>>("auto_increment")? == .Some(1)
+            comment: row.get<Option<str>>("comment")?
+        })
+    }
+    out
+}
+
+priv fn sqlite_columns(table: laravel.db.TableName) -> Vec<Column> needs { sql.Db } fails { laravel.Error } {
+    let numbered = has_word(table_sql(table)? ?? "", "autoincrement")
+    let out: Vec<Column> = []
+    for one in pragma_rows<ColumnInfo>(schema_of(table), "table_xinfo", table.name)? {
+        // The hidden columns of virtual tables aren't part of their rows.
+        if one.hidden == 1 { continue }
+        out.push(Column {
+            name: one.name.clone()
+            type_name: one.type_name.clone()
+            nullable: one.notnull == 0
+            default: one.dflt_value.clone()
+            auto_increment: numbered && one.pk == 1 && std.text.eq_ignore_ascii_case(one.type_name, "integer")
+            comment: .None
+        })
+    }
+    out
+}
+
+/// The table's indexes, its primary key included, by name.
+pub fn indexes(table: str) -> Vec<Index> needs { sql.Db } fails { laravel.Error } {
+    let name = laravel.db.TableName.parse(table)
+    let driver = laravel.db.driver()?
+    let rows = match driver {
+        .Postgres => {
+            let quoted = name.quoted(driver)
+            laravel.db.raw"select ic.relname as name, (select string_agg(a.attname, ',' order by k.position) from unnest(i.indkey::int2[]) with ordinality as k(attnum, position) join pg_attribute a on a.attrelid = i.indrelid and a.attnum = k.attnum) as columns, i.indisunique::int as is_unique, i.indisprimary::int as is_primary from pg_index i join pg_class ic on ic.oid = i.indexrelid where i.indrelid = to_regclass($quoted) order by ic.relname".get<laravel.db.Row>()?
+        }
+        .MySql | .MariaDb => {
+            let schema = name.schema.clone()
+            laravel.db.raw"select index_name as `name`, group_concat(column_name order by seq_in_index separator ',') as `columns`, (min(non_unique) = 0) as `is_unique`, (index_name = 'PRIMARY') as `is_primary` from information_schema.statistics where table_schema = coalesce($schema, database()) and table_name = ${name.name} group by index_name order by index_name".get<laravel.db.Row>()?
+        }
+        .Sqlite => return sqlite_indexes(name)?
+    }
+    let out: Vec<Index> = []
+    for row in rows {
+        out.push(Index {
+            name: row.get<str>("name")?
+            columns: names_in(row.get<Option<str>>("columns")? ?? "")
+            unique: row.get<i64>("is_unique")? != 0
+            primary: row.get<i64>("is_primary")? != 0
+        })
+    }
+    out
+}
+
+priv fn names_in(list: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if list == "" { return out }
+    for one in std.text.split(list, ",") { out.push(one.clone()) }
+    out
+}
+
+priv fn sqlite_indexes(table: laravel.db.TableName) -> Vec<Index> needs { sql.Db } fails { laravel.Error } {
+    let schema = schema_of(table)
+    let out: Vec<Index> = []
+    let has_primary = false
+    for one in pragma_rows<IndexInfo>(schema, "index_list", table.name)? {
+        let primary = one.origin == "pk"
+        if primary { has_primary = true }
+        out.push(Index { name: one.name.clone(), columns: index_columns(schema, one.name)?, unique: one.unique != 0, primary })
+    }
+    // An integer primary key is the row's own id, which needs no index.
+    if !has_primary {
+        let key: Vec<(i64, str)> = []
+        for one in pragma_rows<ColumnInfo>(schema, "table_xinfo", table.name)? { if one.pk > 0 { key.push((one.pk, one.name.clone())) } }
+        key.sort_by_key(|pair: (i64, str)| -> i64 { pair.0 })
+        let columns: Vec<str> = []
+        for (_, column) in key { columns.push(column.clone()) }
+        if !columns.is_empty() { out.push(Index { name: "primary", columns, unique: true, primary: true }) }
+    }
+    out.sort_by_key(|index: Index| -> str { index.name.clone() })
+    out
+}
+
+/// The table's foreign keys.
+pub fn foreign_keys(table: str) -> Vec<ForeignKey> needs { sql.Db } fails { laravel.Error } {
+    let name = laravel.db.TableName.parse(table)
+    let driver = laravel.db.driver()?
+    let rows = match driver {
+        .Postgres => {
+            let quoted = name.quoted(driver)
+            laravel.db.raw"select c.conname as name, string_agg(la.attname, ',' order by k.ord) as columns, fn.nspname as foreign_schema, fc.relname as foreign_table, string_agg(fa.attname, ',' order by k.ord) as foreign_columns, c.confupdtype::text as on_update, c.confdeltype::text as on_delete from pg_constraint c join pg_class fc on fc.oid = c.confrelid join pg_namespace fn on fn.oid = fc.relnamespace join lateral unnest(c.conkey) with ordinality as k(num, ord) on true join pg_attribute la on la.attrelid = c.conrelid and la.attnum = k.num join pg_attribute fa on fa.attrelid = c.confrelid and fa.attnum = c.confkey[k.ord] where c.contype = 'f' and c.conrelid = to_regclass($quoted) group by c.conname, fn.nspname, fc.relname, c.confupdtype, c.confdeltype order by c.conname".get<laravel.db.Row>()?
+        }
+        .MySql | .MariaDb => {
+            let schema = name.schema.clone()
+            laravel.db.raw"select kc.constraint_name as `name`, group_concat(kc.column_name order by kc.ordinal_position separator ',') as `columns`, kc.referenced_table_schema as `foreign_schema`, kc.referenced_table_name as `foreign_table`, group_concat(kc.referenced_column_name order by kc.ordinal_position separator ',') as `foreign_columns`, rc.update_rule as `on_update`, rc.delete_rule as `on_delete` from information_schema.key_column_usage kc join information_schema.referential_constraints rc on rc.constraint_schema = kc.constraint_schema and rc.constraint_name = kc.constraint_name where kc.table_schema = coalesce($schema, database()) and kc.table_name = ${name.name} and kc.referenced_table_name is not null group by kc.constraint_name, kc.referenced_table_schema, kc.referenced_table_name, rc.update_rule, rc.delete_rule order by kc.constraint_name".get<laravel.db.Row>()?
+        }
+        .Sqlite => return sqlite_foreign_keys(name)?
+    }
+    let out: Vec<ForeignKey> = []
+    for row in rows {
+        out.push(ForeignKey {
+            name: row.get<Option<str>>("name")?
+            columns: names_in(row.get<str>("columns")?)
+            foreign_schema: row.get<str>("foreign_schema")?
+            foreign_table: row.get<str>("foreign_table")?
+            foreign_columns: names_in(row.get<str>("foreign_columns")?)
+            on_update: action_named(row.get<str>("on_update")?)?
+            on_delete: action_named(row.get<str>("on_delete")?)?
+        })
+    }
+    out
+}
+
+priv fn action_named(name: str) -> ReferentialAction fails { laravel.Error } {
+    ReferentialAction.parse(name) ?? fail laravel.Error.msg("unknown foreign key action `$name`")
+}
+
+/// SQLite reports one row for each column, and numbers the keys from the last one declared.
+priv fn sqlite_foreign_keys(table: laravel.db.TableName) -> Vec<ForeignKey> needs { sql.Db } fails { laravel.Error } {
+    let schema = schema_of(table)
+    let out: Vec<ForeignKey> = []
+    let last: Option<i64> = .None
+    for row in pragma_rows<ForeignKeyInfo>(schema, "foreign_key_list", table.name)? {
+        if last != .Some(row.id) {
+            out.push(ForeignKey {
+                name: .None
+                columns: []
+                foreign_schema: schema.clone()
+                foreign_table: row.table.clone()
+                foreign_columns: []
+                on_update: action_named(row.on_update)?
+                on_delete: action_named(row.on_delete)?
+            })
+            last = .Some(row.id)
+        }
+        let i = out.len() - 1
+        out[i].columns.push(row.from.clone())
+        if row.to is .Some(column) { out[i].foreign_columns.push(column.clone()) }
+    }
+    out.reverse()
+    out
+}
+
+/// The types that a PostgreSQL database defines.
+pub fn types() -> Vec<UserType> needs { sql.Db } fails { laravel.Error } {
+    if !(laravel.db.driver()? is .Postgres) { fail laravel.Error.msg("only PostgreSQL has user-defined types") }
+    let rows = laravel.db.raw("select t.typname as name, n.nspname as schema, t.typtype::text as kind from pg_type t join pg_namespace n on n.oid = t.typnamespace left join pg_class c on c.oid = t.typrelid where (t.typrelid = 0 or c.relkind = 'c') and t.typtype <> 'p' and not (t.typinput = 'array_in'::regproc and t.typoutput = 'array_out'::regproc) and not exists (select 1 from pg_depend d where d.objid = t.oid and d.deptype = 'e') and n.nspname = any(current_schemas(false)) order by n.nspname, t.typname").get<(str, str, str)>()?
+    let out: Vec<UserType> = []
+    for (name, schema, kind) in rows {
+        let kind: TypeKind = match kind {
+            "c" => .Composite
+            "d" => .Domain
+            "e" => .Enum
+            "r" => .Range
+            "m" => .Multirange
+            _ => .Base
+        }
+        out.push(UserType { name: name.clone(), schema: schema.clone(), kind })
+    }
+    out
+}

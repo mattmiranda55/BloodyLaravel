@@ -115,10 +115,10 @@ priv fn begin() -> u64 needs { sql.Db } fails { laravel.Error } {
 }
 
 priv fn commit(id: Option<u64>) needs { sql.Db, Transactions } fails { laravel.Error } {
-    let .Some(id) = id else { return }
-    let done = try sql.Db.commit(id)
+    let .Some(open) = id else { return }
+    let done = try sql.Db.commit(open)
     if done is .Err(e) {
-        let _ = (try sql.Db.rollback(id)).ok()
+        let _ = (try sql.Db.rollback(open)).ok()
         fail connection_error(e)
     }
     if Transactions.take_work_error() is .Some(e) { fail e.clone() }

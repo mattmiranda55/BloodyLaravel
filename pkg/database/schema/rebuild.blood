@@ -1,0 +1,288 @@
+/// The definitions that SQLite keeps as SQL, and the edits that rebuild a table from one.
+namespace laravel.db.schema
+
+/// The changes to a table that SQLite can only make by recreating it.
+pub struct Rebuild {
+    pub table: laravel.db.TableName
+    /// The definitions of new columns.
+    pub added: Vec<str> = []
+    /// Columns by name, with the definition that replaces theirs.
+    pub changed: Vec<(str, str)> = []
+    /// The changed columns whose values are computed, which can't be copied.
+    pub generated: Vec<str> = []
+    pub constraints: Vec<str> = []
+    /// The names of foreign keys and checks to leave out.
+    pub dropped: Vec<str> = []
+    pub drop_primary: bool = false
+}
+
+/// Whether SQLite has to recreate the table to change it.
+priv fn needs_rebuild(t: TableChange) -> bool {
+    for one in t.columns { if one.change || !adds_in_place(one) { return true } }
+    for one in t.commands { if rebuilds(one) { return true } }
+    false
+}
+
+priv fn rebuilds(c: Command) -> bool {
+    match c {
+        .Foreign(_) | .Check { .. } | .DropPrimary | .DropForeign(_) | .DropCheck(_) => true
+        .Index(index) => index.kind is .Primary
+        _ => false
+    }
+}
+
+priv fn adds_in_place(one: ColumnSpec) -> bool {
+    match one.value {
+        .Some(.Default(e)) => e is .Value(_)
+        .Some(.CurrentTimestamp) | .Some(.Stored(_)) => false
+        _ => true
+    }
+}
+
+priv fn rebuild_of(t: TableChange) -> Rebuild fails { laravel.Error } {
+    let out = Rebuild { table: t.table.clone() }
+    for one in t.columns {
+        let definition = column_sql(.Sqlite, one)?
+        if one.change {
+            if one.is_generated() { out.generated.push(one.name.clone()) }
+            out.changed.push((one.name.clone(), definition))
+        } else {
+            out.added.push(definition)
+        }
+    }
+    out.constraints = constraints(.Sqlite, t)?
+    for one in t.commands {
+        match one {
+            .DropPrimary => out.drop_primary = true
+            .DropForeign(name) => out.dropped.push(name.resolve(t.table.path(), "foreign"))
+            .DropCheck(name) => out.dropped.push(name.clone())
+            _ => ()
+        }
+    }
+    out
+}
+
+/// A `create table` statement in parts.
+pub struct TableSql {
+    pub columns: Vec<str> = []
+    pub constraints: Vec<str> = []
+    /// What follows the definitions, such as `strict`.
+    pub options: str = ""
+}
+
+/// Splits a `create table` statement, or returns `None` when it isn't one.
+pub fn TableSql.parse(text: str) -> Option<TableSql> {
+    let out = TableSql {}
+    let depth = 0i64
+    // The span from the definition's first token to its last leaves out the comments around it, so
+    // one after the last definition can't swallow the ones added to it.
+    let open: Option<(u64, u64)> = .None
+    let position: u64 = 0
+    while token(text, position) is .Some((start, end)) {
+        position = end
+        let word = text[start..end]
+        if depth == 0 {
+            if word == "(" { depth = 1 }
+            continue
+        }
+        if depth == 1 && (word == "," || word == ")") {
+            let .Some((from, to)) = open else { return .None }
+            let definition = text[from..to].clone()
+            if is_constraint(definition) { out.constraints.push(definition) } else { out.columns.push(definition) }
+            open = .None
+            if word == ")" {
+                out.options = std.text.trim(text[end..text.len]).clone()
+                return .Some(out)
+            }
+            continue
+        }
+        if word == "(" { depth += 1 }
+        if word == ")" { depth -= 1 }
+        open = .Some((match open { .Some((from, _)) => from, .None => start }, end))
+    }
+    .None
+}
+
+/// The statement that creates the changed table as `name`.
+pub fn TableSql.rebuilt(t: TableSql, change: Rebuild, name: str) -> str fails { laravel.Error } {
+    let columns = t.columns.clone()
+    let table = change.table.path()
+    let adds_key = false
+    for one in change.constraints { if is_primary_key(one) { adds_key = true } }
+    // A changed column keeps its key, as on the other databases, unless the change drops it.
+    let dropped_inline = false
+    let kept: Option<str> = .None
+    for (column, definition) in change.changed {
+        let .Some(i) = position_of(columns, column) else { fail laravel.Error.msg("table `$table` has no column `$column` to change") }
+        if has_primary_key(columns[i]) && !has_primary_key(definition) {
+            if change.drop_primary { dropped_inline = true } else if !adds_key {
+                kept = .Some("primary key (${laravel.db.quote(.Sqlite, column)})")
+            }
+        }
+        columns[i] = definition.clone()
+    }
+    for one in change.added { columns.push(one.clone()) }
+
+    let constraints = t.constraints.clone()
+    if kept is .Some(key) { constraints.push(key) }
+    if change.drop_primary && !dropped_inline {
+        let count = constraints.len()
+        constraints.retain(|one: str| -> bool { !is_primary_key(one) })
+        if constraints.len() == count {
+            fail laravel.Error.msg("table `$table` has no primary key that SQLite can drop; an auto-incrementing column keeps its key")
+        }
+    }
+    for dropped in change.dropped {
+        let count = constraints.len()
+        constraints.retain(|one: str| -> bool { !std.text.eq_ignore_ascii_case(constraint_name(one) ?? "", dropped) })
+        if constraints.len() == count { fail laravel.Error.msg("table `$table` has no foreign key or check named `$dropped`") }
+    }
+    for one in constraints { columns.push(one.clone()) }
+    for one in change.constraints { columns.push(one.clone()) }
+    let text = "create table $name (${std.text.join(columns, ", ")})"
+    if t.options != "" { text.push(" ${t.options}") }
+    text
+}
+
+priv fn position_of(definitions: [str], column: str) -> Option<u64> {
+    for i in 0..definitions.len() {
+        let names = words(definitions[i], 1)
+        if !names.is_empty() && std.text.eq_ignore_ascii_case(names[0], column) { return .Some(i) }
+    }
+    .None
+}
+
+priv fn is_word(word: str, expected: str) -> bool { std.text.eq_ignore_ascii_case(word, expected) }
+
+priv fn is_constraint(definition: str) -> bool {
+    let .Some((start, end)) = token(definition, 0) else { return false }
+    let word = definition[start..end]
+    for one in ["constraint", "primary", "unique", "check", "foreign"] { if is_word(word, one) { return true } }
+    false
+}
+
+priv fn has_primary_key(definition: str) -> bool {
+    let position: u64 = 0
+    let after_primary = false
+    while token(definition, position) is .Some((start, end)) {
+        position = end
+        let word = definition[start..end]
+        if after_primary && is_word(word, "key") { return true }
+        after_primary = is_word(word, "primary")
+    }
+    false
+}
+
+priv fn is_primary_key(constraint: str) -> bool {
+    let all = words(constraint, 3)
+    if all.is_empty() { return false }
+    if is_word(all[0], "constraint") { return all.len() > 2 && is_word(all[2], "primary") }
+    is_word(all[0], "primary")
+}
+
+priv fn constraint_name(constraint: str) -> Option<str> {
+    let all = words(constraint, 2)
+    if all.len() == 2 && is_word(all[0], "constraint") { .Some(all[1].clone()) } else { .None }
+}
+
+/// The first `count` words, without their quotes.
+priv fn words(text: str, count: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    let position: u64 = 0
+    while out.len() < count && token(text, position) is .Some((start, end)) {
+        position = end
+        out.push(unquoted(text[start..end].clone()))
+    }
+    out
+}
+
+/// Whether the statement has the word anywhere outside of comments.
+priv fn has_word(text: str, expected: str) -> bool {
+    let position: u64 = 0
+    while token(text, position) is .Some((start, end)) {
+        position = end
+        if is_word(text[start..end], expected) { return true }
+    }
+    false
+}
+
+/// The `create index` statement with the index named `to`.
+priv fn renamed_index(text: str, to: str) -> Option<str> {
+    let position: u64 = 0
+    let name: Option<(u64, u64)> = .None
+    while token(text, position) is .Some((start, end)) {
+        position = end
+        let word = text[start..end]
+        if is_word(word, "on") { break }
+        if word == "." {
+            name = .None
+        } else if !is_index_keyword(word) {
+            name = .Some((start, end))
+        }
+    }
+    let .Some((start, end)) = name else { return .None }
+    .Some(text[0..start].concat(laravel.db.quote(.Sqlite, to)).concat(text[end..text.len]))
+}
+
+priv fn is_index_keyword(word: str) -> bool {
+    for one in ["create", "unique", "index", "if", "not", "exists"] { if is_word(word, one) { return true } }
+    false
+}
+
+/// Where the next token starts and ends: a word, a quoted name or string, or one character.
+priv fn token(text: str, from: u64) -> Option<(u64, u64)> {
+    let start = after_blanks(text, from)
+    if start >= text.len { return .None }
+    let first = std.text.byte(text, start)
+    let end = start + 1
+    if first == '"' || first == '\'' || first == '`' || first == '[' {
+        let close = if first == '[' { ']' } else { first }
+        while end < text.len {
+            if std.text.byte(text, end) != close {
+                end += 1
+            } else if first != '[' && end + 1 < text.len && std.text.byte(text, end + 1) == close {
+                end += 2
+            } else {
+                return .Some((start, end + 1))
+            }
+        }
+        return .Some((start, text.len))
+    }
+    if is_name_byte(first) { while end < text.len && (is_name_byte(std.text.byte(text, end)) || std.text.byte(text, end) == '$') { end += 1 } }
+    .Some((start, end))
+}
+
+/// Letters, digits, `_`, and every byte of a character that isn't ASCII.
+priv fn is_name_byte(b: u8) -> bool { std.text.is_ascii_alnum(b) || b == '_' || b >= 128 }
+
+/// The position after the whitespace and comments at `from`.
+priv fn after_blanks(text: str, from: u64) -> u64 {
+    let at = from
+    while at < text.len {
+        let b = std.text.byte(text, at)
+        if b == ' ' || b == '\n' || b == '\t' || b == '\r' {
+            at += 1
+        } else if text[at..text.len].starts_with("--") {
+            while at < text.len && std.text.byte(text, at) != '\n' { at += 1 }
+        } else if text[at..text.len].starts_with("/*") {
+            at = match (try std.text.find(text[at + 2..text.len], "*/")) {
+                .Ok(length) => at + length + 4
+                .Err(_) => text.len
+            }
+        } else {
+            break
+        }
+    }
+    at
+}
+
+/// The word without its quotes.
+priv fn unquoted(word: str) -> str {
+    if word.len < 2 { return word.clone() }
+    let first = std.text.byte(word, 0)
+    if first == '[' { return word[1..word.len - 1].clone() }
+    if first != '"' && first != '\'' && first != '`' { return word.clone() }
+    let quote = word[0..1].clone()
+    let inner = word[1..word.len - 1].clone()
+    inner.replace(quote.concat(quote), quote)
+}

@@ -1,0 +1,179 @@
+/// Migrations, which change the database's schema in order and record each change in a `migrations`
+/// table.
+///
+/// A migration is a named function that creates or changes tables. It runs once on each database,
+/// and only forward: to undo a change, add another migration. The application lists its migrations
+/// in a layer:
+///
+/// ```
+/// pub layer Migrations: laravel.db.Migrations needs { sql.Db } {
+///     fn all() -> Vec<laravel.db.Migration> {
+///         [laravel.db.migration("2026_10_27_143000_create_posts_table")]
+///     }
+///     fn migrate(name: str) fails { laravel.Error } {
+///         match name {
+///             "2026_10_27_143000_create_posts_table" => create_posts_table()?
+///             _ => fail laravel.db.unknown_migration(name)
+///         }
+///     }
+/// }
+///
+/// fn create_posts_table() needs { sql.Db } fails { laravel.Error } {
+///     laravel.db.schema.create("posts", |table| [table.id(), table.string("title"), table.timestamps()])?
+/// }
+/// ```
+///
+/// Provide the layer inside of [[Connection]]'s `provide`, so migrations join its transactions.
+namespace laravel.db
+
+/// One migration, by the name that orders it.
+@derive(Eq, Show)
+pub struct Migration {
+    pub name: str
+    /// Whether it runs in a transaction, which also records it.
+    pub in_transaction: bool = true
+}
+
+/// A migration named `name`, which starts with the time it was written: `2026_10_27_143000_`.
+pub fn migration(name: str) -> Migration { Migration { name: name.clone() } }
+
+/// Runs the migration outside of a transaction, as PostgreSQL's `create index concurrently` needs.
+/// If it fails halfway, what it did stays.
+pub fn Migration.without_transaction(move m: Migration) -> Migration {
+    m.in_transaction = false
+    m
+}
+
+/// The application's migrations.
+pub service Migrations {
+    /// Every migration, in any order.
+    fn all() -> Vec<Migration>
+    /// Runs the migration `name`.
+    fn migrate(name: str) fails { laravel.Error }
+}
+
+/// The failure for a name that [[Migrations.migrate]] doesn't know.
+pub fn unknown_migration(name: str) -> laravel.Error { laravel.Error.msg("migration `$name` is listed, but `migrate` doesn't run it") }
+
+/// A row of the `migrations` table.
+@derive(Eq, Show, FromRow)
+pub struct Ran {
+    pub migration: str
+    pub batch: i64
+}
+
+@derive(Copy, Eq, Show)
+pub enum MigrationState {
+    Ran
+    /// The `migrations` table has it, but the application doesn't.
+    RanNotRegistered
+    Pending
+    /// A migration with a later name ran before it.
+    PendingOutOfOrder
+}
+
+/// The state as `migrate:status` shows it.
+pub fn MigrationState.label(s: MigrationState) -> str {
+    match s {
+        .Ran => "ran"
+        .RanNotRegistered => "ran, not registered"
+        .Pending => "pending"
+        .PendingOutOfOrder => "pending, out of order"
+    }
+}
+
+/// A migration's line in `migrate:status`.
+@derive(Eq, Show)
+pub struct MigrationStatus {
+    pub name: str
+    pub batch: Option<i64>
+    pub state: MigrationState
+}
+
+/// The application's migrations in name order. Two with the same name fail.
+priv fn registered() -> Vec<Migration> needs { Migrations } fails { laravel.Error } {
+    let all = Migrations.all()
+    all.sort_by_key(|one: Migration| -> str { one.name.clone() })
+    let duplicates: Vec<str> = []
+    for i in 1..all.len() {
+        if all[i].name == all[i - 1].name && (i < 2 || all[i - 2].name != all[i].name) { duplicates.push("`${all[i].name}`") }
+    }
+    if !duplicates.is_empty() { fail laravel.Error.msg("migrations are registered more than once: ${std.text.join(duplicates, ", ")}") }
+    all
+}
+
+/// The migrations that ran, oldest first. Without a `migrations` table, none did.
+pub fn ran_migrations() -> Vec<Ran> needs { sql.Db } fails { laravel.Error } {
+    if !laravel.db.schema.has_table("migrations")? { return [] }
+    table("migrations").select(["migration", "batch"]).order_by("batch").order_by("migration").get<Ran>()?
+}
+
+/// Runs the migrations that haven't run yet, in name order and as one batch, and returns their
+/// names.
+///
+/// A failure stops the run. The migrations before it stay.
+pub fn migrate() -> Vec<str> needs { sql.Db, Transactions, Migrations } fails { laravel.Error } {
+    let all = registered()?
+    if !laravel.db.schema.has_table("migrations")? {
+        laravel.db.schema.create("migrations", |table| [table.increments("id"), table.string("migration"), table.integer("batch")])?
+    }
+    let ran = ran_migrations()?
+    let batch: i64 = 1
+    for one in ran { if one.batch >= batch { batch = one.batch + 1 } }
+    let names: Vec<str> = []
+    for one in all {
+        if batch_of(ran, one.name) is .Some(_) { continue }
+        if (try run_migration(one, batch)) is .Err(e) { fail e.clone().context("migration `${one.name}` failed") }
+        names.push(one.name.clone())
+    }
+    names
+}
+
+priv fn run_migration(one: Migration, batch: i64) needs { sql.Db, Transactions, Migrations } fails { laravel.Error } {
+    if one.in_transaction {
+        laravel.db.schema.transaction(|| {
+            Migrations.migrate(one.name)?
+            record(one.name, batch)?
+        })?
+    } else {
+        Migrations.migrate(one.name)?
+        record(one.name, batch)?
+    }
+}
+
+priv fn record(name: str, batch: i64) needs { sql.Db } fails { laravel.Error } {
+    let _ = table("migrations").insert([values().set("migration", name).set("batch", batch)])?
+}
+
+priv fn batch_of(ran: [Ran], name: str) -> Option<i64> {
+    for one in ran { if one.migration == name { return .Some(one.batch) } }
+    .None
+}
+
+/// Every migration, in name order, with whether it ran.
+pub fn migration_status() -> Vec<MigrationStatus> needs { sql.Db, Migrations } fails { laravel.Error } {
+    let all = registered()?
+    let ran = ran_migrations()?
+    let latest = ""
+    for one in ran { if one.migration > latest { latest = one.migration.clone() } }
+    let out: Vec<MigrationStatus> = []
+    for one in all {
+        let batch = batch_of(ran, one.name)
+        let state: MigrationState = if batch is .Some(_) { .Ran } else if latest > one.name { .PendingOutOfOrder } else { .Pending }
+        out.push(MigrationStatus { name: one.name.clone(), batch, state })
+    }
+    for one in ran {
+        let known = false
+        for each in all { if each.name == one.migration { known = true } }
+        if !known { out.push(MigrationStatus { name: one.migration.clone(), batch: .Some(one.batch), state: .RanNotRegistered }) }
+    }
+    out.sort_by_key(|one: MigrationStatus| -> str { one.name.clone() })
+    out
+}
+
+/// Drops every table and view, then runs every migration, and returns their names.
+pub fn migrate_fresh() -> Vec<str> needs { sql.Db, Transactions, Migrations } fails { laravel.Error } {
+    let _ = registered()?
+    laravel.db.schema.drop_everything()?
+    migrate()?
+}

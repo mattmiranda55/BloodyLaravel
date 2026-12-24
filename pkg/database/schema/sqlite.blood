@@ -1,0 +1,170 @@
+/// The changes that SQLite can't make with `alter table`.
+namespace laravel.db.schema
+
+priv fn sqlite_steps(steps: [Step]) needs { sql.Db } fails { laravel.Error } {
+    for step in steps {
+        match step {
+            .Sql(text) => statement(text)?
+            .Rebuild(change) => rebuild(change)?
+            .RenameIndex { table, from, to } => rename_index(table, from, to)?
+            .DropColumns { table, columns } => drop_columns(table, columns)?
+        }
+    }
+}
+
+/// The schema that holds the table: `main`, unless its name says another.
+priv fn schema_of(table: laravel.db.TableName) -> str { (table.schema ?? "main").clone() }
+
+priv fn in_schema(schema: str, name: str) -> str { "${laravel.db.quote(.Sqlite, schema)}.${laravel.db.quote(.Sqlite, name)}" }
+
+/// `pragma schema.name(argument)`, which takes no parameters.
+priv fn pragma_rows<T: laravel.db.FromRow>(schema: str, name: str, argument: str) -> Vec<T> needs { sql.Db } fails { laravel.Error } {
+    laravel.db.raw("pragma ${laravel.db.quote(.Sqlite, schema)}.$name(${laravel.db.quote(.Sqlite, argument)})").get<T>()?
+}
+
+/// The entries of `sqlite_master` in the table's schema.
+priv fn master(table: laravel.db.TableName) -> laravel.db.Query { laravel.db.table("${schema_of(table)}.sqlite_master") }
+
+/// The statement that created the table, or `None` when it doesn't exist.
+priv fn table_sql(table: laravel.db.TableName) -> Option<str> needs { sql.Db } fails { laravel.Error } {
+    master(table)
+        .filter(laravel.db.col("type").eq("table"))
+        .filter(same_name("name", table.name))
+        .value<str>("sql")?
+}
+
+/// Compares names as SQLite does, without regard to case.
+priv fn same_name(column: str, name: str) -> laravel.db.Raw {
+    laravel.db.raw"${laravel.db.col(column)} = $name collate nocase"
+}
+
+@derive(laravel.db.FromRow)
+priv struct ColumnInfo {
+    name: str
+    @laravel.db.FromRow(rename: "type")
+    type_name: str
+    notnull: i64
+    dflt_value: Option<str>
+    pk: i64
+    hidden: i64
+}
+
+/// Recreates the table from its definition, with its rows, indexes, triggers and sequence.
+priv fn rebuild(change: Rebuild) needs { sql.Db } fails { laravel.Error } {
+    let table = change.table.name.clone()
+    let schema = schema_of(change.table)
+    let .Some(text) = table_sql(change.table)? else { fail laravel.Error.msg("SQLite has no table named `${change.table.path()}`") }
+    let indexes = master(change.table)
+        .filter(laravel.db.col("type").eq("index"))
+        .filter(same_name("tbl_name", table))
+        .filter(laravel.db.col("sql").is_not_null())
+        .order_by("name")
+        .pluck<str>("sql")?
+    // Renaming a table reads every view and trigger, and fails on one that names the dropped table.
+    let views = master(change.table).select(["name", "sql"]).filter(laravel.db.col("type").eq("view")).get<(str, str)>()?
+    let triggers = master(change.table).select(["name", "sql"]).filter(laravel.db.col("type").eq("trigger")).get<(str, str)>()?
+    refuse_cascades(change.table)?
+    let copied: Vec<str> = []
+    for one in pragma_rows<ColumnInfo>(schema, "table_xinfo", table)? {
+        if one.hidden == 0 && !has_name(change.generated, one.name) { copied.push(laravel.db.quote(.Sqlite, one.name)) }
+    }
+    let .Some(definition) = TableSql.parse(text) else {
+        fail laravel.Error.msg("can't read the definition of SQLite table `${change.table.path()}`")
+    }
+    let temporary = "__temp__$table"
+    let create = definition.rebuilt(change, in_schema(schema, temporary))?
+    let columns = std.text.join(copied, ", ")
+    statement(create)?
+    statement("insert into ${in_schema(schema, temporary)} ($columns) select $columns from ${in_schema(schema, table)}")?
+    // The new table's sequence starts from its largest copied key, so it would hand out the keys of
+    // deleted rows again. SQLite keeps sequences only for `autoincrement` tables.
+    if has_word(text, "autoincrement") && has_word(create, "autoincrement") {
+        let sequences = laravel.db.table("$schema.sqlite_sequence")
+        if sequences.clone().filter(same_name("name", table)).value<i64>("seq")? is .Some(last) {
+            let _ = sequences.clone().filter(laravel.db.col("name").eq(temporary)).delete()?
+            let _ = sequences.insert([laravel.db.values().set("name", temporary).set("seq", last)])?
+        }
+    }
+    for (name, _) in triggers { statement("drop trigger ${in_schema(schema, name)}")? }
+    for (name, _) in views { statement("drop view ${in_schema(schema, name)}")? }
+    statement("drop table ${in_schema(schema, table)}")?
+    statement("alter table ${in_schema(schema, temporary)} rename to ${laravel.db.quote(.Sqlite, table)}")?
+    for one in indexes { statement(one)? }
+    for (_, one) in views { statement(one)? }
+    for (_, one) in triggers { statement(one)? }
+}
+
+priv fn has_name(names: [str], name: str) -> bool {
+    for one in names { if std.text.eq_ignore_ascii_case(one, name) { return true } }
+    false
+}
+
+@derive(laravel.db.FromRow)
+priv struct ForeignKeyInfo {
+    id: i64
+    table: str
+    from: str
+    to: Option<str>
+    on_update: str
+    on_delete: str
+}
+
+/// Fails when dropping the old table would run `on delete` actions on rows that reference it.
+priv fn refuse_cascades(table: laravel.db.TableName) needs { sql.Db } fails { laravel.Error } {
+    if !foreign_keys_are_on()? { return }
+    let schema = schema_of(table)
+    for other in master(table).filter(laravel.db.col("type").eq("table")).order_by("name").pluck<str>("name")? {
+        if std.text.eq_ignore_ascii_case(other, table.name) { continue }
+        for key in pragma_rows<ForeignKeyInfo>(schema, "foreign_key_list", other)? {
+            if !std.text.eq_ignore_ascii_case(key.table, table.name) { continue }
+            if laravel.db.table("$schema.$other").exists()? {
+                fail laravel.Error.msg("SQLite can't rebuild table `${table.name}` inside a transaction while rows in `$other` reference it: "
+                    .concat("dropping the old table would run their foreign keys' `on delete` actions, and SQLite can't turn foreign keys off ")
+                    .concat("until the transaction ends. Make the change outside the transaction"))
+            }
+        }
+    }
+}
+
+@derive(laravel.db.FromRow)
+priv struct IndexInfo {
+    name: str
+    unique: i64
+    origin: str
+}
+
+/// The columns of an index, in order. An expression has none.
+priv fn index_columns(schema: str, index: str) -> Vec<str> needs { sql.Db } fails { laravel.Error } {
+    let out: Vec<str> = []
+    for row in pragma_rows<laravel.db.Row>(schema, "index_info", index)? {
+        if row.get<Option<str>>("name")? is .Some(name) { out.push(name.clone()) }
+    }
+    out
+}
+
+/// Drops the columns, after the indexes that cover them.
+priv fn drop_columns(table: laravel.db.TableName, columns: [str]) needs { sql.Db } fails { laravel.Error } {
+    let schema = schema_of(table)
+    for index in pragma_rows<IndexInfo>(schema, "index_list", table.name)? {
+        if index.origin != "c" { continue }
+        let covers = false
+        for one in index_columns(schema, index.name)? { if has_name(columns, one) { covers = true } }
+        if covers { statement("drop index ${in_schema(schema, index.name)}")? }
+    }
+    for one in columns {
+        statement("alter table ${in_schema(schema, table.name)} drop column ${laravel.db.quote(.Sqlite, one)}")?
+    }
+}
+
+priv fn rename_index(table: laravel.db.TableName, from: str, to: str) needs { sql.Db } fails { laravel.Error } {
+    let index = master(table).filter(laravel.db.col("type").eq("index")).filter(same_name("name", from))
+    if !index.exists()? { fail laravel.Error.msg("SQLite has no index named `$from`") }
+    let .Some(text) = index.value<str>("sql")? else {
+        fail laravel.Error.msg("SQLite can't rename index `$from`, because a table constraint created it")
+    }
+    let .Some(renamed) = renamed_index(text, to) else {
+        fail laravel.Error.msg("can't read the definition of SQLite index `$from`")
+    }
+    statement("drop index ${in_schema(schema_of(table), from)}")?
+    statement(renamed)?
+}

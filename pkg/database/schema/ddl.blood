@@ -1,0 +1,385 @@
+/// Turns schema changes into statements. Each difference between databases is a `match` on the
+/// driver.
+///
+/// These statements take no parameters, so the values in defaults, checks and generated columns
+/// become literals.
+namespace laravel.db.schema
+
+/// One step of a change.
+pub enum Step {
+    Sql(str)
+    /// A change that SQLite makes by reading the table's definition and recreating the table.
+    Rebuild(Rebuild)
+    RenameIndex { table: laravel.db.TableName, from: str, to: str }
+    DropColumns { table: laravel.db.TableName, columns: Vec<str> }
+}
+
+/// The definition of a new table, or the changes to one.
+pub struct TableChange {
+    pub table: laravel.db.TableName
+    pub columns: Vec<ColumnSpec>
+    pub commands: Vec<Command>
+    pub options: TableOptions
+}
+
+priv struct Ddl {
+    driver: laravel.db.Driver
+    steps: Vec<Step> = []
+}
+
+/// Gathers the definitions of one table. The indexes and keys of columns come before the other
+/// commands, which can then refer to them.
+pub fn TableChange.new(table: str, definitions: [Definition]) -> TableChange fails { laravel.Error } {
+    let all = together(definitions)
+    if all.misuse is .Some(message) { fail laravel.Error.msg(message) }
+    let commands: Vec<Command> = []
+    for one in all.columns {
+        for kind in one.indexes { commands.push(.Index(IndexSpec { kind, columns: [one.name.clone()] })) }
+        if one.foreign is .Some(foreign) { commands.push(.Foreign(foreign.clone())) }
+    }
+    for one in all.commands { commands.push(one.clone()) }
+    TableChange { table: laravel.db.TableName.parse(table), columns: all.columns, commands, options: all.options }
+}
+
+/// The steps that create the table.
+pub fn create_steps(driver: laravel.db.Driver, t: TableChange) -> Vec<Step> fails { laravel.Error } {
+    for one in t.commands {
+        if !(one is .Index(_) || one is .Foreign(_) || one is .Check { .. }) {
+            fail laravel.Error.msg("`${one.name()}` can't run in `create`; use `alter`")
+        }
+    }
+    for one in t.columns {
+        if one.change { fail laravel.Error.msg("`change` can't run in `create`, as on column `${one.name}`") }
+    }
+    let definitions: Vec<str> = []
+    for one in t.columns { definitions.push(column_sql(driver, one)?) }
+    for one in constraints(driver, t)? { definitions.push(one.clone()) }
+    let kind = if t.options.temporary { "temporary table" } else { "table" }
+    let text = "create $kind ${t.table.quoted(driver)} (${std.text.join(definitions, ", ")})"
+    let options = t.options
+    if driver.is_mysql_family() {
+        if options.charset is .Some(name) { text.push(" default character set ${laravel.db.compiler.sql_name(name)?}") }
+        if options.collation is .Some(name) { text.push(" collate ${laravel.db.compiler.sql_name(name)?}") }
+        if options.engine is .Some(name) { text.push(" engine = ${laravel.db.compiler.sql_name(name)?}") }
+        if options.comment is .Some(comment) { text.push(" comment = ${text_literal(driver, comment)?}") }
+    }
+    let ddl = Ddl { driver, steps: [.Sql(text)] }
+    ddl.after_columns(t)?
+    for one in t.commands {
+        if one is .Index(index) && !(index.kind is .Primary) { ddl.add_index(t.table, index)? }
+    }
+    if driver is .Postgres && options.comment is .Some(comment) { ddl.table_comment(t.table, comment)? }
+    ddl.steps
+}
+
+/// The steps that change the table.
+pub fn alter_steps(driver: laravel.db.Driver, t: TableChange) -> Vec<Step> fails { laravel.Error } {
+    let options = t.options
+    if options.temporary || options.engine is .Some(_) || options.charset is .Some(_) || options.collation is .Some(_) {
+        fail laravel.Error.msg("`temporary`, `engine`, `charset`, and `collation` apply only to `create`")
+    }
+    let ddl = Ddl { driver }
+    let table = t.table.quoted(driver)
+    if driver is .Sqlite && needs_rebuild(t) {
+        ddl.steps.push(.Rebuild(rebuild_of(t)?))
+        ddl.after_columns(t)?
+        for one in t.commands {
+            if !rebuilds(one) { ddl.command(t.table, one)? }
+        }
+        return ddl.steps
+    }
+    for one in t.columns {
+        if one.change {
+            ddl.change_column(t.table, one)?
+        } else {
+            let keyword = if driver.is_mysql_family() { "add" } else { "add column" }
+            ddl.sql("alter table $table $keyword ${column_sql(driver, one)?}${algorithm(driver, one.instant, one.lock)}")
+        }
+    }
+    ddl.after_columns(t)?
+    for one in t.commands { ddl.command(t.table, one)? }
+    if options.comment is .Some(comment) { ddl.table_comment(t.table, comment)? }
+    ddl.steps
+}
+
+/// The steps that rename the table.
+pub fn rename_steps(driver: laravel.db.Driver, from: laravel.db.TableName, to: laravel.db.TableName) -> Vec<Step> {
+    if driver.is_mysql_family() { return [.Sql("rename table ${from.quoted(driver)} to ${to.quoted(driver)}")] }
+    let steps: Vec<Step> = [.Sql("alter table ${from.quoted(driver)} rename to ${laravel.db.quote(driver, to.name)}")]
+    // PostgreSQL names a primary key after its table, and `drop_primary` looks for that name.
+    if driver is .Postgres {
+        let index = from.in_schema(driver, "${from.name}_pkey")
+        steps.push(.Sql("alter index if exists $index rename to ${laravel.db.quote(driver, "${to.name}_pkey")}"))
+    }
+    steps
+}
+
+/// The primary key, foreign keys and checks, as `create table` lists them.
+priv fn constraints(driver: laravel.db.Driver, t: TableChange) -> Vec<str> fails { laravel.Error } {
+    let out: Vec<str> = []
+    let primary = primary_columns(t)
+    if !primary.is_empty() { out.push("primary key (${names(driver, primary)})") }
+    for one in t.commands { if one is .Foreign(foreign) { out.push(foreign_sql(driver, t.table, foreign)) } }
+    for one in t.commands { if one is .Check { name, condition } { out.push(check_sql(driver, name, condition)?) } }
+    out
+}
+
+/// Every column marked as the primary key, which is one key of them all.
+priv fn primary_columns(t: TableChange) -> Vec<str> {
+    let out: Vec<str> = []
+    for one in t.commands {
+        if one is .Index(index) && index.kind is .Primary { for column in index.columns { out.push(column.clone()) } }
+    }
+    out
+}
+
+/// The part that every constraint of `alter table` and `create table` shares.
+priv fn foreign_sql(driver: laravel.db.Driver, table: laravel.db.TableName, foreign: ForeignKeySpec) -> str {
+    let name = foreign.name ?? index_name(table.path(), foreign.columns, "foreign")
+    let target = laravel.db.TableName.parse(foreign.table).quoted(driver)
+    let text = "constraint ${laravel.db.quote(driver, name)} foreign key (${names(driver, foreign.columns)})"
+        .concat(" references $target (${names(driver, foreign.references)})")
+    if foreign.on_delete is .Some(action) { text.push(" on delete ${action.name()}") }
+    if foreign.on_update is .Some(action) { text.push(" on update ${action.name()}") }
+    if !driver.is_mysql_family() && foreign.deferral is .Some(deferral) {
+        text.push(if deferral is .Deferrable { " deferrable" } else { " deferrable initially deferred" })
+    }
+    text
+}
+
+priv fn check_sql(driver: laravel.db.Driver, name: str, condition: laravel.db.Condition) -> str fails { laravel.Error } {
+    "constraint ${laravel.db.quote(driver, name)} check (${laravel.db.compiler.literal_condition(driver, condition)?})"
+}
+
+/// The names quoted, with commas between them.
+priv fn names(driver: laravel.db.Driver, columns: [str]) -> str {
+    let out = ""
+    for i in 0..columns.len() {
+        if i > 0 { out.push(", ") }
+        laravel.db.push_quoted(mut out, driver, columns[i])
+    }
+    out
+}
+
+/// How MySQL and MariaDB may make the change.
+priv fn algorithm(driver: laravel.db.Driver, instant: bool, lock: Option<Lock>) -> str {
+    let out = ""
+    if !driver.is_mysql_family() { return out }
+    if instant { out.push(", algorithm=instant") }
+    if lock is .Some(level) {
+        out.push(match level { .None => ", lock=none", .Shared => ", lock=shared", .Exclusive => ", lock=exclusive" })
+    }
+    out
+}
+
+priv fn Ddl.sql(mut d: Ddl, text: str) { d.steps.push(.Sql(text.clone())) }
+
+/// The statements that need the columns in place: numbering and PostgreSQL's comments.
+priv fn Ddl.after_columns(mut d: Ddl, t: TableChange) fails { laravel.Error } {
+    let table = t.table.quoted(d.driver)
+    for one in t.columns {
+        if one.starting_value is .Some(value) {
+            match d.driver {
+                .Postgres => d.sql("alter sequence ${sequence(d.driver, t.table, one.name)} restart with $value")
+                .MySql | .MariaDb => d.sql("alter table $table auto_increment = $value")
+                .Sqlite => ()
+            }
+        }
+        // A changed column's definition replaces the old one whole, including its comment.
+        if d.driver is .Postgres && (one.comment is .Some(_) || one.change) {
+            let comment = match one.comment {
+                .Some(comment) => text_literal(d.driver, comment)?
+                .None => "null"
+            }
+            d.sql("comment on column $table.${laravel.db.quote(d.driver, one.name)} is $comment")
+        }
+    }
+}
+
+priv fn sequence(driver: laravel.db.Driver, table: laravel.db.TableName, column: str) -> str {
+    table.in_schema(driver, "${table.name}_${column}_seq")
+}
+
+priv fn Ddl.command(mut d: Ddl, name: laravel.db.TableName, c: Command) fails { laravel.Error } {
+    let driver = d.driver
+    let table = name.quoted(driver)
+    let constraint = if driver.is_mysql_family() { "foreign key" } else { "constraint" }
+    match c {
+        .Index(index) => if index.kind is .Primary {
+            d.sql("alter table $table add primary key (${names(driver, index.columns)})")
+        } else {
+            d.add_index(name, index)?
+        }
+        .Foreign(foreign) => d.sql("alter table $table add ${foreign_sql(driver, name, foreign)}${algorithm(driver, false, foreign.lock)}")
+        .Check { name: check, condition } => d.sql("alter table $table add ${check_sql(driver, check, condition)?}")
+        .DropColumns { columns, instant, lock } => {
+            if driver is .Sqlite {
+                d.steps.push(.DropColumns { table: name.clone(), columns: columns.clone() })
+                return
+            }
+            let keyword = if driver.is_mysql_family() { "drop" } else { "drop column" }
+            let drops: Vec<str> = []
+            for one in columns { drops.push("$keyword ${laravel.db.quote(driver, one)}") }
+            d.sql("alter table $table ${std.text.join(drops, ", ")}${algorithm(driver, instant, lock)}")
+        }
+        .RenameColumn { from, to } => {
+            d.sql("alter table $table rename column ${laravel.db.quote(driver, from)} to ${laravel.db.quote(driver, to)}")
+        }
+        .DropPrimary => if driver.is_mysql_family() {
+            d.sql("alter table $table drop primary key")
+        } else {
+            d.sql("alter table $table drop constraint ${laravel.db.quote(driver, "${name.name}_pkey")}")
+        }
+        .DropIndex { kind, index } => {
+            let index = index.resolve(name.path(), kind.suffix())
+            if driver.is_mysql_family() {
+                d.sql("alter table $table drop index ${laravel.db.quote(driver, index)}")
+            } else if driver is .Postgres && kind is .Unique {
+                d.sql("alter table $table drop constraint ${laravel.db.quote(driver, index)}")
+            } else {
+                d.sql("drop index ${name.in_schema(driver, index)}")
+            }
+        }
+        .DropForeign(index) => {
+            d.sql("alter table $table drop $constraint ${laravel.db.quote(driver, index.resolve(name.path(), "foreign"))}")
+        }
+        .DropCheck(check) => {
+            let kind = if driver is .MySql { "check" } else { "constraint" }
+            d.sql("alter table $table drop $kind ${laravel.db.quote(driver, check)}")
+        }
+        .RenameIndex { from, to } => match driver {
+            .Postgres => d.sql("alter index ${name.in_schema(driver, from)} rename to ${laravel.db.quote(driver, to)}")
+            .Sqlite => d.steps.push(.RenameIndex { table: name.clone(), from: from.clone(), to: to.clone() })
+            _ => d.sql("alter table $table rename index ${laravel.db.quote(driver, from)} to ${laravel.db.quote(driver, to)}")
+        }
+    }
+}
+
+priv fn Ddl.change_column(mut d: Ddl, table_name: laravel.db.TableName, one: ColumnSpec) fails { laravel.Error } {
+    let driver = d.driver
+    let table = table_name.quoted(driver)
+    if driver.is_mysql_family() {
+        d.sql("alter table $table modify ${column_sql(driver, one)?}${algorithm(driver, one.instant, one.lock)}")
+        return
+    }
+    if one.is_generated() {
+        fail laravel.Error.msg("PostgreSQL can't change column `${one.name}` into a generated column")
+    }
+    let name = laravel.db.quote(driver, one.name)
+    let retype = "alter column $name type ${changed_type(driver, one)?}"
+    if one.collation is .Some(collation) { retype.push(" collate ${laravel.db.quote(driver, collation)}") }
+    if one.using is .Some(using) { retype.push(" using ${laravel.db.compiler.literal_expr(driver, using, .Expression)?}") }
+    let clauses: Vec<str> = [retype]
+    clauses.push(if one.nullable { "alter column $name drop not null" } else { "alter column $name set not null" })
+    // PostgreSQL drops a default before it changes the type, and casts one it keeps. An
+    // auto-incrementing column's default draws from its sequence.
+    if one.value is .Some(_) || !one.auto_increments() { clauses.push("alter column $name drop default") }
+    if one.value is .Some(_) { clauses.push("alter column $name set default ${default_sql(driver, one)?}") }
+    // The check that holds an enumeration's values is named after its column.
+    if one.kind is .Enum(values) {
+        let check = laravel.db.quote(driver, "${table_name.name}_${one.name}_check")
+        clauses.push("drop constraint if exists $check")
+        clauses.push("add constraint $check check ($name in (${literal_list(driver, values)?}))")
+    }
+    d.sql("alter table $table ${std.text.join(clauses, ", ")}")
+    // A serial column's sequence keeps the type it was created with, which caps the key.
+    if one.kind is .Integer { size: .Big, auto_increment: true, .. } {
+        d.sql("alter sequence ${sequence(driver, table_name, one.name)} as bigint")
+    }
+}
+
+priv fn Ddl.table_comment(mut d: Ddl, table: laravel.db.TableName, comment: str) fails { laravel.Error } {
+    match d.driver {
+        .Postgres => d.sql("comment on table ${table.quoted(d.driver)} is ${text_literal(d.driver, comment)?}")
+        .MySql | .MariaDb => d.sql("alter table ${table.quoted(d.driver)} comment = ${text_literal(d.driver, comment)?}")
+        .Sqlite => ()
+    }
+}
+
+priv fn Ddl.add_index(mut d: Ddl, table: laravel.db.TableName, index: IndexSpec) fails { laravel.Error } {
+    let driver = d.driver
+    let name = index.name ?? index_name(table.path(), index.columns, index.kind.suffix())
+    if index.algorithm is .Some(_) && !(index.kind is .Index) {
+        fail laravel.Error.msg("`algorithm` applies only to `index`, not to `$name`")
+    }
+    let using = match index.algorithm {
+        .Some(method) => "using ${laravel.db.compiler.sql_name(method)?}"
+        .None => ""
+    }
+    let on = table.quoted(driver)
+    let quoted = laravel.db.quote(driver, name)
+    let columns = names(driver, index.columns)
+    let text = match driver {
+        .Postgres => {
+            if index.kind is .Unique && index.online {
+                d.sql("create unique index concurrently $quoted on $on ($columns)")
+            }
+            postgres_index(IndexTarget { on, name: quoted, columns, using }, index)?
+        }
+        .MySql | .MariaDb => match index.kind {
+            .Unique => "alter table $on add unique $quoted($columns)"
+            .FullText => "alter table $on add fulltext $quoted($columns)"
+            .Spatial => "alter table $on add spatial index $quoted($columns)"
+            .Vector => {
+                if driver is .MySql { fail vector_error() }
+                "alter table $on add vector index $quoted($columns) distance=cosine"
+            }
+            _ => std.text.trim_end("alter table $on add index $quoted($columns) $using").clone()
+        }
+        .Sqlite => match index.kind {
+            .FullText => fail laravel.Error.msg("full-text indexes run on PostgreSQL, MySQL, and MariaDB, not SQLite")
+            .Spatial => fail laravel.Error.msg("spatial indexes don't run on SQLite")
+            .Vector => fail vector_error()
+            _ => {
+                let kind = if index.kind is .Unique { "unique index" } else { "index" }
+                "create $kind ${table.in_schema(driver, name)} on ${laravel.db.quote(driver, table.name)} ($columns)"
+            }
+        }
+    }
+    d.sql("$text${algorithm(driver, false, index.lock)}")
+}
+
+/// The quoted parts of an index's statement.
+priv struct IndexTarget {
+    on: str
+    name: str
+    columns: str
+    using: str
+}
+
+priv fn postgres_index(target: IndexTarget, index: IndexSpec) -> str fails { laravel.Error } {
+    let IndexTarget { on, name, columns, using } = target
+    let create = if index.online { "create index concurrently $name on $on" } else { "create index $name on $on" }
+    match index.kind {
+        .Unique => if index.online {
+            "alter table $on add constraint $name unique using index $name"
+        } else {
+            "alter table $on add constraint $name unique ($columns)"
+        }
+        .FullText => {
+            let language = laravel.db.compiler.sql_name(index.language ?? "english")?
+            let vectors: Vec<str> = []
+            for one in index.columns { vectors.push("to_tsvector('$language', coalesce(${laravel.db.quote(.Postgres, one)}, ''))") }
+            "$create using gin ((${std.text.join(vectors, " || ")}))"
+        }
+        .Spatial => "$create using gist ($columns)"
+        .Vector => "$create using hnsw ($columns vector_cosine_ops)"
+        _ => if using == "" { "$create ($columns)" } else { "$create $using ($columns)" }
+    }
+}
+
+/// The method that made the command, for messages.
+pub fn Command.name(c: Command) -> str {
+    match c {
+        .Index(_) => "index"
+        .Foreign(_) => "foreign"
+        .Check { .. } => "check"
+        .DropColumns { .. } => "drop_column"
+        .RenameColumn { .. } => "rename_column"
+        .DropPrimary => "drop_primary"
+        .DropIndex { .. } => "drop_index"
+        .DropForeign(_) => "drop_foreign"
+        .DropCheck(_) => "drop_check"
+        .RenameIndex { .. } => "rename_index"
+    }
+}

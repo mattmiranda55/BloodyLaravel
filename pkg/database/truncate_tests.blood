@@ -1,0 +1,38 @@
+namespace laravel.db
+
+test "truncation resets only the target table's sequence" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        for name in ["visits", "clicks"] {
+            laravel.db.schema.create(name, |table| [table.id()])?
+            let _ = table(name).insert([values().set("id", 41i64)])?
+        }
+        table("VISITS").truncate()?
+        assert table("visits").count()? == 0 && table("clicks").count()? == 1
+        assert table("visits").insert_get_id(values().set("id", Option<i64>.None))? == 1
+        assert table("clicks").insert_get_id(values().set("id", Option<i64>.None))? == 42
+        unprepared("create table plain (id integer primary key)")?
+        table("main.plain").truncate()?
+    }
+}
+
+test "truncation refuses a query that chooses rows" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        laravel.db.schema.create("visits", |table| [table.id(), table.string("page")])?
+        let _ = table("visits").insert([values().set("page", "home"), values().set("page", "pricing")])?
+        let visits = table("visits")
+        let refused: Vec<(Query, str)> = [
+            (visits.clone().filter(col("page").eq("home")), "a filter")
+            (visits.clone().join("pages", col("pages.name").eq(col("visits.page"))), "a join")
+            (visits.clone().group_by(["page"]).having(col("*").count().gt(1i64)), "`having`")
+            (visits.clone().order_by("id"), "`order_by`")
+            (visits.clone().limit(1), "`limit`")
+            (visits.clone().offset(1), "`offset`")
+        ]
+        for (query, clause) in refused {
+            assert message_of(try query.truncate()) == "`truncate` deletes every row, so it can't use $clause; use `delete` for the rows a query matches"
+            assert visits.count()? == 2
+        }
+        visits.truncate()?
+        assert visits.count()? == 0
+    }
+}

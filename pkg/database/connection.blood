@@ -133,9 +133,7 @@ priv fn session_commit(session: std.sync.Mutex<Session>, id: u64) needs { sql.Db
     sql.Db.commit(root)?
     let pending = session.with(|mut st: Session| -> Vec<Pending> {
         st.root = .None
-        let pending = st.pending.clone()
-        st.pending = []
-        pending
+        std.mem.take(mut st.pending)
     })
     // The first failure stops the work after it.
     for one in pending {

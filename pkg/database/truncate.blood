@@ -1,0 +1,32 @@
+/// Empties whole tables.
+namespace laravel.db
+
+/// Deletes every row of the table and starts its ids again. A query that chooses rows fails.
+///
+/// On PostgreSQL this also truncates the tables whose foreign keys reference this one. On SQLite it
+/// deletes the rows and resets the counter in one transaction.
+pub fn Query.truncate(q: Query) needs { sql.Db } fails { laravel.Error } {
+    let driver = driver()?
+    let statement = laravel.db.compiler.truncate_sql(driver, q)?
+    if !(driver is .Sqlite) {
+        let _ = statement.execute()?
+        return
+    }
+    let open: Option<u64> = .Some(sql.Db.begin(.Immediate) catch { e => fail connection_error(e) })
+    defer roll_back(open)
+    if open is .Some(id) { provide { sql.InTx(id) } { empty_table(statement, q)? } }
+    if open.take() is .Some(id) { sql.Db.commit(id) catch { e => fail connection_error(e) } }
+}
+
+priv fn roll_back(open: Option<u64>) needs { sql.Db } {
+    if open is .Some(id) { let _ = (try sql.Db.rollback(id)).ok() }
+}
+
+priv fn empty_table(statement: Sql, q: Query) needs { sql.Db } fails { laravel.Error } {
+    let _ = statement.execute()?
+    let .Table { name, .. } = q.source else { return }
+    let schema = (name.schema ?? "main").clone()
+    // The counters' table exists only once an `autoincrement` table does.
+    if !table("$schema.sqlite_master").filter(col("name").eq("sqlite_sequence")).exists()? { return }
+    let _ = table("$schema.sqlite_sequence").filter(raw"${col("name")} = ${name.name} collate nocase").delete()?
+}

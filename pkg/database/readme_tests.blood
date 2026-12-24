@@ -1,0 +1,32 @@
+/// The example in README.md.
+namespace laravel.db.example
+
+@derive(Eq, Show, laravel.db.FromRow)
+priv struct Flight { id: i64, name: str }
+
+priv layer Migrations: laravel.db.Migrations needs { sql.Db } {
+    fn all() -> Vec<laravel.db.Migration> { [laravel.db.migration("2026_10_27_143000_create_flights_table")] }
+    fn migrate(name: str) fails { laravel.Error } {
+        match name {
+            "2026_10_27_143000_create_flights_table" => laravel.db.schema.create("flights", |table| [
+                table.id()
+                table.string("name")
+                table.integer("seats").default(0i64)
+                table.timestamps()
+            ])?
+            _ => fail laravel.db.unknown_migration(name)
+        }
+    }
+}
+
+test "the example in the README" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory, laravel.db.AfterCommit.None } { provide { laravel.db.Connection } { provide { Migrations } {
+        let _ = laravel.db.migrate()?
+        let flights = laravel.db.table("flights")
+        laravel.db.transaction(|| {
+            let _ = flights.insert([laravel.db.values().set("name", "London").set("seats", 180i64)])?
+        })?
+        let open = flights.filter(laravel.db.col("seats").gt(0i64)).order_by("name").get<Flight>()?
+        assert open == [Flight { id: 1, name: "London" }]
+    } } }
+}

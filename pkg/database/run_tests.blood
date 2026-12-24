@@ -21,7 +21,7 @@ priv fn user(name: str, email: str, votes: i64) -> Values {
 }
 
 /// Four users: Taylor (10 votes), Abigail (3), James (7, inactive) and Mohamed (0).
-priv fn seed() needs { sql.Db } fails { laravel.Error } {
+priv fn seed_users() needs { sql.Db } fails { laravel.Error } {
     unprepared(SCHEMA)?
     let users = table("users")
     let taylor = users.insert_get_id(user("Taylor", "taylor", 10))?
@@ -36,7 +36,7 @@ priv fn seed() needs { sql.Db } fails { laravel.Error } {
 
 test "inserts report ids and counts, and can skip duplicates" {
     provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
-        seed()?
+        seed_users()?
         let users = table("users")
         assert users.insert_or_ignore([user("Copy", "taylor", 0)])? == 0
         assert users.insert_or_ignore([user("Jess", "jess", 0)])? == 1
@@ -56,7 +56,7 @@ test "inserts report ids and counts, and can skip duplicates" {
 
 test "queries return structs, single rows and errors" {
     provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
-        seed()?
+        seed_users()?
         let users = table("users")
         let active = users.clone().filter(col("active").eq(true).and(col("votes").ge(0i64))).order_by(col("votes").desc()).get<User>()?
         assert active.len() == 3 && active[0].name == "Taylor" && active[2].name == "Mohamed"
@@ -79,7 +79,7 @@ test "queries return structs, single rows and errors" {
 
 test "values and plucks read one column" {
     provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
-        seed()?
+        seed_users()?
         let users = table("users")
         assert users.clone().filter(col("id").eq(1i64)).value<str>("email")? == .Some("taylor@example.com")
         assert users.clone().filter(col("id").eq(99i64)).value<str>("email")? == .None
@@ -98,7 +98,7 @@ test "values and plucks read one column" {
 
 test "aggregates count and sum" {
     provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
-        seed()?
+        seed_users()?
         let users = table("users")
         let popular = users.clone().filter(col("votes").gt(100i64))
         assert users.count()? == 4
@@ -125,7 +125,7 @@ test "aggregates count and sum" {
 
 test "updates, increments, upserts and deletes change rows" {
     provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
-        seed()?
+        seed_users()?
         let users = table("users")
         let taylor = users.clone().filter(col("id").eq(1i64))
         assert taylor.increment("votes", 5i64)? == 1
@@ -152,7 +152,7 @@ test "updates, increments, upserts and deletes change rows" {
 
 test "inserts take the rows of a query" {
     provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
-        seed()?
+        seed_users()?
         let names = table("names")
         let none: Vec<str> = []
         let users = table("users").select(["name", "votes"])
@@ -166,7 +166,7 @@ test "inserts take the rows of a query" {
 
 test "chunks page through a query" {
     provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
-        seed()?
+        seed_users()?
         let users = table("users").order_by("id")
         let pages = users.chunk<User>(3)?
         let sizes: Vec<u64> = []
@@ -197,7 +197,7 @@ test "chunks page through a query" {
 
 test "raw SQL reads and writes" {
     provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
-        seed()?
+        seed_users()?
         let minimum = 5i64
         let popular = laravel.db.raw"select name, votes from users where votes > $minimum order by votes".get<(str, i64)>()?
         assert popular == [("James", 7), ("Taylor", 10)]

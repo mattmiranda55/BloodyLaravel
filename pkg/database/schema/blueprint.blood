@@ -1,0 +1,324 @@
+/// The methods that define columns, indexes and keys in [[create]] and [[alter]].
+namespace laravel.db.schema
+
+/// Makes the definitions of a table. [[create]] and [[alter]] pass one to your closure.
+@derive(Copy)
+pub struct Blueprint {
+    /// The fractional digits of seconds that time columns keep.
+    pub time_precision: u8 = 6
+}
+
+priv fn column(name: str, move kind: Type) -> Definition {
+    Definition { columns: [ColumnSpec { name: name.clone(), kind }] }
+}
+
+priv fn integer_column(name: str, size: IntegerSize) -> Definition {
+    column(name, .Integer { size, unsigned: false, auto_increment: false })
+}
+
+priv fn key_column(name: str, size: IntegerSize) -> Definition {
+    column(name, .Integer { size, unsigned: true, auto_increment: true })
+}
+
+priv fn command(move c: Command) -> Definition { Definition { commands: [c] } }
+
+/// An auto-incrementing big integer primary key named `id`.
+pub fn Blueprint.id(b: Blueprint) -> Definition { b.big_increments("id") }
+
+/// An auto-incrementing integer primary key.
+pub fn Blueprint.increments(_b: Blueprint, name: str) -> Definition { key_column(name, .Integer) }
+
+/// An auto-incrementing big integer primary key.
+pub fn Blueprint.big_increments(_b: Blueprint, name: str) -> Definition { key_column(name, .Big) }
+
+/// An auto-incrementing medium integer primary key.
+pub fn Blueprint.medium_increments(_b: Blueprint, name: str) -> Definition { key_column(name, .Medium) }
+
+/// An auto-incrementing small integer primary key.
+pub fn Blueprint.small_increments(_b: Blueprint, name: str) -> Definition { key_column(name, .Small) }
+
+/// An auto-incrementing tiny integer primary key.
+pub fn Blueprint.tiny_increments(_b: Blueprint, name: str) -> Definition { key_column(name, .Tiny) }
+
+pub fn Blueprint.integer(_b: Blueprint, name: str) -> Definition { integer_column(name, .Integer) }
+
+pub fn Blueprint.big_integer(_b: Blueprint, name: str) -> Definition { integer_column(name, .Big) }
+
+pub fn Blueprint.medium_integer(_b: Blueprint, name: str) -> Definition { integer_column(name, .Medium) }
+
+pub fn Blueprint.small_integer(_b: Blueprint, name: str) -> Definition { integer_column(name, .Small) }
+
+pub fn Blueprint.tiny_integer(_b: Blueprint, name: str) -> Definition { integer_column(name, .Tiny) }
+
+pub fn Blueprint.float(_b: Blueprint, name: str) -> Definition { column(name, .Float(53)) }
+
+pub fn Blueprint.double(_b: Blueprint, name: str) -> Definition { column(name, .Double) }
+
+pub fn Blueprint.boolean(_b: Blueprint, name: str) -> Definition { column(name, .Boolean) }
+
+/// Text of a fixed length, 255 unless you set it with [[Definition.length]].
+pub fn Blueprint.char(_b: Blueprint, name: str) -> Definition { column(name, .Char(255)) }
+
+/// Text of up to 255 characters, or as many as you set with [[Definition.length]].
+pub fn Blueprint.string(_b: Blueprint, name: str) -> Definition { column(name, .String(255)) }
+
+pub fn Blueprint.tiny_text(_b: Blueprint, name: str) -> Definition { column(name, .Text(.Tiny)) }
+
+pub fn Blueprint.text(_b: Blueprint, name: str) -> Definition { column(name, .Text(.Text)) }
+
+pub fn Blueprint.medium_text(_b: Blueprint, name: str) -> Definition { column(name, .Text(.Medium)) }
+
+pub fn Blueprint.long_text(_b: Blueprint, name: str) -> Definition { column(name, .Text(.Long)) }
+
+/// A JSON document.
+pub fn Blueprint.json(_b: Blueprint, name: str) -> Definition { column(name, .Json) }
+
+/// A JSON document, stored as `jsonb` on PostgreSQL.
+pub fn Blueprint.jsonb(_b: Blueprint, name: str) -> Definition { column(name, .Jsonb) }
+
+/// A calendar date.
+pub fn Blueprint.date(_b: Blueprint, name: str) -> Definition { column(name, .Date) }
+
+pub fn Blueprint.year(_b: Blueprint, name: str) -> Definition { column(name, .Year) }
+
+/// Bytes.
+pub fn Blueprint.binary(_b: Blueprint, name: str) -> Definition { column(name, .Binary { length: .None, fixed: false }) }
+
+pub fn Blueprint.uuid(_b: Blueprint, name: str) -> Definition { column(name, .Uuid) }
+
+pub fn Blueprint.ulid(_b: Blueprint, name: str) -> Definition { column(name, .Ulid) }
+
+/// An IPv4 or IPv6 address.
+pub fn Blueprint.ip_address(_b: Blueprint, name: str) -> Definition { column(name, .IpAddress) }
+
+pub fn Blueprint.mac_address(_b: Blueprint, name: str) -> Definition { column(name, .MacAddress) }
+
+pub fn Blueprint.geometry(_b: Blueprint, name: str) -> Definition { column(name, .Geometry) }
+
+pub fn Blueprint.geography(_b: Blueprint, name: str) -> Definition { column(name, .Geography) }
+
+/// An exact decimal with `total` digits, `places` of them after the point.
+pub fn Blueprint.decimal(_b: Blueprint, name: str, total: u8, places: u8) -> Definition { column(name, .Decimal { total, places }) }
+
+/// Text that has to be one of `values`.
+pub fn Blueprint.enumeration(_b: Blueprint, name: str, values: [str]) -> Definition { column(name, .Enum(owned(values))) }
+
+/// Any of `values`, on MySQL and MariaDB.
+pub fn Blueprint.set(_b: Blueprint, name: str, values: [str]) -> Definition { column(name, .Set(owned(values))) }
+
+/// A date and time on the wall clock, without a time zone.
+pub fn Blueprint.date_time(b: Blueprint, name: str) -> Definition { column(name, .DateTime(b.time_precision)) }
+
+/// A time of day.
+pub fn Blueprint.time(b: Blueprint, name: str) -> Definition { column(name, .Time { precision: b.time_precision, time_zone: false }) }
+
+/// A time of day, with its time zone on PostgreSQL.
+pub fn Blueprint.time_tz(b: Blueprint, name: str) -> Definition { column(name, .Time { precision: b.time_precision, time_zone: true }) }
+
+/// A moment in time, stored in UTC.
+pub fn Blueprint.timestamp(b: Blueprint, name: str) -> Definition {
+    column(name, .Timestamp { precision: b.time_precision, time_zone: false })
+}
+
+/// A moment in time, with its time zone on PostgreSQL.
+pub fn Blueprint.timestamp_tz(b: Blueprint, name: str) -> Definition {
+    column(name, .Timestamp { precision: b.time_precision, time_zone: true })
+}
+
+/// Nullable `created_at` and `updated_at` timestamps.
+pub fn Blueprint.timestamps(b: Blueprint) -> Definition { together([b.timestamp("created_at"), b.timestamp("updated_at")]).nullable() }
+
+/// [[Blueprint.timestamps]] with a time zone.
+pub fn Blueprint.timestamps_tz(b: Blueprint) -> Definition {
+    together([b.timestamp_tz("created_at"), b.timestamp_tz("updated_at")]).nullable()
+}
+
+/// A nullable `deleted_at` timestamp.
+pub fn Blueprint.soft_deletes(b: Blueprint) -> Definition { b.timestamp("deleted_at").nullable() }
+
+/// [[Blueprint.soft_deletes]] with a time zone.
+pub fn Blueprint.soft_deletes_tz(b: Blueprint) -> Definition { b.timestamp_tz("deleted_at").nullable() }
+
+/// The key of a row in another table, ready for [[Definition.constrained]] or [[Definition.references]].
+pub fn Blueprint.foreign_id(b: Blueprint, name: str) -> Definition { b.big_integer(name).unsigned() }
+
+/// [[Blueprint.foreign_id]] for a UUID key.
+pub fn Blueprint.foreign_uuid(b: Blueprint, name: str) -> Definition { b.uuid(name) }
+
+/// [[Blueprint.foreign_id]] for a ULID key.
+pub fn Blueprint.foreign_ulid(b: Blueprint, name: str) -> Definition { b.ulid(name) }
+
+/// An embedding of a fixed number of dimensions, on PostgreSQL with pgvector and MariaDB 11.7.
+pub fn Blueprint.vector(_b: Blueprint, name: str, dimensions: u32) -> Definition { column(name, .Vector(dimensions)) }
+
+/// A column of any other type that the database has, written as SQL.
+pub fn Blueprint.raw_column(_b: Blueprint, name: str, sql_type: str) -> Definition { column(name, .Raw(sql_type.clone())) }
+
+/// A nullable `remember_token` of 100 characters.
+pub fn Blueprint.remember_token(b: Blueprint) -> Definition { b.string("remember_token").length(100).nullable() }
+
+priv fn morph_columns(b: Blueprint, name: str, move key: Definition) -> Definition {
+    let columns = ["${name}_type", "${name}_id"]
+    together([b.string("${name}_type"), key, b.index(columns)])
+}
+
+/// `{name}_type` and `{name}_id` columns with an index on both.
+pub fn Blueprint.morphs(b: Blueprint, name: str) -> Definition { morph_columns(b, name, b.foreign_id("${name}_id")) }
+
+/// [[Blueprint.morphs]] that can be empty.
+pub fn Blueprint.nullable_morphs(b: Blueprint, name: str) -> Definition { b.morphs(name).nullable() }
+
+/// `{name}_type` and `{name}_id` columns with an index on both, for UUID keys.
+pub fn Blueprint.uuid_morphs(b: Blueprint, name: str) -> Definition { morph_columns(b, name, b.uuid("${name}_id")) }
+
+/// [[Blueprint.uuid_morphs]] that can be empty.
+pub fn Blueprint.nullable_uuid_morphs(b: Blueprint, name: str) -> Definition { b.uuid_morphs(name).nullable() }
+
+/// `{name}_type` and `{name}_id` columns with an index on both, for ULID keys.
+pub fn Blueprint.ulid_morphs(b: Blueprint, name: str) -> Definition { morph_columns(b, name, b.ulid("${name}_id")) }
+
+/// [[Blueprint.ulid_morphs]] that can be empty.
+pub fn Blueprint.nullable_ulid_morphs(b: Blueprint, name: str) -> Definition { b.ulid_morphs(name).nullable() }
+
+/// The primary key.
+pub fn Blueprint.primary(_b: Blueprint, columns: [str]) -> Definition { command(.Index(IndexSpec { kind: .Primary, columns: owned(columns) })) }
+
+/// A unique index.
+pub fn Blueprint.unique(_b: Blueprint, columns: [str]) -> Definition { command(.Index(IndexSpec { kind: .Unique, columns: owned(columns) })) }
+
+/// An index.
+pub fn Blueprint.index(_b: Blueprint, columns: [str]) -> Definition { command(.Index(IndexSpec { kind: .Index, columns: owned(columns) })) }
+
+/// An index for [[laravel.db.search]], except on SQLite.
+pub fn Blueprint.full_text(_b: Blueprint, columns: [str]) -> Definition { command(.Index(IndexSpec { kind: .FullText, columns: owned(columns) })) }
+
+/// A spatial index, except on SQLite.
+pub fn Blueprint.spatial_index(_b: Blueprint, columns: [str]) -> Definition { command(.Index(IndexSpec { kind: .Spatial, columns: owned(columns) })) }
+
+/// An index on the cosine distance of a [[Blueprint.vector]] column.
+pub fn Blueprint.vector_index(_b: Blueprint, name: str) -> Definition { command(.Index(IndexSpec { kind: .Vector, columns: [name.clone()] })) }
+
+/// A foreign key on `columns` to the `references` columns of `table`.
+pub fn Blueprint.foreign(_b: Blueprint, columns: [str], table: str, references: [str] = ["id"]) -> Definition {
+    command(.Foreign(ForeignKeySpec { columns: owned(columns), table: table.clone(), references: owned(references) }))
+}
+
+/// A condition that every row has to meet.
+pub fn Blueprint.check<C: laravel.db.IntoCondition>(_b: Blueprint, name: str, condition: C) -> Definition {
+    match C.into_condition(condition) {
+        .Some(c) => command(.Check { name: name.clone(), condition: c })
+        .None => Definition {}
+    }
+}
+
+/// Places the new columns after `name` on MySQL and MariaDB, each after the one before it.
+pub fn Blueprint.after(_b: Blueprint, name: str, definitions: [Definition]) -> Definition {
+    let all = together(definitions)
+    let previous = name.clone()
+    for one in mut all.columns {
+        if one.position is .None { one.position = .Some(.After(previous.clone())) }
+        previous = one.name.clone()
+    }
+    all
+}
+
+/// Several definitions as one.
+pub fn together(definitions: [Definition]) -> Definition {
+    let all = Definition {}
+    for one in definitions {
+        for c in one.columns { all.columns.push(c.clone()) }
+        for c in one.commands { all.commands.push(c.clone()) }
+        if one.misuse is .Some(_) && all.misuse is .None { all.misuse = one.misuse.clone() }
+        let options = one.options
+        if options.temporary { all.options.temporary = true }
+        if options.engine is .Some(_) { all.options.engine = options.engine.clone() }
+        if options.charset is .Some(_) { all.options.charset = options.charset.clone() }
+        if options.collation is .Some(_) { all.options.collation = options.collation.clone() }
+        if options.comment is .Some(_) { all.options.comment = options.comment.clone() }
+    }
+    all
+}
+
+/// Makes the table temporary, so only this connection sees it.
+pub fn Blueprint.temporary(_b: Blueprint) -> Definition { Definition { options: TableOptions { temporary: true } } }
+
+/// Sets the storage engine on MySQL and MariaDB.
+pub fn Blueprint.engine(_b: Blueprint, name: str) -> Definition { Definition { options: TableOptions { engine: .Some(name.clone()) } } }
+
+/// Sets the table's character set on MySQL and MariaDB.
+pub fn Blueprint.charset(_b: Blueprint, name: str) -> Definition { Definition { options: TableOptions { charset: .Some(name.clone()) } } }
+
+/// Sets the table's collation on MySQL and MariaDB.
+pub fn Blueprint.collation(_b: Blueprint, name: str) -> Definition { Definition { options: TableOptions { collation: .Some(name.clone()) } } }
+
+/// Adds a comment to the table, except on SQLite.
+pub fn Blueprint.comment(_b: Blueprint, text: str) -> Definition { Definition { options: TableOptions { comment: .Some(text.clone()) } } }
+
+/// Drops the columns, and the indexes that only cover them.
+pub fn Blueprint.drop_column(_b: Blueprint, columns: [str]) -> Definition {
+    command(.DropColumns { columns: owned(columns), instant: false, lock: .None })
+}
+
+pub fn Blueprint.rename_column(_b: Blueprint, from: str, to: str) -> Definition {
+    command(.RenameColumn { from: from.clone(), to: to.clone() })
+}
+
+/// Drops the columns of [[Blueprint.timestamps]].
+pub fn Blueprint.drop_timestamps(b: Blueprint) -> Definition { b.drop_column(["created_at", "updated_at"]) }
+
+/// Drops the column of [[Blueprint.soft_deletes]].
+pub fn Blueprint.drop_soft_deletes(b: Blueprint) -> Definition { b.drop_column(["deleted_at"]) }
+
+/// Drops the column of [[Blueprint.remember_token]].
+pub fn Blueprint.drop_remember_token(b: Blueprint) -> Definition { b.drop_column(["remember_token"]) }
+
+/// Drops the columns and the index of [[Blueprint.morphs]].
+pub fn Blueprint.drop_morphs(b: Blueprint, name: str) -> Definition {
+    let columns = ["${name}_type", "${name}_id"]
+    together([b.drop_index(columns), b.drop_column(columns)])
+}
+
+pub fn Blueprint.drop_primary(_b: Blueprint) -> Definition { command(.DropPrimary) }
+
+/// Drops the index that [[Blueprint.unique]] named after these columns.
+pub fn Blueprint.drop_unique(_b: Blueprint, columns: [str]) -> Definition { command(.DropIndex { kind: .Unique, index: .Of(owned(columns)) }) }
+
+/// Drops the index that [[Blueprint.index]] named after these columns.
+pub fn Blueprint.drop_index(_b: Blueprint, columns: [str]) -> Definition { command(.DropIndex { kind: .Index, index: .Of(owned(columns)) }) }
+
+/// Drops the index that [[Blueprint.full_text]] named after these columns.
+pub fn Blueprint.drop_full_text(_b: Blueprint, columns: [str]) -> Definition { command(.DropIndex { kind: .FullText, index: .Of(owned(columns)) }) }
+
+/// Drops the index that [[Blueprint.spatial_index]] named after these columns.
+pub fn Blueprint.drop_spatial_index(_b: Blueprint, columns: [str]) -> Definition { command(.DropIndex { kind: .Spatial, index: .Of(owned(columns)) }) }
+
+/// Drops the index that [[Blueprint.vector_index]] named after these columns.
+pub fn Blueprint.drop_vector_index(_b: Blueprint, columns: [str]) -> Definition { command(.DropIndex { kind: .Vector, index: .Of(owned(columns)) }) }
+
+/// Drops the unique index `name`.
+pub fn Blueprint.drop_unique_named(_b: Blueprint, name: str) -> Definition { command(.DropIndex { kind: .Unique, index: .Named(name.clone()) }) }
+
+/// Drops the index `name`, which isn't a unique one.
+pub fn Blueprint.drop_index_named(_b: Blueprint, name: str) -> Definition { command(.DropIndex { kind: .Index, index: .Named(name.clone()) }) }
+
+/// Drops the foreign key that [[Blueprint.foreign]] named after these columns.
+pub fn Blueprint.drop_foreign(_b: Blueprint, columns: [str]) -> Definition { command(.DropForeign(.Of(owned(columns)))) }
+
+/// Drops the foreign key `name`.
+pub fn Blueprint.drop_foreign_named(_b: Blueprint, name: str) -> Definition { command(.DropForeign(.Named(name.clone()))) }
+
+/// Drops the column and its foreign key.
+pub fn Blueprint.drop_constrained_foreign_id(b: Blueprint, name: str) -> Definition {
+    let columns = [name.clone()]
+    together([b.drop_foreign(columns), b.drop_column(columns)])
+}
+
+pub fn Blueprint.drop_check(_b: Blueprint, name: str) -> Definition { command(.DropCheck(name.clone())) }
+
+pub fn Blueprint.rename_index(_b: Blueprint, from: str, to: str) -> Definition { command(.RenameIndex { from: from.clone(), to: to.clone() }) }
+
+priv fn owned(names: [str]) -> Vec<str> {
+    let out: Vec<str> = []
+    for name in names { out.push(name.clone()) }
+    out
+}
