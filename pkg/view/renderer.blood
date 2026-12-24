@@ -23,7 +23,8 @@ priv struct RequestState {
 /// Renders the application's views. Provide a new one for each request.
 pub layer Renderer.Scoped: Renderer
     needs {
-        Views, Engine, Site, laravel.view.vite.Assets, laravel.lang.Translator, laravel.context.Context, std.sys.Fs,
+        laravel.head.Document, Views, Engine, Site, laravel.view.vite.Assets, laravel.lang.Translator,
+        laravel.context.Context, std.sys.Fs,
         std.sys.Clock, std.Log
     }
 {
@@ -82,7 +83,8 @@ priv fn vite_tags(entries: Vec<str>, nonce: str) -> Html needs { Views, laravel.
 
 priv fn render_view(view: View, format: Format, in_request: bool, current: RequestState) -> Html
     needs {
-        Views, Engine, Site, laravel.view.vite.Assets, laravel.lang.Translator, laravel.context.Context, std.sys.Fs,
+        laravel.head.Document, Views, Engine, Site, laravel.view.vite.Assets, laravel.lang.Translator,
+        laravel.context.Context, std.sys.Fs,
         std.sys.Clock, std.Log
     }
     fails { laravel.Error }
@@ -154,7 +156,8 @@ priv fn errors_value(data: Dict, name: str, missing: Missing) -> Value {
 
 priv fn rendered_markup(view: View, file: File, move data: Dict, format: Format, in_request: bool, nonce: str) -> str
     needs {
-        Views, Engine, Site, laravel.view.vite.Assets, laravel.lang.Translator, laravel.context.Context, std.sys.Fs,
+        laravel.head.Document, Views, Engine, Site, laravel.view.vite.Assets, laravel.lang.Translator,
+        laravel.context.Context, std.sys.Fs,
         std.sys.Clock, std.Log
     }
     fails { laravel.Error, TemplateError }
@@ -184,7 +187,8 @@ priv fn rendered_markup(view: View, file: File, move data: Dict, format: Format,
 /// templates.
 priv layer Runtime.Laravel(place: Place): Runtime
     needs {
-        Views, Engine, Site, laravel.view.vite.Assets, laravel.lang.Translator, laravel.context.Context, std.sys.Fs,
+        laravel.head.Document, Views, Engine, Site, laravel.view.vite.Assets, laravel.lang.Translator,
+        laravel.context.Context, std.sys.Fs,
         std.sys.Clock, std.Log
     }
 {

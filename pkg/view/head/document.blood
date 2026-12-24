@@ -1,0 +1,212 @@
+/// Putting a page's head together, and writing it.
+namespace laravel.head
+
+/// The application's metadata.
+pub struct Config {
+    /// The application's name, which is the title of a page without one.
+    pub app_name: str = "Laravel"
+    /// The metadata of every page.
+    pub defaults: Head = Head {}
+    /// The metadata of every error page, over the page's own.
+    pub errors: Head = Head {}
+}
+
+/// Where a page is, for its canonical link and the URLs of its images.
+pub struct Page {
+    /// The application's URL, such as `https://example.com`.
+    pub origin: str = "http://localhost"
+    /// The page's URL without its query, or `""` outside a request.
+    pub url: str = ""
+    pub query: str = ""
+}
+
+/// The head of the page that a request answers with. Call [[merge]], [[render]] and [[keyed]] rather
+/// than its operations.
+pub shareable service Document {
+    fn merge(head: Head)
+    /// Makes it an error page's head.
+    fn fail_with(status: u16)
+    /// The tags, in order. With `keys`, each has the `data-inertia` attribute Inertia knows it by.
+    fn tags(keys: bool) -> Vec<str>
+}
+
+priv struct Request {
+    head: Head = Head {}
+    status: u16 = 0
+}
+
+/// The head of one page. Provide a new one for each request.
+pub layer Document.Scoped(config: Config, page: Page): Document {
+    let request: Shared<Mutex<Request>> = new_request()
+
+    fn merge(head: Head) {
+        request.with_mutex { mut r => r.head = r.head.clone().overlay(head) }
+    }
+    fn fail_with(status: u16) { request.with_mutex { mut r => r.status = status } }
+    fn tags(keys: bool) -> Vec<str> {
+        let current: Request = request.with_mutex { mut r => r.clone() }
+        written(resolved(config, current), page, keys)
+    }
+}
+
+priv fn new_request() -> Shared<Mutex<Request>> { Shared.new_mutex<Request>(Request {}) }
+
+/// Adds metadata to the page that this request answers with, over what it has.
+pub fn merge(head: Head) needs { Document } { Document.merge(head) }
+
+/// Gives the page the title and metadata of an error with this status.
+pub fn fail_with(status: u16) needs { Document } { Document.fail_with(status) }
+
+/// The page's tags. In templates, the function is `head()`.
+pub fn render() -> laravel.view.Html needs { Document } {
+    laravel.view.Html.raw(std.text.join(Document.tags(false), "\n"))
+}
+
+/// The page's tags with the keys that Inertia replaces them by.
+pub fn keyed() -> Vec<str> needs { Document } { Document.tags(true) }
+
+/// A page's metadata over the defaults, with its title finished and its fallbacks filled in.
+priv fn resolved(config: Config, request: Request) -> Head {
+    let page: Head = request.head.clone()
+    if request.status > 0 {
+        let error: Head = Head.new().title(laravel.reason(request.status)).overlay(config.errors)
+        if !error.has(.Canonical) { page.remove(.Canonical) }
+        page = (move page).overlay(error)
+    }
+
+    let head: Head = config.defaults.clone()
+    if request.status > 0 { head.remove(.Canonical) }
+    if page.has(.OgImages) { head.remove(.OgImages) }
+    let title: str = match page.title.clone() {
+        .Some(text) => {
+            let template: str = page.template.clone() ?? config.defaults.template.clone() ?? "%s · ${config.app_name}"
+            if page.exact { text.clone() } else { template.replace("%s", text) }
+        }
+        .None => config.defaults.title.clone() ?? config.app_name.clone()
+    }
+    head = (move head).overlay(page).exact_title(title)
+
+    if head.has(.OpenGraph) || head.has(.OgImages) {
+        head = (move head).fallback("og:title", .Some(title.clone()))
+        let description: Option<str> = head.content("description")
+        head = (move head).fallback("og:description", description)
+    }
+    if head.has(.Twitter) {
+        let twitter_title: Option<str> = .Some(head.content("og:title") ?? title.clone())
+        head = (move head).fallback("twitter:title", twitter_title)
+        let description: Option<str> = if head.has_key("og:description") { head.content("og:description") } else { head.content("description") }
+        head = (move head).fallback("twitter:description", description)
+        if head.first_image() is .Some(image) && !head.has_key("twitter:image") { head = (move head).twitter_image(image) }
+    }
+    head
+}
+
+priv fn Head.has(head: Head, family: Family) -> bool {
+    for element in head.elements { if element.family == family { return true } }
+    false
+}
+
+priv fn Head.has_key(head: Head, key: str) -> bool {
+    for element in head.elements { if element.key == key { return true } }
+    false
+}
+
+priv fn Head.remove(mut head: Head, family: Family) {
+    let kept: Vec<Element> = []
+    for element in head.elements { if element.family != family { kept.push(element.clone()) } }
+    head.elements = move kept
+}
+
+priv fn Head.fallback(move head: Head, name: str, content: Option<str>) -> Head {
+    if content is .Some(text) && !head.has_key(name) { return (move head).meta(name, text) }
+    head
+}
+
+priv fn Head.content(head: Head, key: str) -> Option<str> {
+    for element in head.elements {
+        if element.key == key && element.tag is .Meta { content, .. } { return .Some(content.clone()) }
+    }
+    .None
+}
+
+priv fn Head.first_image(head: Head) -> Option<Image> {
+    for element in head.elements { if element.tag is .OgImage(image) { return .Some(image.clone()) } }
+    .None
+}
+
+/// Writes a head's tags, each family after the others and otherwise in the order they were set.
+priv fn written(head: Head, page: Page, keys: bool) -> Vec<str> {
+    let tags: Vec<str> = []
+    if head.title is .Some(title) && title.len() > 0 {
+        tags.push("<title${key_attribute("title", keys)}>${laravel.html.escape(title)}</title>")
+    }
+    let elements: Vec<Element> = head.elements.clone()
+    elements.sort_by_key { element => element.family }
+    for element in elements { write_element(mut tags, element, page, keys) }
+    tags
+}
+
+priv fn key_attribute(key: str, keys: bool) -> str { if keys { attribute("data-inertia", key) } else { "" } }
+
+priv fn attribute(name: str, value: str) -> str { " $name=\"${laravel.html.escape(value)}\"" }
+
+priv fn meta_tag(key: str, property: bool, name: str, content: str) -> str {
+    let kind: str = if property { "property" } else { "name" }
+    "<meta$key${attribute(kind, name)}${attribute("content", content)}>"
+}
+
+priv fn write_element(mut tags: Vec<str>, element: Element, page: Page, keys: bool) {
+    let key: str = key_attribute(element.key, keys)
+    match element.tag {
+        .Meta { property, name, content, media } => {
+            let tag: str = meta_tag(key, property, name, content)
+            if media.len() > 0 { tag = "${tag[..tag.len() - 1]}${attribute("media", media)}>" }
+            tags.push(move tag)
+        }
+        .Link(link) => {
+            let href: str = if link.rel == "canonical" { page.resolve(link.href) } else { link.href.clone() }
+            let extra: str = link.attributes.markup()
+            let space: str = if extra.len() > 0 { " " } else { "" }
+            tags.push("<link$key${attribute("rel", link.rel)}${attribute("href", href)}$space$extra>")
+        }
+        .Canonical(kept) => {
+            if page.url.len() == 0 { return }
+            tags.push("<link$key rel=\"canonical\"${attribute("href", page.keeping(kept))}>")
+        }
+        .OgImage(image) => {
+            tags.push(meta_tag(key, true, "og:image", page.resolve(image.url)))
+            let parts: Vec<(str, Option<str>)> = [("width", number(image.width)), ("height", number(image.height)), ("alt", image.alt.clone())]
+            for part in parts {
+                if part.1 is .Some(content) {
+                    tags.push(meta_tag(key_attribute("${element.key}:${part.0}", keys), true, "og:image:${part.0}", content))
+                }
+            }
+        }
+        .TwitterImage(image) => {
+            tags.push(meta_tag(key, false, "twitter:image", page.resolve(image.url)))
+            if image.alt is .Some(alt) {
+                tags.push(meta_tag(key_attribute("twitter:image:alt", keys), false, "twitter:image:alt", alt))
+            }
+        }
+    }
+}
+
+priv fn number(n: Option<u32>) -> Option<str> { if n is .Some(value) { .Some("$value") } else { .None } }
+
+/// A path as a URL of the application. Other URLs stay as they are.
+priv fn Page.resolve(page: Page, path: str) -> str {
+    for prefix in ["//", "http://", "https://"] { if path.starts_with(prefix) { return path.clone() } }
+    let trimmed: str = path.trim_matches("/")
+    if trimmed.len() == 0 { page.origin.clone() } else { "${page.origin}/$trimmed" }
+}
+
+/// The page's URL with only some of its query's parameters, in the order they're listed.
+priv fn Page.keeping(page: Page, kept: Vec<str>) -> str {
+    let pairs: Vec<str> = []
+    for name in kept {
+        for pair in page.query.split("&") {
+            if laravel.str.before(pair, "=") == name { pairs.push(pair.clone()) }
+        }
+    }
+    if pairs.len() == 0 { page.url.clone() } else { "${page.url}?${std.text.join(pairs, "&")}" }
+}

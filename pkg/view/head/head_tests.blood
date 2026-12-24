@@ -1,0 +1,86 @@
+namespace laravel.head
+
+const HERE: str = "https://example.com/posts/1"
+
+priv fn shown_head(defaults: Head, own: Head, status: u16 = 0, keys: bool = false) -> str {
+    let page = Page { origin: "https://example.com", url: HERE, query: "sort=new&page=2&utm=x" }
+    let config = Config { defaults: defaults.clone(), errors: Head.new().robots("noindex, follow") }
+    std.text.join(written(resolved(config, Request { head: own.clone(), status }), page, keys), "\n")
+}
+
+test "titles are completed by the page's template, the defaults' or the application's name" {
+    let docs = Head.new().title("Laravel").title_template("%s | Docs")?
+    assert shown_head(Head.new(), Head.new()) == "<title>Laravel</title>"
+    assert shown_head(Head.new(), Head.new().title("Install & run")) == "<title>Install &amp; run · Laravel</title>"
+    assert shown_head(docs, Head.new().title("Install")) == "<title>Install | Docs</title>"
+    assert shown_head(docs, Head.new().title("Users").title_template("Admin: %s")?) == "<title>Admin: Users</title>"
+    assert shown_head(docs, Head.new().exact_title("Home")) == "<title>Home</title>"
+    for template in ["Laravel", "%s · %s"] {
+        let error = try { Head.new().title_template(template)?; "" } catch { e => e.message }
+        assert error == "the title template `$template` must contain `%s` exactly once"
+    }
+}
+
+test "a later tag takes the place of an earlier one" {
+    let own = Head.new().meta("a", "1").meta("b", "2").overlay(Head.new().meta("c", "3").meta("b", "4").meta("a", "5"))
+    assert shown_head(Head.new(), own) == "<title>Laravel</title>\n<meta name=\"a\" content=\"5\">\n<meta name=\"b\" content=\"4\">\n<meta name=\"c\" content=\"3\">"
+}
+
+test "canonical links keep only the listed query parameters" {
+    assert shown_head(Head.new().canonical(), Head.new()).contains("<link rel=\"canonical\" href=\"$HERE\">")
+    assert shown_head(Head.new(), Head.new().canonical_with_query(["page", "sort"])).contains("href=\"$HERE?page=2&amp;sort=new\"")
+    assert shown_head(Head.new().canonical(), Head.new().canonical_url("/about")).contains("<link rel=\"canonical\" href=\"https://example.com/about\">")
+}
+
+test "Open Graph and Twitter fall back to the title and description" {
+    let own = Head.new().title("About").description("Who we are.").og_type("website").twitter_card("summary")
+        .og_image(Image { url: "/a.jpg", alt: .Some("A sunrise"), width: .Some(1200), height: .Some(630) })
+    assert shown_head(Head.new().og_image(Image { url: "/default.jpg" }), own) == r#"<title>About · Laravel</title>
+<meta name="description" content="Who we are.">
+<meta property="og:type" content="website">
+<meta property="og:title" content="About · Laravel">
+<meta property="og:description" content="Who we are.">
+<meta property="og:image" content="https://example.com/a.jpg">
+<meta property="og:image:width" content="1200">
+<meta property="og:image:height" content="630">
+<meta property="og:image:alt" content="A sunrise">
+<meta name="twitter:card" content="summary">
+<meta name="twitter:title" content="About · Laravel">
+<meta name="twitter:description" content="Who we are.">
+<meta name="twitter:image" content="https://example.com/a.jpg">
+<meta name="twitter:image:alt" content="A sunrise">"#
+}
+
+test "links have attributes, and values are escaped" {
+    let own = Head.new().theme_color_for("(prefers-color-scheme: dark)", "\"><script>")
+        .link(Link.new("preload", "/fonts/inter.woff2").attr("as", "font")?.flag("crossorigin")?)
+    assert shown_head(Head.new(), own) == "<title>Laravel</title>\n<link rel=\"preload\" href=\"/fonts/inter.woff2\" as=\"font\" crossorigin>\n<meta name=\"theme-color\" content=\"&quot;&gt;&lt;script&gt;\" media=\"(prefers-color-scheme: dark)\">"
+    assert (try Link.new("icon", "/").attr("on click", "x")) is .Err(_)
+}
+
+test "error pages have the error's title and metadata, without a canonical link" {
+    let shown = shown_head(Head.new().canonical(), Head.new().title("Post").description("A post."), 404)
+    assert shown == "<title>Not Found · Laravel</title>\n<meta name=\"description\" content=\"A post.\">\n<meta name=\"robots\" content=\"noindex, follow\">"
+}
+
+test "Inertia's keys are the same as the Rust framework's" {
+    let own = Head.new().description("d").og_image(Image { url: "https://example.com/a.jpg" })
+        .theme_color_for("(prefers-color-scheme: dark)", "#111827").link(Link.new("preload", "/fonts/inter.woff2")).meta("title", "A title meta")
+    let shown = shown_head(Head.new(), own, 0, true)
+    for key in ["title", "description", "og:image:276a1ac00ba4f0ea", "theme-color:a085a59f1538c1fd", "preload:ddbb2bc46b6d3995", "meta:aaf2320646108059"] {
+        assert shown.contains(" data-inertia=\"$key\"")
+    }
+}
+
+test "a request merges its own metadata" {
+    provide { Document.Scoped(Config {}, Page {}) } {
+        merge(Head.new().title("One").description("d"))
+        merge(Head.new().title("Two"))
+        assert render().markup == "<title>Two · Laravel</title>\n<meta name=\"description\" content=\"d\">"
+        assert keyed().len() == 2
+        fail_with(403)
+        assert render().markup.starts_with("<title>Forbidden · Laravel</title>")
+        merge(Head.new().canonical())
+        assert !render().markup.contains("canonical")
+    }
+}

@@ -53,7 +53,7 @@ priv struct Setup {
 
 /// Renders a view of some files in `resources/views`, or gives the error.
 priv fn rendered_view(setup: Setup, view: View) -> str
-    needs { std.sys.Fs, std.sys.Clock, laravel.view.vite.Assets, laravel.lang.Translator, laravel.context.Context }
+    needs { laravel.head.Document, std.sys.Fs, std.sys.Clock, laravel.view.vite.Assets, laravel.lang.Translator, laravel.context.Context }
 {
     let config = Config { finder: Finder { directory: "/app/resources/views" }, debug: setup.debug, boot: setup.boot.clone() }
     for extension in setup.extensions { config.add_extension(extension) }
@@ -81,7 +81,7 @@ priv fn render_as(view: View, format: Format) -> Html needs { Renderer } fails {
 
 /// Renders the source of one view with JSON data.
 priv fn shown_view(source: str, data: str = "{}") -> str
-    needs { std.sys.Fs, std.sys.Clock, laravel.view.vite.Assets, laravel.lang.Translator, laravel.context.Context }
+    needs { laravel.head.Document, std.sys.Fs, std.sys.Clock, laravel.view.vite.Assets, laravel.lang.Translator, laravel.context.Context }
 {
     rendered_view(Setup { files: [("page.html", source.clone())] }, json_view("page", data))
 }
@@ -106,6 +106,7 @@ const NAV: (str, str) = ("users/nav.html", "<nav>Users</nav>")
 
 test "views extend layouts and include others by their names" {
     provide {
+        laravel.head.Document.Scoped(laravel.head.Config {}, laravel.head.Page {}),
         std.sys.MemFs, std.sys.Clock.Fixed, laravel.lang.Translator.English, laravel.context.Context.Scoped(laravel.context.Values {}),
         laravel.view.vite.Assets.Files(laravel.view.vite.Options { public_dir: "/app/public" }),
     } {
@@ -121,6 +122,7 @@ test "views extend layouts and include others by their names" {
 
 test "a view that's missing names where it was looked for" {
     provide {
+        laravel.head.Document.Scoped(laravel.head.Config {}, laravel.head.Page {}),
         std.sys.MemFs, std.sys.Clock.Fixed, laravel.lang.Translator.English, laravel.context.Context.Scoped(laravel.context.Values {}),
         laravel.view.vite.Assets.Files(laravel.view.vite.Options { public_dir: "/app/public" }),
     } {
@@ -136,6 +138,7 @@ priv struct Greeting { name: str, visits: i64 }
 
 test "data can be anything that writes a map" {
     provide {
+        laravel.head.Document.Scoped(laravel.head.Config {}, laravel.head.Page {}),
         std.sys.MemFs, std.sys.Clock.Fixed, laravel.lang.Translator.English, laravel.context.Context.Scoped(laravel.context.Values {}),
         laravel.view.vite.Assets.Files(laravel.view.vite.Options { public_dir: "/app/public" }),
     } {
@@ -152,6 +155,7 @@ test "data can be anything that writes a map" {
 
 test "numbers stay numbers in templates" {
     provide {
+        laravel.head.Document.Scoped(laravel.head.Config {}, laravel.head.Page {}),
         std.sys.MemFs, std.sys.Clock.Fixed, laravel.lang.Translator.English, laravel.context.Context.Scoped(laravel.context.Values {}),
         laravel.view.vite.Assets.Files(laravel.view.vite.Options { public_dir: "/app/public" }),
     } {
@@ -164,6 +168,7 @@ test "numbers stay numbers in templates" {
 
 test "every view knows the application's name and url" {
     provide {
+        laravel.head.Document.Scoped(laravel.head.Config {}, laravel.head.Page {}),
         std.sys.MemFs, std.sys.Clock.Fixed, laravel.lang.Translator.English, laravel.context.Context.Scoped(laravel.context.Values {}),
         laravel.view.vite.Assets.Files(laravel.view.vite.Options { public_dir: "/app/public" }),
     } {
@@ -176,6 +181,7 @@ const ERRORS_PAGE: str = "e={{ 1 if errors else 0 }}|fe={{ 1 if form_errors else
 
 test "errors and form errors need no guards when they're empty or partial" {
     provide {
+        laravel.head.Document.Scoped(laravel.head.Config {}, laravel.head.Page {}),
         std.sys.MemFs, std.sys.Clock.Fixed, laravel.lang.Translator.English, laravel.context.Context.Scoped(laravel.context.Values {}),
         laravel.view.vite.Assets.Files(laravel.view.vite.Options { public_dir: "/app/public" }),
     } {
@@ -193,6 +199,7 @@ test "errors and form errors need no guards when they're empty or partial" {
 
 test "misspelled variables are errors, and may be checked" {
     provide {
+        laravel.head.Document.Scoped(laravel.head.Config {}, laravel.head.Page {}),
         std.sys.MemFs, std.sys.Clock.Fixed, laravel.lang.Translator.English, laravel.context.Context.Scoped(laravel.context.Values {}),
         laravel.view.vite.Assets.Files(laravel.view.vite.Options { public_dir: "/app/public" }),
     } {
@@ -206,6 +213,7 @@ test "misspelled variables are errors, and may be checked" {
 
 test "views link to paths, routes and packages' assets" {
     provide {
+        laravel.head.Document.Scoped(laravel.head.Config {}, laravel.head.Page {}),
         std.sys.MemFs, std.sys.Clock.Fixed, laravel.lang.Translator.English, laravel.context.Context.Scoped(laravel.context.Values {}),
         laravel.view.vite.Assets.Files(laravel.view.vite.Options { public_dir: "/app/public" }),
     } {
@@ -220,6 +228,7 @@ test "views link to paths, routes and packages' assets" {
 
 test "templates read the session" {
     provide {
+        laravel.head.Document.Scoped(laravel.head.Config {}, laravel.head.Page {}),
         std.sys.MemFs, std.sys.Clock.Fixed, laravel.lang.Translator.English, laravel.context.Context.Scoped(laravel.context.Values {}),
         laravel.view.vite.Assets.Files(laravel.view.vite.Options { public_dir: "/app/public" }),
     } {
@@ -236,6 +245,7 @@ test "templates read the session" {
 
 test "a view's own old input comes before the session's" {
     provide {
+        laravel.head.Document.Scoped(laravel.head.Config {}, laravel.head.Page {}),
         std.sys.MemFs, std.sys.Clock.Fixed, laravel.lang.Translator.English, laravel.context.Context.Scoped(laravel.context.Values {}),
         laravel.view.vite.Assets.Files(laravel.view.vite.Options { public_dir: "/app/public" }),
     } {
@@ -247,6 +257,7 @@ test "a view's own old input comes before the session's" {
 
 test "markup and values take the place of data" {
     provide {
+        laravel.head.Document.Scoped(laravel.head.Config {}, laravel.head.Page {}),
         std.sys.MemFs, std.sys.Clock.Fixed, laravel.lang.Translator.English, laravel.context.Context.Scoped(laravel.context.Values {}),
         laravel.view.vite.Assets.Files(laravel.view.vite.Options { public_dir: "/app/public" }),
     } {
@@ -265,6 +276,7 @@ test "markup and values take the place of data" {
 
 test "view data may share a helper's name" {
     provide {
+        laravel.head.Document.Scoped(laravel.head.Config {}, laravel.head.Page {}),
         std.sys.MemFs, std.sys.Clock.Fixed, laravel.lang.Translator.English, laravel.context.Context.Scoped(laravel.context.Values {}),
         laravel.view.vite.Assets.Files(laravel.view.vite.Options { public_dir: "/app/public" }),
     } {
@@ -275,6 +287,7 @@ test "view data may share a helper's name" {
 
 test "errors in templates name the file and line, and keep what caused them" {
     provide {
+        laravel.head.Document.Scoped(laravel.head.Config {}, laravel.head.Page {}),
         std.sys.MemFs, std.sys.Clock.Fixed, laravel.lang.Translator.English, laravel.context.Context.Scoped(laravel.context.Values {}),
         laravel.view.vite.Assets.Files(laravel.view.vite.Options { public_dir: "/app/public" }),
     } {
@@ -287,6 +300,7 @@ test "errors in templates name the file and line, and keep what caused them" {
 
 test "applications add functions, filters and tests" {
     provide {
+        laravel.head.Document.Scoped(laravel.head.Config {}, laravel.head.Page {}),
         std.sys.MemFs, std.sys.Clock.Fixed, laravel.lang.Translator.English, laravel.context.Context.Scoped(laravel.context.Values {}),
         laravel.view.vite.Assets.Files(laravel.view.vite.Options { public_dir: "/app/public" }),
     } {
@@ -298,6 +312,7 @@ test "applications add functions, filters and tests" {
 
 test "other extensions are the engine's, or templates" {
     provide {
+        laravel.head.Document.Scoped(laravel.head.Config {}, laravel.head.Page {}),
         std.sys.MemFs, std.sys.Clock.Fixed, laravel.lang.Translator.English, laravel.context.Context.Scoped(laravel.context.Values {}),
         laravel.view.vite.Assets.Files(laravel.view.vite.Options { public_dir: "/app/public" }),
     } {
@@ -314,6 +329,7 @@ test "other extensions are the engine's, or templates" {
 
 test "plain text isn't escaped" {
     provide {
+        laravel.head.Document.Scoped(laravel.head.Config {}, laravel.head.Page {}),
         std.sys.MemFs, std.sys.Clock.Fixed, laravel.lang.Translator.English, laravel.context.Context.Scoped(laravel.context.Values {}),
         laravel.view.vite.Assets.Files(laravel.view.vite.Options { public_dir: "/app/public" }),
     } {
@@ -325,6 +341,7 @@ test "plain text isn't escaped" {
 
 test "translations fill in their values" {
     provide {
+        laravel.head.Document.Scoped(laravel.head.Config {}, laravel.head.Page {}),
         std.sys.MemFs, std.sys.Clock.Fixed, laravel.lang.Translator.English, laravel.context.Context.Scoped(laravel.context.Values {}),
         laravel.view.vite.Assets.Files(laravel.view.vite.Options { public_dir: "/app/public" }),
     } {
@@ -337,6 +354,7 @@ test "translations fill in their values" {
 
 test "dates are in UTC, or the timezone they're given" {
     provide {
+        laravel.head.Document.Scoped(laravel.head.Config {}, laravel.head.Page {}),
         std.sys.MemFs, std.sys.Clock.Fixed, laravel.lang.Translator.English, laravel.context.Context.Scoped(laravel.context.Values {}),
         laravel.view.vite.Assets.Files(laravel.view.vite.Options { public_dir: "/app/public" }),
     } {
@@ -354,6 +372,7 @@ test "dates are in UTC, or the timezone they're given" {
 
 test "vite's tags carry the request's nonce" {
     provide {
+        laravel.head.Document.Scoped(laravel.head.Config {}, laravel.head.Page {}),
         std.sys.MemFs, std.sys.Clock.Fixed, laravel.lang.Translator.English, laravel.context.Context.Scoped(laravel.context.Values {}),
         laravel.view.vite.Assets.Files(laravel.view.vite.Options { public_dir: "/app/public" }),
     } {

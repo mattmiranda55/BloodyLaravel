@@ -32,7 +32,7 @@ priv fn engine_check(name: str, args: Args) -> Option<bool> needs { Engine } fai
 
 priv fn call_helper(place: Place, name: str, args: Args) -> Option<Value>
     needs {
-        Views, Site, laravel.view.vite.Assets, laravel.lang.Translator, laravel.context.Context, std.Log
+        Views, Site, laravel.head.Document, laravel.view.vite.Assets, laravel.lang.Translator, laravel.context.Context, std.Log
     }
     fails { TemplateError }
 {
@@ -49,6 +49,13 @@ priv fn call_helper(place: Place, name: str, args: Args) -> Option<Value>
         "__" | "trans_choice" | "mail_locale" => .Some(.Str(translated(name, args)?))
         "url" | "vendor_asset" | "route" => .Some(.Str(site_url(name, args)?))
         "csrf_token" | "csrf_field" | "session" => .Some(session_value(place, name, args)?)
+        "head" => {
+            args.accept(0, [])?
+            if place.head_taken {
+                fail failed_with("`head()` can't be used in an Inertia root view, because `{{ inertia_head }}` already renders the head")
+            }
+            .Some(.Safe(laravel.head.render().markup))
+        }
         "old" => {
             args.accept(2, [])?
             .Some(old_value(place, args.text(0)?) ?? if args.item(1).is_undefined() { .Null } else { args.item(1) })

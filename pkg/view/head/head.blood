@@ -1,0 +1,273 @@
+/// A page's head: its title, description, canonical link, Open Graph tags and other metadata.
+///
+/// The application's defaults apply to every page, and a handler merges its page's own over them:
+///
+/// ```
+/// laravel.head.merge(laravel.head.Head.new().title(post.title).description(post.excerpt))
+/// ```
+///
+/// Templates render it with `{{ head() }}`.
+namespace laravel.head
+
+/// Metadata of a page. A tag that's set again takes the place of the earlier one.
+pub struct Head {
+    priv title: Option<str> = .None
+    /// Whether the title is written as it is, without the template.
+    priv exact: bool = false
+    priv template: Option<str> = .None
+    priv elements: Vec<Element> = []
+}
+
+/// The order that groups of tags are written in.
+@derive(Copy, Eq, Ord)
+priv enum Family {
+    Description
+    Canonical
+    Robots
+    OpenGraph
+    OgImages
+    Twitter
+    Pagination
+    Alternates
+    Feeds
+    Hints
+    Meta
+    Links
+}
+
+@derive(Eq)
+priv struct Element {
+    /// What the tag is, so that a later one takes its place. Inertia matches tags by it too.
+    key: str
+    family: Family
+    tag: Tag
+}
+
+@derive(Eq)
+priv enum Tag {
+    /// `property` is whether its name is its `property` attribute rather than its `name`.
+    Meta { property: bool, name: str, content: str, media: str }
+    Link(Link)
+    /// A link to the page itself, with only these query parameters.
+    Canonical(Vec<str>)
+    OgImage(Image)
+    TwitterImage(Image)
+}
+
+/// An image for Open Graph or Twitter. A path is resolved against the application's URL.
+@derive(Eq)
+pub struct Image {
+    pub url: str
+    pub alt: Option<str> = .None
+    pub width: Option<u32> = .None
+    pub height: Option<u32> = .None
+}
+
+/// A `<link>` tag.
+@derive(Eq)
+pub struct Link {
+    pub rel: str
+    pub href: str
+    priv attributes: laravel.view.Attributes = laravel.view.Attributes.new()
+}
+
+pub fn Link.new(rel: str, href: str) -> Link { Link { rel: rel.clone(), href: href.clone() } }
+
+/// Adds an attribute, such as `sizes`. Fails when it can't be an attribute's name.
+pub fn Link.attr(move link: Link, name: str, value: str) -> Link fails { laravel.Error } {
+    link.attributes.insert(name, .Text(value.clone()))?
+    link
+}
+
+/// Adds an attribute without a value, such as `crossorigin`.
+pub fn Link.flag(move link: Link, name: str) -> Link fails { laravel.Error } {
+    link.attributes.insert(name, .Flag(true))?
+    link
+}
+
+pub fn Head.new() -> Head { Head {} }
+
+/// Sets the title, which the title's template completes: `Users` is `Users · Laravel` without one.
+pub fn Head.title(move head: Head, title: str) -> Head {
+    head.title = .Some(title.clone())
+    head.exact = false
+    head
+}
+
+/// Sets the title as it is, without the template.
+pub fn Head.exact_title(move head: Head, title: str) -> Head {
+    head.title = .Some(title.clone())
+    head.exact = true
+    head
+}
+
+/// Sets what page titles are written in, such as `%s | Docs`. Fails unless it has one `%s`.
+pub fn Head.title_template(move head: Head, template: str) -> Head fails { laravel.Error } {
+    if template.split("%s").len() != 2 {
+        fail laravel.Error.msg("the title template `$template` must contain `%s` exactly once")
+    }
+    head.template = .Some(template.clone())
+    head
+}
+
+pub fn Head.description(move head: Head, description: str) -> Head { (move head).meta("description", description) }
+
+/// Links to the page's own URL, without its query, as the canonical one.
+pub fn Head.canonical(move head: Head) -> Head { (move head).canonical_with_query([]) }
+
+/// Links to the page's own URL as the canonical one, with only the query parameters in `kept`.
+pub fn Head.canonical_with_query(move head: Head, kept: Vec<str>) -> Head {
+    (move head).put(Element { key: "canonical", family: .Canonical, tag: .Canonical(kept.clone()) })
+}
+
+pub fn Head.canonical_url(move head: Head, url: str) -> Head { (move head).link(Link.new("canonical", url)) }
+
+/// Tells search engines what they may do, such as `noindex, nofollow`.
+pub fn Head.robots(move head: Head, directives: str) -> Head { (move head).meta("robots", directives) }
+
+pub fn Head.hidden_from_robots(move head: Head) -> Head { (move head).robots("noindex, nofollow") }
+
+/// Sets `og:type`, such as `website` or `article`.
+pub fn Head.og_type(move head: Head, kind: str) -> Head { (move head).meta("og:type", kind) }
+
+pub fn Head.og_title(move head: Head, title: str) -> Head { (move head).meta("og:title", title) }
+
+pub fn Head.og_description(move head: Head, description: str) -> Head { (move head).meta("og:description", description) }
+
+pub fn Head.og_site_name(move head: Head, name: str) -> Head { (move head).meta("og:site_name", name) }
+
+/// Adds an image. A page's images take the place of all the defaults' images.
+pub fn Head.og_image(move head: Head, image: Image) -> Head {
+    (move head).put(Element { key: hashed("og:image", image.url), family: .OgImages, tag: .OgImage(image.clone()) })
+}
+
+/// Sets `twitter:card`, such as `summary_large_image`.
+pub fn Head.twitter_card(move head: Head, card: str) -> Head { (move head).meta("twitter:card", card) }
+
+pub fn Head.twitter_title(move head: Head, title: str) -> Head { (move head).meta("twitter:title", title) }
+
+pub fn Head.twitter_image(move head: Head, image: Image) -> Head {
+    (move head).put(Element { key: "twitter:image", family: .Twitter, tag: .TwitterImage(image.clone()) })
+}
+
+pub fn Head.theme_color(move head: Head, color: str) -> Head { (move head).meta("theme-color", color) }
+
+/// Sets the theme's color where a media query matches, such as `(prefers-color-scheme: dark)`.
+pub fn Head.theme_color_for(move head: Head, media: str, color: str) -> Head {
+    let key: str = hashed("theme-color", media)
+    let tag: Tag = .Meta { property: false, name: "theme-color", content: color.clone(), media: media.clone() }
+    (move head).put(Element { key: move key, family: .Meta, tag: move tag })
+}
+
+pub fn Head.icon(move head: Head, href: str) -> Head { (move head).link(Link.new("icon", href)) }
+
+pub fn Head.apple_touch_icon(move head: Head, href: str) -> Head { (move head).link(Link.new("apple-touch-icon", href)) }
+
+pub fn Head.manifest(move head: Head, href: str) -> Head { (move head).link(Link.new("manifest", href)) }
+
+pub fn Head.preconnect(move head: Head, href: str) -> Head { (move head).link(Link.new("preconnect", href)) }
+
+pub fn Head.prev_page(move head: Head, href: str) -> Head { (move head).link(Link.new("prev", href)) }
+
+pub fn Head.next_page(move head: Head, href: str) -> Head { (move head).link(Link.new("next", href)) }
+
+/// Sets a `<meta>` tag. Open Graph names, such as `article:author`, are its `property`.
+pub fn Head.meta(move head: Head, name: str, content: str) -> Head {
+    let image: Image = Image { url: content.clone() }
+    if name == "og:image" { return (move head).og_image(image) }
+    if name == "twitter:image" { return (move head).twitter_image(image) }
+    (move head).put(Element {
+        key: if is_readable(name) && !is_reserved(name) { name.clone() } else { hashed("meta", name) },
+        family: meta_family(name),
+        tag: .Meta { property: is_open_graph(name), name: name.clone(), content: content.clone(), media: "" },
+    })
+}
+
+/// Adds a `<link>` tag.
+pub fn Head.link(move head: Head, link: Link) -> Head {
+    (move head).put(Element { key: link_key(link), family: link_family(link), tag: .Link(link.clone()) })
+}
+
+priv fn Head.put(move head: Head, move element: Element) -> Head {
+    for i in 0..head.elements.len() {
+        if head.elements[i].key == element.key {
+            head.elements[i] = move element
+            return head
+        }
+    }
+    head.elements.push(move element)
+    head
+}
+
+/// The head with another's metadata over it.
+pub fn Head.overlay(move head: Head, higher: Head) -> Head {
+    if higher.title is .Some(title) {
+        head.title = .Some(title.clone())
+        head.exact = higher.exact
+    }
+    if higher.template is .Some(template) { head.template = .Some(template.clone()) }
+    for element in higher.elements { head = (move head).put(element.clone()) }
+    head
+}
+
+priv fn hashed(prefix: str, value: str) -> str {
+    "$prefix:${std.enc.hex_str(std.crypto.sha256(std.bytes.of_str(value)))[..16]}"
+}
+
+/// Whether a name can be a key as it is.
+priv fn is_readable(name: str) -> bool {
+    for i in 0..name.len() {
+        let byte: u8 = name.byte(i)
+        let plain: bool = (byte >= 'a' && byte <= 'z') || std.text.is_ascii_digit(byte) || byte == ':' || byte == '_' || byte == '-'
+        if !plain { return false }
+    }
+    name.len() > 0
+}
+
+/// Whether a name's key could be another kind of tag's.
+priv fn is_reserved(name: str) -> bool {
+    let first: str = laravel.str.before(name, ":")
+    for word in ["title", "canonical", "prev", "next", "manifest", "alternate", "feed", "link", "meta", "schema"] {
+        if first == word { return true }
+    }
+    false
+}
+
+priv fn is_open_graph(name: str) -> bool {
+    for prefix in ["og:", "article:", "book:", "profile:", "music:", "video:", "fb:", "product:"] {
+        if name.starts_with(prefix) { return true }
+    }
+    false
+}
+
+priv fn meta_family(name: str) -> Family {
+    if name == "description" { return .Description }
+    if name == "robots" { return .Robots }
+    if is_open_graph(name) { .OpenGraph } else if name.starts_with("twitter:") { .Twitter } else { .Meta }
+}
+
+priv fn hreflang(link: Link) -> str {
+    if link.attributes.get("hreflang") is .Some(.Text(locale)) { locale.lower() } else { "" }
+}
+
+priv fn link_key(link: Link) -> str {
+    match link.rel {
+        "canonical" | "manifest" | "prev" | "next" => link.rel.clone()
+        "alternate" => {
+            let locale: str = hreflang(link)
+            if locale.len() == 0 { return hashed("feed", link.href) }
+            if is_readable(locale) { "alternate:$locale" } else { hashed("alternate", locale) }
+        }
+        rel => if is_readable(rel) && !is_reserved(rel) { hashed(rel, link.href) } else { hashed("link", "$rel ${link.href}") }
+    }
+}
+
+priv fn link_family(link: Link) -> Family {
+    match link.rel {
+        "canonical" => .Canonical
+        "prev" | "next" => .Pagination
+        "alternate" => if hreflang(link).len() > 0 { .Alternates } else { .Feeds }
+        "preload" | "modulepreload" | "prefetch" | "preconnect" | "dns-prefetch" => .Hints
+        _ => .Links
+    }
+}

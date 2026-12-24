@@ -1,0 +1,100 @@
+namespace laravel.view
+
+test "the starter app's root view renders" {
+    let files: Vec<(str, str)> = [
+        ("/app/public/hot", "http://localhost:5173"),
+        ("app.html", r#"<html lang="en">
+    <head>
+        {{ vite_react_refresh() }}
+        {{ vite("resources/js/app.tsx", "resources/js/pages/" ~ page.component ~ ".tsx") }}
+        {{ inertia_head }}
+    </head>
+    <body class="antialiased">
+        {{ inertia }}
+    </body>
+</html>"#),
+        ("twice.html", "{{ head() }}{{ inertia_head }}"),
+    ]
+    provide {
+        laravel.head.Document.Scoped(laravel.head.Config {}, laravel.head.Page {}),
+        std.sys.MemFs, std.sys.Clock.Fixed, laravel.lang.Translator.English, laravel.context.Context.Scoped(laravel.context.Values {}),
+        laravel.view.vite.Assets.Files(laravel.view.vite.Options { public_dir: "/app/public" }),
+    } {
+        let data = Data.new().with("page", Data.new().with("component", "Welcome"))
+        let shown = rendered_view(
+            Setup { files: files.clone() },
+            View.new("app", data).with_html("inertia_head", Html.raw("<title>Hi</title>")).with_html("inertia", Html.raw("<div id=\"app\"></div>")),
+        )
+        assert shown.contains("src=\"http://localhost:5173/resources/js/pages/Welcome.tsx\"")
+        assert shown.contains("http://localhost:5173/@react-refresh")
+        assert shown.contains("<title>Hi</title>\n    </head>") && shown.contains("<div id=\"app\"></div>\n    </body>")
+        let twice = rendered_view(Setup { files }, View.page("twice").with_html("inertia_head", Html.raw("")))
+        assert twice.contains("`head()` can't be used in an Inertia root view, because `{{ inertia_head }}` already renders the head")
+    }
+}
+
+test "layouts render the head that the handler merged" {
+    provide {
+        laravel.head.Document.Scoped(laravel.head.Config {}, laravel.head.Page { url: "http://localhost/posts/1" }),
+        std.sys.MemFs, std.sys.Clock.Fixed, laravel.lang.Translator.English, laravel.context.Context.Scoped(laravel.context.Values {}),
+        laravel.view.vite.Assets.Files(laravel.view.vite.Options { public_dir: "/app/public" }),
+    } {
+        laravel.head.merge(laravel.head.Head.new().title("Cats & dogs").canonical())
+        assert shown_view("{{ head() }}") == "<title>Cats &amp; dogs · Laravel</title>\n<link rel=\"canonical\" href=\"http://localhost/posts/1\">"
+    }
+}
+
+test "times are described from now" {
+    provide {
+        std.sys.Clock.Fixed, laravel.time.Travel.Clock,
+        laravel.head.Document.Scoped(laravel.head.Config {}, laravel.head.Page {}),
+        std.sys.MemFs, laravel.lang.Translator.English, laravel.context.Context.Scoped(laravel.context.Values {}),
+        laravel.view.vite.Assets.Files(laravel.view.vite.Options { public_dir: "/app/public" }),
+    } {
+        laravel.time.travel_to(laravel.time.Timestamp.parse("2026-10-05T18:00:00Z")?)
+        let cases = [
+            ("2026-10-05", "today", "today"), ("2026-10-04", "1 day ago", "1d ago"), ("2026-10-20", "in 2 weeks", "in 2w"),
+            ("2026-10-05T12:00:00", "6 hours ago", "6h ago"), ("2026-10-05T17:56:00Z", "4 minutes ago", "4m ago"),
+        ]
+        for case in cases { assert shown_view("{{ '${case.0}'|for_humans }}/{{ '${case.0}'|compact_for_humans }}") == "${case.1}/${case.2}" }
+    }
+}
+
+test "templates are read once, and again each time in debug mode" {
+    let after: Vec<str> = []
+    for debug in [false, true] {
+        provide {
+            std.Log.Null, std.sys.MemFs, std.sys.Clock.Fixed, laravel.lang.Translator.English, laravel.context.Context.Scoped(laravel.context.Values {}),
+            laravel.head.Document.Scoped(laravel.head.Config {}, laravel.head.Page {}),
+            laravel.view.vite.Assets.Files(laravel.view.vite.Options { public_dir: "/app/public" }),
+            Site.Detached, Engine.Plain, Views.Files(Config { finder: Finder { directory: "/views" }, debug }), Renderer.Scoped,
+        } {
+            write_file("/views/page.html", "Before")?
+            assert View.page("page").render()?.markup == "Before"
+            write_file("/views/page.html", "After")?
+            after.push(View.page("page").render()?.markup.clone())
+        }
+    }
+    assert after == ["Before", "After"]
+}
+
+test "a view's data comes before the request's, and the request's before the application's" {
+    let config = Config { finder: Finder { directory: "/views" } }
+    config.share("a", "app")?
+    config.share("b", "app")?
+    config.share("c", "app")?
+    config.add_package("shop", .Directory("/packages/shop"))
+    provide {
+        std.Log.Null, std.sys.MemFs, std.sys.Clock.Fixed, laravel.lang.Translator.English, laravel.context.Context.Scoped(laravel.context.Values {}),
+        laravel.head.Document.Scoped(laravel.head.Config {}, laravel.head.Page {}),
+        laravel.view.vite.Assets.Files(laravel.view.vite.Options { public_dir: "/app/public" }),
+        Site.Detached, Engine.Plain, Views.Files(config), Renderer.Scoped,
+    } {
+        write_file("/views/page.html", "{{ a }} {{ b }} {{ c }}{% include 'shop::cart' %}")?
+        write_file("/packages/shop/cart.html", " cart")?
+        share("b", "request")?
+        share("c", "request")?
+        assert View.page("page").with("c", "view").render()?.markup == "app request view cart"
+        assert exists("page") && exists("shop::cart") && !exists("shop::missing") && !exists("../page")
+    }
+}
