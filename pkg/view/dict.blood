@@ -90,13 +90,17 @@ pub fn Dict.get(d: Dict, key: Value) -> Option<view Value> from { d } {
 
 /// The value of a text key.
 pub fn Dict.get_str(d: Dict, key: str) -> Option<view Value> from { d } {
+    if d.place(key) is .Some(at) { .Some(d.entries[at].value) } else { .None }
+}
+
+/// The position of a text key.
+pub fn Dict.place(d: Dict, key: str) -> Option<u64> {
     if d.sorted.len() > 0 {
         let whole: Value = .Str(key.clone())
-        let found: Result<u64, u64> = d.search(whole)
-        return if found is .Ok(at) { .Some(d.entries[at].value) } else { .None }
+        return if d.search(whole) is .Ok(at) { .Some(at) } else { .None }
     }
     for i in 0..d.entries.len() {
-        if d.entries[i].key.as_text() is .Some(name) && name == key { return .Some(d.entries[i].value) }
+        if d.entries[i].key.as_text() is .Some(name) && name == key { return .Some(i) }
     }
     .None
 }

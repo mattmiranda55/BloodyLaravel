@@ -1,0 +1,124 @@
+namespace laravel.view
+
+/// What an expression prints without escaping.
+priv fn filtered(expression: str, data: str = "{}") -> str {
+    rendered("{% autoescape false %}{{ $expression }}{% endautoescape %}", data)
+}
+
+test "filters for text" {
+    assert filtered("'Ünï cöde'|upper ~ '|' ~ 'ÀB'|lower ~ '|' ~ 'hELLO world-wide'|title ~ '|' ~ 'éCOLE'|capitalize") == "ÜNÏ CÖDE|àb|Hello World-Wide|École"
+    assert filtered("'a-b-c'|replace('-', '+')") == "a+b+c"
+    assert filtered("['  x '|trim, 'xxaxx'|trim('x'), 5|upper]") == "[\"x\", \"a\", \"5\"]"
+    assert filtered("'a, b, c'|split(', ')") == "[\"a\", \"b\", \"c\"]"
+    assert filtered("'a, b, c'|split(', ', 1)") == "[\"a\", \"b, c\"]"
+    assert filtered("'  a  b c '|split") == "[\"a\", \"b\", \"c\"]"
+    assert filtered("'a  b c'|split(none, 1)") == "[\"a\", \"b c\"]"
+    assert filtered("'a\\r\\nb\\n'|lines") == "[\"a\", \"b\"]"
+    assert filtered("'a\\n\\nb\\n'|indent(2)") == "a\n\n  b"
+    assert filtered("'a\\n\\nb'|indent(2, first=true, blank=true)") == "  a\n  \n  b"
+    assert filtered("'héllo'|reverse ~ 'héllo'|first ~ 'hé'|last ~ 'héllo'|length") == "olléhhé5"
+    assert filtered("5|string ~ [1]|string") == "5[1]"
+}
+
+test "markup stays markup through filters for text" {
+    assert rendered("{{ '<b>'|safe|upper }}{{ '<b>'|upper }}") == "<B>&lt;B&gt;"
+    assert rendered("{{ '<b>x</b>'|safe|replace('x', '<') }}{{ '<'|replace('<', '>') }}") == "<b>&lt;</b>&gt;"
+    assert rendered("{{ '<'|escape }}{{ '<'|e|e }}{{ none|e }}{{ 5|e }}") == "&lt;&lt;5"
+    assert rendered("{{ ['<', '<b>'|safe]|join('&') }}|{{ ['<', '>']|join('&') }}") == "&lt;&amp;<b>|&lt;&amp;&gt;"
+    assert rendered("{{ ['<', 1]|join('<br>'|safe) }}") == "&lt;<br>1"
+}
+
+test "json and scripts" {
+    let data = "{\"v\": {\"name\": \"</script>'&\\\"\", \"n\": [1, 2.5, null]}}"
+    assert rendered("{{ v|tojson }}", data) == "{\"name\":\"\\u003c/script\\u003e\\u0027\\u0026\\\"\",\"n\":[1,2.5,null]}"
+    assert rendered("{{ [1, {'a': []}]|tojson(indent=2) }}") == "[\n  1,\n  {\n    \"a\": []\n  }\n]"
+    assert rendered("{{ ['Taylor', '<b>']|js }}") == "JSON.parse(`[\\u0022Taylor\\u0022,\\u0022\\u003Cb\\u003E\\u0022]`)"
+    assert rendered(r#"{{ ['$', '\\', '`']|js }}"#) == r#"JSON.parse(`[\u0022\u0024\u0022,\u0022\\\\\u0022,\u0022\u0060\u0022]`)"#
+}
+
+test "values in urls" {
+    assert filtered("'a b/c?d=é~'|urlencode") == "a%20b/c%3Fd%3D%C3%A9%7E"
+    assert filtered("{'a': 'x y', 'b': none, 'c': 2}|urlencode") == "a=x%20y&c=2"
+}
+
+test "filters for lists" {
+    assert filtered("[[3, 1, 2]|sort, ['b', 'A']|sort, ['b', 'A']|sort(case_sensitive=true, reverse=true)]") == "[[1, 2, 3], [\"A\", \"b\"], [\"b\", \"A\"]]"
+    assert filtered("[1, 2, 3]|sum ~ [1, 2]|first ~ [1, 2]|last ~ [2, 1, 3]|min ~ [2, 1, 3]|max") == "61213"
+    assert filtered("[1, 2, 3, 4, 5]|slice(3)") == "[[1, 2], [3, 4], [5]]"
+    assert filtered("[1, 2, 3, 4, 5]|slice(3, 0)") == "[[1, 2], [3, 4], [5, 0]]"
+    assert filtered("[1, 2, 3]|batch(2)") == "[[1, 2], [3]]"
+    assert filtered("[1, 2, 3]|batch(2, 0)") == "[[1, 2], [3, 0]]"
+    assert filtered("['a', 'A', 'b']|unique ~ ['a', 'A']|unique(case_sensitive=true)") == "[\"a\", \"b\"][\"a\", \"A\"]"
+    assert filtered("[1]|chain([2], 'x') ~ {'a': 1}|chain({'b': 2})") == "[1, 2, \"x\"]{\"a\": 1, \"b\": 2}"
+    assert filtered("[1, 2, 3]|zip('ab')") == "[[1, \"a\"], [2, \"b\"]]"
+    assert filtered("'ab'|list ~ {'b': 1, 'a': 2}|list ~ {'b': 1, 'a': 2}|dictsort ~ {'b': 1, 'a': 2}|dictsort(by='value')") == "[\"a\", \"b\"][\"b\", \"a\"][[\"a\", 2], [\"b\", 1]][[\"b\", 1], [\"a\", 2]]"
+}
+
+const PEOPLE: str = r#"{"people": [{"name": "Bo", "city": "Rome", "age": 40}, {"name": "Al", "city": "rome", "age": 30}, {"name": "Cy", "city": "Oslo"}]}"#
+
+test "filters by attribute" {
+    assert filtered("people|sort(attribute='name')|map(attribute='name')|join", PEOPLE) == "AlBoCy"
+    assert filtered("people|sort(attribute='city,name')|map(attribute='name')|join", PEOPLE) == "CyBoAl"
+    assert filtered("people|map(attribute='age', default=0)|list", PEOPLE) == "[40, 30, 0]"
+    assert filtered("people|selectattr('age')|map(attribute='name')|join", PEOPLE) == "BoAl"
+    assert filtered("people|selectattr('age', 'gt', 35)|map(attribute='name')|join", PEOPLE) == "Bo"
+    assert filtered("people|rejectattr('age', 'defined')|map(attribute='name')|join", PEOPLE) == "Cy"
+    assert filtered("[1, 2, 3]|select('odd')|list ~ [1, 2, 3]|reject('odd')|list ~ [0, 1]|select|list") == "[1, 3][2][1]"
+    assert filtered("['a', 'b']|map('replace', 'a', 'x')|join") == "xb"
+    assert filtered("[1]|map('nope')") == "unknown filter: filter nope is unknown (page.html:1)"
+}
+
+test "groups" {
+    let groups = "{% for g in people|groupby('city') %}{{ g.grouper }}:{{ g.list|map(attribute='name')|join(',') }} {% endfor %}"
+    assert rendered(groups, PEOPLE) == "Oslo:Cy rome:Bo,Al "
+    let pairs = "{% for age, list in people|groupby('age', default=0) %}{{ age }}{{ list|length }} {% endfor %}"
+    assert rendered(pairs, PEOPLE) == "01 301 401 "
+}
+
+test "filters for numbers" {
+    assert filtered("[-2|abs, 2.5|round, 2.345|round(2), 3|round, '12'|int, '3.9'|int, 3.9|int, '2'|float, none|int, true|int]") == "[2, 3.0, 2.35, 3, 12, 3, 3, 2.0, 0, 1]"
+    assert filtered("'x'|int") == "invalid operation: invalid float literal (page.html:1)"
+    assert filtered("[1]|int") == "invalid operation: cannot convert sequence to integer (page.html:1)"
+    assert filtered("[1, 'a']|sum") == "invalid operation: can only sum numbers, got string (page.html:1)"
+}
+
+test "defaults" {
+    assert rendered("{{ x|default('d') }}{{ ''|default('e') }}{{ ''|default('f', true) }}{{ x|d }}") == "df"
+    assert rendered("{{ a.b|default(1) }}", "{\"a\": {}}") == "1"
+}
+
+test "misused filters are errors" {
+    assert filtered("5|length") == "invalid operation: cannot calculate length of value of type number (page.html:1)"
+    assert filtered("missing|upper") == "undefined value (page.html:1)"
+    assert filtered("missing|list") == "invalid operation: cannot convert value to list (page.html:1) <- undefined value"
+    assert filtered("[1]|sort(revers=true)") == "too many arguments: unknown keyword argument `revers` (page.html:1)"
+    assert filtered("[1]|batch(0)") == "invalid operation: count cannot be 0 (page.html:1)"
+    assert filtered("5|join") == "invalid operation: cannot join value of type number (page.html:1) <- invalid operation: number is not iterable"
+    assert filtered("'a'|replace('a')") == "missing argument (page.html:1)"
+    assert filtered("'aaaa'|indent(99999999999)").contains("is too long")
+}
+
+test "tests" {
+    assert filtered("[1 is odd, 1 is even, 6 is divisibleby 3, 6 is divisibleby(4), 1 is integer, 1.5 is float, 'a' is string]") == "[True, False, True, False, True, True, True]"
+    assert filtered("[[1] is sequence, {} is mapping, 'a' is iterable, 5 is iterable, none is none, true is boolean, true is true, false is false]") == "[True, True, True, False, True, True, True, True]"
+    assert filtered("['abc' is startingwith 'ab', 'abc' is endingwith 'c', 'ab' is lower, 'AB' is upper, 'Ab' is lower, 'a' is safe, 'a'|safe is safe]") == "[True, True, True, True, False, False, True]"
+    assert filtered("[1 is eq 1, 1 is ne 1, 1 is lt 2, 1 is ge 2, 1 is in [1], 1 is not in [1], 1 is sameas 1, 1 is sameas 1.0]") == "[True, False, True, False, True, False, True, False]"
+    assert filtered("1 is divisibleby 0") == "false"
+    assert filtered("1 is odd(2)") == "too many arguments (page.html:1)"
+}
+
+test "formats" {
+    assert filtered("'%s is %d, %5.2f%%'|format('x', 5, 1.234)") == "x is 5,  1.23%"
+    assert filtered("'%05d|%-5s|%+d|%x|%X|%#o|%b'|format(-42, 'ab', 7, 255, 255, 8, 5)") == "-0042|ab   |+7|ff|FF|0o10|101"
+    assert filtered("'%e|%.2E|%g|%g|%G'|format(1234.5, 0.00012, 0.5, 1e10, 1e-10)") == "1.234500e+03|1.20E-04|0.5|1e+10|1E-10"
+    assert filtered("'%(a)s-%(b)03d'|format({'a': 'x', 'b': 7})") == "x-007"
+    assert filtered("'%c%c'|format(65, 'é')") == "Aé"
+    assert filtered("'%s'|format") == "invalid operation: missing an argument for format spec at offset '0' (page.html:1)"
+    assert filtered("'%d'|format('a')") == "invalid operation: invalid format spec at offset 0; 'string' cannot be formatted in decimal format ('d') (page.html:1)"
+    assert filtered("'%99999999999d'|format(1)") == "invalid operation: format spec width is too large (page.html:1)"
+    assert rendered("{{ '<b>%s</b>'|safe|format('<') }}") == "<b>&lt;</b>"
+}
+
+test "pretty printing" {
+    assert filtered("{'a': [1], 'b': {}}|pprint") == "{\n    \"a\": [\n        1,\n    ],\n    \"b\": {},\n}"
+}

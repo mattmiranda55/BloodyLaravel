@@ -1,0 +1,374 @@
+/// The template language's filters for lists, maps and numbers.
+namespace laravel.view
+
+/// The items of a filter's first argument.
+priv fn input_items(args: Args) -> Vec<Value> fails { TemplateError } {
+    if args.len() == 0 { fail TemplateError.new(.MissingArgument, "") }
+    items_of(args.items[0])?
+}
+
+/// The items of a filter that says it can't use anything else.
+priv fn convertible_items(args: Args) -> Vec<Value> fails { TemplateError } {
+    try { input_items(args)? } catch { e => fail caused_by(.InvalidOperation, "cannot convert value to list", e) }
+}
+
+/// Runs a filter for lists, maps and numbers, or gives `.None` when it isn't one.
+priv fn list_filter(name: str, args: Args) -> Option<Value> fails { TemplateError } {
+    let v: Value = args.item(0)
+    match name {
+        "length" | "count" => {
+            let .Some(n) = v.length() else {
+                fail TemplateError.invalid("cannot calculate length of value of type ${v.kind()}")
+            }
+            .Some(.Int(n.to_i64()))
+        }
+        "default" | "d" => {
+            if args.len() > 3 { fail TemplateError.new(.TooManyArguments, "") }
+            let other: Value = if args.len() > 1 { args.item(1) } else { .Str("") }
+            let loose: bool = args.item(2).is_true()
+            .Some(if v.is_undefined() || (loose && !v.is_true()) { other } else { v })
+        }
+        "dictsort" => .Some(sort_entries(v, args)?)
+        "items" => .Some(pairs_of(v, "cannot convert value into pairs")?)
+        "reverse" => .Some(reversed(v)?)
+        "abs" => .Some(match v {
+            .Int(n) => if n == -9223372036854775807 - 1 { .Exact("9223372036854775808") } else { .Int(n.abs()) }
+            .Exact(digits) => .Exact(std.text.strip_prefix(digits, "-") ?? digits.clone())
+            .Float(x) => .Float(x.abs())
+            _ => fail TemplateError.invalid("cannot get absolute value")
+        })
+        "int" => .Some(to_whole(v)?)
+        "float" => .Some(to_float(v)?)
+        "round" => .Some(rounded(args)?)
+        "sum" => {
+            let total: Value = .Int(0)
+            for item in input_items(args)? {
+                if item.is_undefined() { continue }
+                if item.kind() != .Number { fail TemplateError.invalid("can only sum numbers, got ${item.kind()}") }
+                total = calculate(.Add, total, item)?
+            }
+            .Some(move total)
+        }
+        "attr" => .Some(item_of(v, args.item(1))?)
+        "bool" => .Some(.Bool(v.is_true()))
+        "list" => .Some(.List(convertible_items(args)?))
+        "first" => {
+            if v.kind() != .Str && v.kind() != .List && v.kind() != .Map {
+                fail TemplateError.invalid("cannot get first item from value")
+            }
+            let items: Vec<Value> = items_of(v)?
+            .Some(if items.len() > 0 { items[0].clone() } else { .Undefined })
+        }
+        "last" => {
+            if v.kind() != .Str && v.kind() != .List { fail TemplateError.invalid("cannot get last item from value") }
+            let items: Vec<Value> = items_of(v)?
+            if items.len() == 0 { return .Some(.Undefined) }
+            let item: Value = items[items.len() - 1].clone()
+            .Some(if v is .Safe(_) { .Safe("$item") } else { item })
+        }
+        "min" | "max" => {
+            let best: Value = .Undefined
+            let first: bool = true
+            for item in convertible_items(args)? {
+                let order: Ordering = compare_values(item, best)
+                if first || (order == .Less && name == "min") || (order != .Less && name == "max") { best = item.clone() }
+                first = false
+            }
+            .Some(move best)
+        }
+        "sort" => .Some(sort_items(args)?)
+        "slice" => .Some(slice_columns(args)?)
+        "batch" => .Some(batch_items(args)?)
+        "groupby" => .Some(group_items(args)?)
+        "unique" => .Some(unique_items(args)?)
+        "chain" => .Some(chain_items(args)?)
+        "zip" => .Some(zip_items(args)?)
+        _ => .None
+    }
+}
+
+/// How two values are ordered. Text is compared without its case unless it matters.
+priv fn compare_loosely(a: Value, b: Value, exact: bool) -> Ordering {
+    if !exact && a.as_text() is .Some(first) && b.as_text() is .Some(second) {
+        let folded: Value = .Str(std.text.lower(first))
+        return compare_values(folded, .Str(std.text.lower(second)))
+    }
+    compare_values(a, b)
+}
+
+priv fn flipped(order: Ordering, reverse: bool) -> Ordering {
+    if !reverse { return order }
+    match order {
+        .Less => .Greater
+        .Greater => .Less
+        .Equal => .Equal
+    }
+}
+
+/// The value at a path such as `author.name` or `tags.0`.
+priv fn path_value(v: Value, path: str) -> Value fails { TemplateError } {
+    let found: Value = v.clone()
+    for part in path.split(".") {
+        let index: Option<u64> = (try std.text.parse_u64(part)).ok()
+        found = if index is .Some(n) && n < 4294967296 { item_of(found, .Int(n.to_i64()))? } else { item_of(found, .Str(part.clone()))? }
+    }
+    found
+}
+
+/// The value at a path, or `default` when there's none.
+priv fn path_or(v: Value, path: str, default: Value) -> Value {
+    let found: Value = path_value(v, path) ?? .Undefined
+    if found.is_undefined() { default.clone() } else { found }
+}
+
+priv fn pairs_of(v: Value, problem: str) -> Value fails { TemplateError } {
+    let entries: Dict = match v {
+        .Map(map) => map.clone()
+        .Object(.Module { exports, .. }) => exports.clone()
+        _ => fail TemplateError.invalid(problem.clone())
+    }
+    let pairs: Vec<Value> = Vec.with_capacity(entries.len())
+    for entry in entries.entries { pairs.push(.List([entry.key.clone(), entry.value.clone()])) }
+    .List(move pairs)
+}
+
+priv fn sort_entries(v: Value, args: Args) -> Value fails { TemplateError } {
+    args.accept(1, ["by", "case_sensitive", "reverse"])?
+    let .List(pairs) = pairs_of(v, "cannot convert value into pair list")? else { return .Null }
+    let side: u64 = if values_equal(args.option("by"), .Str("value")) { 1 } else { 0 }
+    let exact: bool = args.flag("case_sensitive", false)?
+    let reverse: bool = args.flag("reverse", false)?
+    let keys: Vec<Value> = []
+    for pair in pairs { keys.push(item_of(pair, .Int(side.to_i64()))?) }
+    .List(sorted_by(pairs, keys, exact, reverse))
+}
+
+/// Items in the order of their keys. Items with equal keys stay as they are.
+priv fn sorted_by(items: Vec<Value>, keys: Vec<Value>, exact: bool, reverse: bool) -> Vec<Value> {
+    let order: Vec<u64> = Vec.with_capacity(items.len())
+    for i in 0..items.len() { order.push(i) }
+    order.sort_by { a, b => {
+        let by_key: Ordering = flipped(compare_loosely(keys[a], keys[b], exact), reverse)
+        if by_key != .Equal { by_key } else if a < b { .Less } else if a > b { .Greater } else { .Equal }
+    } }
+    let sorted: Vec<Value> = Vec.with_capacity(items.len())
+    for i in order { sorted.push(items[i].clone()) }
+    sorted
+}
+
+priv fn sort_items(args: Args) -> Value fails { TemplateError } {
+    args.accept(1, ["case_sensitive", "reverse", "attribute"])?
+    let items: Vec<Value> = convertible_items(args)?
+    let exact: bool = args.flag("case_sensitive", false)?
+    let reverse: bool = args.flag("reverse", false)?
+    let paths: Vec<str> = []
+    if optional_text(args.option("attribute")) is .Some(attribute) {
+        for path in attribute.split(",") {
+            if path.len() > 0 { paths.push(path.trim()) }
+        }
+    }
+    let keys: Vec<Value> = Vec.with_capacity(items.len())
+    for item in items {
+        if paths.len() == 0 {
+            keys.push(item.clone())
+        } else if paths.len() == 1 {
+            keys.push(path_or(item, paths[0], .Undefined))
+        } else {
+            let parts: Vec<Value> = []
+            for path in paths { parts.push(path_or(item, path, .Undefined)) }
+            keys.push(.List(move parts))
+        }
+    }
+    .List(sorted_by(items, keys, exact, reverse))
+}
+
+priv fn reversed(v: Value) -> Value fails { TemplateError } {
+    match v {
+        .Undefined | .Silent => fail TemplateError.invalid("cannot reverse values of type undefined")
+        .Str(text) | .Safe(text) => {
+            let all: Vec<str> = characters(text)
+            let out: str = ""
+            for i in 0..all.len() { out.push(all[all.len() - 1 - i]) }
+            if v is .Safe(_) { .Safe(move out) } else { .Str(move out) }
+        }
+        .List(_) | .Map(_) => {
+            let items: Vec<Value> = items_of(v)?
+            let turned: Vec<Value> = Vec.with_capacity(items.len())
+            for i in 0..items.len() { turned.push(items[items.len() - 1 - i].clone()) }
+            .List(move turned)
+        }
+        _ => fail TemplateError.invalid("cannot reverse values of type ${v.kind()}")
+    }
+}
+
+priv fn to_whole(v: Value) -> Value fails { TemplateError } {
+    match v {
+        .Undefined => fail TemplateError.new(.Undefined, "")
+        .Silent | .Null => .Int(0)
+        .Bool(on) => .Int(if on { 1 } else { 0 })
+        .Int(_) | .Exact(_) => v.clone()
+        .Float(x) => .Int(x.to_i64())
+        .Str(text) | .Safe(text) => {
+            let plain: str = std.text.strip_prefix(text, "+") ?? text.clone()
+            if (try std.text.parse_i64(plain)).ok() is .Some(n) { return .Int(n) }
+            if (try std.num.parse_f64(plain)).ok() is .Some(x) { return .Int(x.to_i64()) }
+            fail TemplateError.invalid("invalid float literal")
+        }
+        _ => fail TemplateError.invalid("cannot convert ${v.kind()} to integer")
+    }
+}
+
+priv fn to_float(v: Value) -> Value fails { TemplateError } {
+    match v {
+        .Undefined => fail TemplateError.new(.Undefined, "")
+        .Silent | .Null => .Float(0.0)
+        .Str(text) | .Safe(text) => {
+            if (try std.num.parse_f64(text)).ok() is .Some(x) { return .Float(x) }
+            fail TemplateError.invalid("invalid float literal")
+        }
+        _ => {
+            if v.as_float() is .Some(x) { return .Float(x) }
+            fail TemplateError.invalid("cannot convert ${v.kind()} to float")
+        }
+    }
+}
+
+priv fn rounded(args: Args) -> Value fails { TemplateError } {
+    match args.item(0) {
+        .Int(n) => .Int(n)
+        .Exact(digits) => .Exact(digits.clone())
+        .Float(x) => {
+            let places: i64 = optional_int(args.item(1))? ?? 0
+            let scale: f64 = std.f64.pow(10.0, std.num.min(std.num.max(places, -400), 400).to_f64())
+            .Float(std.f64.round(scale * x) / scale)
+        }
+        v => fail TemplateError.invalid("cannot round value (${v.kind()})")
+    }
+}
+
+/// A count of columns or rows, which can't be zero.
+priv fn group_count(args: Args) -> u64 fails { TemplateError } {
+    let n: i64 = args.int(1)?
+    if n < 0 { fail TemplateError.invalid("cannot convert number to a count") }
+    if n == 0 { fail TemplateError.invalid("count cannot be 0") }
+    n.to_u64()
+}
+
+/// `slice(3)`: the items in this many columns.
+priv fn slice_columns(args: Args) -> Value fails { TemplateError } {
+    let count: u64 = group_count(args)?
+    if count > MAX_LIST_ITEMS { fail TemplateError.new(.Exhausted, "the list is too long") }
+    let items: Vec<Value> = input_items(args)?
+    let each: u64 = items.len() / count
+    let longer: u64 = items.len() % count
+    let columns: Vec<Value> = []
+    let at: u64 = 0
+    for column in 0..count {
+        let picked: Vec<Value> = []
+        for _ in 0..each + (if column < longer { 1 } else { 0 }) {
+            picked.push(items[at].clone())
+            at += 1
+        }
+        if args.len() > 2 && column >= longer { picked.push(args.item(2)) }
+        columns.push(.List(move picked))
+    }
+    .List(move columns)
+}
+
+/// `batch(3)`: the items in rows of this many.
+priv fn batch_items(args: Args) -> Value fails { TemplateError } {
+    let count: u64 = group_count(args)?
+    let rows: Vec<Value> = []
+    let row: Vec<Value> = []
+    for item in input_items(args)? {
+        if row.len() == count { rows.push(.List(std.mem.replace(mut row, []))) }
+        row.push(item.clone())
+    }
+    if row.len() > 0 {
+        if args.len() > 2 {
+            if count > MAX_LIST_ITEMS { fail TemplateError.new(.Exhausted, "the list is too long") }
+            while row.len() < count { row.push(args.item(2)) }
+        }
+        rows.push(.List(move row))
+    }
+    .List(move rows)
+}
+
+/// `groupby("city")`: the items with the same value in groups, which have a `grouper` and a `list`.
+priv fn group_items(args: Args) -> Value fails { TemplateError } {
+    args.accept(2, ["attribute", "default", "case_sensitive"])?
+    let path: str = match args.either(1, "attribute") {
+        .Undefined => fail TemplateError.new(.MissingArgument, "")
+        given => "$given"
+    }
+    let default: Value = args.option("default")
+    let exact: bool = args.flag("case_sensitive", false)?
+    let items: Vec<Value> = input_items(args)?
+    let keys: Vec<Value> = []
+    for item in items { keys.push(path_or(item, path, default)) }
+    let groups: Vec<Value> = []
+    let grouper: Value = .Undefined
+    let list: Vec<Value> = []
+    for item in sorted_by(items, keys, exact, false) {
+        let key: Value = path_or(item, path, default)
+        if list.len() > 0 && compare_loosely(grouper, key, exact) != .Equal {
+            groups.push(.Object(.Group([grouper.clone(), .List(std.mem.replace(mut list, []))])))
+        }
+        grouper = move key
+        list.push(item.clone())
+    }
+    if list.len() > 0 { groups.push(.Object(.Group([move grouper, .List(move list)]))) }
+    .List(move groups)
+}
+
+priv fn unique_items(args: Args) -> Value fails { TemplateError } {
+    args.accept(1, ["attribute", "case_sensitive"])?
+    let exact: bool = args.flag("case_sensitive", false)?
+    let path: Option<str> = optional_text(args.option("attribute"))
+    let seen: Dict = Dict {}
+    let kept: Vec<Value> = []
+    for item in input_items(args)? {
+        let key: Value = if path is .Some(attribute) { path_or(item, attribute, .Undefined) } else { item.clone() }
+        if !exact && key.as_text() is .Some(text) { key = .Str(std.text.lower(text)) }
+        if seen.get(key) is .Some(_) { continue }
+        seen.insert(move key, .Null)
+        kept.push(item.clone())
+    }
+    .List(move kept)
+}
+
+/// `chain(other)`: one list or map after another.
+priv fn chain_items(args: Args) -> Value fails { TemplateError } {
+    let maps: bool = true
+    for v in args.items { maps = maps && v is .Map(_) }
+    let merged: Dict = Dict {}
+    let all: Vec<Value> = []
+    for v in args.items {
+        if maps && v is .Map(map) {
+            merged.extend(map.clone())
+        } else {
+            for item in items_of(v)? { all.push(item.clone()) }
+        }
+    }
+    if maps { .Map(move merged) } else { .List(move all) }
+}
+
+priv fn zip_items(args: Args) -> Value fails { TemplateError } {
+    let lists: Vec<Vec<Value>> = []
+    let shortest: u64 = 18446744073709551615
+    for v in args.items {
+        let items: Vec<Value> = try { items_of(v)? } catch { _ =>
+            fail TemplateError.invalid("zip filter argument must be iterable, got ${v.kind()}")
+        }
+        shortest = std.num.min(shortest, items.len())
+        lists.push(move items)
+    }
+    let rows: Vec<Value> = []
+    if lists.len() == 0 { return .List(move rows) }
+    for i in 0..shortest {
+        let row: Vec<Value> = []
+        for list in lists { row.push(list[i].clone()) }
+        rows.push(.List(move row))
+    }
+    .List(move rows)
+}

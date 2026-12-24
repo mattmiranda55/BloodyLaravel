@@ -1,0 +1,242 @@
+/// The `format` filter: `"%s has %05.2f"|format(name, total)`.
+namespace laravel.view
+
+/// How a value is written in a format, as in `%-10.2f`.
+@derive(Copy)
+priv struct Spec {
+    left: bool = false
+    zero: bool = false
+    plus: bool = false
+    space: bool = false
+    alternate: bool = false
+    width: u64 = 0
+    precision: Option<u64> = .None
+    kind: u8 = 0
+    /// Where the format is in the text, for errors.
+    at: u64
+}
+
+/// The widest a value may be written, which bounds the text.
+const MAX_WIDTH: u64 = 65536
+
+/// Fills in the formats of a text with a filter's arguments.
+priv fn format_text(args: Args) -> Value fails { TemplateError } {
+    let .Some(text) = args.item(0).as_text() else { fail TemplateError.invalid("value is not a string") }
+    let format: str = text.to_owned()
+    let safe: bool = args.item(0) is .Safe(_)
+    let out: str = ""
+    let at: u64 = 0
+    let next: u64 = 1
+    while at < format.len() {
+        if format.byte(at) != '%' {
+            let end: u64 = at
+            while end < format.len() && format.byte(end) != '%' { end += 1 }
+            out.push(format[at..end])
+            at = end
+            continue
+        }
+        if at + 1 < format.len() && format.byte(at + 1) == '%' {
+            out.push("%")
+            at += 2
+            continue
+        }
+        let start: u64 = at
+        at += 1
+        let key: Option<str> = .None
+        if at < format.len() && format.byte(at) == '(' {
+            let end: u64 = at
+            while end < format.len() && format.byte(end) != ')' { end += 1 }
+            if end >= format.len() { fail TemplateError.invalid("incomplete format key at offset $at") }
+            key = .Some(format[at + 1..end].clone())
+            at = end + 1
+        }
+        let spec: Spec = Spec { at: start }
+        at = read_spec(format, at, mut spec)?
+        let v: Value = .Undefined
+        if key is .Some(name) {
+            let .Map(map) = args.item(1) else { fail TemplateError.invalid("format argument must be a mapping") }
+            v = map.item(.Str(name.clone()))
+        } else if next < args.len() {
+            v = args.item(next)
+            next += 1
+        }
+        if v is .Undefined { fail TemplateError.invalid("missing an argument for format spec at offset '$start'") }
+        if safe && spec.kind == 'c' {
+            fail TemplateError.invalid("character formatting is not supported for safe format strings")
+        }
+        if safe && v.kind() != .Bool && v.kind() != .Number { v = .Str("${escaped_value(v)?}") }
+        out.push(formatted_value(spec, v)?)
+    }
+    if safe { .Safe(move out) } else { .Str(move out) }
+}
+
+/// Reads the flags, width, precision and type of a format, and gives where it ends.
+priv fn read_spec(format: str, from: u64, mut spec: Spec) -> u64 fails { TemplateError } {
+    let at: u64 = from
+    while at < format.len() {
+        match format.byte(at) {
+            '#' => { spec.alternate = true }
+            '0' => { spec.zero = true }
+            '-' => { spec.left = true }
+            ' ' => { spec.space = true }
+            '+' => { spec.plus = true }
+            _ => break
+        }
+        at += 1
+    }
+    let (width, after): (Option<u64>, u64) = read_count(format, at)?
+    at = after
+    spec.width = width ?? 0
+    if at < format.len() && format.byte(at) == '.' {
+        let (precision, end): (Option<u64>, u64) = read_count(format, at + 1)?
+        spec.precision = precision
+        at = end
+    }
+    if at < format.len() && (format.byte(at) == 'h' || format.byte(at) == 'l' || format.byte(at) == 'L') { at += 1 }
+    if at >= format.len() { fail TemplateError.invalid("missing conversion type in format spec at offset ${spec.at}") }
+    spec.kind = if format.byte(at) == 'i' || format.byte(at) == 'u' { 'd' } else { format.byte(at) }
+    if !"bdiuoxXeEfFgGcs".contains(format[at..at + char_width(format.byte(at))]) { fail TemplateError.invalid("invalid conversion type in format spec at offset ${spec.at}") }
+    at + 1
+}
+
+priv fn read_count(format: str, from: u64) -> (Option<u64>, u64) fails { TemplateError } {
+    let at: u64 = from
+    let n: u64 = 0
+    while at < format.len() && std.text.is_ascii_digit(format.byte(at)) {
+        n = n * 10 + (format.byte(at) - '0').to_u64()
+        if n > MAX_WIDTH { fail TemplateError.invalid("format spec width is too large") }
+        at += 1
+    }
+    (if at > from { .Some(n) } else { .None }, at)
+}
+
+priv fn formatted_value(spec: Spec, v: Value) -> str fails { TemplateError } {
+    let kind: u8 = spec.kind
+    if kind == 's' {
+        let text: str = "$v"
+        if spec.precision is .Some(most) { text = laravel.str.take(text, most) }
+        return padded(spec, "", text, false)
+    }
+    if kind == 'c' {
+        if v.as_text() is .Some(text) && count_chars(text) == 1 { return padded(spec, "", text.to_owned(), false) }
+        let code: i64 = whole_or_none(v) ?? -1
+        if code < 0 || code > 0x10FFFF || (code >= 0xD800 && code < 0xE000) {
+            fail TemplateError.invalid("character format ('c') requires integer or char")
+        }
+        let c: str = ""
+        std.text.push_scalar(mut c, code.to_u32())
+        return padded(spec, "", c, false)
+    }
+    let .Some(x) = v.as_float() else {
+        fail TemplateError.invalid(
+            "invalid format spec at offset ${spec.at}; '${v.kind()}' cannot be formatted in ${kind_name(kind)}"
+        )
+    }
+    let negative: bool = if whole_or_none(v) is .Some(n) { n < 0 } else { x < 0.0 }
+    let sign: str = if negative { "-" } else if spec.plus { "+" } else if spec.space { " " } else { "" }
+    if kind == 'd' || kind == 'b' || kind == 'o' || kind == 'x' || kind == 'X' {
+        let digits: str = ""
+        if v is .Exact(exact) && kind == 'd' {
+            digits = std.text.strip_prefix(exact, "-") ?? exact.clone()
+        } else {
+            let n: i64 = whole_or_none(v) ?? x.to_i64()
+            digits = in_radix(n, if kind == 'b' { 2 } else if kind == 'o' { 8 } else if kind == 'd' { 10 } else { 16 })
+        }
+        let prefix: str = if !spec.alternate { "" } else {
+            match kind {
+                'b' => "0b"
+                'o' => "0o"
+                'x' => "0x"
+                'X' => "0X"
+                _ => ""
+            }
+        }
+        if kind == 'X' { digits = std.text.upper(digits) }
+        return padded(spec, "$sign$prefix", digits, true)
+    }
+    let number: str = float_digits(spec, x.abs())
+    if kind == 'E' || kind == 'G' || kind == 'F' { number = std.text.upper(number) }
+    padded(spec, sign, number, true)
+}
+
+/// A whole number, or a boolean as one.
+priv fn whole_or_none(v: Value) -> Option<i64> { if v is .Int(_) | .Bool(_) { v.as_int() } else { .None } }
+
+priv fn kind_name(kind: u8) -> str {
+    match kind {
+        'b' => "binary format ('b')"
+        'o' => "octal format ('o')"
+        'x' => "hex format ('x')"
+        'X' => "hex format ('X')"
+        'd' => "decimal format ('d')"
+        'e' => "scientific notation ('e')"
+        'E' => "scientific notation ('E')"
+        'f' => "fixed-point notation ('f')"
+        'F' => "fixed-point notation ('F')"
+        'g' => "general format ('g')"
+        _ => "general format ('G')"
+    }
+}
+
+/// The digits of a whole number, without its sign.
+priv fn in_radix(n: i64, radix: u64) -> str {
+    let left: u64 = if n < 0 { (-(n + 1)).to_u64() + 1 } else { n.to_u64() }
+    let digits: str = "0123456789abcdef"
+    let out: str = ""
+    loop {
+        let d: u64 = left % radix
+        out = "${digits[d..d + 1]}$out"
+        left = left / radix
+        if left == 0 { break }
+    }
+    out
+}
+
+priv fn float_digits(spec: Spec, x: f64) -> str {
+    if x != x { return "nan" }
+    if x > 1.7976931348623157e308 { return "inf" }
+    let kind: u8 = if spec.kind == 'E' || spec.kind == 'e' { 'e' } else if spec.kind == 'g' || spec.kind == 'G' { 'g' } else { 'f' }
+    // More digits than a number has are zeros...
+    let precision: u64 = std.num.min(spec.precision ?? 6, 400)
+    if kind == 'f' {
+        let fixed: str = std.text.fmt_f64_fixed_ties_even(x, precision)
+        return if precision == 0 && spec.alternate { "$fixed." } else { fixed }
+    }
+    if kind == 'e' { return scientific(x, precision) }
+    let significant: u64 = std.num.max(precision, 1)
+    let long: str = scientific(x, significant - 1)
+    let exponent: i64 = std.text.parse_i64(laravel.str.after(long, "e").replace("+", "")) ?? 0
+    if exponent >= -4 && exponent < significant.to_i64() {
+        return shortened(spec, std.text.fmt_f64_fixed_ties_even(x, (significant.to_i64() - 1 - exponent).to_u64()))
+    }
+    let mantissa: str = laravel.str.before(long, "e")
+    "${shortened(spec, mantissa)}e${laravel.str.after(long, "e")}"
+}
+
+/// A number like `1.50e+03`.
+priv fn scientific(x: f64, precision: u64) -> str {
+    let long: str = std.text.fmt_f64_sci(x, precision)
+    let mantissa: str = laravel.str.before(long, "e")
+    let exponent: i64 = std.text.parse_i64(laravel.str.after(long, "e").replace("+", "")) ?? 0
+    let digits: str = "${exponent.abs()}"
+    "${mantissa}e${if exponent < 0 { "-" } else { "+" }}${if digits.len() < 2 { "0" } else { "" }}$digits"
+}
+
+/// A number without the zeros at its end.
+priv fn shortened(spec: Spec, number: str) -> str {
+    if spec.alternate || !number.contains(".") { return number.clone() }
+    let end: u64 = number.len()
+    while number.byte(end - 1) == '0' { end -= 1 }
+    if number.byte(end - 1) == '.' { end -= 1 }
+    number[..end].clone()
+}
+
+/// Makes a value as wide as its format says.
+priv fn padded(spec: Spec, sign: str, text: str, number: bool) -> str {
+    let width: u64 = sign.len() + count_chars(text)
+    if width >= spec.width { return "$sign$text" }
+    let missing: u64 = spec.width - width
+    if spec.left { return "$sign$text${std.text.repeat(" ", missing)}" }
+    if spec.zero && number { return "$sign${std.text.repeat("0", missing)}$text" }
+    "${std.text.repeat(" ", missing)}$sign$text"
+}

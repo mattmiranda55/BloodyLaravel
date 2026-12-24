@@ -1,0 +1,593 @@
+/// Renders templates: the state of a render, and its statements.
+namespace laravel.view
+
+/// The names set in a part of a template.
+priv struct Frame {
+    locals: Dict = Dict {}
+    /// The `for` this frame is the body of, by its id, or 0.
+    loop_id: u64 = 0
+    /// The names that macros declared in this frame can read, in `Render.closures`.
+    closure: Option<u64> = .None
+    /// The names a macro could read where it was declared, in `Render.closures`.
+    enclosed: Option<u64> = .None
+    /// Whether names outside this frame can't be read, as in a macro.
+    barrier: bool = false
+}
+
+/// A `for` that's running.
+priv struct LoopState {
+    id: u64
+    /// The template and the part the `for` is, which `loop(..)` runs again.
+    template: u64
+    node: u32
+    recursive: bool
+    depth0: u64
+    index0: u64 = 0
+    items: Vec<Value>
+    /// What `loop.changed` was last given.
+    changed: Option<Vec<Value>> = .None
+}
+
+/// A macro that was declared while rendering.
+@derive(Copy)
+priv struct MacroValue {
+    template: u64
+    decl: u32
+    closure: Option<u64>
+}
+
+/// A block's versions, from the most specific template to its layouts.
+priv struct BlockStack {
+    name: str
+    versions: Vec<BlockPlace>
+    /// The version that's running, which `super()` moves on.
+    at: u64 = 0
+}
+
+@derive(Copy)
+priv struct BlockPlace {
+    template: u64
+    node: u32
+}
+
+/// A template that's being rendered.
+priv struct Render {
+    /// The templates that were read, in order.
+    templates: Vec<Template> = []
+    /// Which of them is running.
+    at: u64 = 0
+    /// The view's data.
+    root: Dict
+    frames: Vec<Frame> = []
+    out: str = ""
+    escape: bool
+    /// What `autoescape true` turns on: whether the view is HTML.
+    html: bool
+    blocks: Vec<BlockStack> = []
+    /// The block that's running, by its place in `blocks`.
+    block: Option<u64> = .None
+    /// The layout to go on with after the template that's running.
+    parent: Option<u64> = .None
+    /// Where the output was when the template extended it.
+    mark: u64 = 0
+    /// The names of the templates this one extends.
+    extended: Vec<str> = []
+    /// Whether blocks are skipped, since what the template prints isn't used.
+    discarding: bool = false
+    loops: Vec<LoopState> = []
+    loop_ids: u64 = 0
+    macros: Vec<MacroValue> = []
+    closures: Vec<Dict> = []
+    namespaces: Vec<Dict> = []
+    /// How deeply the running part is nested.
+    depth: u64 = 0
+    /// How deeply includes, macros, blocks and recursive loops are nested.
+    calls: u64 = 0
+    /// How much the render has done, which has a limit.
+    steps: u64 = 0
+}
+
+/// What happens after a statement.
+@derive(Copy, Eq)
+priv enum Flow {
+    Next
+    Break
+    Continue
+}
+
+/// How deeply the parts of a render may be nested, which bounds its stack.
+const MAX_DEPTH: u64 = 500
+
+/// How deeply includes, macros, blocks and recursive loops may be nested.
+const MAX_CALLS: u64 = 100
+
+/// How much a render may do: about one for each part of the template it runs.
+const MAX_STEPS: u64 = 20000000
+
+/// The most a render may print, in bytes.
+const MAX_OUTPUT: u64 = 67108864
+
+/// Renders a template with data. `html` is whether what it prints is escaped.
+priv fn render_template(move t: Template, move data: Dict, html: bool) -> str
+    needs { Runtime } fails { TemplateError }
+{
+    let r: Render = new_render(move t, move data, html)
+    run_template(mut r, 0)?
+    r.out
+}
+
+/// Renders one block of a template, with what the template and its layouts set.
+priv fn render_block(move t: Template, move data: Dict, html: bool, block: str) -> str
+    needs { Runtime } fails { TemplateError }
+{
+    let r: Render = new_render(move t, move data, html)
+    r.discarding = true
+    run_template(mut r, 0)?
+    r.discarding = false
+    r.out = ""
+    run_block(mut r, block)?
+    r.out
+}
+
+priv fn new_render(move t: Template, move data: Dict, html: bool) -> Render {
+    let name: str = t.name.clone()
+    Render {
+        templates: [move t], root: move data, frames: [Frame {}], escape: html, html, extended: [move name]
+    }
+}
+
+/// Counts a step, and goes one part deeper.
+priv fn enter(mut r: Render) fails { TemplateError } {
+    r.depth += 1
+    if r.depth > MAX_DEPTH { fail TemplateError.invalid("recursion limit exceeded") }
+    spend(mut r, 1)?
+}
+
+priv fn spend(mut r: Render, steps: u64) fails { TemplateError } {
+    r.steps += steps
+    if r.steps > MAX_STEPS { fail TemplateError.new(.Exhausted, "it takes more than $MAX_STEPS steps") }
+}
+
+/// Goes into an include, a macro, a block or a recursive loop.
+priv fn enter_call(mut r: Render) fails { TemplateError } {
+    r.calls += 1
+    if r.calls > MAX_CALLS { fail TemplateError.invalid("recursion limit exceeded") }
+}
+
+/// The error with the place of a part of the running template.
+priv fn placed(r: Render, move e: TemplateError, node: u32) -> TemplateError {
+    let t: view Template = r.templates[r.at]
+    (move e).at(t.path, line_at(t, node))
+}
+
+priv fn running(r: Render) -> view Template { r.templates[r.at] }
+
+/// Runs a template and the layouts it extends.
+priv fn run_template(mut r: Render, index: u64) needs { Runtime } fails { TemplateError } {
+    let outer: u64 = std.mem.replace(mut r.at, index)
+    let parent: Option<u64> = std.mem.replace(mut r.parent, .None)
+    let block: Option<u64> = std.mem.replace(mut r.block, .None)
+    let blocks: Vec<BlockStack> = std.mem.replace(mut r.blocks, [])
+    add_blocks(mut r, index)
+    loop {
+        let body: Run = running(r).body
+        run_all(mut r, body)?
+        let .Some(next) = r.parent else { break }
+        if r.out.len() > r.mark { r.out = r.out[..r.mark].clone() }
+        r.parent = .None
+        r.at = next
+    }
+    r.at = outer
+    r.parent = parent
+    if !r.discarding {
+        r.block = block
+        r.blocks = move blocks
+    }
+}
+
+/// Adds the blocks of a template after the ones that take their place.
+priv fn add_blocks(mut r: Render, index: u64) {
+    let places: Vec<u32> = r.templates[index].blocks.clone()
+    for node in places {
+        let .Block { name, .. } = node_at(r.templates[index], node) else { continue }
+        let label: str = name_at(r.templates[index], name)
+        let place: BlockPlace = BlockPlace { template: index, node }
+        if block_index(r, label) is .Some(at) {
+            r.blocks[at].versions.push(place)
+        } else {
+            r.blocks.push(BlockStack { name: move label, versions: [place] })
+        }
+    }
+}
+
+priv fn block_index(r: Render, name: str) -> Option<u64> {
+    for i in 0..r.blocks.len() {
+        if r.blocks[i].name == name { return .Some(i) }
+    }
+    .None
+}
+
+/// Runs the most specific version of a block.
+priv fn run_block(mut r: Render, name: str) needs { Runtime } fails { TemplateError } {
+    let .Some(at) = block_index(r, name) else { fail TemplateError.new(.UnknownBlock, "block '$name' not found") }
+    let place: BlockPlace = r.blocks[at].versions[r.blocks[at].at]
+    if node_at(r.templates[place.template], place.node) is .Block { required, .. } {
+        if required && r.blocks[at].versions.len() == 1 {
+            fail TemplateError.invalid("Required block '$name' not found")
+        }
+    }
+    let outer: Option<u64> = std.mem.replace(mut r.block, .Some(at))
+    run_block_place(mut r, place)?
+    r.block = outer
+}
+
+priv fn run_block_place(mut r: Render, place: BlockPlace) needs { Runtime } fails { TemplateError } {
+    let .Block { body, .. } = node_at(r.templates[place.template], place.node) else { return }
+    enter_call(mut r)?
+    let outer: u64 = std.mem.replace(mut r.at, place.template)
+    let parent: Option<u64> = std.mem.replace(mut r.parent, .None)
+    r.frames.push(Frame {})
+    run_all(mut r, body)?
+    r.frames.try_pop()
+    r.parent = parent
+    r.at = outer
+    r.calls -= 1
+}
+
+/// Runs the version of the running block that its layout has, and gives what it prints.
+priv fn run_super(mut r: Render) -> Value needs { Runtime } fails { TemplateError } {
+    let .Some(at) = r.block else { fail TemplateError.invalid("cannot super outside of block") }
+    if r.blocks[at].at + 1 >= r.blocks[at].versions.len() { fail TemplateError.invalid("no parent block exists") }
+    r.blocks[at].at += 1
+    let place: BlockPlace = r.blocks[at].versions[r.blocks[at].at]
+    let here: u64 = r.at
+    let outer: str = start_capture(mut r)
+    try { run_block_place(mut r, place)? } catch { e => {
+        r.at = here
+        fail caused_by(.EvalBlock, "error in super block", e)
+    } }
+    r.blocks[at].at -= 1
+    end_capture(mut r, move outer)?
+}
+
+/// An error that another one caused.
+priv fn caused_by(fault: Fault, detail: str, cause: TemplateError) -> TemplateError {
+    let causes: Vec<str> = ["$cause"]
+    for deeper in cause.causes { causes.push(deeper.clone()) }
+    TemplateError { fault, detail: detail.clone(), causes, status: cause.status }
+}
+
+/// Puts the output aside, so what's printed next can be used as a value.
+priv fn start_capture(mut r: Render) -> str { std.mem.replace(mut r.out, "") }
+
+/// Goes on with the output that was put aside, and gives what was printed since. It was escaped
+/// where it needed to be, so it's markup.
+priv fn end_capture(mut r: Render, move outer: str) -> Value fails { TemplateError } {
+    let printed: str = std.mem.replace(mut r.out, move outer)
+    spend(mut r, printed.len() / 16)?
+    if r.escape { .Safe(move printed) } else { .Str(move printed) }
+}
+
+priv fn run_all(mut r: Render, parts: Run) -> Flow needs { Runtime } fails { TemplateError } {
+    for i in 0..run_len(parts) {
+        let node: u32 = kid_at(running(r), parts, i)
+        let flow: Flow = run_part(mut r, node)?
+        if flow != .Next { return flow }
+    }
+    .Next
+}
+
+/// Runs a statement, or prints text or a value.
+priv fn run_part(mut r: Render, i: u32) -> Flow needs { Runtime } fails { TemplateError } {
+    try {
+        enter(mut r)?
+        let flow: Flow = run_node(mut r, i)?
+        r.depth -= 1
+        if r.out.len() > MAX_OUTPUT { fail TemplateError.new(.Exhausted, "it prints more than $MAX_OUTPUT bytes") }
+        flow
+    } catch { e => fail placed(r, e, i) }
+}
+
+/// Each kind of statement has its own function, which keeps what a level of nesting takes from the
+/// stack small.
+priv fn run_node(mut r: Render, i: u32) -> Flow needs { Runtime } fails { TemplateError } {
+    match node_at(running(r), i) {
+        .Text { start, end } => print_text(mut r, start, end)
+        .Print(value) => print(mut r, value)?
+        .If { when, yes, no } => return if holds(mut r, when)? { run_all(mut r, yes)? } else { run_all(mut r, no)? }
+        .For { over, .. } => run_for(mut r, i, over)?
+        .Set { target, value } => set_value(mut r, target, value)?
+        .SetBlock { target, filter, body } => return set_block(mut r, target, filter, body)?
+        .With { bindings, body } => return with_names(mut r, bindings, body)?
+        .Escape { on, body } => return with_escape(mut r, on, body)?
+        .FilterBlock { filter, body } => return filter_block(mut r, filter, body)?
+        .Block { name, .. } => {
+            if r.parent is .None && !r.discarding { run_block(mut r, name_at(running(r), name))? }
+        }
+        .Extends(name) => extend(mut r, evaluate(mut r, name)?)?
+        .Include { name, optional } => include(mut r, evaluate(mut r, name)?, optional)?
+        .Import { from, target } => import_all(mut r, from, target)?
+        .FromImport { from, names } => import_names(mut r, evaluate(mut r, from)?, names)?
+        .Macro(decl) => set_macro(mut r, decl)?
+        .CallBlock { call, caller } => run_call_block(mut r, call, caller)?
+        .Do(call) => { evaluate(mut r, call)? }
+        .Break => return .Break
+        .Continue => return .Continue
+        _ => ()
+    }
+    .Next
+}
+
+priv fn print_text(mut r: Render, start: u32, end: u32) {
+    let out: str = std.mem.replace(mut r.out, "")
+    out.push(running(r).source[start.to_u64()..end.to_u64()])
+    r.out = move out
+}
+
+priv fn set_value(mut r: Render, target: u32, value: u32) needs { Runtime } fails { TemplateError } {
+    let given: Value = evaluate(mut r, value)?
+    assign(mut r, target, move given)?
+}
+
+priv fn set_block(mut r: Render, target: u32, filter: u32, body: Run) -> Flow
+    needs { Runtime } fails { TemplateError }
+{
+    let outer: str = start_capture(mut r)
+    let flow: Flow = run_all(mut r, body)?
+    let printed: Value = end_capture(mut r, move outer)?
+    if filter != NO_NODE { printed = run_filters(mut r, filter, move printed)? }
+    assign(mut r, target, move printed)?
+    flow
+}
+
+priv fn with_names(mut r: Render, bindings: Run, body: Run) -> Flow needs { Runtime } fails { TemplateError } {
+    r.frames.push(Frame {})
+    for k in 0..run_len(bindings) / 2 {
+        set_value(mut r, kid_at(running(r), bindings, k * 2), kid_at(running(r), bindings, k * 2 + 1))?
+    }
+    let flow: Flow = run_all(mut r, body)?
+    let _ = r.frames.try_pop()
+    flow
+}
+
+priv fn with_escape(mut r: Render, on: u32, body: Run) -> Flow needs { Runtime } fails { TemplateError } {
+    let wanted: bool = escapes(evaluate(mut r, on)?)?
+    let outer: bool = std.mem.replace(mut r.escape, wanted)
+    let flow: Flow = run_all(mut r, body)?
+    r.escape = outer
+    flow
+}
+
+priv fn filter_block(mut r: Render, filter: u32, body: Run) -> Flow needs { Runtime } fails { TemplateError } {
+    let outer: str = start_capture(mut r)
+    let flow: Flow = run_all(mut r, body)?
+    let printed: Value = end_capture(mut r, move outer)?
+    print_value(mut r, run_filters(mut r, filter, move printed)?)?
+    flow
+}
+
+priv fn import_all(mut r: Render, from: u32, target: u32) needs { Runtime } fails { TemplateError } {
+    let name: Value = evaluate(mut r, from)?
+    let outer: str = start_capture(mut r)
+    r.frames.push(Frame {})
+    include(mut r, name, false)?
+    let markup: str = std.mem.replace(mut r.out, move outer)
+    let exports: Dict = if r.frames.try_pop() is .Some(frame) { frame.locals } else { Dict {} }
+    assign(mut r, target, .Object(.Module { exports: move exports, markup: move markup }))?
+}
+
+priv fn set_macro(mut r: Render, decl: u32) fails { TemplateError } {
+    let declared: Value = declare_macro(mut r, decl)
+    let name: str = running(r).macros[decl.to_u64()].name.clone()
+    store(mut r, name, move declared)?
+}
+
+priv fn run_call_block(mut r: Render, call: u32, caller: u32) needs { Runtime } fails { TemplateError } {
+    let declared: Value = declare_macro(mut r, caller)
+    print_value(mut r, call_node(mut r, call, .Some(declared))?)?
+}
+
+/// What `autoescape` turns on or off.
+priv fn escapes(v: Value) -> bool fails { TemplateError } {
+    if v.as_text() is .Some(kind) {
+        if kind == "html" { return true }
+        if kind == "none" { return false }
+        fail TemplateError.invalid("invalid value to autoescape tag")
+    }
+    values_equal(v, .Bool(true))
+}
+
+/// Prints an expression.
+priv fn print(mut r: Render, i: u32) needs { Runtime } fails { TemplateError } {
+    let out: str = std.mem.replace(mut r.out, "")
+    let printed: bool = false
+    if look(r, i) is .Ok(value) {
+        push_value(mut out, value, r.escape)?
+        printed = true
+    }
+    r.out = move out
+    if !printed { print_value(mut r, evaluate(mut r, i)?)? }
+}
+
+priv fn print_value(mut r: Render, v: Value) fails { TemplateError } { push_value(mut r.out, v, r.escape)? }
+
+/// Adds what a value prints: nothing for `none`, attributes and markup as they are, and anything
+/// else escaped.
+priv fn push_value(mut out: str, v: Value, escaped: bool) fails { TemplateError } {
+    match v {
+        .Undefined => fail TemplateError.new(.Undefined, "")
+        .Silent | .Null => ()
+        .Bool(on) => out.push(if on { "true" } else { "false" })
+        .Str(text) => if escaped { escape_into(mut out, text) } else { out.push(text) }
+        .Safe(text) => out.push(text)
+        .Int(_) | .Float(_) | .Exact(_) | .Object(_) => out.push("$v")
+        .Attributes(attributes) => out.push(attributes.markup())
+        _ => if escaped { escape_into(mut out, "$v") } else { out.push("$v") }
+    }
+}
+
+/// Whether an expression is true.
+priv fn holds(mut r: Render, i: u32) -> bool needs { Runtime } fails { TemplateError } {
+    if look(r, i) is .Ok(value) { return value.is_true() }
+    evaluate(mut r, i)?.is_true()
+}
+
+/// Gives a value to a name, to an attribute of a namespace, or to several names.
+priv fn assign(mut r: Render, target: u32, move v: Value) needs { Runtime } fails { TemplateError } {
+    match node_at(running(r), target) {
+        .Variable(name) => store(mut r, name_at(running(r), name), move v)?
+        .Attribute { base, name } => {
+            let holder: Value = evaluate(mut r, base)?
+            let .Object(.Namespace(id)) = holder else {
+                fail TemplateError.invalid("can only assign to namespaces, not ${holder.kind()}")
+            }
+            check_size(mut r, v)?
+            let label: str = name_at(running(r), name)
+            r.namespaces[id].set(label, move v)
+        }
+        .List(targets) => {
+            let items: Vec<Value> = match v {
+                .List(list) => list.clone()
+                .Object(.Group(parts)) => parts.clone()
+                .Map(map) => dict_keys(map)
+                _ => fail TemplateError.new(.CannotUnpack, "value is not iterable")
+            }
+            if items.len() != run_len(targets) {
+                fail TemplateError.new(
+                    .CannotUnpack, "sequence of wrong length (expected ${run_len(targets)}, got ${items.len()})"
+                )
+            }
+            let at: u64 = 0
+            for item in move items {
+                assign(mut r, kid_at(running(r), targets, at), move item)?
+                at += 1
+            }
+        }
+        _ => ()
+    }
+}
+
+/// Sets a name in the running part of the template.
+priv fn store(mut r: Render, name: str, move v: Value) fails { TemplateError } {
+    check_size(mut r, v)?
+    let top: u64 = r.frames.len() - 1
+    if r.frames[top].closure is .Some(closure) { r.closures[closure].set(name, v.clone()) }
+    r.frames[top].locals.set(name, move v)
+}
+
+/// How deeply the lists and maps a template makes may be nested.
+const MAX_VALUE_DEPTH: u64 = 100
+
+/// Counts what's in a value that's kept, and fails when it's nested too deeply. Values are copied
+/// when they're used, so putting a list in itself again and again would fill the memory.
+priv fn check_size(mut r: Render, v: Value) fails { TemplateError } {
+    if v is .List(_) | .Map(_) {
+        if v.depth(MAX_VALUE_DEPTH + 1) > MAX_VALUE_DEPTH { fail TemplateError.new(.Exhausted, "a value is nested too deeply") }
+        spend(mut r, weigh(v))?
+    }
+}
+
+priv fn weigh(v: Value) -> u64 {
+    match v {
+        .Str(text) | .Safe(text) => text.len() / 16 + 1
+        .List(items) => {
+            let total: u64 = 1
+            for item in items { total += weigh(item) }
+            total
+        }
+        .Map(map) => {
+            let total: u64 = 1
+            for entry in map.entries { total += weigh(entry.value) + 1 }
+            total
+        }
+        _ => 1
+    }
+}
+
+/// Goes on with a layout after the running template.
+priv fn extend(mut r: Render, name: Value) needs { Runtime } fails { TemplateError } {
+    if r.parent is .Some(_) { fail TemplateError.invalid("tried to extend a second time in a template") }
+    let .Some(text) = name.as_text() else { fail TemplateError.invalid("template name was not a string") }
+    let layout: str = text.to_owned()
+    if r.extended.contains(layout) {
+        fail TemplateError.invalid("cycle in template inheritance. \"$layout\" was referenced more than once")
+    }
+    let index: u64 = load_template(mut r, layout)?
+    r.extended.push(move layout)
+    add_blocks(mut r, index)
+    r.parent = .Some(index)
+    r.mark = r.out.len()
+}
+
+/// The place of a template in the render, which reads it the first time.
+priv fn load_template(mut r: Render, name: str) -> u64 needs { Runtime } fails { TemplateError } {
+    for i in 0..r.templates.len() {
+        if r.templates[i].name == name { return i }
+    }
+    r.templates.push(Runtime.find(name)?)
+    r.templates.len() - 1
+}
+
+/// Runs another template here. Several names are tried in order.
+priv fn include(mut r: Render, name: Value, optional: bool) needs { Runtime } fails { TemplateError } {
+    let choices: Vec<Value> = if name is .List(names) { names.clone() } else { [name.clone()] }
+    for choice in choices {
+        let .Some(text) = choice.as_text() else { fail TemplateError.invalid("template name was not a string") }
+        let wanted: str = text.to_owned()
+        let found: Option<u64> = try { .Some(load_template(mut r, wanted)?) } catch { e => {
+            if e.fault != .TemplateNotFound { fail e }
+            .None
+        } }
+        let .Some(index) = found else { continue }
+        enter_call(mut r)?
+        let here: u64 = r.at
+        let top: u64 = r.frames.len() - 1
+        let escape: bool = std.mem.replace(mut r.escape, r.html)
+        let extended: Vec<str> = r.extended.clone()
+        let closure: Option<u64> = std.mem.replace(mut r.frames[top].closure, .None)
+        let depth: u64 = r.depth
+        try { run_template(mut r, index)? } catch { e => {
+            r.at = here
+            r.depth = depth
+            fail caused_by(.BadInclude, "error in \"$wanted\"", e)
+        } }
+        r.frames[top].closure = closure
+        r.extended = move extended
+        r.escape = escape
+        r.calls -= 1
+        return
+    }
+    if optional || choices.len() == 0 { return }
+    if choices.len() == 1 {
+        fail TemplateError.new(.TemplateNotFound, "tried to include non-existing template \"${choices[0]}\"")
+    }
+    let tried: Value = .List(move choices)
+    fail TemplateError.new(
+        .TemplateNotFound, "tried to include one of multiple templates, none of which existed $tried"
+    )
+}
+
+/// Takes names from another template: `{% from "forms" import field, label as title %}`.
+priv fn import_names(mut r: Render, from: Value, names: Run) needs { Runtime } fails { TemplateError } {
+    let outer: str = start_capture(mut r)
+    let discarding: bool = std.mem.replace(mut r.discarding, true)
+    let block: Option<u64> = r.block
+    let blocks: Vec<BlockStack> = std.mem.replace(mut r.blocks, [])
+    r.frames.push(Frame {})
+    include(mut r, from, false)?
+    let taken: Vec<Value> = []
+    for k in 0..run_len(names) / 2 {
+        let name: str = name_at(running(r), kid_at(running(r), names, k * 2))
+        taken.push(variable(r, name))
+    }
+    r.frames.try_pop()
+    r.blocks = move blocks
+    r.block = block
+    r.discarding = discarding
+    r.out = move outer
+    let at: u64 = 0
+    for v in move taken {
+        store(mut r, name_at(running(r), kid_at(running(r), names, at * 2 + 1)), move v)?
+        at += 1
+    }
+}

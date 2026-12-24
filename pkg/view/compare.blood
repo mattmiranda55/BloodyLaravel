@@ -40,6 +40,13 @@ priv fn objects_equal(a: Object, b: Object) -> bool {
         .Macro { id, .. } => if b is .Macro { id: other, .. } { id == other } else { false }
         .Namespace(x) => if b is .Namespace(y) { x == y } else { false }
         .Function(x) => if b is .Function(y) { x == y } else { false }
+        .Group(x) => {
+            let same: bool = b is .Group(_)
+            if b is .Group(y) {
+                for i in 0..std.num.min(x.len(), y.len()) { same = same && values_equal(x[i], y[i]) }
+            }
+            same
+        }
         .Module { .. } => false
     }
 }
@@ -137,6 +144,14 @@ priv fn push_debug(mut s: str, v: Value) {
             .Macro { name, .. } => s.push("<macro $name>")
             .Namespace(_) => s.push("<namespace>")
             .Module { markup, .. } => s.push(markup)
+            .Group(parts) => {
+                s.push("[")
+                for i in 0..parts.len() {
+                    if i > 0 { s.push(", ") }
+                    push_debug(mut s, parts[i])
+                }
+                s.push("]")
+            }
             .Function(name) => s.push(name)
         }
     }

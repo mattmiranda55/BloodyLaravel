@@ -1,0 +1,353 @@
+/// The template language's filters for text.
+namespace laravel.view
+
+/// Text a filter works on, and whether it's markup, which its result then is too.
+priv struct TextInput {
+    text: str
+    safe: bool
+}
+
+/// The text of an argument. Numbers and the like are used as they print.
+priv fn text_input(args: Args, i: u64) -> TextInput fails { TemplateError } {
+    if i >= args.items.len() { fail TemplateError.new(.MissingArgument, "") }
+    match args.items[i] {
+        .Undefined => fail TemplateError.new(.Undefined, "")
+        .Safe(text) => TextInput { text: text.clone(), safe: true }
+        _ => TextInput { text: "${args.items[i]}", safe: false }
+    }
+}
+
+/// The optional text of an argument.
+priv fn optional_text(v: Value) -> Option<str> {
+    match v {
+        .Undefined | .Silent | .Null => .None
+        .Str(text) | .Safe(text) => .Some(text.clone())
+        _ => .Some("$v")
+    }
+}
+
+priv fn optional_int(v: Value) -> Option<i64> fails { TemplateError } {
+    match v {
+        .Undefined | .Silent | .Null => .None
+        _ => .Some(whole_argument(v)?)
+    }
+}
+
+/// The value of text that came from another text.
+priv fn TextInput.keep(input: TextInput, move text: str) -> Value {
+    if input.safe { .Safe(move text) } else { .Str(move text) }
+}
+
+/// Runs a filter for text, or gives `.None` when it isn't one.
+priv fn text_filter(name: str, args: Args, escape: bool) -> Option<Value> fails { TemplateError } {
+    match name {
+        "safe" => .Some(.Safe(text_input(args, 0)?.text))
+        "escape" | "e" => .Some(escaped_value(args.item(0))?)
+        "upper" => {
+            let input: TextInput = text_input(args, 0)?
+            .Some(input.keep(std.text.upper(input.text)))
+        }
+        "lower" => {
+            let input: TextInput = text_input(args, 0)?
+            .Some(input.keep(std.text.lower(input.text)))
+        }
+        "title" => .Some(.Str(title_case(text_input(args, 0)?.text)))
+        "capitalize" => {
+            let input: TextInput = text_input(args, 0)?
+            if input.text.len() == 0 { return .Some(input.keep("")) }
+            let first: u64 = char_width(input.text.byte(0))
+            let rest: str = std.text.lower(input.text[first..])
+            .Some(input.keep("${std.text.upper(input.text[..first])}$rest"))
+        }
+        "replace" => .Some(replace_text(args, escape)?)
+        "trim" => {
+            let input: TextInput = text_input(args, 0)?
+            let trimmed: str = if optional_text(args.item(1)) is .Some(set) {
+                trim_characters(input.text, characters(set))
+            } else {
+                input.text.trim()
+            }
+            .Some(input.keep(move trimmed))
+        }
+        "split" => .Some(split_text(args)?)
+        "lines" => {
+            let input: TextInput = text_input(args, 0)?
+            let lines: Vec<Value> = []
+            for line in input.text.split("\n") { lines.push(input.keep(std.text.strip_suffix(line, "\r") ?? line.clone())) }
+            if input.text.len() == 0 || input.text.ends_with("\n") { let _ = lines.try_pop() }
+            .Some(.List(move lines))
+        }
+        "indent" => .Some(indent_text(args)?)
+        "string" => {
+            if args.item(0) is .Undefined { fail TemplateError.new(.Undefined, "") }
+            let v: Value = args.item(0)
+            .Some(if v.kind() == .Str { v } else { .Str("$v") })
+        }
+        "tojson" => .Some(json_text(args)?)
+        "urlencode" => .Some(.Str(encode_url(args.item(0))))
+        "pprint" => .Some(.Str(pretty(args.item(0))))
+        "format" => .Some(format_text(args)?)
+        "js" => .Some(.Safe(js(args.item(0))))
+        _ => .None
+    }
+}
+
+/// What the `escape` filter gives: markup that shows the value.
+priv fn escaped_value(v: Value) -> Value fails { TemplateError } {
+    match v {
+        .Undefined => fail TemplateError.new(.Undefined, "")
+        .Safe(text) => .Safe(text.clone())
+        .Attributes(attributes) => .Safe(attributes.markup())
+        .Silent | .Null => .Safe("")
+        _ => .Safe(escape("$v"))
+    }
+}
+
+priv fn title_case(text: str) -> str {
+    let out: str = ""
+    let first: bool = true
+    for c in characters(text) {
+        let b: u8 = c.byte(0)
+        let word: bool = !(b < 0x80 && !std.text.is_ascii_alnum(b)) && c.trim_view().len() > 0
+        out.push(if !word { c.clone() } else if first { std.text.upper(c) } else { std.text.lower(c) })
+        first = !word
+    }
+    out
+}
+
+priv fn replace_text(args: Args, escape: bool) -> Value fails { TemplateError } {
+    let input: TextInput = text_input(args, 0)?
+    let from: TextInput = text_input(args, 1)?
+    let to: TextInput = text_input(args, 2)?
+    let markup: bool = escape && (input.safe || from.safe || to.safe)
+    let text: str = if markup { markup_of(input) } else { input.text.clone() }
+    let by: str = if markup { markup_of(to) } else { to.text.clone() }
+    let count: u64 = if from.text.len() == 0 { text.len() + 1 } else { std.text.count(text, from.text) }
+    if by.len() > 0 && count > MAX_TEXT_BYTES / by.len() { need_room(MAX_TEXT_BYTES + 1)? }
+    let replaced: str = if from.text.len() > 0 { text.replace(from.text, by) } else {
+        // Nothing is found before each character, and at the end...
+        let out: str = by.clone()
+        for c in characters(text) { out.push("$c$by") }
+        out
+    }
+    if markup { .Safe(move replaced) } else { .Str(move replaced) }
+}
+
+priv fn markup_of(input: TextInput) -> str { if input.safe { input.text.clone() } else { escape(input.text) } }
+
+priv fn trim_characters(text: str, set: Vec<str>) -> str {
+    let all: Vec<str> = characters(text)
+    let start: u64 = 0
+    let end: u64 = all.len()
+    let out: str = ""
+    while start < end && set.contains(all[start]) { start += 1 }
+    while end > start && set.contains(all[end - 1]) { end -= 1 }
+    for i in start..end { out.push(all[i]) }
+    out
+}
+
+/// `split(separator, most)`: without a separator, text is split at white space.
+priv fn split_text(args: Args) -> Value fails { TemplateError } {
+    let input: TextInput = text_input(args, 0)?
+    let by: str = optional_text(args.item(1)) ?? ""
+    let limit: i64 = optional_int(args.item(2))? ?? -1
+    let most: u64 = if limit < 0 { 18446744073709551615 } else { limit.to_u64() }
+    let parts: Vec<Value> = []
+    let left: str = input.text.clone()
+    if by.len() > 0 {
+        while parts.len() < most {
+            let .Ok(at) = try std.text.find(left, by) else { break }
+            parts.push(input.keep(left[..at].clone()))
+            left = left[at + by.len()..].clone()
+        }
+        parts.push(input.keep(move left))
+        return .List(move parts)
+    }
+    left = left.trim()
+    while left.len() > 0 {
+        let end: u64 = 0
+        while end < left.len() && !starts_with_space(left, end) { end += char_width(left.byte(end)) }
+        if end >= left.len() || parts.len() >= most { break }
+        parts.push(input.keep(left[..end].clone()))
+        left = std.text.trim_start(left[end..])
+    }
+    if left.len() > 0 { parts.push(input.keep(move left)) }
+    .List(move parts)
+}
+
+priv fn starts_with_space(text: str, at: u64) -> bool {
+    text[at..at + char_width(text.byte(at))].trim_view().len() == 0
+}
+
+priv fn indent_text(args: Args) -> Value fails { TemplateError } {
+    args.accept(4, ["width", "first", "blank"])?
+    let input: TextInput = text_input(args, 0)?
+    let width: i64 = optional_int(args.either(1, "width"))? ?? 4
+    let first: bool = flag_value(args.either(2, "first"), false)?
+    let blank: bool = flag_value(args.either(3, "blank"), false)?
+    if width < 0 { fail TemplateError.invalid("cannot indent by a negative width") }
+    let lines: Vec<str> = without_newline(input.text).split("\n")
+    if width.to_u64() > MAX_TEXT_BYTES / lines.len() { need_room(MAX_TEXT_BYTES + 1)? }
+    let space: str = std.text.repeat(" ", width.to_u64())
+    let out: str = ""
+    for i in 0..lines.len() {
+        if i > 0 { out.push("\n") }
+        let indented: bool = if i == 0 && !first { false } else { lines[i].len() > 0 || blank }
+        if indented { out.push(space) }
+        out.push(lines[i])
+    }
+    input.keep(without_newline(out))
+}
+
+priv fn without_newline(text: str) -> str {
+    let shorter: str = std.text.strip_suffix(text, "\n") ?? text.clone()
+    std.text.strip_suffix(shorter, "\r") ?? shorter
+}
+
+/// `tojson(indent)`: JSON that can be put in a script or an attribute.
+priv fn json_text(args: Args) -> Value fails { TemplateError } {
+    args.accept(2, ["indent"])?
+    let indent: u64 = match args.either(1, "indent") {
+        .Undefined | .Silent | .Null => 0
+        .Bool(on) => if on { 2 } else { 0 }
+        wanted => std.num.min(count_of(wanted) ?? 0, 16)
+    }
+    let plain: str = ""
+    push_json(mut plain, args.item(0), indent, 0)
+    let out: str = ""
+    let from: u64 = 0
+    for i in 0..plain.len() {
+        let code: str = match plain.byte(i) {
+            '<' => "\\u003c"
+            '>' => "\\u003e"
+            '&' => "\\u0026"
+            '\'' => "\\u0027"
+            _ => continue
+        }
+        out.push(plain[from..i])
+        out.push(code)
+        from = i + 1
+    }
+    out.push(plain[from..])
+    .Safe(move out)
+}
+
+/// Adds a value's JSON, on several lines when there's an indent.
+priv fn push_json(mut out: str, v: Value, indent: u64, level: u64) {
+    match v {
+        .List(items) => {
+            out.push("[")
+            for i in 0..items.len() {
+                if i > 0 { out.push(",") }
+                push_break(mut out, indent, level + 1)
+                push_json(mut out, items[i], indent, level + 1)
+            }
+            if items.len() > 0 { push_break(mut out, indent, level) }
+            out.push("]")
+        }
+        .Map(map) => {
+            out.push("{")
+            for i in 0..map.entries.len() {
+                if i > 0 { out.push(",") }
+                push_break(mut out, indent, level + 1)
+                out.push(std.json.encode("${map.entries[i].key}"))
+                out.push(if indent > 0 { ": " } else { ":" })
+                push_json(mut out, map.entries[i].value, indent, level + 1)
+            }
+            if map.entries.len() > 0 { push_break(mut out, indent, level) }
+            out.push("}")
+        }
+        _ => out.push(std.json.encode(v.to_json()))
+    }
+}
+
+priv fn push_break(mut out: str, indent: u64, level: u64) {
+    if indent == 0 { return }
+    out.push("\n")
+    out.push(std.text.repeat(" ", indent * level))
+}
+
+/// A value as a JavaScript expression, which is safe in a `<script>` and in an attribute with
+/// either kind of quotes. The `js` filter does the same.
+pub fn js(v: Value) -> str {
+    let plain: str = ""
+    push_json(mut plain, v, 0, 0)
+    // Template literals work in attributes and in scripts, where HTML entities aren't decoded...
+    let out: str = "JSON.parse(`"
+    for c in characters(plain) {
+        out.push(match c {
+            "\\" => "\\\\"
+            "\"" => "\\u0022"
+            "'" => "\\u0027"
+            "`" => "\\u0060"
+            "$" => "\\u0024"
+            "<" => "\\u003C"
+            ">" => "\\u003E"
+            "&" => "\\u0026"
+            "\u{2028}" => "\\u2028"
+            "\u{2029}" => "\\u2029"
+            _ => c.clone()
+        })
+    }
+    out.push("`)")
+    out
+}
+
+/// A value for a URL's query, where a map is `a=1&b=2`. Slashes stay.
+priv fn encode_url(v: Value) -> str {
+    match v {
+        .Undefined | .Silent | .Null => ""
+        .Map(map) => {
+            let out: str = ""
+            for entry in map.entries {
+                if entry.value.is_undefined() || entry.value is .Null { continue }
+                if out.len() > 0 { out.push("&") }
+                out.push("${encode_part("${entry.key}")}=${encode_part("${entry.value}")}")
+            }
+            out
+        }
+        _ => encode_part("$v")
+    }
+}
+
+priv fn encode_part(text: str) -> str {
+    let out: str = ""
+    std.url.encode_component(mut out, text)
+    out.replace("%2F", "/").replace("~", "%7E")
+}
+
+/// A value on several lines, for looking at while writing a template.
+priv fn pretty(v: Value) -> str {
+    let out: str = ""
+    push_pretty(mut out, v, 0)
+    out
+}
+
+priv fn push_pretty(mut out: str, v: Value, level: u64) {
+    let space: str = std.text.repeat("    ", level + 1)
+    match v {
+        .List(items) => {
+            out.push("[")
+            for item in items {
+                out.push("\n$space")
+                push_pretty(mut out, item, level + 1)
+                out.push(",")
+            }
+            if items.len() > 0 { out.push("\n${std.text.repeat("    ", level)}") }
+            out.push("]")
+        }
+        .Map(map) => {
+            out.push("{")
+            for entry in map.entries {
+                out.push("\n$space")
+                push_debug(mut out, entry.key)
+                out.push(": ")
+                push_pretty(mut out, entry.value, level + 1)
+                out.push(",")
+            }
+            if map.len() > 0 { out.push("\n${std.text.repeat("    ", level)}") }
+            out.push("}")
+        }
+        _ => push_debug(mut out, v)
+    }
+}

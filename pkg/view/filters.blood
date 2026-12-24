@@ -1,0 +1,83 @@
+/// The template language's filters that use other filters and tests, and `join`.
+namespace laravel.view
+
+/// The arguments a filter passes on to another one, for one item.
+priv fn passed_on(args: Args, from: u64, item: Value) -> Args {
+    let given: Args = Args { items: [item.clone()], named: args.named.clone() }
+    for i in from..args.len() { given.items.push(args.item(i)) }
+    given
+}
+
+/// `map("upper")` and `map(attribute="name", default="?")`.
+priv fn map_items(mut r: Render, args: Args) -> Value needs { Runtime } fails { TemplateError } {
+    let items: Vec<Value> = input_items(args)?
+    let mapped: Vec<Value> = Vec.with_capacity(items.len())
+    if args.named.has("attribute") {
+        args.accept(1, ["attribute", "default"])?
+        let attribute: Value = args.option("attribute")
+        let default: Value = args.option("default")
+        for item in items {
+            let found: Value = try {
+                if attribute.as_text() is .Some(path) { path_value(item, path)? } else { item_of(item, attribute)? }
+            } catch { e => {
+                if default.is_undefined() { fail e }
+                .Undefined
+            } }
+            mapped.push(if found.is_undefined() { default.clone() } else { found })
+        }
+        return .List(move mapped)
+    }
+    if args.len() < 2 { fail TemplateError.invalid("filter name is required") }
+    let .Some(name) = args.items[1].as_text() else { fail TemplateError.invalid("filter name must be a string") }
+    let filter: str = name.to_owned()
+    enter(mut r)?
+    for item in items {
+        spend(mut r, 1)?
+        mapped.push(run_filter(mut r, filter, passed_on(args, 2, item))?)
+    }
+    r.depth -= 1
+    .List(move mapped)
+}
+
+/// `select`, `reject`, `selectattr` and `rejectattr`: the items that pass a test, or don't.
+priv fn select_items(mut r: Render, filter: str, args: Args) -> Value needs { Runtime } fails { TemplateError } {
+    let by_attribute: bool = filter.ends_with("attr")
+    let wanted: bool = filter.starts_with("select")
+    let at: u64 = if by_attribute { 2 } else { 1 }
+    let path: str = if by_attribute { args.text(1)? } else { "" }
+    let check: Option<str> = if args.len() > at { .Some(args.text(at)?) } else { .None }
+    let kept: Vec<Value> = []
+    for item in input_items(args)? {
+        spend(mut r, 1)?
+        let v: Value = if by_attribute { path_value(item, path)? } else { item.clone() }
+        let passed: bool = if check is .Some(name) {
+            run_test(mut r, name, passed_on(args, at + 1, v))?
+        } else {
+            v.is_true()
+        }
+        if passed == wanted { kept.push(item.clone()) }
+    }
+    .List(move kept)
+}
+
+/// `join(", ")`. When an item or the separator is markup the result is too, and the rest is
+/// escaped.
+priv fn join_items(args: Args, escape: bool) -> Value fails { TemplateError } {
+    if args.len() > 2 { fail TemplateError.new(.TooManyArguments, "") }
+    let items: Vec<Value> = try { input_items(args)? } catch { e =>
+        fail caused_by(.InvalidOperation, "cannot join value of type ${args.item(0).kind()}", e)
+    }
+    let between: TextInput = if args.len() > 1 { text_input(args, 1)? } else { TextInput { text: "", safe: false } }
+    let markup: bool = escape && between.safe
+    if escape {
+        for item in items { markup = markup || item is .Safe(_) }
+    }
+    let glue: str = if markup { markup_of(between) } else { between.text.clone() }
+    let out: str = ""
+    for i in 0..items.len() {
+        if i > 0 { out.push(glue) }
+        if markup { push_value(mut out, items[i], true)? } else { out.push("${items[i]}") }
+        need_room(out.len())?
+    }
+    if markup { .Safe(move out) } else { .Str(move out) }
+}

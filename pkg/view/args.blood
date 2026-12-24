@@ -1,0 +1,74 @@
+/// The arguments templates give to functions, filters and tests.
+namespace laravel.view
+
+/// Arguments of a call: `route("posts.show", post, page=2)`. A filter's and a test's first
+/// argument is the value it's used on.
+pub struct Args {
+    pub items: Vec<Value> = []
+    pub named: Dict = Dict {}
+}
+
+/// No arguments.
+pub fn Args.new() -> Args { Args {} }
+
+/// How many arguments were given by position.
+pub fn Args.len(a: Args) -> u64 { a.items.len() }
+
+/// An argument by position, or an undefined value when it wasn't given.
+pub fn Args.item(a: Args, i: u64) -> Value {
+    if i < a.items.len() { a.items[i].clone() } else { .Undefined }
+}
+
+/// An argument by position, or by name when it wasn't given that way.
+pub fn Args.either(a: Args, i: u64, name: str) -> Value {
+    if i < a.items.len() { return a.items[i].clone() }
+    a.option(name)
+}
+
+/// An argument by name, or an undefined value when it wasn't given.
+pub fn Args.option(a: Args, name: str) -> Value {
+    if a.named.get_str(name) is .Some(value) { value.to_owned() } else { .Undefined }
+}
+
+/// The text of a required argument.
+pub fn Args.text(a: Args, i: u64) -> str fails { TemplateError } {
+    if i >= a.items.len() { fail TemplateError.new(.MissingArgument, "") }
+    if a.items[i] is .Undefined { fail TemplateError.new(.Undefined, "") }
+    if a.items[i].as_text() is .Some(text) { return text.to_owned() }
+    fail TemplateError.invalid("value is not a string")
+}
+
+/// The whole number of a required argument.
+pub fn Args.int(a: Args, i: u64) -> i64 fails { TemplateError } {
+    if i >= a.items.len() { fail TemplateError.new(.MissingArgument, "") }
+    whole_argument(a.items[i])?
+}
+
+priv fn whole_argument(v: Value) -> i64 fails { TemplateError } {
+    if v is .Undefined { fail TemplateError.new(.Undefined, "") }
+    if v.as_int() is .Some(n) { return n }
+    fail TemplateError.invalid("cannot convert ${v.kind()} to a whole number")
+}
+
+/// Whether a named argument is true, or `default` when it wasn't given.
+pub fn Args.flag(a: Args, name: str, default: bool) -> bool fails { TemplateError } {
+    flag_value(a.option(name), default)?
+}
+
+priv fn flag_value(v: Value, default: bool) -> bool fails { TemplateError } {
+    match v {
+        .Undefined | .Silent | .Null => default
+        .Bool(on) => on
+        _ => fail TemplateError.invalid("cannot convert ${v.kind()} to bool")
+    }
+}
+
+/// Fails when there are more arguments by position than `most`, or one by a name that isn't in
+/// `names`. A function calls it so that a misspelled name is an error.
+pub fn Args.accept(a: Args, most: u64, names: [str]) fails { TemplateError } {
+    if a.items.len() > most { fail TemplateError.new(.TooManyArguments, "") }
+    for entry in a.named.entries {
+        let name: str = "${entry.key}"
+        if !is_one_of(name, names) { fail TemplateError.new(.TooManyArguments, "unknown keyword argument `$name`") }
+    }
+}

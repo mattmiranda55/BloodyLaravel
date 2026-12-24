@@ -1,0 +1,78 @@
+/// The template language's tests, such as `is defined` and `is divisibleby(3)`.
+namespace laravel.view
+
+priv const TEST_NAMES: [str; 40] = [
+    "undefined", "defined", "none", "safe", "escaped", "boolean", "odd", "even", "divisibleby", "number",
+    "integer", "int", "float", "string", "sequence", "iterable", "mapping", "startingwith", "endingwith", "lower",
+    "upper", "sameas", "eq", "equalto", "==", "ne", "!=", "lt", "lessthan", "<",
+    "le", "<=", "gt", "greaterthan", ">", "ge", ">=", "in", "true", "false"
+]
+
+/// Runs a test of the language, or gives `.None` when it isn't one.
+priv fn language_test(name: str, args: Args) -> Option<bool> fails { TemplateError } {
+    if !is_one_of(name, TEST_NAMES) { return .None }
+    let v: Value = args.item(0)
+    let takes_one: bool = is_one_of(name, [
+        "divisibleby", "startingwith", "endingwith", "sameas", "eq", "equalto", "==", "ne", "!=", "lt",
+        "lessthan", "<", "le", "<=", "gt", "greaterthan", ">", "ge", ">=", "in"
+    ])
+    if args.len() > (if takes_one { 2 } else { 1 }) || args.named.len() > 0 { fail TemplateError.new(.TooManyArguments, "") }
+    if args.len() < (if takes_one { 2 } else { 1 }) { fail TemplateError.new(.MissingArgument, "") }
+    let other: Value = args.item(1)
+    .Some(match name {
+        "undefined" => v.is_undefined()
+        "defined" => !v.is_undefined()
+        "none" => v is .Null
+        "safe" | "escaped" => v is .Safe(_)
+        "boolean" => v is .Bool(_)
+        "odd" => v.as_int() is .Some(n) && n % 2 != 0
+        "even" => v.as_int() is .Some(n) && n % 2 == 0
+        "divisibleby" => is_divisible(v, other)
+        "number" => v.kind() == .Number
+        "integer" | "int" => v is .Int(_) | .Exact(_)
+        "float" => v is .Float(_)
+        "string" => v.kind() == .Str
+        "sequence" => v.kind() == .List
+        "iterable" => (try items_of(v)) is .Ok(_)
+        "mapping" => v.kind() == .Map
+        "startingwith" => text_input(args, 0)?.text.starts_with(text_input(args, 1)?.text)
+        "endingwith" => text_input(args, 0)?.text.ends_with(text_input(args, 1)?.text)
+        "lower" => is_in_case(text_input(args, 0)?.text, false)
+        "upper" => is_in_case(text_input(args, 0)?.text, true)
+        "sameas" => is_same(v, other)
+        "eq" | "equalto" | "==" => values_equal(v, other)
+        "ne" | "!=" => !values_equal(v, other)
+        "lt" | "lessthan" | "<" => compare_values(v, other) == .Less
+        "le" | "<=" => compare_values(v, other) != .Greater
+        "gt" | "greaterthan" | ">" => compare_values(v, other) == .Greater
+        "ge" | ">=" => compare_values(v, other) != .Less
+        "in" => {
+            need_defined(other)?
+            contains_value(other, v) ?? false
+        }
+        "true" => v is .Bool(on) && on
+        _ => v is .Bool(on) && !on
+    })
+}
+
+priv fn is_divisible(v: Value, by: Value) -> bool {
+    if whole(v) is .Some(n) && whole(by) is .Some(d) { return d == -1 || (d != 0 && n % d == 0) }
+    if v.as_float() is .Some(x) && by.as_float() is .Some(d) { return d != 0.0 && remainder(x, d) == 0.0 }
+    false
+}
+
+/// Whether every character is a letter of this case.
+priv fn is_in_case(text: str, upper: bool) -> bool {
+    for c in characters(text) {
+        let small: str = std.text.lower(c)
+        let large: str = std.text.upper(c)
+        if small == large || c != (if upper { large } else { small }) { return false }
+    }
+    true
+}
+
+/// Whether two values are the same one. Lists and maps never are, since each use is a copy.
+priv fn is_same(a: Value, b: Value) -> bool {
+    if a is .List(_) | .Map(_) || b is .List(_) | .Map(_) { return false }
+    a.kind() == b.kind() && (a is .Float(_)) == (b is .Float(_)) && values_equal(a, b)
+}

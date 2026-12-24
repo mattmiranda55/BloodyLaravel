@@ -35,6 +35,8 @@ pub enum Object {
     Namespace(u64)
     /// An imported template: its macros and variables, and what it printed.
     Module { exports: Dict, markup: str }
+    /// A group that the `groupby` filter makes: what its items have in common, and the items.
+    Group(Vec<Value>)
     /// A function, such as `url`, when it's used as a value.
     Function(str)
 }
@@ -169,6 +171,7 @@ pub fn Value.kind(v: Value) -> Kind {
         .Attributes(_) => .Object
         .Object(object) => match object {
             .Loop(_) | .Namespace(_) | .Module { .. } => .Map
+            .Group(_) => .List
             .Macro { .. } | .Function(_) => .Object
         }
     }
@@ -229,7 +232,11 @@ pub fn Value.length(v: Value) -> Option<u64> {
         .Str(text) | .Safe(text) => .Some(count_chars(text))
         .List(items) => .Some(items.len())
         .Map(map) => .Some(map.len())
-        .Object(object) => if object is .Module { exports, .. } { .Some(exports.len()) } else { .None }
+        .Object(object) => match object {
+            .Module { exports, .. } => .Some(exports.len())
+            .Group(parts) => .Some(parts.len())
+            _ => .None
+        }
         _ => .None
     }
 }

@@ -1,0 +1,349 @@
+/// Calls in templates: functions, macros, `loop` and the methods of what the engine makes.
+namespace laravel.view
+
+/// Calls what a `Call` part names. `caller` is the body of a `call` block.
+priv fn call_node(mut r: Render, i: u32, caller: Option<Value>) -> Value needs { Runtime } fails { TemplateError } {
+    let .Call { callee, args } = node_at(running(r), i) else { return evaluate(mut r, i)? }
+    let made: Value = match node_at(running(r), callee) {
+        .Attribute { base, name } => call_attribute(mut r, base, name, args, caller)?
+        .Variable(name) => call_name(mut r, callee, name, args, caller)?
+        _ => {
+            let found: Value = evaluate(mut r, callee)?
+            call_value(mut r, found, call_args(mut r, args, caller)?)?
+        }
+    }
+    kept(mut r, move made)?
+}
+
+/// Calls `base.name(..)`, where `self.name()` is a block.
+priv fn call_attribute(mut r: Render, base: u32, name: u32, args: Run, caller: Option<Value>) -> Value
+    needs { Runtime } fails { TemplateError }
+{
+    let method: str = name_at(running(r), name)
+    if node_at(running(r), base) is .Variable(owner) && name_at(running(r), owner) == "self" && !(look(r, base) is .Ok(_)) {
+        let outer: str = start_capture(mut r)
+        run_block(mut r, method)?
+        return end_capture(mut r, move outer)?
+    }
+    let holder: Value = evaluate(mut r, base)?
+    call_method(mut r, holder, method, call_args(mut r, args, caller)?)?
+}
+
+/// Calls `name(..)`: a macro, `super`, `loop` or a function.
+priv fn call_name(mut r: Render, callee: u32, name: u32, args: Run, caller: Option<Value>) -> Value
+    needs { Runtime } fails { TemplateError }
+{
+    let given: Args = call_args(mut r, args, caller)?
+    let label: str = name_at(running(r), name)
+    if label == "super" {
+        if given.len() > 0 || given.named.len() > 0 { fail TemplateError.invalid("super() takes no arguments") }
+        return run_super(mut r)?
+    }
+    let found: Value = variable(r, label)
+    if found is .Undefined && !(look(r, callee) is .Ok(_)) {
+        // It may be a function of the application, which only a call finds...
+        if Runtime.call(label, given)? is .Some(value) { return value }
+        fail TemplateError.new(.UnknownFunction, "$label is unknown")
+    }
+    if !is_callable(found) && (is_language_function(label) || Runtime.has_function(label)) {
+        fail TemplateError.new(.Failed, "`$label` is view data here, which hides the `$label()` helper: rename the data")
+    }
+    call_value(mut r, found, given)?
+}
+
+priv fn call_args(mut r: Render, args: Run, caller: Option<Value>) -> Args needs { Runtime } fails { TemplateError } {
+    let given: Args = evaluate_args(mut r, args, .None)?
+    if caller is .Some(body) { given.named.set("caller", body.clone()) }
+    given
+}
+
+priv fn is_callable(v: Value) -> bool { v is .Object(.Macro { .. }) | .Object(.Function(_)) | .Object(.Loop(_)) }
+
+/// Calls a value: a macro, a function or `loop`.
+priv fn call_value(mut r: Render, v: Value, args: Args) -> Value needs { Runtime } fails { TemplateError } {
+    match v {
+        .Object(.Macro { id, .. }) => call_macro(mut r, id, args)?
+        .Object(.Loop(info)) => {
+            if args.len() != 1 { fail TemplateError.invalid("loop() takes one argument") }
+            loop_again(mut r, info, args.items[0])?
+        }
+        .Object(.Function(name)) => {
+            if call_language_function(mut r, name, args)? is .Some(value) { return value }
+            if Runtime.call(name, args)? is .Some(value) { return value }
+            fail TemplateError.new(.UnknownFunction, "$name is unknown")
+        }
+        _ => fail TemplateError.invalid("value of type ${v.kind()} is not callable")
+    }
+}
+
+/// Calls `holder.method(..)`.
+priv fn call_method(mut r: Render, holder: Value, method: str, args: Args) -> Value
+    needs { Runtime } fails { TemplateError }
+{
+    if holder is .Undefined { fail TemplateError.new(.Undefined, "") }
+    if holder is .Object(.Loop(info)) {
+        if method == "cycle" {
+            if args.len() == 0 { return .Undefined }
+            return args.items[info.index0 % args.len()].clone()
+        }
+        if method == "changed" { return .Bool(loop_changed(mut r, info, args)) }
+    }
+    if holder is .Map(_) | .Object(_) {
+        let found: Value = attribute_of(r, holder, method)?
+        if !found.is_undefined() { return call_value(mut r, found, args)? }
+    }
+    fail TemplateError.new(.UnknownMethod, "${holder.kind()} has no method named $method")
+}
+
+/// The functions that are part of the template language.
+priv fn is_language_function(name: str) -> bool {
+    is_one_of(name, ["range", "dict", "debug", "namespace"])
+}
+
+priv fn call_language_function(mut r: Render, name: str, args: Args) -> Option<Value> fails { TemplateError } {
+    match name {
+        "namespace" => {
+            if args.len() > 1 { fail TemplateError.new(.TooManyArguments, "") }
+            let values: Dict = args.named.clone()
+            if args.len() > 0 {
+                let .Map(map) = args.items[0] else {
+                    fail TemplateError.invalid("expected object or keyword arguments, got ${args.items[0].kind()}")
+                }
+                for entry in map.entries { values.insert(entry.key.clone(), entry.value.clone()) }
+            }
+            r.namespaces.push(move values)
+            .Some(.Object(.Namespace(r.namespaces.len() - 1)))
+        }
+        _ => .None
+    }
+}
+
+/// Makes a macro's value, with the names it can read from here.
+priv fn declare_macro(mut r: Render, decl: u32) -> Value {
+    let top: u64 = r.frames.len() - 1
+    let reads: Vec<u32> = running(r).macros[decl.to_u64()].reads.clone()
+    if reads.len() > 0 {
+        let closure: u64 = r.frames[top].closure ?? r.closures.len()
+        if closure == r.closures.len() {
+            r.closures.push(Dict {})
+            r.frames[top].closure = .Some(closure)
+        }
+        for read in reads {
+            let name: str = name_at(running(r), read)
+            if name == "caller" || r.closures[closure].has(name) || r.root.has(name) && !is_local(r, name) { continue }
+            let found: Option<Value> = if find_variable(r, name) is .Ok(value) { .Some(value.to_owned()) } else { .None }
+            if found is .Some(value) {
+                r.closures[closure].set(name, move value)
+            } else if name == "loop" && running_loop(r) is .Some(info) {
+                r.closures[closure].set(name, .Object(.Loop(info)))
+            }
+        }
+    }
+    let name: str = running(r).macros[decl.to_u64()].name.clone()
+    r.macros.push(MacroValue { template: r.at, decl, closure: r.frames[top].closure })
+    .Object(.Macro { id: r.macros.len() - 1, name: move name })
+}
+
+/// Whether a name is set in the template, rather than in the view's data.
+priv fn is_local(r: Render, name: str) -> bool {
+    let i: u64 = r.frames.len()
+    while i > 0 {
+        i -= 1
+        if r.frames[i].locals.has(name) { return true }
+        if r.frames[i].enclosed is .Some(closure) && r.closures[closure].has(name) { return true }
+        if r.frames[i].barrier { return false }
+    }
+    false
+}
+
+/// Calls a macro, and gives what it prints.
+priv fn call_macro(mut r: Render, id: u64, args: Args) -> Value needs { Runtime } fails { TemplateError } {
+    let template: u64 = r.macros[id].template
+    let place: u64 = r.macros[id].decl.to_u64()
+    let params: Vec<u32> = r.templates[template].macros[place].params.clone()
+    let defaults: Vec<u32> = r.templates[template].macros[place].defaults.clone()
+    let body: Run = r.templates[template].macros[place].body
+    if args.len() > params.len() { fail TemplateError.new(.TooManyArguments, "") }
+    let locals: Dict = Dict {}
+    let used: u64 = 0
+    for k in 0..params.len() {
+        let name: str = name_at(r.templates[template], params[k])
+        let named: Value = args.option(name)
+        let by_name: bool = args.named.has(name)
+        if by_name { used += 1 }
+        if by_name && k < args.len() { fail TemplateError.new(.TooManyArguments, "duplicate argument `$name`") }
+        locals.set(name, if by_name { named } else { args.item(k) })
+    }
+    let has_caller: bool = reads_name(r.templates[template], r.templates[template].macros[place], "caller")
+    if has_caller {
+        if args.named.has("caller") { used += 1 }
+        locals.set("caller", args.option("caller"))
+    }
+    if used < args.named.len() {
+        for entry in args.named.entries {
+            let name: str = "${entry.key}"
+            if !locals.has(name) || name == "caller" && !has_caller {
+                fail TemplateError.new(.TooManyArguments, "unknown keyword argument `$name`")
+            }
+        }
+    }
+    enter_call(mut r)?
+    let outer: str = start_capture(mut r)
+    let here: u64 = std.mem.replace(mut r.at, template)
+    let block: Option<u64> = std.mem.replace(mut r.block, .None)
+    let parent: Option<u64> = std.mem.replace(mut r.parent, .None)
+    r.frames.push(Frame { locals: move locals, enclosed: r.macros[id].closure, barrier: true })
+    let first: u64 = params.len() - defaults.len()
+    for k in first..params.len() {
+        let name: str = name_at(running(r), params[k])
+        let given: bool = if find_variable(r, name) is .Ok(value) { !value.is_undefined() } else { false }
+        if given { continue }
+        let default: Value = evaluate(mut r, defaults[k - first])?
+        store(mut r, name, move default)?
+    }
+    run_all(mut r, body)?
+    let _ = r.frames.try_pop()
+    r.parent = parent
+    r.block = block
+    r.at = here
+    r.calls -= 1
+    end_capture(mut r, move outer)?
+}
+
+/// Runs a `for`.
+priv fn run_for(mut r: Render, node: u32, over: Loop) needs { Runtime } fails { TemplateError } {
+    let items: Vec<Value> = loop_items(mut r, over)?
+    let depth: u64 = 0
+    if r.loops.len() > 0 {
+        let outer: view LoopState = r.loops[r.loops.len() - 1]
+        if outer.recursive { depth = outer.depth0 + 1 }
+    }
+    run_loop(mut r, node, move items, depth)?
+}
+
+/// The items a `for` goes over, without the ones its `if` leaves out.
+priv fn loop_items(mut r: Render, over: Loop) -> Vec<Value> needs { Runtime } fails { TemplateError } {
+    let seen: bool = false
+    let items: Vec<Value> = []
+    if look(r, over.items) is .Ok(value) {
+        if !(value is .Object(_)) {
+            items = items_of(value)?
+            seen = true
+        }
+    }
+    if !seen { items = iterated(r, evaluate(mut r, over.items)?)? }
+    kept_items(mut r, over, move items)?
+}
+
+/// What a `for` goes over in a value, which may be a namespace.
+priv fn iterated(r: Render, v: Value) -> Vec<Value> fails { TemplateError } {
+    if v is .Object(.Namespace(id)) { return dict_keys(r.namespaces[id]) }
+    items_of(v)?
+}
+
+priv fn kept_items(mut r: Render, over: Loop, move items: Vec<Value>) -> Vec<Value>
+    needs { Runtime } fails { TemplateError }
+{
+    if over.filter == NO_NODE { return items }
+    let kept: Vec<Value> = []
+    r.frames.push(Frame {})
+    let top: u64 = r.frames.len() - 1
+    for item in move items {
+        r.frames[top].locals = Dict {}
+        assign(mut r, over.target, item.clone())?
+        if holds(mut r, over.filter)? { kept.push(move item) }
+    }
+    let _ = r.frames.try_pop()
+    kept
+}
+
+/// Runs the body of a `for` for each item, or its `else` when there are none.
+priv fn run_loop(mut r: Render, node: u32, move items: Vec<Value>, depth0: u64)
+    needs { Runtime } fails { TemplateError }
+{
+    let .For { over, body, otherwise } = node_at(running(r), node) else { return }
+    let count: u64 = items.len()
+    if count == 0 {
+        run_all(mut r, otherwise)?
+        return
+    }
+    r.loop_ids += 1
+    let id: u64 = r.loop_ids
+    r.loops.push(LoopState { id, template: r.at, node, recursive: over.recursive, depth0, items: move items })
+    r.frames.push(Frame { loop_id: id })
+    let at: u64 = r.loops.len() - 1
+    let top: u64 = r.frames.len() - 1
+    for k in 0..count {
+        r.loops[at].index0 = k
+        r.frames[top].locals = Dict {}
+        spend(mut r, 1)?
+        let item: Value = r.loops[at].items[k].clone()
+        assign(mut r, over.target, move item)?
+        if run_all(mut r, body)? == .Break { break }
+    }
+    let _ = r.frames.try_pop()
+    let _ = r.loops.try_pop()
+}
+
+/// Runs a recursive loop again with other items, and gives what it prints.
+priv fn loop_again(mut r: Render, info: LoopInfo, v: Value) -> Value needs { Runtime } fails { TemplateError } {
+    let .Some(at) = loop_index(r, info.id) else { fail TemplateError.invalid("cannot recurse outside of recursive loop") }
+    if !r.loops[at].recursive { fail TemplateError.invalid("cannot recurse outside of recursive loop") }
+    let node: u32 = r.loops[at].node
+    let depth: u64 = r.loops[at].depth0 + 1
+    let items: Vec<Value> = try { iterated(r, v)? } catch { e => {
+        fail caused_by(.InvalidOperation, "cannot recurse because of non-iterable value", e)
+    } }
+    let here: u64 = std.mem.replace(mut r.at, r.loops[at].template)
+    let .For { over, .. } = node_at(running(r), node) else { return .Undefined }
+    enter_call(mut r)?
+    items = kept_items(mut r, over, move items)?
+    let outer: str = start_capture(mut r)
+    run_loop(mut r, node, move items, depth)?
+    r.calls -= 1
+    r.at = here
+    end_capture(mut r, move outer)?
+}
+
+priv fn loop_index(r: Render, id: u64) -> Option<u64> {
+    for i in 0..r.loops.len() {
+        if r.loops[i].id == id { return .Some(i) }
+    }
+    .None
+}
+
+/// The value of `loop.name`.
+priv fn loop_item(r: Render, info: LoopInfo, name: str) -> Value {
+    let left: u64 = info.length - std.num.min(info.index0, info.length)
+    match name {
+        "index" => .Int(info.index0.to_i64() + 1)
+        "index0" => .Int(info.index0.to_i64())
+        "length" => .Int(info.length.to_i64())
+        "revindex" => .Int(left.to_i64())
+        "revindex0" => .Int(std.num.max(left.to_i64() - 1, 0))
+        "first" => .Bool(info.index0 == 0)
+        "last" => .Bool(left <= 1)
+        "depth" => .Int(info.depth0.to_i64() + 1)
+        "depth0" => .Int(info.depth0.to_i64())
+        "previtem" => if info.index0 == 0 { .Undefined } else { loop_neighbour(r, info.id, info.index0 - 1) }
+        "nextitem" => loop_neighbour(r, info.id, info.index0 + 1)
+        _ => .Undefined
+    }
+}
+
+priv fn loop_neighbour(r: Render, id: u64, at: u64) -> Value {
+    let .Some(i) = loop_index(r, id) else { return .Undefined }
+    if at < r.loops[i].items.len() { r.loops[i].items[at].clone() } else { .Undefined }
+}
+
+/// Whether `loop.changed` is given something else than the last time.
+priv fn loop_changed(mut r: Render, info: LoopInfo, args: Args) -> bool {
+    let .Some(i) = loop_index(r, info.id) else { return true }
+    let same: bool = if r.loops[i].changed is .Some(last) {
+        values_equal(.List(last.clone()), .List(args.items.clone()))
+    } else {
+        false
+    }
+    r.loops[i].changed = .Some(args.items.clone())
+    !same
+}

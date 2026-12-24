@@ -1,0 +1,216 @@
+namespace laravel.view
+
+/// Templates by name, and a few functions, filters and tests of an application.
+priv layer Runtime.Pages(pages: Dict): Runtime {
+    fn call(name: str, args: Args) -> Option<Value> fails { TemplateError } {
+        if name == "greet" { return .Some(.Str("Hi, ${args.text(0)?}!")) }
+        .None
+    }
+
+    fn filter(name: str, args: Args) -> Option<Value> fails { TemplateError } {
+        if name == "shout" { return .Some(.Str("${args.item(0)}!")) }
+        .None
+    }
+
+    fn check(name: str, args: Args) -> Option<bool> fails { TemplateError } {
+        if name == "big" { .Some(args.int(0)? > 99) } else { .None }
+    }
+
+    fn has_function(name: str) -> bool { name == "greet" }
+
+    fn find(name: str) -> Template fails { TemplateError } {
+        let .Some(source) = pages.get_str(name) else {
+            fail TemplateError.new(.TemplateNotFound, "template \"$name\" does not exist")
+        }
+        Template.parse(name, "$name.html", "$source")?
+    }
+}
+
+/// Renders the template `page` of some JSON templates, or gives the error.
+priv fn rendered_pages(pages: str, data: str) -> str {
+    try {
+        let .Map(sources) = Value.parse(pages)? else { return "pages must be a map" }
+        let .Map(values) = Value.parse(data)? else { return "data must be a map" }
+        provide { Runtime.Pages(sources) } { render_template(Runtime.find("page")?, values, true)? }
+    } catch { e => shown_error(e) }
+}
+
+/// An error with what caused it.
+priv fn shown_error(e: TemplateError) -> str {
+    let out: str = "$e"
+    for cause in e.causes { out.push(" <- $cause") }
+    out
+}
+
+/// Renders a template with JSON data, or gives the error.
+priv fn rendered(source: str, data: str = "{}") -> str {
+    let pages: Dict = Dict.new()
+    pages.set("page", .Str(source.clone()))
+    rendered_pages(std.json.encode(Value.Map(move pages).to_json()), data)
+}
+
+test "values are escaped, and markup isn't" {
+    let data = "{\"name\": \"<b>'Al' & \\\"Bo\\\"</b>\", \"on\": true, \"none\": null, \"list\": [\"<\", 1.5, null, true]}"
+    assert rendered("Hi {{ name }}!", data) == "Hi &lt;b&gt;&#039;Al&#039; &amp; &quot;Bo&quot;&lt;/b&gt;!"
+    assert rendered("{{ name|safe }}", data) == "<b>'Al' & \"Bo\"</b>"
+    assert rendered("{{ on }}|{{ none }}|{{ 1 + 1 }}|{{ 1.0 }}", data) == "true||2|1.0"
+    assert rendered("{{ list }}", data) == "[&quot;&lt;&quot;, 1.5, None, True]"
+    assert rendered("{% autoescape false %}{{ name }}{% endautoescape %}{{ '<' }}", data) == "<b>'Al' & \"Bo\"</b>&lt;"
+    assert rendered("{% autoescape 'none' %}{{ '<' }}{% endautoescape %}{% autoescape 'html' %}{{ '<' }}{% endautoescape %}") == "<&lt;"
+}
+
+test "undefined data is an error to print, and false in a condition" {
+    assert rendered("{{ missing }}") == "undefined value (page.html:1)"
+    assert rendered("\n{{ a.b }}", "{\"a\": {}}") == "undefined value (page.html:2)"
+    assert rendered("{{ a.b.c }}", "{\"a\": {}}") == "undefined value (page.html:1)"
+    assert rendered("{% if missing %}a{% else %}b{% endif %}") == "b"
+    assert rendered("{% for x in missing %}{% endfor %}") == "undefined value (page.html:1)"
+    assert rendered("{{ missing == 1 }}") == "undefined value (page.html:1)"
+    assert rendered("{{ missing is defined }}|{{ missing is undefined }}|{{ missing|default('x') }}") == "false|true|x"
+    assert rendered("[{{ 'a' if false }}]") == "[]"
+    assert rendered("{{ not missing }}") == "true"
+}
+
+test "expressions" {
+    assert rendered("{{ 1 + 2 * 3 }}|{{ 7 // 2 }}|{{ 7 % 4 }}|{{ 2 ** 8 }}|{{ 7 / 2 }}|{{ -3 }}") == "7|3|3|256|3.5|-3"
+    assert rendered("{{ 1 < 2 < 3 }}|{{ 1 < 3 < 2 }}|{{ 'a' in ['a'] }}|{{ 'k' not in {'k': 1} }}") == "true|false|true|false"
+    assert rendered("{{ 'a' ~ 1 ~ true }}|{{ 'a' or 'b' }}|{{ 0 and 1 }}|{{ 'x' if 1 > 2 else 'y' }}") == "a1True|a|0|y"
+    assert rendered("{{ [1, 2, 3][1] }}|{{ [1, 2, 3][-1] }}|{{ 'abc'[1:] }}|{{ [1, 2, 3][::-1] }}|{{ {'a': {'b': 5}}.a.b }}") == "2|3|bc|[3, 2, 1]|5"
+    assert rendered("{{ user['name'] }}|{{ user.tags.1 }}|{{ user.tags[0] }}", "{\"user\": {\"name\": \"Al\", \"tags\": [\"x\", \"y\"]}}") == "Al|y|x"
+    assert rendered("{{ count + 1 }}|{{ nested.amount * 2 }}|{{ values[0] + 1 }}|{{ precise }}", r#"{"count": 404, "nested": {"amount": 12.0}, "values": [2.5], "precise": "12345678901234567890.1234567890"}"#) == "405|24.0|3.5|12345678901234567890.1234567890"
+}
+
+test "loops" {
+    assert rendered("{% for x in [1, 2, 3] %}{{ loop.index }}/{{ loop.length }}:{{ x }}{% if not loop.last %}, {% endif %}{% endfor %}") == "1/3:1, 2/3:2, 3/3:3"
+    assert rendered("{% for x in [] %}a{% else %}none{% endfor %}") == "none"
+    assert rendered("{% for k, v in {'a': 1, 'b': 2}|items %}{{ k }}={{ v }};{% endfor %}{% for k in {'a': 1} %}{{ k }}{% endfor %}") == "a=1;b=2;a"
+    assert rendered("{% for x in [1, 2, 3, 4] if x is even %}{{ loop.index0 }}{{ x }} {% endfor %}") == "02 14 "
+    assert rendered("{% for x in [1, 2, 3] %}{% if x == 2 %}{% continue %}{% endif %}{{ x }}{% endfor %}") == "13"
+    assert rendered("{% for x in [1, 2, 3] %}{% if x == 2 %}{% break %}{% endif %}{{ x }}{% endfor %}") == "1"
+    assert rendered("{% for x in 'ab' %}{{ loop.cycle('odd', 'even') }}{{ loop.previtem|default('-') }}{{ loop.nextitem|default('-') }} {% endfor %}") == "odd-b evena- "
+    assert rendered("{% for x in [1, 1, 2] %}{{ loop.changed(x) }} {% endfor %}") == "true false true "
+    assert rendered("{% for x in [1, 2] %}{{ loop.revindex }}{{ loop.revindex0 }}{{ loop.first }}{{ loop.depth }} {% endfor %}") == "21true1 10false1 "
+    assert rendered("{% for x in 5 %}{% endfor %}") == "invalid operation: number is not iterable (page.html:1)"
+}
+
+test "recursive loops" {
+    let data = r#"{"menu": [{"t": "a", "in": [{"t": "b", "in": []}, {"t": "c", "in": []}]}, {"t": "d", "in": []}]}"#
+    let source = "{% for m in menu recursive %}<li>{{ loop.depth }}{{ m.t }}{% if m.in %}<ul>{{ loop(m.in) }}</ul>{% endif %}</li>{% endfor %}"
+    assert rendered(source, data) == "<li>1a<ul><li>2b</li><li>2c</li></ul></li><li>1d</li>"
+    assert rendered("{% for x in [1] %}{{ loop([2]) }}{% endfor %}") == "invalid operation: cannot recurse outside of recursive loop (page.html:1)"
+    assert rendered("{% for x in [1] recursive %}{{ loop([1]) }}{% endfor %}") == "invalid operation: recursion limit exceeded (page.html:1)"
+}
+
+test "names that are set" {
+    assert rendered("{% set a = 1 %}{% set b, c = 2, 3 %}{{ a }}{{ b }}{{ c }}") == "123"
+    assert rendered("{% set a = 1 %}{% for x in [1, 2] %}{% set a = a + x %}{{ a }}{% endfor %}{{ a }}") == "231"
+    assert rendered("{% set ns = namespace(n=0) %}{% for x in [1, 2] %}{% set ns.n = ns.n + x %}{% endfor %}{{ ns.n }}") == "3"
+    assert rendered("{% set html %}<b>{{ '<' }}</b>{% endset %}{{ html }}") == "<b>&lt;</b>"
+    assert rendered("{% set a | upper %}x{% endset %}{{ a }}") == "X"
+    assert rendered("{% with a = 1, b = a + 1 %}{{ a }}{{ b }}{% endwith %}{{ a is defined }}") == "12false"
+    assert rendered("{% set a, b = [1] %}") == "cannot unpack: sequence of wrong length (expected 2, got 1) (page.html:1)"
+    assert rendered("{% set a = 1 %}{% set a.b = 1 %}") == "invalid operation: can only assign to namespaces, not number (page.html:1)"
+}
+
+test "macros and call blocks" {
+    assert rendered("{% macro f(a, b='x') %}<i>{{ a }}{{ b }}</i>{% endmacro %}{{ f('<') }}{{ f(1, b=2) }}{{ f(b=1, a=2) }}") == "<i>&lt;x</i><i>12</i><i>21</i>"
+    assert rendered("{% macro box() %}[{{ caller() }}]{% endmacro %}{% call box() %}in{% endcall %}") == "[in]"
+    assert rendered("{% macro each(xs) %}{% for x in xs %}{{ caller(x) }},{% endfor %}{% endmacro %}{% call(n) each([1, 2]) %}<{{ n }}>{% endcall %}") == "<1>,<2>,"
+    assert rendered("{% macro down(n) %}{{ n }}{% if n > 0 %}{{ down(n - 1) }}{% endif %}{% endmacro %}{{ down(3) }}") == "3210"
+    assert rendered("{% macro f() %}{{ f() }}{% endmacro %}{{ f() }}") == "invalid operation: recursion limit exceeded (page.html:1)"
+    assert rendered("{% macro f(a) %}{% endmacro %}{{ f(1, 2) }}") == "too many arguments (page.html:1)"
+    assert rendered("{% macro f(a) %}{% endmacro %}{{ f(1, a=2) }}") == "too many arguments: duplicate argument `a` (page.html:1)"
+    assert rendered("{% macro f(a) %}{% endmacro %}{{ f(b=2) }}") == "too many arguments: unknown keyword argument `b` (page.html:1)"
+    assert rendered("{% macro f(a) %}{{ a }}{% endmacro %}{{ f() }}") == "undefined value (page.html:1)"
+}
+
+test "macros read what's set where they're declared, and the view's data" {
+    assert rendered("{% set x = 1 %}{% macro f() %}{{ x }}{{ y }}{% endmacro %}{% set x = 2 %}{{ f() }}", "{\"y\": 5}") == "25"
+    assert rendered("{% macro f() %}{{ z is defined }}{% endmacro %}{% for z in [1] %}{{ f() }}{% endfor %}") == "false"
+    assert rendered("{% macro f() %}{{ loop is defined }}{% endmacro %}{% for z in [1] %}{{ f() }}{% endfor %}") == "false"
+}
+
+test "layouts and blocks" {
+    let pages = r#"{
+        "page": "{% extends 'layouts.app' %}dropped{% set title = 'T' %}{% block body %}page {{ title }} {{ super() }}{% endblock %}",
+        "layouts.app": "<h1>{% block head %}{{ title }}{% endblock %}</h1>{% block body %}base{% endblock %}{{ self.head() }}"
+    }"#
+    assert rendered_pages(pages, "{}") == "<h1>T</h1>page T baseT"
+    let three = r#"{
+        "page": "{% extends 'b' %}{% block x %}1{{ super() }}{% endblock %}",
+        "b": "{% extends 'c' %}{% block x %}2{{ super() }}{% endblock %}",
+        "c": "[{% block x %}3{% endblock %}]"
+    }"#
+    assert rendered_pages(three, "{}") == "[123]"
+    assert rendered("{% extends 'page' %}") == "invalid operation: cycle in template inheritance. \"page\" was referenced more than once (page.html:1)"
+    assert rendered("{% extends 'gone' %}") == "template not found: template \"gone\" does not exist (page.html:1)"
+    assert rendered("{{ super() }}") == "invalid operation: cannot super outside of block (page.html:1)"
+    assert rendered("{% block a %}{{ super() }}{% endblock %}") == "invalid operation: no parent block exists (page.html:1)"
+    assert rendered("{% block a required %}{% endblock %}") == "invalid operation: Required block 'a' not found (page.html:1)"
+}
+
+test "errors name the file they're in" {
+    let pages = r#"{
+        "page": "{% extends 'app' %}\n{% block body %}\n{{ oops }}{% endblock %}",
+        "app": "\n\n\n\n{% block body %}{% endblock %}"
+    }"#
+    assert rendered_pages(pages, "{}") == "undefined value (page.html:3)"
+    let layout = r#"{"page": "{% extends 'app' %}", "app": "\n\n{{ oops }}"}"#
+    assert rendered_pages(layout, "{}") == "undefined value (app.html:3)"
+    let include = r#"{"page": "\n{% include 'part' %}", "part": "\n\n{{ oops }}"}"#
+    assert rendered_pages(include, "{}") == "could not render include: error in \"part\" (page.html:2) <- undefined value (part.html:3)"
+}
+
+test "includes and imports" {
+    let pages = r#"{
+        "page": "{% set a = 1 %}{% include 'part' %}|{% include ['no', 'part'] %}|{% include 'no' ignore missing %}|{% import 'forms' as f %}{{ f.field('x') }}{{ f.size }}|{% from 'forms' import field as g, size %}{{ g('y') }}{{ size }}",
+        "part": "part{{ a }}",
+        "forms": "ignored{% macro field(n) %}<input name='{{ n }}' {{ size }}>{% endmacro %}{% set size = 3 %}"
+    }"#
+    assert rendered_pages(pages, "{}") == "part1|part1||<input name='x' 3>3|<input name='y' 3>3"
+    assert rendered("{% include 'no' %}") == "template not found: tried to include non-existing template \"no\" (page.html:1)"
+    assert rendered("{% include ['no', 'nope'] %}") == "template not found: tried to include one of multiple templates, none of which existed [\"no\", \"nope\"] (page.html:1)"
+    assert rendered("{% include 5 %}") == "invalid operation: template name was not a string (page.html:1)"
+    assert rendered("{% include 'page' %}").contains("recursion limit exceeded")
+}
+
+test "functions, filters and tests of the application" {
+    assert rendered("{{ greet('Al') }}|{{ 'a'|shout }}|{{ 100 is big }}|{{ ['a', 'b']|map('shout')|join('-') }}") == "Hi, Al!|a!|true|a!-b!"
+    assert rendered("{{ nope() }}") == "unknown function: nope is unknown (page.html:1)"
+    assert rendered("{{ 1|nope }}") == "unknown filter: filter nope is unknown (page.html:1)"
+    assert rendered("{{ 1 is nope }}") == "unknown test: test nope is unknown (page.html:1)"
+    assert rendered("{{ greet(1) }}") == "invalid operation: value is not a string (page.html:1)"
+    assert rendered("{{ greet('a') }}", "{\"greet\": 1}") == "`greet` is view data here, which hides the `greet()` helper: rename the data (page.html:1)"
+    assert rendered("{{ x() }}", "{\"x\": 1}") == "invalid operation: value of type number is not callable (page.html:1)"
+    assert rendered("{{ 'a'.upper() }}") == "unknown method: string has no method named upper (page.html:1)"
+}
+
+test "filter blocks and white space" {
+    assert rendered("{% filter upper %}a{{ 'b' }}<{% endfilter %}") == "AB<"
+    assert rendered("a  {%- if true -%}  b  {%- endif %}  c") == "ab  c"
+    assert rendered("{% raw %}{{ x }}{% endraw %}{# gone #}!") == "{{ x }}!"
+}
+
+test "a template can't run forever or fill the memory" {
+    let nested = "{% for a in xs %}{% for b in xs %}{% for c in xs %}{% for d in xs %}{% endfor %}{% endfor %}{% endfor %}{% endfor %}"
+    let xs = "{\"xs\": [${std.text.repeat("1,", 199)}1]}"
+    assert rendered(nested, xs).starts_with("the template does too much: it takes more than")
+    assert rendered("{% set ns = namespace(a='xxxxxxxx') %}{% for x in xs %}{% set ns.a = ns.a ~ ns.a %}{% endfor %}", xs).starts_with("the template does too much")
+    assert rendered("{% set ns = namespace(a=[1]) %}{% for x in xs %}{% set ns.a = [ns.a, ns.a] %}{% endfor %}", xs).starts_with("the template does too much")
+    assert rendered("{% set ns = namespace(a=[1]) %}{% for x in xs %}{% set ns.a = [ns.a] %}{% endfor %}", xs).starts_with("the template does too much: a value is nested too deeply")
+}
+
+test "long chains of operators and filters fit on the stack" {
+    assert rendered("{{ 1${std.text.repeat(" + 1", 5000)} }}") == "5001"
+    assert rendered("{{ 1${std.text.repeat(" and 1", 5000)} }}") == "1"
+    assert rendered("{{ 1${std.text.repeat("|abs", 5000)} }}") == "invalid operation: recursion limit exceeded (page.html:1)"
+}
+
+test "the deepest a template can nest fits on the stack" {
+    let parts = "${std.text.repeat("{% if true %}{% filter upper %}", 60)}{{ f() }}${std.text.repeat("{% endfilter %}{% endif %}", 60)}"
+    assert rendered("{% macro f() %}$parts{% endmacro %}{{ f() }}") == "invalid operation: recursion limit exceeded (page.html:1)"
+    let calls = "${std.text.repeat("[f(", 30)}1${std.text.repeat(")]", 30)}"
+    assert rendered("{% macro f(a) %}{{ f($calls) }}{% endmacro %}{{ f(1) }}") == "invalid operation: recursion limit exceeded (page.html:1)"
+    let items = "${std.text.repeat("x[[", 20)}0${std.text.repeat("][0]]", 20)}"
+    assert rendered("{% macro f(x) %}{{ [f(x)][$items] }}{% endmacro %}{{ f([0]) }}") == "invalid operation: recursion limit exceeded (page.html:1)"
+}

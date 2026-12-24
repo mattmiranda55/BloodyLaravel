@@ -247,6 +247,7 @@ priv fn items_of(v: Value) -> Vec<Value> fails { TemplateError } {
         }
         .Object(object) => {
             if object is .Module { exports, .. } { return dict_keys(exports) }
+            if object is .Group(parts) { return parts.clone() }
             fail TemplateError.invalid("${v.kind()} is not iterable")
         }
         _ => fail TemplateError.invalid("${v.kind()} is not iterable")
@@ -267,7 +268,9 @@ priv fn item_of(v: Value, key: Value) -> Value fails { TemplateError } {
         .Map(map) => map.item(key)
         .Object(object) => {
             if object is .Module { exports, .. } { return exports.item(key) }
-            .Undefined
+            let .Group(parts) = object else { return .Undefined }
+            let .Some(at) = position(key, parts.len()) else { return .Undefined }
+            parts[at].clone()
         }
         .List(items) => {
             if key is .Str(_) | .Safe(_) { return .Undefined }

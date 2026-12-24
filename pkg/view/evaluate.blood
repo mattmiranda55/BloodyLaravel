@@ -1,0 +1,336 @@
+/// The values of expressions in templates.
+namespace laravel.view
+
+/// The value of an expression that only names data, without copying it. `.Err(true)` means there's
+/// no such data, and `.Err(false)` that the expression has to be evaluated.
+priv fn look(r: Render, i: u32) -> Result<view Value, bool> from { r } {
+    let t: view Template = r.templates[r.at]
+    match node_at(t, i) {
+        .Constant(at) => .Ok(t.constants[at.to_u64()])
+        .Variable(name) => find_variable(r, t.names[name.to_u64()])
+        .Attribute { base, name } => {
+            match look(r, base) {
+                .Ok(holder) => map_value(holder, t.names[name.to_u64()])
+                .Err(_) => .Err(false)
+            }
+        }
+        _ => .Err(false)
+    }
+}
+
+/// The value of a map's key.
+priv fn map_value(holder: Value, name: str) -> Result<view Value, bool> from { holder } {
+    match holder {
+        .Map(map) => {
+            let .Some(at) = map.place(name) else { return .Err(map.missing == .Undefined) }
+            .Ok(map.entries[at].value)
+        }
+        _ => .Err(false)
+    }
+}
+
+/// The value of a name: what's set around the running part, what a macro could read where it was
+/// declared, and then the view's data.
+priv fn find_variable(r: Render, name: str) -> Result<view Value, bool> from { r } {
+    let i: u64 = r.frames.len()
+    while i > 0 {
+        i -= 1
+        if r.frames[i].locals.get_str(name) is .Some(value) { return .Ok(value) }
+        if r.frames[i].loop_id != 0 && name == "loop" { return .Err(false) }
+        if r.frames[i].enclosed is .Some(closure) {
+            if r.closures[closure].get_str(name) is .Some(value) { return .Ok(value) }
+        }
+        if r.frames[i].barrier { break }
+    }
+    if r.root.get_str(name) is .Some(value) { return .Ok(value) }
+    .Err(false)
+}
+
+/// The value of a name, which may be `loop` or a function.
+priv fn variable(r: Render, name: str) -> Value needs { Runtime } {
+    if find_variable(r, name) is .Ok(value) { return value.to_owned() }
+    if name == "loop" && running_loop(r) is .Some(info) { return .Object(.Loop(info)) }
+    if is_language_function(name) || Runtime.has_function(name) { return .Object(.Function(name.clone())) }
+    .Undefined
+}
+
+/// The `for` whose body is running.
+priv fn running_loop(r: Render) -> Option<LoopInfo> {
+    let i: u64 = r.frames.len()
+    while i > 0 {
+        i -= 1
+        if r.frames[i].loop_id != 0 {
+            for state in r.loops {
+                if state.id == r.frames[i].loop_id {
+                    return .Some(LoopInfo {
+                        id: state.id, index0: state.index0, length: state.items.len(), depth0: state.depth0
+                    })
+                }
+            }
+        }
+        if r.frames[i].barrier { break }
+    }
+    .None
+}
+
+/// The value of an expression.
+priv fn evaluate(mut r: Render, i: u32) -> Value needs { Runtime } fails { TemplateError } {
+    match look(r, i) {
+        .Ok(value) => return value.to_owned()
+        .Err(missing) => if missing { return .Undefined }
+    }
+    try {
+        enter(mut r)?
+        let value: Value = evaluate_node(mut r, i)?
+        r.depth -= 1
+        value
+    } catch { e => fail placed(r, e, i) }
+}
+
+/// Each kind of expression has its own function, which keeps what a level of nesting takes from
+/// the stack small.
+priv fn evaluate_node(mut r: Render, i: u32) -> Value needs { Runtime } fails { TemplateError } {
+    match node_at(running(r), i) {
+        .Variable(name) => variable(r, name_at(running(r), name))
+        .Attribute { base, name } => attribute_value(mut r, base, name)?
+        .Item { base, index } => item_value(mut r, base, index)?
+        .Slice { base, bounds } => slice_value(mut r, base, bounds)?
+        .Not(value) => .Bool(!holds(mut r, value)?)
+        .Negate(value) => negated(evaluate(mut r, value)?)?
+        .And { .. } | .Or { .. } => either_value(mut r, i)?
+        .Binary { .. } => operator_value(mut r, i)?
+        .Chain(steps) => compare_chain(mut r, steps)?
+        .Choose { when, yes, no } => {
+            if holds(mut r, when)? { return evaluate(mut r, yes)? }
+            if no == NO_NODE { .Silent } else { evaluate(mut r, no)? }
+        }
+        .Filter { name, base, args } => filter_value(mut r, name, base, args)?
+        .Test { name, base, args } => test_value(mut r, name, base, args)?
+        .Call { .. } => call_node(mut r, i, .None)?
+        .List(items) => list_value(mut r, items)?
+        .Map(parts) => map_of(mut r, parts)?
+        _ => .Undefined
+    }
+}
+
+priv fn attribute_value(mut r: Render, base: u32, name: u32) -> Value needs { Runtime } fails { TemplateError } {
+    let holder: Value = evaluate(mut r, base)?
+    attribute_of(r, holder, name_at(running(r), name))?
+}
+
+priv fn item_value(mut r: Render, base: u32, index: u32) -> Value needs { Runtime } fails { TemplateError } {
+    let key: Value = evaluate(mut r, index)?
+    if look(r, base) is .Ok(holder) {
+        if !(holder is .Object(_)) { return item_of(holder, key)? }
+    }
+    let holder: Value = evaluate(mut r, base)?
+    if holder is .Object(_) && key.as_text() is .Some(name) { return attribute_of(r, holder, name)? }
+    item_of(holder, key)?
+}
+
+priv fn slice_value(mut r: Render, base: u32, bounds: Run) -> Value needs { Runtime } fails { TemplateError } {
+    let holder: Value = evaluate(mut r, base)?
+    let start: Value = evaluate_or_none(mut r, kid_at(running(r), bounds, 0))?
+    let stop: Value = evaluate_or_none(mut r, kid_at(running(r), bounds, 1))?
+    let step: Value = evaluate_or_none(mut r, kid_at(running(r), bounds, 2))?
+    kept(mut r, slice_of(holder, start, stop, step)?)?
+}
+
+/// `a and b or c`. The parts on the left are nested, so they're gone through from the inside.
+priv fn either_value(mut r: Render, i: u32) -> Value needs { Runtime } fails { TemplateError } {
+    let steps: Vec<(bool, u32)> = []
+    let first: u32 = i
+    loop {
+        match node_at(running(r), first) {
+            .And { left, right } => {
+                steps.push((true, right))
+                first = left
+            }
+            .Or { left, right } => {
+                steps.push((false, right))
+                first = left
+            }
+            _ => break
+        }
+    }
+    let value: Value = evaluate(mut r, first)?
+    while steps.try_pop() is .Some(step) {
+        let (both, right): (bool, u32) = step
+        if value.is_true() == both { value = evaluate(mut r, right)? }
+    }
+    value
+}
+
+/// `a + b - c`, which is nested on the left too.
+priv fn operator_value(mut r: Render, i: u32) -> Value needs { Runtime } fails { TemplateError } {
+    let steps: Vec<(Op, u32)> = []
+    let first: u32 = i
+    while node_at(running(r), first) is .Binary { op, left, right } {
+        steps.push((op, right))
+        first = left
+    }
+    let value: Value = evaluate(mut r, first)?
+    while steps.try_pop() is .Some(step) {
+        let (op, right): (Op, u32) = step
+        let second: Value = evaluate(mut r, right)?
+        value = kept(mut r, apply_operator(op, value, second)?)?
+    }
+    value
+}
+
+priv fn filter_value(mut r: Render, name: u32, base: u32, args: Run) -> Value
+    needs { Runtime } fails { TemplateError }
+{
+    let subject: Value = evaluate(mut r, base)?
+    filter_node(mut r, name, move subject, args)?
+}
+
+priv fn test_value(mut r: Render, name: u32, base: u32, args: Run) -> Value
+    needs { Runtime } fails { TemplateError }
+{
+    let subject: Value = evaluate(mut r, base)?
+    let given: Args = evaluate_args(mut r, args, .Some(subject))?
+    .Bool(run_test(mut r, name_at(running(r), name), given)?)
+}
+
+priv fn list_value(mut r: Render, items: Run) -> Value needs { Runtime } fails { TemplateError } {
+    let list: Vec<Value> = Vec.with_capacity(run_len(items))
+    for k in 0..run_len(items) { list.push(evaluate(mut r, kid_at(running(r), items, k))?) }
+    .List(move list)
+}
+
+priv fn map_of(mut r: Render, parts: Run) -> Value needs { Runtime } fails { TemplateError } {
+    let map: Dict = Dict.new()
+    for k in 0..run_len(parts) / 2 {
+        let key: Value = evaluate(mut r, kid_at(running(r), parts, k * 2))?
+        let value: Value = evaluate(mut r, kid_at(running(r), parts, k * 2 + 1))?
+        map.insert(move key, move value)
+    }
+    .Map(move map)
+}
+
+/// Counts the size of a value that an operator, a filter or a function made.
+priv fn kept(mut r: Render, move v: Value) -> Value fails { TemplateError } {
+    match v {
+        .Str(text) | .Safe(text) => spend(mut r, text.len() / 16)?
+        .List(items) => spend(mut r, items.len())?
+        .Map(map) => spend(mut r, map.len())?
+        _ => ()
+    }
+    v
+}
+
+priv fn evaluate_or_none(mut r: Render, i: u32) -> Value needs { Runtime } fails { TemplateError } {
+    if i == NO_NODE { .Null } else { evaluate(mut r, i)? }
+}
+
+priv fn compare_chain(mut r: Render, steps: Run) -> Value needs { Runtime } fails { TemplateError } {
+    let last: Value = evaluate(mut r, kid_at(running(r), steps, 0))?
+    for k in 1..run_len(steps) {
+        let .Binary { op, right, .. } = node_at(running(r), kid_at(running(r), steps, k)) else { break }
+        let next: Value = evaluate(mut r, right)?
+        if !apply_operator(op, last, next)?.is_true() { return .Bool(false) }
+        last = move next
+    }
+    .Bool(true)
+}
+
+/// The value of `v.name`.
+priv fn attribute_of(r: Render, v: Value, name: str) -> Value fails { TemplateError } {
+    if v is .Object(object) {
+        match object {
+            .Group(parts) => return match name {
+                "grouper" => parts[0].clone()
+                "list" => parts[1].clone()
+                _ => .Undefined
+            }
+            .Loop(info) => return loop_item(r, info, name)
+            .Namespace(id) => return if r.namespaces[id].get_str(name) is .Some(found) { found.to_owned() } else { .Undefined }
+            .Macro { id, name: label } => {
+                let decl: view MacroDecl = r.templates[r.macros[id].template].macros[r.macros[id].decl.to_u64()]
+                return match name {
+                    "name" => .Str(label.clone())
+                    "arguments" => {
+                        let names: Vec<Value> = []
+                        for param in decl.params { names.push(.Str(name_at(r.templates[r.macros[id].template], param))) }
+                        .List(move names)
+                    }
+                    "caller" => .Bool(reads_name(r.templates[r.macros[id].template], decl, "caller"))
+                    _ => .Undefined
+                }
+            }
+            _ => ()
+        }
+    }
+    item_of(v, .Str(name.clone()))?
+}
+
+/// Whether a macro reads a name.
+priv fn reads_name(t: Template, decl: MacroDecl, name: str) -> bool {
+    for read in decl.reads {
+        if t.names[read.to_u64()] == name { return true }
+    }
+    false
+}
+
+/// The arguments of a call. A filter and a test come after the value they're used on.
+priv fn evaluate_args(mut r: Render, args: Run, subject: Option<Value>) -> Args
+    needs { Runtime } fails { TemplateError }
+{
+    let given: Args = Args {}
+    if subject is .Some(value) { given.items.push(value.clone()) }
+    for k in 0..run_len(args) {
+        let i: u32 = kid_at(running(r), args, k)
+        match node_at(running(r), i) {
+            .Named { name, value } => {
+                let v: Value = evaluate(mut r, value)?
+                given.named.set(name_at(running(r), name), move v)
+            }
+            .Spread(value) => {
+                let v: Value = evaluate(mut r, value)?
+                for item in items_of(v)? { given.items.push(item.clone()) }
+            }
+            .SpreadNamed(value) => {
+                let v: Value = evaluate(mut r, value)?
+                let .Map(map) = v else {
+                    fail TemplateError.invalid("attempted to apply keyword arguments from non map (got ${v.kind()})")
+                }
+                for entry in map.entries { given.named.insert(entry.key.clone(), entry.value.clone()) }
+            }
+            _ => given.items.push(evaluate(mut r, i)?)
+        }
+    }
+    given
+}
+
+/// Runs the filters of a `filter` block or a `set` block on what it printed.
+priv fn run_filters(mut r: Render, i: u32, move v: Value) -> Value needs { Runtime } fails { TemplateError } {
+    let .Filter { name, base, args } = node_at(running(r), i) else { return v }
+    let subject: Value = if base == NO_NODE { v } else { run_filters(mut r, base, move v)? }
+    filter_node(mut r, name, move subject, args)?
+}
+
+priv fn filter_node(mut r: Render, name: u32, move subject: Value, args: Run) -> Value
+    needs { Runtime } fails { TemplateError }
+{
+    let given: Args = evaluate_args(mut r, args, .Some(subject))?
+    kept(mut r, run_filter(mut r, name_at(running(r), name), given)?)?
+}
+
+/// Runs a filter: the application's, the framework's or the language's own.
+priv fn run_filter(mut r: Render, name: str, args: Args) -> Value needs { Runtime } fails { TemplateError } {
+    if Runtime.filter(name, args)? is .Some(value) { return value }
+    if name == "map" { return map_items(mut r, args)? }
+    if is_one_of(name, ["select", "reject", "selectattr", "rejectattr"]) { return select_items(mut r, name, args)? }
+    if name == "join" { return join_items(args, r.escape)? }
+    if text_filter(name, args, r.escape)? is .Some(value) { return value }
+    if list_filter(name, args)? is .Some(value) { return value }
+    fail TemplateError.new(.UnknownFilter, "filter $name is unknown")
+}
+
+/// Runs a test, as in `is divisibleby(3)`.
+priv fn run_test(mut r: Render, name: str, args: Args) -> bool needs { Runtime } fails { TemplateError } {
+    if Runtime.check(name, args)? is .Some(passed) { return passed }
+    if language_test(name, args)? is .Some(passed) { return passed }
+    fail TemplateError.new(.UnknownTest, "test $name is unknown")
+}

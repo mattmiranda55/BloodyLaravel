@@ -1,0 +1,15 @@
+/// What a template gets from outside itself while it renders.
+namespace laravel.view
+
+/// The functions, filters, tests and templates that a render uses besides the ones that are part
+/// of the template language. `.None` means there's none with that name.
+priv service Runtime {
+    /// Calls a function, such as `url`.
+    fn call(name: str, args: Args) -> Option<Value> fails { TemplateError }
+    fn filter(name: str, args: Args) -> Option<Value> fails { TemplateError }
+    fn check(name: str, args: Args) -> Option<bool> fails { TemplateError }
+    /// Whether there's a function with a name, without calling it.
+    fn has_function(name: str) -> bool
+    /// The template with a name. Fails with `TemplateNotFound` when there's none.
+    fn find(name: str) -> Template fails { TemplateError }
+}
