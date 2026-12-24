@@ -77,10 +77,10 @@ priv fn unsigned(raw: str, max: u64) -> u64 fails { Unreadable } {
 }
 
 /// A whole number of `unit`s, each `seconds` long.
-priv fn whole(raw: str, unit: str, seconds: u64) -> std.time.Duration fails { Unreadable } {
+priv fn whole(raw: str, unit: str, seconds: u64) -> laravel.time.ExactDuration fails { Unreadable } {
     let count = std.num.parse_u64(raw) ?? fail Unreadable { reason: "it isn't a whole number of $unit" }
-    if count > 9_223_372_036 / seconds { fail Unreadable { reason: "it's too many $unit" } }
-    std.time.seconds((count * seconds).to_i64())
+    if count > 9_223_372_036_854 / seconds { fail Unreadable { reason: "it's too many $unit" } }
+    laravel.time.ExactDuration.from_seconds((count * seconds).to_i64())
 }
 
 /// Splits a list held in one variable. Each item is trimmed, and empty items are left out.

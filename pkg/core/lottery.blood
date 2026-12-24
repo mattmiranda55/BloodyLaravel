@@ -1,0 +1,21 @@
+/// Odds, for work that only some requests should do.
+namespace laravel
+
+/// The odds that a draw wins, such as 2 in 100. Odds of zero wins, or out of zero, never win.
+/// Odds whose `wins` is at least `out_of` always win.
+@derive(Copy, Eq, Show)
+pub struct Lottery {
+    /// The draws that win.
+    pub wins: u32
+    /// Out of how many.
+    pub out_of: u32
+}
+
+/// Odds of `wins` in `out_of`.
+pub fn Lottery.odds(wins: u32, out_of: u32) -> Lottery { Lottery { wins, out_of } }
+
+/// Whether this draw wins. A draw loses when the machine has no randomness to give.
+pub fn Lottery.draw(odds: Lottery) -> bool needs { std.sys.Random } {
+    if odds.out_of == 0 { return false }
+    (std.rand.below(std.rand.Bound(odds.out_of.to_u64())) ?? std.u64.MAX) < odds.wins.to_u64()
+}

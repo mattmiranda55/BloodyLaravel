@@ -8,7 +8,7 @@ pub fn read<T: laravel.config.Value>(mut env: laravel.config.Env, name: str, fal
 }
 
 /// The first of two variables that holds a whole number of seconds, or of minutes.
-pub fn read_length(mut env: laravel.config.Env, name: str, fallback: str, unit_seconds: u64) -> Option<std.time.Duration> {
+pub fn read_length(mut env: laravel.config.Env, name: str, fallback: str, unit_seconds: u64) -> Option<laravel.time.ExactDuration> {
     let found = if unit_seconds == 60 { env.get_minutes(name) } else { env.get_seconds(name) }
     if found is .Some(_) || fallback.is_empty() { return found }
     if unit_seconds == 60 { env.get_minutes(fallback) } else { env.get_seconds(fallback) }

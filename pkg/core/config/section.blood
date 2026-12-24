@@ -27,7 +27,7 @@ pub struct SectionAttrs {
 ///     @laravel.config.Section(env: "STRIPE_ACCOUNT")
 ///     pub account: Option<str> = .None
 ///     @laravel.config.Section(env: "STRIPE_TIMEOUT", seconds: true)
-///     pub timeout: std.time.Duration = std.time.seconds(10)
+///     pub timeout: laravel.time.ExactDuration = laravel.time.ExactDuration.from_seconds(10)
 /// }
 ///
 /// let stripe = Stripe.from_env(mut env)

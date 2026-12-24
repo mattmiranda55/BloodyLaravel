@@ -1,0 +1,42 @@
+namespace laravel.config
+
+priv fn cache_of(vars: [(str, str)]) -> Cache {
+    let env = Env.from_pairs(vars)
+    Cache.from_env(mut env)
+}
+
+test "the cache defaults define every built-in store" {
+    let cache = cache_of([])
+    assert cache.default == "memory"
+    assert cache.prefix == "laravel_cache_"
+    assert cache.stores.len() == 5
+    assert cache.store("") == .Some(.Memory)
+    assert cache.store("discard") == .Some(.Discard)
+    assert cache.store("failover") == .Some(.Failover(["database", "memory"]))
+    assert cache.store("database") == .Some(.Database(Cache.DatabaseStore {}))
+    assert cache.store("redis") == .Some(.Redis(Cache.RedisStore { connection: "cache", lock_connection: "default" }))
+}
+
+test "the environment selects the cache store and its table" {
+    let cache = cache_of([
+        ("CACHE_STORE", "database"),
+        ("DB_CACHE_CONNECTION", "cache"),
+        ("DB_CACHE_TABLE", "cache_entries"),
+        ("DB_CACHE_LOCK_CONNECTION", "locks"),
+        ("DB_CACHE_LOCK_TABLE", "cache_entry_locks"),
+        ("REDIS_CACHE_CONNECTION", "values"),
+        ("REDIS_CACHE_LOCK_CONNECTION", "locks"),
+    ])
+    let expected = Cache.DatabaseStore { connection: .Some("cache"), table: "cache_entries", lock_connection: .Some("locks"), lock_table: "cache_entry_locks" }
+    assert cache.store("") == .Some(.Database(expected))
+    assert cache.store("redis") == .Some(.Redis(Cache.RedisStore { connection: "values", lock_connection: "locks" }))
+}
+
+test "database cache stores prune hourly" {
+    assert Cache.DatabaseStore {}.prune_every == .Some(laravel.time.ExactDuration.from_seconds(3600))
+}
+
+test "the cache prefix follows the app name unless set" {
+    assert cache_of([("APP_NAME", "My App")]).prefix == "my_app_cache_"
+    assert cache_of([("APP_NAME", "My App"), ("CACHE_PREFIX", "shared:")]).prefix == "shared:"
+}

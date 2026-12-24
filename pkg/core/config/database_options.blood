@@ -1,0 +1,154 @@
+/// Typed options for each database driver.
+namespace laravel.config
+
+/// How a PostgreSQL connection uses TLS.
+@derive(Copy, Eq, Show)
+pub enum Database.SslMode {
+    /// Never use TLS.
+    Disable
+    /// Use TLS when the server supports it, and plaintext otherwise.
+    Prefer
+    /// Require TLS without verifying the server's certificate or hostname.
+    Require
+    /// Require TLS and verify the certificate chain against trusted CAs.
+    VerifyCa
+    /// Require TLS and verify both the certificate chain and the hostname.
+    VerifyFull
+}
+
+/// The mode as libpq spells it, such as `verify-full`.
+pub fn Database.SslMode.name(mode: Database.SslMode) -> str {
+    match mode {
+        .Disable => "disable"
+        .Prefer => "prefer"
+        .Require => "require"
+        .VerifyCa => "verify-ca"
+        .VerifyFull => "verify-full"
+    }
+}
+
+impl Value for Database.SslMode {
+    fn from_env_text(raw: str) -> Database.SslMode fails { Unreadable } {
+        match raw.ascii_lower_str() {
+            "disable" | "disabled" => .Disable
+            "allow" | "prefer" | "preferred" => .Prefer
+            "require" | "required" => .Require
+            "verify-ca" | "verify_ca" => .VerifyCa
+            "verify-full" | "verify_full" | "verify-identity" | "verify_identity" => .VerifyFull
+            _ => fail Unreadable { reason: "unknown SSL mode `$raw`" }
+        }
+    }
+}
+
+/// Connection options for PostgreSQL.
+@derive(Eq)
+pub struct Database.PostgresOptions {
+    pub host: str = "localhost"
+    pub port: u16 = 5432
+    /// A Unix domain socket directory or path.
+    pub socket: Option<str> = .None
+    pub username: str = "postgres"
+    pub password: Option<str> = .None
+    pub database: Option<str> = .None
+    pub ssl_mode: Database.SslMode = .Prefer
+    /// A PEM file of trusted root CA certificates.
+    pub ssl_root_cert: Option<str> = .None
+    /// A client certificate PEM file for mutual TLS.
+    pub ssl_client_cert: Option<str> = .None
+    /// A client private key PEM file for mutual TLS.
+    pub ssl_client_key: Option<str> = .None
+    pub application_name: Option<str> = .None
+    /// The startup `options` string.
+    pub options: Option<str> = .None
+    /// Prepared statements cached per physical connection. Use 0 for transaction-mode poolers
+    /// that don't support named prepared statements.
+    pub statement_cache_capacity: u64 = 100
+}
+
+/// Shows the options without the password.
+impl std.Show for Database.PostgresOptions {
+    fn show(o: Database.PostgresOptions, mut out: str) {
+        let password = if o.password is .Some(_) { "[redacted]" } else { "none" }
+        out.push("PostgresOptions { host: ${o.host}, port: ${o.port}, username: ${o.username}, password: $password, database: ${o.database}, ssl_mode: ${o.ssl_mode} }")
+    }
+}
+
+/// SQLite's `PRAGMA journal_mode`.
+@derive(Copy, Eq, Show)
+pub enum Database.SqliteJournalMode { Delete, Truncate, Persist, Memory, Wal, Off }
+
+/// The mode as SQLite spells it, such as `WAL`.
+pub fn Database.SqliteJournalMode.name(mode: Database.SqliteJournalMode) -> str {
+    match mode {
+        .Delete => "DELETE"
+        .Truncate => "TRUNCATE"
+        .Persist => "PERSIST"
+        .Memory => "MEMORY"
+        .Wal => "WAL"
+        .Off => "OFF"
+    }
+}
+
+impl Value for Database.SqliteJournalMode {
+    fn from_env_text(raw: str) -> Database.SqliteJournalMode fails { Unreadable } {
+        match raw.ascii_lower_str() {
+            "delete" => .Delete
+            "truncate" => .Truncate
+            "persist" => .Persist
+            "memory" => .Memory
+            "wal" => .Wal
+            "off" => .Off
+            _ => fail Unreadable { reason: "unknown value \"$raw\" for `journal_mode`" }
+        }
+    }
+}
+
+/// SQLite's `PRAGMA synchronous`.
+@derive(Copy, Eq, Show)
+pub enum Database.SqliteSynchronous { Off, Normal, Full, Extra }
+
+/// The setting as SQLite spells it, such as `NORMAL`.
+pub fn Database.SqliteSynchronous.name(mode: Database.SqliteSynchronous) -> str {
+    match mode {
+        .Off => "OFF"
+        .Normal => "NORMAL"
+        .Full => "FULL"
+        .Extra => "EXTRA"
+    }
+}
+
+impl Value for Database.SqliteSynchronous {
+    fn from_env_text(raw: str) -> Database.SqliteSynchronous fails { Unreadable } {
+        match raw.ascii_lower_str() {
+            "off" | "0" => .Off
+            "normal" | "1" => .Normal
+            "full" | "2" => .Full
+            "extra" | "3" => .Extra
+            _ => fail Unreadable { reason: "unknown value \"$raw\" for `synchronous`" }
+        }
+    }
+}
+
+/// Connection options for SQLite.
+@derive(Eq, Show)
+pub struct Database.SqliteOptions {
+    /// The database file, relative to the application's base path, or `:memory:`.
+    pub filename: str = ":memory:"
+    /// Creates the file if it doesn't exist.
+    pub create_if_missing: bool = false
+    pub read_only: bool = false
+    /// SQLite's shared-cache mode.
+    pub shared_cache: bool = false
+    /// The journal mode, or `.None` for `WAL` on writable files.
+    pub journal_mode: Option<Database.SqliteJournalMode> = .None
+    pub synchronous: Option<Database.SqliteSynchronous> = .None
+    /// How long to wait on a locked database before failing.
+    pub busy_timeout: laravel.time.ExactDuration = laravel.time.ExactDuration.from_seconds(5)
+    /// Whether foreign keys are enforced.
+    pub foreign_keys: bool = true
+    /// Prepared statements cached per physical connection.
+    pub statement_cache_capacity: u64 = 100
+}
+
+/// Whether the options open an in-memory database.
+pub fn Database.SqliteOptions.in_memory(o: Database.SqliteOptions) -> bool { o.filename == ":memory:" }

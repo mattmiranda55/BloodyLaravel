@@ -7,9 +7,9 @@ priv struct Services {
     @Section(env: "MAILGUN_DOMAIN")
     pub mailgun_domain: Option<str> = .None
     @Section(env: "SERVICES_TIMEOUT", seconds: true)
-    pub timeout: std.time.Duration = std.time.seconds(10)
+    pub timeout: laravel.time.ExactDuration = laravel.time.ExactDuration.from_seconds(10)
     @Section(env: "SERVICES_LIFE", minutes: true)
-    pub life: Option<std.time.Duration> = .None
+    pub life: Option<laravel.time.ExactDuration> = .None
     @Section(env: "WEBHOOK_SOURCES", separator: ",")
     pub sources: Vec<str> = ["stripe"]
     @Section(env: "SERVICES_LEVEL", fallback: "LOG_LEVEL")
@@ -23,8 +23,8 @@ test "a derived section reads variables over its defaults" {
     let env = Env.from_pairs([("STRIPE_KEY", "sk_test"), ("SERVICES_TIMEOUT", "30"), ("SERVICES_LIFE", "2"), ("LOG_LEVEL", "debug"), ("MAILGUN_DOMAIN", "mg.test")])
     let services = Services.from_env(mut env)
     assert services.stripe_key == "sk_test"
-    assert services.timeout == std.time.seconds(30)
-    assert services.life == .Some(std.time.seconds(120))
+    assert services.timeout == laravel.time.ExactDuration.from_seconds(30)
+    assert services.life == .Some(laravel.time.ExactDuration.from_seconds(120))
     assert services.sources == ["stripe"]
     assert services.level == "debug"
     assert (services.mailgun_domain ?? "") == "mg.test"
@@ -36,7 +36,7 @@ test "a derived section reads variables over its defaults" {
 test "a derived section records problems in the order of its fields" {
     let env = Env.from_pairs([("SERVICES_TIMEOUT", "soon"), ("SERVICES_TRIES", "300"), ("WEBHOOK_SOURCES", "a, b,"), ("SERVICES_LEVEL", "error"), ("LOG_LEVEL", "debug")])
     let services = Services.from_env(mut env)
-    assert services.timeout == std.time.seconds(10)
+    assert services.timeout == laravel.time.ExactDuration.from_seconds(10)
     assert services.sources == ["a", "b"]
     assert services.level == "error"
     let problems = try { env.validate()?; [] } catch { InvalidEnv { problems } => problems }

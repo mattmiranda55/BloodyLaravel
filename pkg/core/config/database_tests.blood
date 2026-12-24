@@ -1,0 +1,84 @@
+namespace laravel.config
+
+priv fn database_from(vars: [(str, str)]) -> Database {
+    let env = Env.from_pairs(vars)
+    Database.from_env(mut env)
+}
+
+priv fn opened(database: Database) -> Database.Connection { database.connection("") ?? Database.Connection.new("missing") }
+
+test "the database section has no connection without a URL" {
+    let database = database_from([("DB_MAX_CONNECTIONS", "5")])
+    assert database.default == "postgres"
+    assert database.connections.is_empty()
+}
+
+test "a database URL defines the default connection" {
+    let connection = opened(database_from([("DB_CONNECTION", "main"), ("DATABASE_URL", "postgres://app:secret@db.test/app")]))
+    assert connection == Database.Connection.new("postgres://app:secret@db.test/app")
+    assert connection.max_connections == 10
+    assert connection.time_precision == 6
+    assert connection.acquire_timeout.as_seconds() == 30
+    assert connection.idle_timeout == .Some(laravel.time.ExactDuration.from_seconds(600))
+    assert connection.max_lifetime == .Some(laravel.time.ExactDuration.from_seconds(1800))
+    assert connection.sticky
+    assert !"$connection".contains("secret")
+}
+
+test "the environment changes the default connection's settings" {
+    let connection = opened(database_from([
+        ("DATABASE_URL", "postgres://app@db.test/app"),
+        ("DB_MAX_CONNECTIONS", "3"),
+        ("DB_TIME_PRECISION", "0"),
+        ("DB_READ_HOSTS", "replica-1:5432, postgres://reader:secret@replica-2/app,"),
+        ("DB_WRITE_URL", "postgres://writer:secret@primary/app"),
+        ("DB_STICKY", "false"),
+    ]))
+    assert connection.max_connections == 3
+    assert connection.time_precision == 0
+    assert connection.read == .Some(Database.Endpoint { hosts: [.Address("replica-1:5432"), .Url("postgres://reader:secret@replica-2/app")] })
+    assert connection.write == .Some(Database.Endpoint { hosts: [.Url("postgres://writer:secret@primary/app")] })
+    assert !connection.sticky
+    assert !"$connection".contains("secret")
+}
+
+test "applying the environment again keeps a connection's other settings" {
+    let env = Env.from_pairs([("DB_MAX_CONNECTIONS", "3")])
+    let database = Database.from_env(mut env)
+    database.add_connection("postgres", Database.Connection { sticky: false, ..Database.Connection.new("postgres://postgres@127.0.0.1/laravel") })
+    database.apply_env(mut env)
+    assert opened(database).max_connections == 3
+    assert !opened(database).sticky
+    assert opened(database).source == .Url("postgres://postgres@127.0.0.1/laravel")
+}
+
+test "invalid database variables are reported without a connection" {
+    let env = Env.from_pairs([("DB_STICKY", "maybe"), ("DB_TIME_PRECISION", "300")])
+    let _ = Database.from_env(mut env)
+    let problems = try { env.validate()?; [] } catch { InvalidEnv { problems } => problems }
+    assert problems.len() == 2
+}
+
+test "database URLs read cloud credentials' spaces only on cloud" {
+    let url = "postgresql://app+user:two+words%2Bliteral@db.test/app+name?application_name=test+app@other"
+    let normalized = "postgresql://app%20user:two%20words%2Bliteral@db.test/app+name?application_name=test+app@other"
+    let sqlite = "sqlite://storage/data+set@old.sqlite"
+    let bare = "mysql://db.test/app+name?test=hi+there@other"
+    for case in [("1", url.clone(), normalized), ("0", url.clone(), url.clone()), ("1", sqlite.clone(), sqlite), ("1", bare.clone(), bare)] {
+        let connection = opened(database_from([("LARAVEL_CLOUD", case.0.clone()), ("DATABASE_URL", case.1.clone()), ("DB_WRITE_URL", url.clone())]))
+        assert connection.source == .Url(case.2.clone())
+        assert connection.write == .Some(Database.Endpoint.url(url))
+    }
+}
+
+test "database options have their drivers' defaults" {
+    let postgres = Database.PostgresOptions { password: .Some("secret") }
+    assert postgres.host == "localhost" && postgres.port == 5432 && postgres.username == "postgres"
+    assert !"$postgres".contains("secret")
+    assert Database.SslMode.VerifyFull.name() == "verify-full"
+    assert Database.SqliteOptions {}.in_memory()
+    assert Database.SqliteOptions {}.foreign_keys
+    assert Database.SqliteJournalMode.Wal.name() == "WAL"
+    let env = Env.from_pairs([("MODE", "verify_ca")])
+    assert env.get_as<Database.SslMode>("MODE") == .Some(.VerifyCa)
+}

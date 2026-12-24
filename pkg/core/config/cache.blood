@@ -1,0 +1,116 @@
+/// The `cache` configuration section.
+namespace laravel.config
+
+/// The named cache stores and their key prefix.
+///
+/// | Variable | Setting |
+/// | --- | --- |
+/// | `CACHE_STORE` | `default`, `memory` |
+/// | `CACHE_PREFIX` | `prefix`, the slug of `APP_NAME` followed by `_cache_` |
+@derive(Show)
+pub struct Cache {
+    /// The name of the store used when none is named.
+    pub default: str
+    /// The prefix added to every key, so applications that share a store don't overwrite each
+    /// other's values.
+    pub prefix: str
+    /// The stores, by name.
+    pub stores: Map<str, Cache.Store>
+}
+
+/// Reads the section from the environment, starting from its defaults.
+pub fn Cache.from_env(mut env: Env) -> Cache {
+    let cache = built_in_cache()
+    cache.default = env.get("CACHE_STORE") ?? cache.default
+    if env.get("CACHE_PREFIX") is .Some(prefix) {
+        cache.prefix = prefix
+    } else if env.get("APP_NAME") is .Some(name) {
+        cache.prefix = "${slug(name)}_cache_"
+    }
+    cache.add_store("database", .Database(Cache.DatabaseStore.from_env(mut env)))
+    cache.add_store("redis", .Redis(Cache.RedisStore.from_env(mut env)))
+    cache
+}
+
+impl std.Default for Cache {
+    fn default() -> Cache { built_in_cache() }
+}
+
+priv fn built_in_cache() -> Cache {
+    let cache = Cache { default: "memory", prefix: "laravel_cache_", stores: Map.new() }
+    cache.add_store("memory", .Memory)
+    cache.add_store("database", .Database(Cache.DatabaseStore {}))
+    cache.add_store("redis", .Redis(Cache.RedisStore {}))
+    cache.add_store("discard", .Discard)
+    cache.add_store("failover", .Failover(["database", "memory"]))
+    cache
+}
+
+/// Adds a named store, replacing any store with the same name.
+pub fn Cache.add_store(mut cache: Cache, name: str, move store: Cache.Store) {
+    cache.stores.insert(name.clone(), store)
+}
+
+/// The store named `name`, or the default one for `""`.
+pub fn Cache.store(cache: Cache, name: str) -> Option<Cache.Store> {
+    cache.stores.lookup(if name.is_empty() { cache.default } else { name })
+}
+
+/// Where a named store keeps its values.
+@derive(Eq, Show)
+pub enum Cache.Store {
+    /// The application's memory, for as long as the application runs.
+    Memory
+    /// A database table.
+    Database(Cache.DatabaseStore)
+    /// Redis, through a named Redis connection.
+    Redis(Cache.RedisStore)
+    /// Nowhere, so every read misses.
+    Discard
+    /// The first of these stores that works.
+    Failover(Vec<str>)
+    /// A driver that the application or a package provides.
+    Custom(str)
+}
+
+/// The name of the driver that keeps the store's values.
+pub fn Cache.Store.driver(store: Cache.Store) -> str {
+    match store {
+        .Memory => "memory"
+        .Database(_) => "database"
+        .Redis(_) => "redis"
+        .Discard => "discard"
+        .Failover(_) => "failover"
+        .Custom(driver) => driver.clone()
+    }
+}
+
+/// A store that keeps values in one database table and locks in another.
+@derive(Section, Eq, Show)
+pub struct Cache.DatabaseStore {
+    /// The database connection, or `.None` for the default connection.
+    @Section(env: "DB_CACHE_CONNECTION")
+    pub connection: Option<str> = .None
+    /// The table for values, optionally qualified by its schema, such as `cache.entries`.
+    @Section(env: "DB_CACHE_TABLE")
+    pub table: str = "cache"
+    /// The database connection for locks, or `.None` to use the store's connection.
+    @Section(env: "DB_CACHE_LOCK_CONNECTION")
+    pub lock_connection: Option<str> = .None
+    /// The table for locks, optionally qualified by its schema.
+    @Section(env: "DB_CACHE_LOCK_TABLE")
+    pub lock_table: str = "cache_locks"
+    /// How often, at most, the store deletes expired values and locks, or `.None` for never.
+    pub prune_every: Option<laravel.time.ExactDuration> = Option.Some(laravel.time.ExactDuration.from_seconds(3600))
+}
+
+/// A store that keeps values and locks in Redis.
+@derive(Section, Eq, Show)
+pub struct Cache.RedisStore {
+    /// The Redis connection for values.
+    @Section(env: "REDIS_CACHE_CONNECTION")
+    pub connection: str = "cache"
+    /// The Redis connection for locks.
+    @Section(env: "REDIS_CACHE_LOCK_CONNECTION")
+    pub lock_connection: str = "default"
+}

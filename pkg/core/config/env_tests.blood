@@ -51,7 +51,7 @@ test "lengths of time name their unit" {
     assert env.get_minutes("A") is .None
     assert env.get_seconds("B") is .None
     assert env.get_minutes("C") is .None
-    assert env.get_minutes("D") == .Some(std.time.seconds(300))
+    assert env.get_minutes("D") == .Some(laravel.time.ExactDuration.from_seconds(300))
     let text = problems(env)
     assert text.contains("`A` is set to `2h`, which is invalid: it isn't a whole number of minutes")
     assert text.contains("`B` is set to `30s`, which is invalid: it isn't a whole number of seconds")

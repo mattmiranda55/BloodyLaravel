@@ -1,0 +1,203 @@
+/// The `database` configuration section.
+namespace laravel.config
+
+/// The named database connections. Reading the configuration doesn't open any of them.
+///
+/// ```
+/// let database = laravel.config.Database.from_env(mut env)
+/// database.add_connection("reporting", laravel.config.Database.Connection.new("sqlite://storage/app/reporting.sqlite?mode=rwc"))
+/// ```
+@derive(Show)
+pub struct Database {
+    /// The name of the connection used when none is named, from `DB_CONNECTION`.
+    pub default: str = "postgres"
+    /// The connections, by name.
+    pub connections: Map<str, Database.Connection> = Map.new()
+}
+
+/// Reads the section from the environment, starting from its defaults.
+pub fn Database.from_env(mut env: Env) -> Database {
+    let database = Database {}
+    database.default = env.get("DB_CONNECTION") ?? database.default
+    database.apply_env(mut env)
+    database
+}
+
+impl std.Default for Database {
+    fn default() -> Database { Database {} }
+}
+
+/// Applies the environment to the default connection. Each variable that's set replaces one
+/// setting:
+///
+/// | Variable | Setting |
+/// | --- | --- |
+/// | `DATABASE_URL` | The URL, in `source` |
+/// | `DB_MAX_CONNECTIONS` | `max_connections` |
+/// | `DB_TIME_PRECISION` | `time_precision` |
+/// | `DB_READ_HOSTS` | `read`, a comma-separated list of hosts. An entry with `://` is a URL used as written, and other entries keep `DATABASE_URL`'s credentials, database, and options |
+/// | `DB_WRITE_URL` | `write`, the URL that writes and transactions use |
+/// | `DB_STICKY` | `sticky` |
+///
+/// When no default connection is defined, `DATABASE_URL` defines one, and the other variables do
+/// nothing without it. [[Database.from_env]] calls this; call it again after defining the default
+/// connection yourself.
+pub fn Database.apply_env(mut database: Database, mut env: Env) {
+    let name = database.default.clone()
+    if env.get("DATABASE_URL") is .Some(found) {
+        let url = if env.get_bool("LARAVEL_CLOUD") ?? false { cloud_url(found) } else { found.clone() }
+        let connection = database.connections.lookup(name) ?? Database.Connection.new(url)
+        connection.source = .Url(url)
+        database.connections.insert(name.clone(), connection)
+    }
+    // Every variable is read first, so an invalid one is reported even without a connection.
+    let max_connections = env.get_u32("DB_MAX_CONNECTIONS")
+    let time_precision = env.get_as<u8>("DB_TIME_PRECISION")
+    let read = env.get("DB_READ_HOSTS")
+    let write = env.get("DB_WRITE_URL")
+    let sticky = env.get_bool("DB_STICKY")
+
+    let .Some(connection) = database.connections.lookup(name) else { return }
+    connection.max_connections = max_connections ?? connection.max_connections
+    connection.time_precision = time_precision ?? connection.time_precision
+    connection.sticky = sticky ?? connection.sticky
+    if read is .Some(hosts) { connection.read = .Some(Database.Endpoint.parse(hosts)) }
+    if write is .Some(url) { connection.write = .Some(Database.Endpoint.url(url)) }
+    database.connections.insert(name, connection)
+}
+
+/// Adds a named connection, replacing any connection with the same name.
+pub fn Database.add_connection(mut database: Database, name: str, move connection: Database.Connection) {
+    database.connections.insert(name.clone(), connection)
+}
+
+/// The connection named `name`, or the default one for `""`.
+pub fn Database.connection(database: Database, name: str) -> Option<Database.Connection> {
+    database.connections.lookup(if name.is_empty() { database.default } else { name })
+}
+
+/// Laravel Cloud writes a space in a URL's credentials as `+`, which URLs spell `%20`.
+priv fn cloud_url(url: str) -> str {
+    let at = url.find("://") ?? return url.clone()
+    let scheme: view str = url[..at]
+    if !(scheme == "postgres" || scheme == "postgresql" || scheme == "mysql" || scheme == "mariadb") {
+        return url.clone()
+    }
+    let start = at + 3
+    let end = url.len()
+    for i in start..url.len() {
+        let b = url.byte(i)
+        if b == '/' || b == '?' || b == '#' {
+            end = i
+            break
+        }
+    }
+    let authority = url[start..end].clone()
+    let credentials_end = authority.rfind("@") ?? return url.clone()
+    let credentials = authority[..credentials_end].clone()
+    let out = url[..start].clone()
+    out.push(credentials.replace("+", "%20"))
+    out.push(url[start + credentials_end..])
+    out
+}
+
+/// A database connection: what it connects to, the SQL that starts each session, and its pool
+/// settings.
+@derive(Eq)
+pub struct Database.Connection {
+    /// A URL, or typed options for one driver.
+    pub source: Database.Source
+    /// Trusted SQL that runs on every new physical connection. Never build it from user input.
+    pub init_sql: Vec<str> = []
+    /// The most physical connections that each host's pool opens. Use 1 for an in-memory SQLite
+    /// database.
+    pub max_connections: u32 = 10
+    /// The number of fractional digits of seconds that times keep, from 0 to 6.
+    pub time_precision: u8 = 6
+    /// How long acquiring a connection may take, including opening it.
+    pub acquire_timeout: laravel.time.ExactDuration = laravel.time.ExactDuration.from_seconds(30)
+    /// How long an unused physical connection stays open, or `.None` to keep it.
+    pub idle_timeout: Option<laravel.time.ExactDuration> = Option.Some(laravel.time.ExactDuration.from_seconds(600))
+    /// How long the pool uses a physical connection before replacing it, or `.None` to keep it
+    /// until it fails.
+    pub max_lifetime: Option<laravel.time.ExactDuration> = Option.Some(laravel.time.ExactDuration.from_seconds(1800))
+    /// Where writes go instead of `source`.
+    pub write: Option<Database.Endpoint> = .None
+    /// Where reads go. Without a reader, reads use the writer.
+    pub read: Option<Database.Endpoint> = .None
+    /// Whether reads use the writer after the current request, command, or scope has written.
+    pub sticky: bool = true
+}
+
+/// A connection to a URL, such as `postgres://app:secret@localhost/app`.
+pub fn Database.Connection.new(url: str) -> Database.Connection {
+    Database.Connection { source: .Url(url.clone()) }
+}
+
+/// Shows the connection without its source or initialization SQL, which may hold credentials.
+impl std.Show for Database.Connection {
+    fn show(c: Database.Connection, mut out: str) {
+        out.push("Connection { source: ${c.source}, init_sql: [redacted], max_connections: ${c.max_connections}, time_precision: ${c.time_precision}, acquire_timeout: ${c.acquire_timeout}, write: ${c.write}, read: ${c.read}, sticky: ${c.sticky} }")
+    }
+}
+
+/// What a connection connects to. A URL's scheme selects its driver: `sqlite:`, `postgres://` or
+/// `postgresql://`. SQLite paths are relative to the application's base path.
+@derive(Eq)
+pub enum Database.Source {
+    /// A URL, including any credentials.
+    Url(str)
+    /// Typed SQLite options.
+    Sqlite(Database.SqliteOptions)
+    /// Typed PostgreSQL options.
+    Postgres(Database.PostgresOptions)
+}
+
+/// Shows which kind of source it is, without its credentials.
+impl std.Show for Database.Source {
+    fn show(source: Database.Source, mut out: str) {
+        out.push(match source {
+            .Url(_) => "Url([redacted])"
+            .Sqlite(_) => "Sqlite([redacted])"
+            .Postgres(_) => "Postgres([redacted])"
+        })
+    }
+}
+
+/// Where a connection's reads or writes go instead of its source: one or more hosts, tried in
+/// random order. An endpoint without hosts connects to the source.
+@derive(Eq, Show)
+pub struct Database.Endpoint { pub hosts: Vec<Database.Host> = [] }
+
+/// An endpoint that connects to another URL, such as one with different credentials.
+pub fn Database.Endpoint.url(url: str) -> Database.Endpoint { Database.Endpoint { hosts: [.Url(url.clone())] } }
+
+/// Reads a comma-separated list of hosts, as `DB_READ_HOSTS` holds them. An entry that contains
+/// `://` is a URL. An invalid entry fails when the connection first connects to it.
+pub fn Database.Endpoint.parse(list: str) -> Database.Endpoint {
+    let hosts: Vec<Database.Host> = []
+    for entry in split_list(list, ",") {
+        hosts.push(if entry.contains("://") { .Url(entry.clone()) } else { .Address(entry.clone()) })
+    }
+    Database.Endpoint { hosts }
+}
+
+/// One host of an endpoint.
+@derive(Eq)
+pub enum Database.Host {
+    /// A host with an optional port, such as `10.0.0.6:5432`. It keeps the source's credentials,
+    /// database, and options, and its port when the address has none.
+    Address(str)
+    /// A URL to connect to instead of the source.
+    Url(str)
+}
+
+/// Shows the host without a URL's credentials.
+impl std.Show for Database.Host {
+    fn show(host: Database.Host, mut out: str) {
+        match host {
+            .Address(address) => out.push("Address($address)")
+            .Url(_) => out.push("Url([redacted])")
+        }
+    }
+}

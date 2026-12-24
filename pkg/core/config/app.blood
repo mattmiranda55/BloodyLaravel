@@ -1,0 +1,143 @@
+/// The `app` configuration section.
+namespace laravel.config
+
+/// The application's name, environment, URL, and encryption key.
+@derive(Section, Eq)
+pub struct App {
+    /// The application's name, such as `Laravel`.
+    @Section(env: "APP_NAME")
+    pub name: str = "Laravel"
+    /// The environment the application runs in, such as local or production.
+    @Section(env: "APP_ENV")
+    pub env: Environment = .Production
+    /// Whether server errors render a detailed page with the error, its causes, and the request.
+    /// Never enable this in production.
+    @Section(env: "APP_DEBUG")
+    pub debug: bool = false
+    /// The URL the application is served at, without a trailing slash. URLs built outside a
+    /// request, such as in a queued job, start with it.
+    @Section(env: "APP_URL")
+    pub url: str = "http://localhost"
+    /// The encryption key, such as `base64:...`.
+    @Section(env: "APP_KEY")
+    pub key: Option<str> = .None
+    /// Earlier encryption keys. After you rotate `key`, the application can still decrypt values
+    /// that one of these keys encrypted.
+    @Section(env: "APP_PREVIOUS_KEYS", separator: ",")
+    pub previous_keys: Vec<str> = []
+    /// The encryption cipher.
+    @Section(env: "APP_CIPHER")
+    pub cipher: laravel.crypt.Cipher = .Aes256Cbc
+    /// The language the application speaks, such as `en` or `pt_BR`.
+    @Section(env: "APP_LOCALE")
+    pub locale: str = "en"
+    /// The language used when the current language has no translation for a text.
+    @Section(env: "APP_FALLBACK_LOCALE")
+    pub fallback_locale: str = "en"
+    /// Query parameters that may be added to or changed on any signed URL without invalidating it.
+    @Section(env: "APP_SIGNED_URL_IGNORE", separator: ",")
+    pub signed_url_ignore: Vec<str> = []
+    /// The application's root directory, which holds `public`, `storage`, and `resources`.
+    @Section(env: "APP_BASE_PATH")
+    pub base_path: str = "."
+    /// Whether the application runs on Laravel Cloud, which sets `LARAVEL_CLOUD=1`. When it does,
+    /// the application trusts Laravel Cloud's load balancers and the hosts it routes.
+    @Section(env: "LARAVEL_CLOUD")
+    pub laravel_cloud: bool = false
+}
+
+/// Reads the section from the environment, starting from its defaults.
+pub fn App.from_env(mut env: Env) -> App {
+    let app = Section.from_env<App>(mut env)
+    while app.url.ends_with("/") { app.url = app.url[..app.url.len() - 1].clone() }
+    app
+}
+
+/// A path in the `storage` directory of the base path, such as `storage_path("app/invoices")`.
+pub fn App.storage_path(app: App, path: str) -> str { app.path_in("storage", path) }
+
+/// A path in the `public` directory of the base path. The server serves these files unchanged.
+pub fn App.public_path(app: App, path: str) -> str { app.path_in("public", path) }
+
+/// A path in the `resources` directory of the base path, such as `resource_path("views")`.
+pub fn App.resource_path(app: App, path: str) -> str { app.path_in("resources", path) }
+
+priv fn App.path_in(app: App, dir: str, path: str) -> str {
+    let base = std.path.join(app.base_path, dir)
+    if path.is_empty() { base } else { std.path.join(base, path) }
+}
+
+impl std.Default for App {
+    fn default() -> App { App {} }
+}
+
+/// Shows the section without its encryption keys.
+impl std.Show for App {
+    fn show(app: App, mut out: str) {
+        let key = if app.key is .Some(_) { "[redacted]" } else { "none" }
+        out.push("App { name: ${app.name}, env: ${app.env}, debug: ${app.debug}, url: ${app.url}, key: $key, previous_keys: [${app.previous_keys.len()} redacted], cipher: ${app.cipher}, locale: ${app.locale}, fallback_locale: ${app.fallback_locale}, base_path: ${app.base_path}, laravel_cloud: ${app.laravel_cloud} }")
+    }
+}
+
+/// The environment the application runs in, from `APP_ENV`.
+///
+/// Names are case-sensitive, so `Production` reads as `.Other("Production")`.
+@derive(Eq, Hash)
+pub enum Environment {
+    /// `local`, for a developer's machine.
+    Local
+    /// `testing`, for the test suite.
+    Testing
+    /// `staging`, for a copy of production used to check a release before it ships.
+    Staging
+    /// `production`, the default.
+    Production
+    /// Any other name, such as `preview`.
+    Other(str)
+}
+
+/// The environment `APP_ENV` calls `name`.
+pub fn Environment.named(name: str) -> Environment {
+    match name {
+        "local" => .Local
+        "testing" => .Testing
+        "staging" => .Staging
+        "production" => .Production
+        _ => .Other(name.clone())
+    }
+}
+
+/// The environment's name, as `APP_ENV` spells it.
+pub fn Environment.name(e: Environment) -> str {
+    match e {
+        .Local => "local"
+        .Testing => "testing"
+        .Staging => "staging"
+        .Production => "production"
+        .Other(name) => name.clone()
+    }
+}
+
+/// Whether this is `.Local`.
+pub fn Environment.is_local(e: Environment) -> bool { e is .Local }
+
+/// Whether this is `.Production`.
+pub fn Environment.is_production(e: Environment) -> bool { e is .Production }
+
+impl std.Show for Environment {
+    fn show(e: Environment, mut out: str) { out.push(e.name()) }
+}
+
+impl std.Default for Environment {
+    fn default() -> Environment { .Production }
+}
+
+impl Value for Environment {
+    fn from_env_text(raw: str) -> Environment fails { Unreadable } { Environment.named(raw) }
+}
+
+impl Value for laravel.crypt.Cipher {
+    fn from_env_text(raw: str) -> laravel.crypt.Cipher fails { Unreadable } {
+        try { laravel.crypt.Cipher.parse(raw)? } catch { e => fail Unreadable { reason: "$e" } }
+    }
+}

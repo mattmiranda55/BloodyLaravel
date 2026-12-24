@@ -1,0 +1,48 @@
+namespace laravel.config
+
+test "the session section has Laravel's defaults" {
+    let env = Env.from_pairs([])
+    let session = Session.from_env(mut env)
+    assert session == Session {}
+    assert session.driver == .Cookie
+    assert session.lifetime.as_seconds() == 7200
+    assert session.table == "sessions"
+    assert session.cookie == "laravel_session"
+    assert session.http_only
+    assert session.same_site == .Lax
+    assert session.secure is .None
+}
+
+test "the database session driver reads its connection and table" {
+    let env = Env.from_pairs([("SESSION_DRIVER", "Database"), ("SESSION_CONNECTION", "sessions"), ("SESSION_TABLE", "app.sessions"), ("SESSION_LIFETIME", "5"), ("SESSION_SAME_SITE", "None"), ("SESSION_SECURE_COOKIE", "true")])
+    let session = Session.from_env(mut env)
+    assert session.driver == .Database
+    assert (session.connection ?? "") == "sessions"
+    assert session.table == "app.sessions"
+    assert session.lifetime.as_seconds() == 300
+    assert session.same_site == .None
+    assert session.secure == .Some(true)
+}
+
+test "custom session drivers parse case-insensitively" {
+    let env = Env.from_pairs([("A", "Redis"), ("B", "DynamoDB")])
+    assert env.get_as<Session.Driver>("A") == .Some(.Redis)
+    assert env.get_as<Session.Driver>("B") == .Some(.Custom("dynamodb"))
+}
+
+test "cookie names are the app name's slug" {
+    for case in [("Laravel", "laravel_session"), ("My App!", "my_app_session"), ("Café Olé", "caf_ol_session")] {
+        let env = Env.from_pairs([("APP_NAME", case.0.clone())])
+        assert Session.from_env(mut env).cookie == case.1
+    }
+    let env = Env.from_pairs([("APP_NAME", "My App"), ("SESSION_COOKIE", "sid")])
+    assert Session.from_env(mut env).cookie == "sid"
+}
+
+test "a lifetime too long to hold and an unknown same-site value are invalid" {
+    let env = Env.from_pairs([("SESSION_LIFETIME", "18446744073709551615"), ("SESSION_SAME_SITE", "loose")])
+    assert Session.from_env(mut env).lifetime.as_seconds() == 7200
+    let text = try { env.validate()?; "" } catch { e => "$e" }
+    assert text.contains("too many minutes")
+    assert text.contains("`loose` isn't one of: lax, strict, none")
+}

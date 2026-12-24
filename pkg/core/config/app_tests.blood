@@ -1,0 +1,44 @@
+namespace laravel.config
+
+test "the app section has Laravel's defaults" {
+    let env = Env.from_pairs([])
+    let app = App.from_env(mut env)
+    assert app == App {}
+    assert app.name == "Laravel"
+    assert app.env.is_production()
+    assert !app.debug
+    assert app.url == "http://localhost"
+    assert app.key is .None
+    assert app.cipher == .Aes256Cbc
+    assert app.locale == "en"
+    assert app.fallback_locale == "en"
+    assert app.base_path == "."
+    assert !app.laravel_cloud
+}
+
+test "the app section reads the environment" {
+    let env = Env.from_pairs([("APP_ENV", "local"), ("APP_URL", "https://app.test//"), ("APP_KEY", "base64:secret"), ("APP_PREVIOUS_KEYS", "one, two"), ("APP_CIPHER", "AES-128-GCM"), ("LARAVEL_CLOUD", "1")])
+    let app = App.from_env(mut env)
+    assert app.env.is_local()
+    assert app.url == "https://app.test"
+    assert (app.key ?? "") == "base64:secret"
+    assert app.previous_keys == ["one", "two"]
+    assert app.cipher == .Aes128Gcm
+    assert app.laravel_cloud
+    assert !"$app".contains("secret")
+    env.validate()?
+}
+
+test "other names are environments too" {
+    assert Environment.named("preview") == .Other("preview")
+    assert Environment.named("preview").name() == "preview"
+    assert Environment.named("Production") == .Other("Production")
+}
+
+test "paths are in the base path" {
+    let env = Env.from_pairs([("APP_BASE_PATH", "/srv/app")])
+    let app = App.from_env(mut env)
+    assert app.storage_path("app/invoice.pdf") == "/srv/app/storage/app/invoice.pdf"
+    assert app.public_path("build") == "/srv/app/public/build"
+    assert app.resource_path("views") == "/srv/app/resources/views"
+}

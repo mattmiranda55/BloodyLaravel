@@ -1,0 +1,40 @@
+namespace laravel.config
+
+priv fn redis_of(vars: [(str, str)]) -> Redis {
+    let env = Env.from_pairs(vars)
+    Redis.from_env(mut env)
+}
+
+priv fn database_of(redis: Redis, name: str) -> Option<u32> {
+    let .Some(connection) = redis.connection(name) else { return .Some(99) }
+    connection.database
+}
+
+test "redis defaults to local default and cache databases" {
+    let redis = redis_of([])
+    assert redis.default == "default"
+    assert redis.connection("") == .Some(Redis.Connection { database: .Some(0), ..Redis.Connection.new("redis://127.0.0.1:6379") })
+    assert redis.connection("cache") == .Some(Redis.Connection { database: .Some(1), ..Redis.Connection.new("redis://127.0.0.1:6379") })
+    assert redis.connection("other") is .None
+}
+
+test "redis reads the URL and databases from the environment" {
+    let redis = redis_of([("REDIS_URL", "redis://redis.internal:6380"), ("REDIS_DB", "3"), ("REDIS_CACHE_DB", "4")])
+    assert redis.connection("") == .Some(Redis.Connection { database: .Some(3), ..Redis.Connection.new("redis://redis.internal:6380") })
+    assert database_of(redis, "cache") == .Some(4)
+}
+
+test "a database in the redis URL applies to both connections" {
+    let redis = redis_of([("REDIS_URL", "rediss://app:secret@redis.internal:6379/3"), ("REDIS_DB", "4"), ("REDIS_CACHE_DB", "5")])
+    assert database_of(redis, "default") is .None
+    assert database_of(redis, "cache") is .None
+    assert database_of(redis_of([("REDIS_URL", "redis+unix:///run/redis.sock?db=2")]), "cache") is .None
+    assert database_of(redis_of([("REDIS_URL", "redis+unix:///run/redis.sock")]), "cache") == .Some(1)
+    assert database_of(redis_of([("REDIS_URL", "redis://redis.internal:6379/")]), "cache") == .Some(1)
+    assert database_of(redis_of([("REDIS_URL", "redis://redis.internal?timeout=1")]), "cache") == .Some(1)
+}
+
+test "showing a redis connection redacts its credentials" {
+    assert !"${Redis.Connection.new("redis://app:secret@redis.internal:6379")}".contains("secret")
+    assert !"${Redis.Connection.cluster(["redis://app:secret@10.0.0.1:6379"])}".contains("secret")
+}

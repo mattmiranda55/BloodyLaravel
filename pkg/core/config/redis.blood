@@ -1,0 +1,110 @@
+/// The `redis` configuration section.
+namespace laravel.config
+
+/// The named Redis connections, each to one server or to a cluster.
+///
+/// | Variable | Setting |
+/// | --- | --- |
+/// | `REDIS_URL` | The server that `default` and `cache` use, `redis://127.0.0.1:6379` |
+/// | `REDIS_DB` | The `default` connection's database, `0` |
+/// | `REDIS_CACHE_DB` | The `cache` connection's database, `1` |
+///
+/// A database in `REDIS_URL` applies to both connections, and `REDIS_DB` and `REDIS_CACHE_DB` do
+/// nothing.
+@derive(Show)
+pub struct Redis {
+    /// The name of the connection used when none is named.
+    pub default: str
+    /// The connections, by name.
+    pub connections: Map<str, Redis.Connection>
+}
+
+const LOCAL_REDIS: str = "redis://127.0.0.1:6379"
+
+/// Reads the section from the environment, starting from its defaults.
+pub fn Redis.from_env(mut env: Env) -> Redis {
+    let url = env.get("REDIS_URL") ?? LOCAL_REDIS
+    if selects_database(url) { return on_server(url, .None, .None) }
+    let database = env.get_u32("REDIS_DB") ?? 0
+    let cache_database = env.get_u32("REDIS_CACHE_DB") ?? 1
+    on_server(url, .Some(database), .Some(cache_database))
+}
+
+impl std.Default for Redis {
+    fn default() -> Redis { on_server(LOCAL_REDIS, .Some(0), .Some(1)) }
+}
+
+/// Adds a named connection, replacing any connection with the same name.
+pub fn Redis.add_connection(mut redis: Redis, name: str, move connection: Redis.Connection) {
+    redis.connections.insert(name.clone(), connection)
+}
+
+/// The connection named `name`, or the default one for `""`.
+pub fn Redis.connection(redis: Redis, name: str) -> Option<Redis.Connection> {
+    redis.connections.lookup(if name.is_empty() { redis.default } else { name })
+}
+
+priv fn on_server(url: str, database: Option<u32>, cache_database: Option<u32>) -> Redis {
+    let redis = Redis { default: "default", connections: Map.new() }
+    redis.add_connection("default", Redis.Connection { source: .Url(url.clone()), database })
+    redis.add_connection("cache", Redis.Connection { source: .Url(url.clone()), database: cache_database })
+    redis
+}
+
+/// Whether a URL names a database, as `redis://host/3` and `redis+unix:///run/redis.sock?db=2` do.
+priv fn selects_database(url: str) -> bool {
+    let .Ok(at) = try url.find("://") else { return false }
+    let rest = url[at + 3..].clone()
+    let query_at = url.len()
+    if (try url.find("?")).ok() is .Some(q) { query_at = q }
+    if url[..at].ends_with("unix") {
+        if query_at == url.len() { return false }
+        let query = url[query_at + 1..].clone()
+        for pair in query.split("&") {
+            if pair == "db" || pair.starts_with("db=") { return true }
+        }
+        return false
+    }
+    let path_at = (rest.find("/") ?? rest.len()) + at + 3
+    for i in path_at..query_at {
+        if url.byte(i) != '/' { return true }
+    }
+    false
+}
+
+/// A Redis connection: what it connects to, its database, and its timeouts.
+@derive(Eq, Show)
+pub struct Redis.Connection {
+    /// One server's URL, or a cluster's nodes.
+    pub source: Redis.Source
+    /// The database to select instead of the URL's database. A cluster has only database 0.
+    pub database: Option<u32> = .None
+    /// How long opening a connection may take.
+    pub connect_timeout: laravel.time.ExactDuration = laravel.time.ExactDuration.from_seconds(1)
+    /// How long a command may wait for its response, or `.None` to wait without a limit.
+    pub response_timeout: Option<laravel.time.ExactDuration> = Option.Some(laravel.time.ExactDuration.from_seconds(5))
+}
+
+/// A connection to one server, such as `redis://127.0.0.1:6379/0`.
+pub fn Redis.Connection.new(url: str) -> Redis.Connection { Redis.Connection { source: .Url(url.clone()) } }
+
+/// A connection to a Redis Cluster through any of its nodes.
+pub fn Redis.Connection.cluster(move nodes: Vec<str>) -> Redis.Connection {
+    Redis.Connection { source: .Cluster(nodes) }
+}
+
+/// What a Redis connection connects to.
+@derive(Eq)
+pub enum Redis.Source {
+    /// One server's URL, including any credentials.
+    Url(str)
+    /// The URLs of some of a cluster's nodes.
+    Cluster(Vec<str>)
+}
+
+/// Shows which kind of source it is, without its credentials.
+impl std.Show for Redis.Source {
+    fn show(source: Redis.Source, mut out: str) {
+        out.push(if source is .Url(_) { "Url([redacted])" } else { "Cluster([redacted])" })
+    }
+}

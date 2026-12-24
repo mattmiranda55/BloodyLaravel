@@ -1,0 +1,118 @@
+/// The `session` configuration section.
+namespace laravel.config
+
+/// Where sessions are stored, how long they last, and the session cookie's attributes.
+@derive(Section, Eq, Show)
+pub struct Session {
+    /// Where session data is stored. The default is the encrypted session cookie.
+    @Section(env: "SESSION_DRIVER")
+    pub driver: Session.Driver = .Cookie
+    /// How long an idle session lasts, read in minutes.
+    @Section(env: "SESSION_LIFETIME", minutes: true)
+    pub lifetime: laravel.time.ExactDuration = laravel.time.ExactDuration.from_seconds(7200)
+    /// Whether the session ends when the browser closes.
+    @Section(env: "SESSION_EXPIRE_ON_CLOSE")
+    pub expire_on_close: bool = false
+    /// Whether to encrypt session data in the `file`, `database`, `redis`, and custom stores. The
+    /// `cookie` driver always encrypts.
+    @Section(env: "SESSION_ENCRYPT")
+    pub encrypt: bool = false
+    /// The directory where the `file` driver stores sessions, relative to the base path.
+    pub files: str = "storage/framework/sessions"
+    /// The database connection the `database` driver uses, or the Redis connection the `redis`
+    /// driver uses. `.None` uses the default connection.
+    @Section(env: "SESSION_CONNECTION")
+    pub connection: Option<str> = .None
+    /// The table the `database` driver uses, optionally qualified by its schema.
+    @Section(env: "SESSION_TABLE")
+    pub table: str = "sessions"
+    /// The odds that a request also cleans up expired sessions. The default is 2 in 100.
+    pub lottery: laravel.Lottery = laravel.Lottery { wins: 2, out_of: 100 }
+    /// The name of the session cookie. The default comes from `APP_NAME`, such as
+    /// `laravel_session`.
+    @Section(env: "SESSION_COOKIE")
+    pub cookie: str = "laravel_session"
+    /// The path that the browser sends the session cookie for.
+    @Section(env: "SESSION_PATH")
+    pub path: str = "/"
+    /// The domain that the browser sends the session cookie for. `.None` sends it only to the
+    /// host that set it.
+    @Section(env: "SESSION_DOMAIN")
+    pub domain: Option<str> = .None
+    /// Whether the browser sends the cookie only over HTTPS. `.None` decides from `APP_URL`, and
+    /// from the request.
+    @Section(env: "SESSION_SECURE_COOKIE")
+    pub secure: Option<bool> = .None
+    /// Whether the browser hides the cookie from JavaScript.
+    @Section(env: "SESSION_HTTP_ONLY")
+    pub http_only: bool = true
+    /// The cookie's `SameSite` attribute.
+    @Section(env: "SESSION_SAME_SITE")
+    pub same_site: SameSite = .Lax
+}
+
+/// Reads the section from the environment, starting from its defaults.
+pub fn Session.from_env(mut env: Env) -> Session {
+    let session = Section.from_env<Session>(mut env)
+    if !env.is_set("SESSION_COOKIE") && env.get("APP_NAME") is .Some(name) {
+        session.cookie = "${slug(name)}_session"
+    }
+    session
+}
+
+impl std.Default for Session {
+    fn default() -> Session { Session {} }
+}
+
+/// Where session data is stored.
+@derive(Eq, Show)
+pub enum Session.Driver {
+    /// Files, in the `files` directory.
+    File
+    /// The `table` table, on the `connection` database connection.
+    Database
+    /// Redis, on the Redis connection that `connection` names.
+    Redis
+    /// The encrypted session cookie itself.
+    Cookie
+    /// Memory, for tests. The sessions are lost when the process exits.
+    Memory
+    /// A store that the application or a package provides.
+    Custom(str)
+}
+
+impl Value for Session.Driver {
+    fn from_env_text(raw: str) -> Session.Driver fails { Unreadable } {
+        match raw.ascii_lower_str() {
+            "file" => .File
+            "database" => .Database
+            "redis" => .Redis
+            "cookie" => .Cookie
+            "memory" => .Memory
+            name => .Custom(name.clone())
+        }
+    }
+}
+
+/// The `SameSite` attribute of a cookie.
+@derive(Copy, Eq, Show)
+pub enum SameSite {
+    /// The browser sends the cookie with top-level navigations from other sites.
+    Lax
+    /// The browser sends the cookie only with requests from the same site.
+    Strict
+    /// The browser sends the cookie with every request. Browsers reject such a cookie unless it's
+    /// secure.
+    None
+}
+
+impl Value for SameSite {
+    fn from_env_text(raw: str) -> SameSite fails { Unreadable } {
+        match raw.ascii_lower_str() {
+            "lax" => .Lax
+            "strict" => .Strict
+            "none" => .None
+            _ => fail unknown_value(raw, "lax, strict, none")
+        }
+    }
+}

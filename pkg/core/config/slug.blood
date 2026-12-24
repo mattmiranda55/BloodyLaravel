@@ -1,0 +1,20 @@
+/// Names derived from the application's name.
+namespace laravel.config
+
+/// The slug of an application's name, such as `my_app` for `My App!`. Characters outside ASCII are
+/// left out.
+priv fn slug(name: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let gap = false
+    for i in 0..name.len() {
+        let b = std.text.ascii_lower(name.byte(i))
+        if std.text.is_ascii_alnum(b) || b == '@' {
+            if (gap || b == '@') && !out.is_empty() { out.push_byte('_') }
+            if b == '@' { out.push_str("at") } else { out.push_byte(b) }
+            gap = b == '@'
+        } else if b == '-' || b == '_' || std.text.is_ascii_space(b) {
+            gap = true
+        }
+    }
+    out.to_str() ?? ""
+}

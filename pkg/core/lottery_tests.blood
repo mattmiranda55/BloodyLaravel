@@ -1,0 +1,16 @@
+namespace laravel
+
+test "draws follow the odds" {
+    provide { std.sys.Random.Live } {
+        for i in 0..100 {
+            assert Lottery.odds(1, 1).draw()
+            assert !Lottery.odds(0, 1).draw()
+            assert !Lottery.odds(1, 0).draw()
+        }
+        let wins: u64 = 0
+        for i in 0..4000 {
+            if Lottery.odds(1, 4).draw() { wins += 1 }
+        }
+        assert wins > 800 && wins < 1200
+    }
+}
