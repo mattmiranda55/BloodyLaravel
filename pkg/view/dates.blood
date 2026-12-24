@@ -1,0 +1,69 @@
+/// The filters for dates: `date`, `for_humans` and `compact_for_humans`.
+namespace laravel.view
+
+/// `value|date("%b %-d", tz="America/Chicago")`, in UTC without a timezone.
+priv fn date_filter(args: Args) -> Value needs { std.sys.Fs } fails { TemplateError } {
+    args.accept(2, ["tz"])?
+    let zone: laravel.time.Zone = given_zone(args.option("tz"))?
+    let .Some(when) = read_date(args.item(0), "date", zone)? else { return .Null }
+    let format: str = if args.item(1) is .Undefined | .Null { "%B %-d, %Y" } else { args.text(1)? }
+    try { .Str(when.in_zone(zone).format(format)?) } catch {
+        e => fail TemplateError.invalid("`date` can't format the date: ${e.message}")
+    }
+}
+
+/// `value|for_humans`, such as `3 minutes ago`. A date without a time is described in days.
+priv fn human_filter(name: str, args: Args) -> Value needs { std.sys.Clock } fails { TemplateError } {
+    args.accept(1, [])?
+    let compact: bool = name == "compact_for_humans"
+    if args.item(0).as_text() is .Some(text) && date_only(text) is .Some(date) {
+        return .Str(if compact { date.compact_for_humans() } else { date.for_humans() })
+    }
+    let .Some(when) = read_date(args.item(0), name, laravel.time.Zone.utc())? else { return .Null }
+    .Str(if compact { when.compact_for_humans() } else { when.for_humans() })
+}
+
+priv fn date_only(text: str) -> Option<laravel.time.Date> {
+    let date: laravel.time.Date = (try laravel.time.Date.parse(text)).ok()?
+    if "$date" == text { .Some(date) } else { .None }
+}
+
+priv fn given_zone(tz: Value) -> laravel.time.Zone needs { std.sys.Fs } fails { TemplateError } {
+    if tz is .Undefined | .Null { return laravel.time.Zone.utc() }
+    let name: str = "$tz"
+    if (try laravel.time.Zone.named(name)).ok() is .Some(zone) { return zone }
+    fail TemplateError.invalid("`$name` isn't a timezone, such as `UTC` or `America/Chicago`")
+}
+
+/// The first and last Unix timestamps that have a date with four digits for its year.
+const EARLIEST: i64 = -377705023201
+const LATEST: i64 = 253402207200
+
+/// The time a value holds, or `.None` when there's no value. One without an offset is in `zone`.
+priv fn read_date(v: Value, filter: str, zone: laravel.time.Zone) -> Option<laravel.time.Timestamp> fails { TemplateError } {
+    match v {
+        .Undefined | .Silent | .Null => return .None
+        .Int(_) | .Float(_) => {
+            if v.as_int() is .Some(seconds) && seconds >= EARLIEST && seconds <= LATEST {
+                return .Some(laravel.time.Timestamp.from_seconds(seconds))
+            }
+        }
+        .Str(text) | .Safe(text) => { if read_date_text(text, zone) is .Some(when) { return .Some(when) } }
+        _ => ()
+    }
+    fail TemplateError.invalid(
+        "`$filter` can't read `$v` as a date: give it a timestamp such as `2026-10-05T14:30:00Z`, a date such as `2026-10-05`, or a Unix timestamp"
+    )
+}
+
+priv fn read_date_text(text: str, zone: laravel.time.Zone) -> Option<laravel.time.Timestamp> {
+    // A zone's name may follow the offset, as in `2026-10-05T14:30:00+02:00[Europe/Berlin]`...
+    let time: str = if text.ends_with("]") { laravel.str.before(text, "[") } else { text.clone() }
+    if (try laravel.time.Timestamp.parse(time)).ok() is .Some(when) { return .Some(when) }
+    if time.len() != text.len() { return .None }
+    if (try laravel.time.DateTime.parse(text)).ok() is .Some(when) { return .Some(zone.instant(when)) }
+    if (try laravel.time.Date.parse(text)).ok() is .Some(date) {
+        return .Some(zone.instant(date.at(laravel.time.MIDNIGHT)))
+    }
+    .None
+}

@@ -1,0 +1,102 @@
+/// What templates reach of the application around them.
+namespace laravel.view
+
+/// The functions, filters and tests that an application or a package adds to templates.
+///
+/// Write a layer that answers by name, and calls `Engine` again for names it doesn't know:
+///
+/// ```
+/// pub layer Engine.App: laravel.view.Engine needs { laravel.view.Engine } {
+///     fn filter(name: str, args: laravel.view.Args) -> Option<laravel.view.Value> fails { laravel.Error } {
+///         match name {
+///             "money" => .Some(.Str(money(args.int(0)?)))
+///             _ => Engine.filter(name, args)?
+///         }
+///     }
+///     ..
+/// }
+/// ```
+///
+/// A name that's also one of the framework's takes its place.
+pub shareable service Engine default Engine.Plain {
+    fn call(name: str, args: Args) -> Option<Value> fails { laravel.Error, TemplateError }
+    fn filter(name: str, args: Args) -> Option<Value> fails { laravel.Error, TemplateError }
+    /// Answers `value is name(..)`.
+    fn check(name: str, args: Args) -> Option<bool> fails { laravel.Error, TemplateError }
+    /// Renders a view that isn't a template, such as a Markdown file. `.None` renders it as one.
+    fn render(view: Rendering) -> Option<Html> fails { laravel.Error, TemplateError }
+}
+
+/// A view that another engine may render.
+pub struct Rendering {
+    pub name: str
+    pub path: str
+    pub extension: str
+    pub source: str
+    /// The view's data with everything that's shared with it.
+    pub data: Dict
+    /// The block to render instead of the whole view.
+    pub block: Option<str>
+    /// Whether values are escaped, as they aren't in an email's text.
+    pub html: bool
+}
+
+/// Adds nothing.
+pub layer Engine.Plain: Engine {
+    fn call(_name: str, _args: Args) -> Option<Value> { .None }
+    fn filter(_name: str, _args: Args) -> Option<Value> { .None }
+    fn check(_name: str, _args: Args) -> Option<bool> { .None }
+    fn render(_view: Rendering) -> Option<Html> { .None }
+}
+
+/// What `url(..)`, `route(..)`, `session(..)` and the other helpers ask of the application's routes
+/// and of the request a view is rendered for. The HTTP package's layer answers them.
+pub shareable service Site {
+    /// The absolute URL of a path.
+    fn url(path: str) -> str fails { laravel.Error }
+    /// The URL of a route, whose parameters are its arguments by position and by name.
+    /// [[route_parameter]] gives the text of each.
+    fn route(name: str, params: Args) -> str fails { laravel.Error }
+    /// The URL of a package's asset.
+    fn vendor_asset(package: str, path: str) -> str fails { laravel.Error }
+    /// The session's CSRF token, or `.None` without a session.
+    fn csrf_token() -> Option<str>
+    /// A value of the session.
+    fn session(name: str) -> Option<Value>
+    /// What the visitor last typed in a field, which the session keeps.
+    fn old(name: str) -> Option<Value>
+}
+
+/// Outside of a request, and without routes.
+pub layer Site.Detached: Site {
+    fn url(_path: str) -> str fails { laravel.Error } { fail detached("url")  }
+    fn route(_name: str, _params: Args) -> str fails { laravel.Error } { fail detached("route") }
+    fn vendor_asset(_package: str, _path: str) -> str fails { laravel.Error } { fail detached("vendor_asset") }
+    fn csrf_token() -> Option<str> { .None }
+    fn session(_name: str) -> Option<Value> { .None }
+    fn old(_name: str) -> Option<Value> { .None }
+}
+
+priv fn detached(helper: str) -> laravel.Error {
+    laravel.Error.msg("`$helper()` needs the application's routes, which this view is rendered without")
+}
+
+/// The text a route's placeholder gets from a value: text, a number, or a map such as a model, which
+/// gives its `id`, or the column named in the placeholder, as in `{post:slug}`.
+pub fn route_parameter(value: Value, column: Option<str> = .None) -> str fails { laravel.Error } {
+    match value {
+        .Str(_) | .Safe(_) | .Int(_) | .Float(_) | .Exact(_) => "$value"
+        .Map(map) => {
+            let field: str = column ?? "id"
+            if map.get_str(field) is .Some(found) && found.kind() is .Str | .Number { return "$found" }
+            fail laravel.Error.msg(if column is .Some(name) {
+                "the map has no `$name` for `{..:$name}` to fill the placeholder with"
+            } else {
+                "a route parameter given a map uses its `id`, which this one doesn't have: pass the value itself, such as `post.slug`"
+            })
+        }
+        _ => fail laravel.Error.msg(
+            "a route parameter must be a string, a number or a map with an `id`, not ${value.kind()}"
+        )
+    }
+}

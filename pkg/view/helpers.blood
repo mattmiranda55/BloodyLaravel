@@ -1,0 +1,130 @@
+/// Laravel's functions and filters in templates.
+namespace laravel.view
+
+/// What the helpers know of the view that's rendering.
+priv struct Place {
+    /// The extension of the view, which the templates it refers to have too.
+    extension: str
+    old_input: Option<Dict>
+    /// Whether it renders for a request, whose session it can read.
+    in_request: bool
+    nonce: str
+    /// Whether the page's head is rendered by Inertia.
+    head_taken: bool
+}
+
+const HELPERS: [str; 14] = [
+    "vite", "vite_react_refresh", "csp_nonce", "__", "trans_choice", "mail_locale", "url", "route", "vendor_asset",
+    "csrf_token", "csrf_field", "session", "old", "head",
+]
+
+priv fn engine_call(name: str, args: Args) -> Option<Value> needs { Engine } fails { TemplateError } {
+    try { Engine.call(name, args)? } catch { laravel.Error { message, .. } => fail failed_with(message), e => fail e }
+}
+
+priv fn engine_filter(name: str, args: Args) -> Option<Value> needs { Engine } fails { TemplateError } {
+    try { Engine.filter(name, args)? } catch { laravel.Error { message, .. } => fail failed_with(message), e => fail e }
+}
+
+priv fn engine_check(name: str, args: Args) -> Option<bool> needs { Engine } fails { TemplateError } {
+    try { Engine.check(name, args)? } catch { laravel.Error { message, .. } => fail failed_with(message), e => fail e }
+}
+
+priv fn call_helper(place: Place, name: str, args: Args) -> Option<Value>
+    needs {
+        Views, Site, laravel.view.vite.Assets, laravel.lang.Translator, laravel.context.Context, std.Log
+    }
+    fails { TemplateError }
+{
+    match name {
+        "vite" => .Some(.Safe(vite_tags(given_strings(args)?, place.nonce).markup))
+        "vite_react_refresh" => {
+            args.accept(0, [])?
+            .Some(.Safe(laravel.view.vite.react_refresh(place.nonce)))
+        }
+        "csp_nonce" => {
+            args.accept(0, [])?
+            .Some(.Str(place.nonce.clone()))
+        }
+        "__" | "trans_choice" | "mail_locale" => .Some(.Str(translated(name, args)?))
+        "url" | "vendor_asset" | "route" => .Some(.Str(site_url(name, args)?))
+        "csrf_token" | "csrf_field" | "session" => .Some(session_value(place, name, args)?)
+        "old" => {
+            args.accept(2, [])?
+            .Some(old_value(place, args.text(0)?) ?? if args.item(1).is_undefined() { .Null } else { args.item(1) })
+        }
+        _ => .None
+    }
+}
+
+priv fn translated(name: str, args: Args) -> str
+    needs { laravel.lang.Translator, laravel.context.Context } fails { TemplateError }
+{
+    if name == "mail_locale" { return laravel.lang.locale().replace("_", "-") }
+    let values: Vec<(str, str)> = []
+    for entry in args.named.entries { values.push(("${entry.key}", "${entry.value}")) }
+    if name == "__" {
+        args.accept_positional(1)?
+        return laravel.lang.get(args.text(0)?, values)
+    }
+    args.accept_positional(3)?
+    let count: Value = args.item(0)
+    if count.kind() != .Number {
+        fail TemplateError.invalid("`trans_choice` needs a number to count by, not ${count.kind()}")
+    }
+    laravel.lang.choice(count, args.text(1)?, args.text(2)?, values)
+}
+
+priv fn site_url(name: str, args: Args) -> str needs { Site } fails { TemplateError } {
+    try {
+        match name {
+            "url" => {
+                args.accept(1, [])?
+                Site.url(args.text(0)?)?
+            }
+            "vendor_asset" => {
+                args.accept(2, [])?
+                Site.vendor_asset(args.text(0)?, args.text(1)?)?
+            }
+            _ => {
+                let route: str = args.text(0)?
+                let params: Args = Args { named: args.named.clone() }
+                for i in 1..args.len() { params.items.push(args.item(i)) }
+                Site.route(route, params)?
+            }
+        }
+    } catch {
+        laravel.Error { message, .. } => fail TemplateError.invalid(message)
+        e => fail e
+    }
+}
+
+/// What the helpers that need a session give.
+priv fn session_value(place: Place, helper: str, args: Args) -> Value needs { Site } fails { TemplateError } {
+    let token: Option<str> = if place.in_request { Site.csrf_token() } else { .None }
+    let .Some(token) = token else {
+        fail TemplateError.invalid(
+            "`$helper()` needs a session: use it in routes of the `web` group, which start one"
+        )
+    }
+    match helper {
+        "csrf_token" => {
+            args.accept(0, [])?
+            .Str(token)
+        }
+        "csrf_field" => {
+            args.accept(0, [])?
+            .Safe("<input type=\"hidden\" name=\"_token\" value=\"${escape(token)}\" autocomplete=\"off\">")
+        }
+        _ => {
+            args.accept(1, [])?
+            Site.session(args.text(0)?) ?? .Null
+        }
+    }
+}
+
+/// What the visitor typed in a field: the view's own input, or what the session keeps.
+priv fn old_value(place: Place, name: str) -> Option<Value> needs { Site } {
+    if place.old_input is .Some(input) && value_at(input, name) is .Some(value) { return .Some(value) }
+    if place.in_request { Site.old(name) } else { .None }
+}

@@ -1,0 +1,374 @@
+namespace laravel.view
+
+/// A session with a token, a status, old input and a form's errors, or none, and a few routes.
+priv layer Site.Test(session: bool): Site {
+    fn url(path: str) -> str fails { laravel.Error } { "http://localhost$path" }
+    fn route(name: str, params: Args) -> str fails { laravel.Error } {
+        if name != "posts::show" { fail laravel.Error.msg("no route's handler is `$name`: `route:list` lists them") }
+        let query: str = if params.option("page") is .Undefined { "" } else { "?page=${params.option("page")}" }
+        "http://localhost/posts/${route_parameter(params.item(0))?}$query"
+    }
+    fn vendor_asset(package: str, path: str) -> str fails { laravel.Error } { "/vendor/$package/$path" }
+    fn csrf_token() -> Option<str> { if session { .Some("tok<en") } else { .None } }
+    fn session(name: str) -> Option<Value> {
+        if !session { return .None }
+        match name {
+            "status" => .Some(.Str("Saved"))
+            "errors" => (try Value.parse("{\"default\": {\"email\": [\"Flashed.\"]}, \"login\": {\"email\": [\"Bad.\"]}}")).ok()
+            _ => .None
+        }
+    }
+    fn old(name: str) -> Option<Value> { if session && name == "email" { .Some(.Str("old@b.c")) } else { .None } }
+}
+
+priv layer Engine.Test: Engine {
+    fn call(name: str, args: Args) -> Option<Value> fails { laravel.Error, TemplateError } {
+        if name == "year" { .Some(.Int(2026)) } else if name == "broken" { fail laravel.abort_with(403, "No way") } else { .None }
+    }
+    fn filter(name: str, args: Args) -> Option<Value> fails { laravel.Error, TemplateError } {
+        match name {
+            "money" => .Some(.Str("$$${args.int(0)? / 100}.${args.int(0)? % 100}"))
+            "shout" => .Some(.Str("${args.text(0)?.upper()}!"))
+            _ => .None
+        }
+    }
+    fn check(name: str, args: Args) -> Option<bool> fails { laravel.Error, TemplateError } {
+        if name == "even_more" { .Some(args.int(0)? > 5) } else { .None }
+    }
+    fn render(view: Rendering) -> Option<Html> fails { laravel.Error, TemplateError } {
+        if view.extension == "md" { .Some(Html.raw("<p>${view.source}</p>")) } else { .None }
+    }
+}
+
+/// Everything a test's views may set up.
+priv struct Setup {
+    files: Vec<(str, str)>
+    debug: bool = false
+    session: bool = false
+    nonce: str = ""
+    extensions: Vec<str> = []
+    boot: str = ""
+    format: Format = .Html
+}
+
+/// Renders a view of some files in `resources/views`, or gives the error.
+priv fn rendered_view(setup: Setup, view: View) -> str
+    needs { std.sys.Fs, std.sys.Clock, laravel.view.vite.Assets, laravel.lang.Translator, laravel.context.Context }
+{
+    let config = Config { finder: Finder { directory: "/app/resources/views" }, debug: setup.debug, boot: setup.boot.clone() }
+    for extension in setup.extensions { config.add_extension(extension) }
+    std.sys.Fs.remove_tree("/app") ?? ()
+    provide {
+        std.Log.Null, Site.Test(setup.session), Engine.Test, Views.Files(config), Renderer.Scoped,
+    } {
+        try {
+            for file in setup.files {
+                let path = if file.0.starts_with("/") { file.0.clone() } else { "/app/resources/views/${file.0}" }
+                write_file(path, file.1)?
+            }
+        } catch { e => return "not written: $e" }
+        use_csp_nonce(setup.nonce)
+        let first: str = try { render_as(view, setup.format)?.markup } catch { e => e.message }
+        // The second one comes from what was read already...
+        let second: str = try { render_as(view, setup.format)?.markup } catch { e => e.message }
+        if first == second { first } else { "$first and then $second" }
+    }
+}
+
+priv fn render_as(view: View, format: Format) -> Html needs { Renderer } fails { laravel.Error } {
+    if format == .Html { view.render()? } else { view.render_for_mail(format)? }
+}
+
+/// Renders the source of one view with JSON data.
+priv fn shown_view(source: str, data: str = "{}") -> str
+    needs { std.sys.Fs, std.sys.Clock, laravel.view.vite.Assets, laravel.lang.Translator, laravel.context.Context }
+{
+    rendered_view(Setup { files: [("page.html", source.clone())] }, json_view("page", data))
+}
+
+priv fn word_list(words: Vec<str>) -> Vec<str> { words.clone() }
+
+priv fn json_view(name: str, data: str) -> View {
+    let view = View.page(name)
+    view.data = Data { values: if (try Value.parse(data)).ok() is .Some(.Map(values)) { values } else { Dict {} } }
+    view
+}
+
+const LAYOUT: (str, str) = (
+    "layouts/app.html",
+    "<title>{% block title %}Laravel{% endblock %}</title><main>{% block content %}{% endblock %}</main>",
+)
+const INDEX: (str, str) = (
+    "users/index.html",
+    "{% extends \"layouts.app\" %}{% block title %}Users{% endblock %}{% block content %}{% include \"users.nav\" %}<ul>{% block list %}{% for user in users %}<li>{{ user }}</li>{% endfor %}{% endblock %}</ul>{% endblock %}",
+)
+const NAV: (str, str) = ("users/nav.html", "<nav>Users</nav>")
+
+test "views extend layouts and include others by their names" {
+    provide {
+        std.sys.MemFs, std.sys.Clock.Fixed, laravel.lang.Translator.English, laravel.context.Context.Scoped(laravel.context.Values {}),
+        laravel.view.vite.Assets.Files(laravel.view.vite.Options { public_dir: "/app/public" }),
+    } {
+        let view = View.new("users.index", Data.new().with("users", word_list(["Taylor", "Abigail"])))
+        let page = "<title>Users</title><main><nav>Users</nav><ul><li>Taylor</li><li>Abigail</li></ul></main>"
+        assert rendered_view(Setup { files: [LAYOUT, INDEX, NAV] }, view) == page
+        assert rendered_view(Setup { files: [LAYOUT, INDEX, NAV], debug: true }, view) == page
+        assert rendered_view(Setup { files: [LAYOUT, INDEX, NAV] }, view.clone().fragment("list")) == "<li>Taylor</li><li>Abigail</li>"
+        assert rendered_view(Setup { files: [LAYOUT, INDEX, NAV] }, view.clone().fragment_if(false, "list")) == page
+        assert rendered_view(Setup { files: [LAYOUT, INDEX, NAV] }, view.clone().fragment("nope")).contains("nope")
+    }
+}
+
+test "a view that's missing names where it was looked for" {
+    provide {
+        std.sys.MemFs, std.sys.Clock.Fixed, laravel.lang.Translator.English, laravel.context.Context.Scoped(laravel.context.Values {}),
+        laravel.view.vite.Assets.Files(laravel.view.vite.Options { public_dir: "/app/public" }),
+    } {
+        assert rendered_view(Setup { files: [] }, View.page("missing")) == "the view `missing` doesn't exist: there's no /app/resources/views/missing.html"
+        assert shown_view("{% include 'gone' %}").starts_with("template not found: tried to include non-existing template")
+        assert shown_view("{% extends 'gone' %}") == "template not found: the view `gone` doesn't exist: there's no /app/resources/views/gone.html (/app/resources/views/page.html:1)"
+        assert shown_view("{% include 'gone' ignore missing %}ok") == "ok"
+    }
+}
+
+@derive(std.Json)
+priv struct Greeting { name: str, visits: i64 }
+
+test "data can be anything that writes a map" {
+    provide {
+        std.sys.MemFs, std.sys.Clock.Fixed, laravel.lang.Translator.English, laravel.context.Context.Scoped(laravel.context.Values {}),
+        laravel.view.vite.Assets.Files(laravel.view.vite.Options { public_dir: "/app/public" }),
+    } {
+        let files: Vec<(str, str)> = [("greeting.html", "{{ name }} {{ visits + 1 }}")]
+        assert rendered_view(Setup { files: files.clone() }, View.new("greeting", Greeting { name: "Abigail", visits: 2 })) == "Abigail 3"
+        assert rendered_view(Setup { files: files.clone() }, View.new("greeting", 5i64)) == "a view's data must be a struct or a map, not `5`"
+        let nested = Data.new().with("name", "A").with("visits", 1i64).with("inner", Data.new().with("x", 1i64))
+        assert nested.at("inner.x") is .Some(.Int(1))
+        assert Data.new().with("users", word_list(["a", "b"])).at("users.1") is .Some(.Str("b"))
+        assert Data.new().with("users", word_list(["a"])).at("users.2") is .None
+        assert rendered_view(Setup { files: files.clone() }, View.new("greeting", nested.clone())) == "A 2"
+    }
+}
+
+test "numbers stay numbers in templates" {
+    provide {
+        std.sys.MemFs, std.sys.Clock.Fixed, laravel.lang.Translator.English, laravel.context.Context.Scoped(laravel.context.Values {}),
+        laravel.view.vite.Assets.Files(laravel.view.vite.Options { public_dir: "/app/public" }),
+    } {
+        assert shown_view(
+            "{{ count + 1 }}|{{ nested.amount * 2 }}|{{ values[0] + 1 }}",
+            "{\"count\": 404, \"nested\": {\"amount\": 12.00}, \"values\": [2.5]}"
+        ) == "405|24.0|3.5"
+    }
+}
+
+test "every view knows the application's name and url" {
+    provide {
+        std.sys.MemFs, std.sys.Clock.Fixed, laravel.lang.Translator.English, laravel.context.Context.Scoped(laravel.context.Values {}),
+        laravel.view.vite.Assets.Files(laravel.view.vite.Options { public_dir: "/app/public" }),
+    } {
+        assert shown_view("{{ app_name }} {{ app_url }} [{{ mail_logo }}] {{ mail_text }}") == "Laravel http://localhost [] false"
+        assert shown_view("{{ app_name }}", "{\"app_name\": \"Mine\"}") == "Mine"
+    }
+}
+
+const ERRORS_PAGE: str = "e={{ 1 if errors else 0 }}|fe={{ 1 if form_errors else 0 }}|fl={{ 1 if form_errors.login else 0 }}|el={% for m in errors.email %}{{ m }};{% endfor %}|en={% for m in errors.name %}{{ m }};{% endfor %}|ei={% for f, ms in errors|items %}{{ f }}={{ ms|length }};{% endfor %}|fle={% for m in form_errors.login.email %}{{ m }};{% endfor %}|flp={% for m in form_errors.login.password %}{{ m }};{% endfor %}|fre={% for m in form_errors.register.email %}{{ m }};{% endfor %}|len={{ errors|length }}/{{ form_errors|length }}/{{ form_errors.login|length }}|fn={{ error('email', form='login') }}/{{ error('email', form='register') }}"
+
+test "errors and form errors need no guards when they're empty or partial" {
+    provide {
+        std.sys.MemFs, std.sys.Clock.Fixed, laravel.lang.Translator.English, laravel.context.Context.Scoped(laravel.context.Values {}),
+        laravel.view.vite.Assets.Files(laravel.view.vite.Options { public_dir: "/app/public" }),
+    } {
+        let files: Vec<(str, str)> = [("page.html", ERRORS_PAGE), ("custom.html", "{% for item in errors %}{{ item }};{% endfor %}")]
+        let page = View.page("page")
+        assert rendered_view(Setup { files: files.clone() }, page) == "e=0|fe=0|fl=0|el=|en=|ei=|fle=|flp=|fre=|len=0/0/0|fn=/"
+        let messages = Data.new().with("email", word_list(["Required.", "Invalid."]))
+        assert rendered_view(Setup { files: files.clone() }, page.clone().with_errors(messages)) == "e=1|fe=1|fl=0|el=Required.;Invalid.;|en=|ei=email=2;|fle=|flp=|fre=|len=1/1/0|fn=/"
+        let login = Data.new().with("email", word_list(["Bad login."]))
+        assert rendered_view(Setup { files: files.clone() }, page.clone().with_errors(login, "login")) == "e=0|fe=1|fl=1|el=|en=|ei=|fle=Bad login.;|flp=|fre=|len=0/1/1|fn=Bad login./"
+        assert rendered_view(Setup { files: files.clone(), session: true }, page) == "e=1|fe=1|fl=1|el=Flashed.;|en=|ei=email=1;|fle=Bad.;|flp=|fre=|len=1/2/1|fn=Bad./"
+        assert rendered_view(Setup { files: files.clone() }, View.new("custom", Data.new().with("errors", word_list(["one", "two"])))) == "one;two;"
+    }
+}
+
+test "misspelled variables are errors, and may be checked" {
+    provide {
+        std.sys.MemFs, std.sys.Clock.Fixed, laravel.lang.Translator.English, laravel.context.Context.Scoped(laravel.context.Values {}),
+        laravel.view.vite.Assets.Files(laravel.view.vite.Options { public_dir: "/app/public" }),
+    } {
+        assert shown_view("{{ nmae }}", "{\"name\": \"Taylor\"}") == "undefined value (/app/resources/views/page.html:1)"
+        assert shown_view("{% if user.name %}x{% endif %}").contains("undefined value")
+        let check = "{% if user is defined %}{{ user.name }}{% else %}Guest{% endif %}|{% if user %}Hi{% endif %}"
+        assert shown_view(check) == "Guest|"
+        assert shown_view(check, "{\"user\": {\"name\": \"Taylor\"}}") == "Taylor|Hi"
+    }
+}
+
+test "views link to paths, routes and packages' assets" {
+    provide {
+        std.sys.MemFs, std.sys.Clock.Fixed, laravel.lang.Translator.English, laravel.context.Context.Scoped(laravel.context.Values {}),
+        laravel.view.vite.Assets.Files(laravel.view.vite.Options { public_dir: "/app/public" }),
+    } {
+        assert shown_view("<a href=\"{{ url('/about') }}\">") == "<a href=\"http://localhost/about\">"
+        let source = "{{ route('posts::show', post) }} {{ route('posts::show', 'a', page=2) }} {{ vendor_asset('inspire', 'inspire.css') }}"
+        assert shown_view(source, "{\"post\": {\"id\": 1}}") == "http://localhost/posts/1 http://localhost/posts/a?page=2 /vendor/inspire/inspire.css"
+        assert shown_view("{{ route('posts::show', post) }}", "{\"post\": {\"title\": \"x\"}}").contains("uses its `id`, which this one doesn't have")
+        assert shown_view("{{ route('ndex') }}").contains("no route's handler is `ndex`: `route:list` lists them")
+        assert shown_view("{{ route('posts::show', [1]) }}").contains("a route parameter must be a string, a number or a map with an `id`, not sequence")
+    }
+}
+
+test "templates read the session" {
+    provide {
+        std.sys.MemFs, std.sys.Clock.Fixed, laravel.lang.Translator.English, laravel.context.Context.Scoped(laravel.context.Values {}),
+        laravel.view.vite.Assets.Files(laravel.view.vite.Options { public_dir: "/app/public" }),
+    } {
+        let files: Vec<(str, str)> = [
+            ("page.html", "{{ session('status') }}{% if not session('missing') %}!{% endif %} {{ csrf_token() }} {{ csrf_field() }} {{ old('email') }}|{{ old('name', 'x') }}|{{ old('none') }}"),
+        ]
+        assert rendered_view(Setup { files: files.clone(), session: true }, View.page("page")) == "Saved! tok&lt;en <input type=\"hidden\" name=\"_token\" value=\"tok&lt;en\" autocomplete=\"off\"> old@b.c|x|"
+        assert rendered_view(Setup { files: files.clone() }, View.page("page")).contains("`session()` needs a session: use it in routes of the `web` group, which start one")
+        assert shown_view("{{ csrf_field() }}").contains("`csrf_field()` needs a session")
+        // An email that's rendered during a request has no session...
+        assert rendered_view(Setup { files: files.clone(), session: true, format: .PlainText }, View.page("page")).contains("needs a session")
+    }
+}
+
+test "a view's own old input comes before the session's" {
+    provide {
+        std.sys.MemFs, std.sys.Clock.Fixed, laravel.lang.Translator.English, laravel.context.Context.Scoped(laravel.context.Values {}),
+        laravel.view.vite.Assets.Files(laravel.view.vite.Options { public_dir: "/app/public" }),
+    } {
+        let files: Vec<(str, str)> = [("page.html", "{{ old('email') }}|{{ old('accounts.home.label') }}|{{ old('accounts')['foo.bar']|tojson }}")]
+        let input = Data.new().with("email", "new@b.c").with("accounts", Data.new().with("home", Data.new().with("label", "Home")).with("foo.bar", 1i64))
+        assert rendered_view(Setup { files, session: true }, View.page("page").with_old_input(input)) == "new@b.c|Home|1"
+    }
+}
+
+test "markup and values take the place of data" {
+    provide {
+        std.sys.MemFs, std.sys.Clock.Fixed, laravel.lang.Translator.English, laravel.context.Context.Scoped(laravel.context.Values {}),
+        laravel.view.vite.Assets.Files(laravel.view.vite.Options { public_dir: "/app/public" }),
+    } {
+        let files: Vec<(str, str)> = [
+            ("layout.html", "<a class=\"{{ box.kind }}\">{{ title }}</a>{% block body %}{% endblock %}"),
+            ("entry.html", "{% extends 'layout' %}{% block body %}{{ body }}{% endblock %}"),
+        ]
+        let view = View.new("entry", Data.new().with("box", "serialized").with("title", "<Data>").with("body", "replaced"))
+        let box = Dict.new()
+        box.set("kind", .Str("big"))
+        let shown = view.clone().with_value("box", .Map(box)).with_value("body", .Str("replaced")).with_html("body", Html.raw("<p>Trusted</p>"))
+        assert rendered_view(Setup { files }, shown) == "<a class=\"big\">&lt;Data&gt;</a><p>Trusted</p>"
+        assert shown.data.at("box") is .Some(.Str("serialized"))
+    }
+}
+
+test "view data may share a helper's name" {
+    provide {
+        std.sys.MemFs, std.sys.Clock.Fixed, laravel.lang.Translator.English, laravel.context.Context.Scoped(laravel.context.Values {}),
+        laravel.view.vite.Assets.Files(laravel.view.vite.Options { public_dir: "/app/public" }),
+    } {
+        assert shown_view("<a href=\"{{ url }}\">", "{\"url\": \"https://example.com\"}") == "<a href=\"https://example.com\">"
+        assert shown_view("{{ url }} {{ url('/') }}", "{\"url\": \"https://example.com\"}").starts_with("`url` is view data here, which hides the `url()` helper: rename the data")
+    }
+}
+
+test "errors in templates name the file and line, and keep what caused them" {
+    provide {
+        std.sys.MemFs, std.sys.Clock.Fixed, laravel.lang.Translator.English, laravel.context.Context.Scoped(laravel.context.Values {}),
+        laravel.view.vite.Assets.Files(laravel.view.vite.Options { public_dir: "/app/public" }),
+    } {
+        let layout = "<main>\n{% block content %}{% endblock %}\n{{ footer }}</main>"
+        let page = "{% extends \"layouts.base\" %}{% block content %}Hi{% endblock %}"
+        let files: Vec<(str, str)> = [("layouts/base.html", layout), ("page.html", page)]
+        assert rendered_view(Setup { files: files.clone() }, View.page("page")).contains("/app/resources/views/layouts/base.html:3")
+    }
+}
+
+test "applications add functions, filters and tests" {
+    provide {
+        std.sys.MemFs, std.sys.Clock.Fixed, laravel.lang.Translator.English, laravel.context.Context.Scoped(laravel.context.Values {}),
+        laravel.view.vite.Assets.Files(laravel.view.vite.Options { public_dir: "/app/public" }),
+    } {
+        assert shown_view("{{ year() }} {{ 1999|money }} {{ 'hi'|shout }} {{ 6 is even_more }}") == "2026 $$19.99 HI! true"
+        assert shown_view("{{ broken() }}") == "No way (/app/resources/views/page.html:1)"
+        assert shown_view("{{ [1]|shout }}").contains("value is not a string")
+    }
+}
+
+test "other extensions are the engine's, or templates" {
+    provide {
+        std.sys.MemFs, std.sys.Clock.Fixed, laravel.lang.Translator.English, laravel.context.Context.Scoped(laravel.context.Values {}),
+        laravel.view.vite.Assets.Files(laravel.view.vite.Options { public_dir: "/app/public" }),
+    } {
+        let files: Vec<(str, str)> = [
+            ("greeting.jinja", "{% include 'partials.name' %}Hi {{ name }}"), ("partials/name.jinja", "-- "),
+            ("greeting.html", "<p>HTML</p>"), ("about.md", "About"), ("partials/name.html", "x"),
+        ]
+        let view = View.new("greeting", Data.new().with("name", "Taylor"))
+        assert rendered_view(Setup { files: files.clone(), extensions: ["jinja", "md"] }, view) == "-- Hi Taylor"
+        assert rendered_view(Setup { files: files.clone() }, view) == "<p>HTML</p>"
+        assert rendered_view(Setup { files: files.clone(), extensions: ["md"] }, View.page("about")) == "<p>About</p>"
+    }
+}
+
+test "plain text isn't escaped" {
+    provide {
+        std.sys.MemFs, std.sys.Clock.Fixed, laravel.lang.Translator.English, laravel.context.Context.Scoped(laravel.context.Values {}),
+        laravel.view.vite.Assets.Files(laravel.view.vite.Options { public_dir: "/app/public" }),
+    } {
+        let files: Vec<(str, str)> = [("page.html", "{{ '<b>' }}{% if mail_text %}text{% else %}html{% endif %}")]
+        assert rendered_view(Setup { files: files.clone(), format: .PlainText }, View.page("page")) == "<b>html"
+        assert rendered_view(Setup { files: files.clone(), format: .TextVersion }, View.page("page")) == "<b>text"
+    }
+}
+
+test "translations fill in their values" {
+    provide {
+        std.sys.MemFs, std.sys.Clock.Fixed, laravel.lang.Translator.English, laravel.context.Context.Scoped(laravel.context.Values {}),
+        laravel.view.vite.Assets.Files(laravel.view.vite.Options { public_dir: "/app/public" }),
+    } {
+        assert shown_view("{{ __('Welcome, :name!', name=user) }}", "{\"user\": \"<Al>\"}") == "Welcome, &lt;Al&gt;!"
+        assert shown_view("{{ trans_choice(1, ':count comment', ':count comments') }}, {{ trans_choice(3, ':count comment', ':count comments') }}") == "1 comment, 3 comments"
+        assert shown_view("{{ trans_choice('x', 'a', 'b') }}").contains("`trans_choice` needs a number to count by, not string")
+        assert shown_view("{{ mail_locale() }}") == "en"
+    }
+}
+
+test "dates are in UTC, or the timezone they're given" {
+    provide {
+        std.sys.MemFs, std.sys.Clock.Fixed, laravel.lang.Translator.English, laravel.context.Context.Scoped(laravel.context.Values {}),
+        laravel.view.vite.Assets.Files(laravel.view.vite.Options { public_dir: "/app/public" }),
+    } {
+        assert shown_view("{{ when|date }}", "{\"when\": \"2026-10-06T02:30:00Z\"}") == "October 6, 2026"
+        assert shown_view("{{ when|date('%b %-d, %Y %H:%M') }}", "{\"when\": \"2026-10-06T02:30:00Z\"}") == "Oct 6, 2026 02:30"
+        for when in ["\"2026-10-05T14:30:00+02:00\"", "\"2026-10-05T12:30:00-00:00[UTC]\"", "\"2026-10-05T12:30:00\"", "\"2026-10-05\"", "1791210600"] {
+            assert shown_view("{{ when|date }}", "{\"when\": $when}") == "October 5, 2026"
+        }
+        assert shown_view("[{{ none|date }}{{ none|for_humans }}]") == "[]"
+        assert shown_view("{{ 'yesterday'|date }}").contains("`date` can't read `yesterday` as a date: give it a timestamp")
+        assert shown_view("{{ 'x'|for_humans }}").contains("`for_humans` can't read `x` as a date")
+        assert shown_view("{{ '2026-10-05'|date(tz='Mars') }}").contains("`Mars` isn't a timezone, such as `UTC` or `America/Chicago`")
+    }
+}
+
+test "vite's tags carry the request's nonce" {
+    provide {
+        std.sys.MemFs, std.sys.Clock.Fixed, laravel.lang.Translator.English, laravel.context.Context.Scoped(laravel.context.Values {}),
+        laravel.view.vite.Assets.Files(laravel.view.vite.Options { public_dir: "/app/public" }),
+    } {
+        let manifest = ("/app/public/build/.vite/manifest.json", "{\"resources/js/app.ts\": {\"file\": \"assets/app-1.js\", \"css\": [\"assets/app-2.css\"]}}")
+        let page = ("page.html", "{{ vite('resources/js/app.ts') }}|{{ vite(['resources/js/app.ts']) }}|<script nonce=\"{{ csp_nonce() }}\">|{{ vite_react_refresh() }}")
+        let tags = "<link rel=\"stylesheet\" href=\"/build/assets/app-2.css\" nonce=\"n\">\n<script type=\"module\" src=\"/build/assets/app-1.js\" nonce=\"n\"></script>"
+        assert rendered_view(Setup { files: [manifest, page.clone()], nonce: "n" }, View.page("page")) == "$tags|$tags|<script nonce=\"n\">|"
+        let hot = ("/app/public/hot", "http://localhost:5173")
+        let shown = rendered_view(Setup { files: [hot.clone(), page.clone()], debug: true, boot: "b0" }, View.page("page"))
+        assert shown.contains("src=\"http://localhost:5173/resources/js/app.ts\"") && shown.contains("let boot = \"b0\";")
+        assert shown.contains("http://localhost:5173/@react-refresh") && shown.contains("<script nonce=\"\">")
+        assert !rendered_view(Setup { files: [hot, page], boot: "b0" }, View.page("page")).contains("EventSource")
+    }
+}
+
+test "the js function is safe in scripts" {
+    assert (js(word_list(["Taylor", "<b>"])) ?? Html.raw("")).markup == "JSON.parse(`[\\u0022Taylor\\u0022,\\u0022\\u003Cb\\u003E\\u0022]`)"
+}

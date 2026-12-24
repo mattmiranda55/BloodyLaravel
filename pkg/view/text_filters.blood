@@ -87,7 +87,7 @@ priv fn text_filter(name: str, args: Args, escape: bool) -> Option<Value> fails 
         "urlencode" => .Some(.Str(encode_url(args.item(0))))
         "pprint" => .Some(.Str(pretty(args.item(0))))
         "format" => .Some(format_text(args)?)
-        "js" => .Some(.Safe(js(args.item(0))))
+        "js" => .Some(.Safe(js_text(args.item(0))))
         _ => .None
     }
 }
@@ -269,7 +269,7 @@ priv fn push_break(mut out: str, indent: u64, level: u64) {
 
 /// A value as a JavaScript expression, which is safe in a `<script>` and in an attribute with
 /// either kind of quotes. The `js` filter does the same.
-pub fn js(v: Value) -> str {
+priv fn js_text(v: Value) -> str {
     let plain: str = ""
     push_json(mut plain, v, 0, 0)
     // Template literals work in attributes and in scripts, where HTML entities aren't decoded...

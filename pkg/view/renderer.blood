@@ -1,0 +1,215 @@
+/// Rendering views for a request.
+namespace laravel.view
+
+/// Renders the views of one request, command or job, and keeps what it shares with them.
+///
+/// Call [[View.render]], [[share]], [[use_csp_nonce]] and [[vite]] rather than its operations.
+pub shareable service Renderer {
+    /// Renders a view. `in_request` is whether it has the request's shared data and session.
+    fn render(view: View, format: Format, in_request: bool) -> Html fails { laravel.Error }
+    fn share(name: str, value: Value)
+    fn use_nonce(nonce: str)
+    /// The nonce, or `""`.
+    fn nonce() -> str
+    fn vite(entries: Vec<str>) -> Html
+    fn vite_react_refresh() -> Html
+}
+
+priv struct RequestState {
+    shared: Dict = Dict {}
+    nonce: str = ""
+}
+
+/// Renders the application's views. Provide a new one for each request.
+pub layer Renderer.Scoped: Renderer
+    needs {
+        Views, Engine, Site, laravel.view.vite.Assets, laravel.lang.Translator, laravel.context.Context, std.sys.Fs,
+        std.sys.Clock, std.Log
+    }
+{
+    let state: Shared<Mutex<RequestState>> = nothing_shared()
+
+    fn render(view: View, format: Format, in_request: bool) -> Html fails { laravel.Error } {
+        let current: RequestState = state.with_mutex { mut s => s.clone() }
+        render_view(view, format, in_request, current)?
+    }
+    fn share(name: str, value: Value) { state.with_mutex { mut s => s.shared.set(name, value.clone()) } }
+    fn use_nonce(nonce: str) { state.with_mutex { mut s => s.nonce = nonce.clone() } }
+    fn nonce() -> str { state.with_mutex { mut s => s.nonce.clone() } }
+    fn vite(entries: Vec<str>) -> Html { vite_tags(entries, state.with_mutex({ mut s => s.nonce.clone() })) }
+    fn vite_react_refresh() -> Html {
+        Html.raw(laravel.view.vite.react_refresh(state.with_mutex({ mut s => s.nonce.clone() })))
+    }
+}
+
+priv fn nothing_shared() -> Shared<Mutex<RequestState>> { Shared.new_mutex<RequestState>(RequestState {}) }
+
+/// Shares a value with every view that's rendered for this request, such as the signed-in user. A
+/// view's own data takes its place.
+pub fn share<T: std.Json>(name: str, value: T) needs { Renderer } fails { laravel.Error } {
+    Renderer.share(name, shareable_value(name, value)?)
+}
+
+/// Sets the Content Security Policy nonce of this request, which the tags of [[vite]] and
+/// [[vite_react_refresh]] carry and templates read with `csp_nonce()`. An empty one clears it.
+pub fn use_csp_nonce(nonce: str) needs { Renderer } { Renderer.use_nonce(nonce) }
+
+/// The nonce that [[use_csp_nonce]] set for this request.
+pub fn csp_nonce() -> Option<str> needs { Renderer } {
+    let nonce: str = Renderer.nonce()
+    if nonce.len() == 0 { .None } else { .Some(nonce) }
+}
+
+/// The tags that load Vite's entry points, such as `vite(["resources/js/app.ts"])`. While Vite runs
+/// in debug mode, the page also reloads once the application restarts with new code.
+pub fn vite(entries: Vec<str>) -> Html needs { Renderer } { Renderer.vite(entries) }
+
+/// What a React application needs before its tags while Vite runs, or nothing.
+pub fn vite_react_refresh() -> Html needs { Renderer } { Renderer.vite_react_refresh() }
+
+/// A value as a JavaScript expression that's safe in a script and in any quoted attribute. In
+/// templates, the filter is `js`.
+pub fn js<T: std.Json>(value: T) -> Html fails { laravel.Error } { Html.raw(js_text(shareable_value("value", value)?)) }
+
+priv fn vite_tags(entries: Vec<str>, nonce: str) -> Html needs { Views, laravel.view.vite.Assets, std.Log } {
+    let tags: str = laravel.view.vite.tags(entries, nonce)
+    let boot: str = Views.boot()
+    if boot.len() > 0 && Views.debug() && laravel.view.vite.hot_url() is .Some(_) {
+        tags.push(laravel.view.vite.reload_script(boot, nonce))
+    }
+    Html.raw(move tags)
+}
+
+priv fn render_view(view: View, format: Format, in_request: bool, current: RequestState) -> Html
+    needs {
+        Views, Engine, Site, laravel.view.vite.Assets, laravel.lang.Translator, laravel.context.Context, std.sys.Fs,
+        std.sys.Clock, std.Log
+    }
+    fails { laravel.Error }
+{
+    if view.data.error.len() > 0 { fail laravel.Error.msg(view.data.error) }
+    let file: File = try { Views.find(view.name)? } catch { e => fail laravel.Error.from_show(e) }
+    let started: u64 = std.sys.Clock.now()
+
+    let data: Dict = merged_data(view, format, if in_request { request_data(current.shared) } else { Dict {} })
+    let markup: str = try { rendered_markup(view, file, move data, format, in_request, current.nonce)? } catch {
+        laravel.Error { message, .. } => fail laravel.Error.msg(message)
+        e => fail template_failure(e)
+    }
+    let taken: f64 = std.sys.Clock.now().saturating_sub(started).to_f64() / 1000000.0
+    std.Log.log(.Debug, "laravel::view", "View rendered", [.Str("view", view.name), .Float("duration_ms", taken)])
+    Html.raw(move markup)
+}
+
+/// The error a view fails with: the template's, with its file and line, and what caused it.
+priv fn template_failure(e: TemplateError) -> laravel.Error {
+    let message: str = "$e"
+    for cause in e.causes { message.push(": $cause") }
+    laravel.Error.msg(message).with_kind("TemplateError")
+}
+
+/// What the request shares with its views, and the form errors its session keeps unless it shares
+/// others.
+priv fn request_data(shared: Dict) -> Dict needs { Site } {
+    let request: Dict = shared.clone()
+    if request.has("form_errors") { return request }
+    let .Some(forms) = Site.session("errors") else { return request }
+    if !request.has("errors") && forms is .Map(all) && all.get_str("default") is .Some(errors) {
+        request.set("errors", errors.to_owned())
+    }
+    request.set("form_errors", move forms)
+    request
+}
+
+/// A template's variables. Each layer takes the place of the ones before it.
+priv fn merged_data(view: View, format: Format, move request: Dict) -> Dict needs { Views } {
+    let data: Dict = Views.globals()
+    data.set("mail_text", .Bool(format == .TextVersion))
+    data.extend(Views.shared())
+    data.extend(move request)
+    data.extend(view.data.values.clone())
+    data.set("errors", errors_value(data, "errors", .List))
+    data.set("form_errors", errors_value(data, "form_errors", .Errors))
+    data.extend(view.added.clone())
+    data
+}
+
+/// Form errors in which a field without errors has an empty list, and a form without any an empty
+/// map. A value of the application's own that isn't a map stays as it is.
+priv fn errors_value(data: Dict, name: str, missing: Missing) -> Value {
+    let errors: Dict = Dict { missing }
+    let found: Value = if data.get_str(name) is .Some(value) { value.to_owned() } else { return .Map(move errors) }
+    let .Map(given) = found else { return found }
+    for entry in given.entries {
+        let value: Value = entry.value.clone()
+        if missing == .Errors && value is .Map(form) {
+            let fields: Dict = Dict { missing: .List }
+            fields.extend(form.clone())
+            value = .Map(move fields)
+        }
+        errors.insert(entry.key.clone(), move value)
+    }
+    .Map(move errors)
+}
+
+priv fn rendered_markup(view: View, file: File, move data: Dict, format: Format, in_request: bool, nonce: str) -> str
+    needs {
+        Views, Engine, Site, laravel.view.vite.Assets, laravel.lang.Translator, laravel.context.Context, std.sys.Fs,
+        std.sys.Clock, std.Log
+    }
+    fails { laravel.Error, TemplateError }
+{
+    if file.extension != "html" {
+        let given: Rendering = Rendering {
+            name: view.name.clone(), path: file.path.clone(), extension: file.extension.clone(), source: file.source()?,
+            data: data.clone(), block: view.block.clone(), html: format == .Html,
+        }
+        if Engine.render(given)? is .Some(html) { return html.markup }
+    }
+    let template: Template = Views.template(view.name, file)?
+    let place: Place = Place {
+        extension: file.extension.clone(), old_input: view.old_input.clone(), in_request, nonce: nonce.clone(),
+        head_taken: data.has("inertia_head"),
+    }
+    provide { Runtime.Laravel(place) } {
+        if view.block is .Some(block) {
+            render_block(move template, move data, format == .Html, block)?
+        } else {
+            render_template(move template, move data, format == .Html)?
+        }
+    }
+}
+
+/// The functions, filters and tests of the application and the framework, and the application's
+/// templates.
+priv layer Runtime.Laravel(place: Place): Runtime
+    needs {
+        Views, Engine, Site, laravel.view.vite.Assets, laravel.lang.Translator, laravel.context.Context, std.sys.Fs,
+        std.sys.Clock, std.Log
+    }
+{
+    fn call(name: str, args: Args) -> Option<Value> fails { TemplateError } {
+        if engine_call(name, args)? is .Some(value) { return .Some(value) }
+        call_helper(place, name, args)?
+    }
+
+    fn filter(name: str, args: Args) -> Option<Value> fails { TemplateError } {
+        if engine_filter(name, args)? is .Some(value) { return .Some(value) }
+        match name {
+            "date" => .Some(date_filter(args)?)
+            "for_humans" | "compact_for_humans" => .Some(human_filter(name, args)?)
+            _ => .None
+        }
+    }
+
+    fn check(name: str, args: Args) -> Option<bool> fails { TemplateError } { engine_check(name, args)? }
+
+    fn has_function(name: str) -> bool { is_one_of(name, HELPERS) }
+
+    fn find(name: str) -> Template fails { TemplateError } {
+        let file: File = try { Views.find_with(name, place.extension)? } catch {
+            e => fail TemplateError.new(.TemplateNotFound, "$e")
+        }
+        Views.template(name, file)?
+    }
+}

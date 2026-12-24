@@ -254,7 +254,7 @@ priv fn run_super(mut r: Render) -> Value needs { Runtime } fails { TemplateErro
 priv fn caused_by(fault: Fault, detail: str, cause: TemplateError) -> TemplateError {
     let causes: Vec<str> = ["$cause"]
     for deeper in cause.causes { causes.push(deeper.clone()) }
-    TemplateError { fault, detail: detail.clone(), causes, status: cause.status }
+    TemplateError { fault, detail: detail.clone(), causes }
 }
 
 /// Puts the output aside, so what's printed next can be used as a value.

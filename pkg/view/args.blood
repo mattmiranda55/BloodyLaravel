@@ -66,9 +66,15 @@ priv fn flag_value(v: Value, default: bool) -> bool fails { TemplateError } {
 /// Fails when there are more arguments by position than `most`, or one by a name that isn't in
 /// `names`. A function calls it so that a misspelled name is an error.
 pub fn Args.accept(a: Args, most: u64, names: [str]) fails { TemplateError } {
-    if a.items.len() > most { fail TemplateError.new(.TooManyArguments, "") }
+    a.accept_positional(most)?
     for entry in a.named.entries {
         let name: str = "${entry.key}"
         if !is_one_of(name, names) { fail TemplateError.new(.TooManyArguments, "unknown keyword argument `$name`") }
     }
+}
+
+/// Fails when there are more arguments by position than `most`. For a function that takes any
+/// names.
+pub fn Args.accept_positional(a: Args, most: u64) fails { TemplateError } {
+    if a.items.len() > most { fail TemplateError.new(.TooManyArguments, "") }
 }

@@ -61,8 +61,6 @@ pub struct TemplateError {
     pub line: u64 = 0
     /// What caused the error, outermost first, such as the error inside an included template.
     pub causes: Vec<str> = []
-    /// The response's status when the error came from a function that chose one, or `0`.
-    pub status: u16 = 0
 }
 
 /// An error of one kind, with what went wrong.
@@ -74,6 +72,9 @@ pub fn TemplateError.new(fault: Fault, move detail: str) -> TemplateError {
 pub fn TemplateError.invalid(move detail: str) -> TemplateError {
     TemplateError { fault: .InvalidOperation, detail }
 }
+
+/// The error of a function or filter that failed with one of the framework's errors.
+priv fn failed_with(message: str) -> TemplateError { TemplateError { fault: .Failed, detail: message.clone() } }
 
 /// What went wrong, without where: `unknown filter: filter shout is unknown`.
 pub fn TemplateError.message(e: TemplateError) -> str {

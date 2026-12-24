@@ -1,0 +1,132 @@
+/// An application's views: where they are, and what they share.
+namespace laravel.view
+
+/// How an application's views are set up. The application provides it to `Views.Files`.
+pub struct Config {
+    pub finder: Finder
+    /// Data that every view has.
+    pub shared: Dict = Dict {}
+    /// Whether templates are read again each time.
+    pub debug: bool = false
+    /// `app_name` in templates.
+    pub app_name: str = "Laravel"
+    /// `app_url` in templates.
+    pub app_url: str = "http://localhost"
+    /// `mail_logo` in templates: the logo at the top of the framework's emails.
+    pub mail_logo: Option<str> = .None
+    /// The id of this run of the application, which pages compare after it restarts, or `""` for
+    /// none. While Vite runs in debug mode, pages reload once it changes.
+    pub boot: str = ""
+}
+
+/// The views of an application, in its `resources/views`.
+pub fn Config.for_app(config: laravel.config.Config) -> Config {
+    Config {
+        finder: Finder { directory: config.app.resource_path("views") },
+        debug: config.app.debug,
+        app_name: config.app.name.clone(),
+        app_url: config.app.url.clone(),
+        mail_logo: config.mail.logo.clone(),
+    }
+}
+
+/// Adds the views of a package, which are named `namespace::view`. The application's own views in
+/// `vendor/{namespace}` take their place.
+pub fn Config.add_package(mut config: Config, name: str, move source: Source) {
+    config.finder.namespaces.insert(name.clone(), move source)
+}
+
+/// Looks for views with another extension before the ones it already does. `Engine.render` renders
+/// them, or else they're templates.
+pub fn Config.add_extension(mut config: Config, extension: str) {
+    let kept: Vec<str> = [extension.clone()]
+    for known in config.finder.extensions { if known != extension { kept.push(known.clone()) } }
+    config.finder.extensions = move kept
+}
+
+/// Shares a value with every view of the application.
+pub fn Config.share<T: std.Json>(mut config: Config, name: str, value: T) fails { laravel.Error } {
+    config.shared.set(name, shareable_value(name, value)?)
+}
+
+priv fn shareable_value<T: std.Json>(name: str, value: T) -> Value fails { laravel.Error } {
+    try { Value.from(value)? } catch {
+        e => fail laravel.Error.msg("the view data `$name` can't be serialized: ${e.detail}")
+    }
+}
+
+/// The application's views. Call [[View.render]] and [[exists]] rather than its operations.
+pub shareable service Views {
+    fn shared() -> Dict
+    /// What the framework tells every template: `app_name`, `app_url` and `mail_logo`.
+    fn globals() -> Dict
+    fn debug() -> bool
+    fn boot() -> str
+    fn find(name: str) -> File fails { FindError }
+    fn find_with(name: str, extension: str) -> File fails { FindError }
+    /// The template of a file, by the name it was found with.
+    fn template(name: str, file: File) -> Template fails { TemplateError }
+}
+
+/// What was read already, when the application isn't in debug mode.
+priv struct Known {
+    files: Map<str, File> = Map.new<str, File>()
+    templates: Map<str, Template> = Map.new<str, Template>()
+}
+
+/// Reads views from the application's files. Outside debug mode, it reads each one once.
+pub layer Views.Files(config: Config): Views needs { std.sys.Fs } {
+    let known: Shared<Mutex<Known>> = nothing_known()
+
+    fn shared() -> Dict { config.shared.clone() }
+    fn globals() -> Dict {
+        let globals: Dict = Dict.new()
+        globals.set("app_name", .Str(config.app_name.clone()))
+        globals.set("app_url", .Str(config.app_url.clone()))
+        globals.set("mail_logo", if config.mail_logo is .Some(logo) { .Str(logo.clone()) } else { .Null })
+        globals
+    }
+    fn debug() -> bool { config.debug }
+    fn boot() -> str { config.boot.clone() }
+
+    fn find(name: str) -> File fails { FindError } {
+        if config.debug { return config.finder.find(name)? }
+        if known.with_mutex({ mut k => k.files.get_cloned(name) }) is .Some(file) { return file }
+        let file: File = config.finder.find(name)?
+        known.with_mutex { mut k => k.files.insert(name.clone(), file.clone()) }
+        file
+    }
+
+    fn find_with(name: str, extension: str) -> File fails { FindError } {
+        if config.debug { return config.finder.find_with(name, [extension.clone()])? }
+        let key: str = "$extension:$name"
+        if known.with_mutex({ mut k => k.files.get_cloned(key) }) is .Some(file) { return file }
+        let file: File = config.finder.find_with(name, [extension.clone()])?
+        known.with_mutex { mut k => k.files.insert(key, file.clone()) }
+        file
+    }
+
+    fn template(name: str, file: File) -> Template fails { TemplateError } {
+        if config.debug { return read_template(name, file)? }
+        if known.with_mutex({ mut k => k.templates.get_cloned(name) }) is .Some(template) {
+            if template.path == file.path { return template }
+        }
+        let template: Template = read_template(name, file)?
+        known.with_mutex { mut k => k.templates.insert(name.clone(), template.clone()) }
+        template
+    }
+}
+
+priv fn nothing_known() -> Shared<Mutex<Known>> { Shared.new_mutex<Known>(Known {}) }
+
+priv fn read_template(name: str, file: File) -> Template needs { std.sys.Fs } fails { TemplateError } {
+    let source: str = try { file.source()? } catch {
+        e => fail TemplateError {
+            fault: .Failed, detail: "the view `$name` can't be read from ${file.path}", causes: [e.message]
+        }
+    }
+    Template.parse(name, file.path, source)?
+}
+
+/// Whether there's a view with this name, in the application's views or a package's.
+pub fn exists(name: str) -> bool needs { Views } { (try Views.find(name)).ok() is .Some(_) }

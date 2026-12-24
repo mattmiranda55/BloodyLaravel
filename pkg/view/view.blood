@@ -1,0 +1,188 @@
+/// Views: a template's name with the data to render it with.
+namespace laravel.view
+
+/// A view's data, by name. Add to it, or use a struct with `@derive(std.Json)` instead.
+pub struct Data {
+    pub values: Dict = Dict {}
+    /// Why a value couldn't be added, which rendering the view reports.
+    priv error: str = ""
+}
+
+/// No data yet.
+pub fn Data.new() -> Data { Data {} }
+
+/// Adds a value under a name, in place of the one that has it.
+pub fn Data.set<T: std.Json>(mut data: Data, name: str, value: T) {
+    match try shareable_value(name, value) {
+        .Ok(given) => data.values.set(name, move given)
+        .Err(e) => { if data.error.len() == 0 { data.error = e.message } }
+    }
+}
+
+/// The data with another value: `Data.new().with("title", "Users").with("users", users)`.
+pub fn Data.with<T: std.Json>(move data: Data, name: str, value: T) -> Data {
+    data.set(name, value)
+    data
+}
+
+/// The value with a name.
+pub fn Data.get(data: Data, name: str) -> Option<Value> {
+    if data.values.get_str(name) is .Some(value) { .Some(value.to_owned()) } else { .None }
+}
+
+/// The value at a path such as `users.0.name`, for tests of a view's data.
+pub fn Data.at(data: Data, path: str) -> Option<Value> { value_at(data.values, path) }
+
+/// Whether there's no data.
+pub fn Data.is_empty(data: Data) -> bool { data.values.len() == 0 }
+
+/// The value at a path of a map: the key with the path's whole name, or a key for each part between
+/// its dots. A number is an item of a list.
+priv fn value_at(map: Dict, path: str) -> Option<Value> {
+    if map.get_str(path) is .Some(value) { return .Some(value.to_owned()) }
+    let at: Value = .Map(map.clone())
+    for part in path.split(".") {
+        let next: Value = match at {
+            .Map(inner) => if inner.get_str(part) is .Some(value) { value.to_owned() } else { return .None }
+            .List(items) => {
+                let i: u64 = (try std.text.parse_u64(part)).ok()?
+                if i >= items.len() { return .None }
+                items[i].clone()
+            }
+            _ => return .None
+        }
+        at = move next
+    }
+    .Some(move at)
+}
+
+/// A template to render with data. As a response it's `200 OK` with `text/html`.
+pub struct View {
+    /// The template, such as `users.index` or `billing::invoice`.
+    pub name: str
+    pub data: Data = Data {}
+    /// Markup and values that aren't part of the data, which take its place.
+    priv added: Dict = Dict {}
+    /// What the visitor typed, for `old(..)`, instead of what the session keeps.
+    pub old_input: Option<Dict> = .None
+    /// The block to render instead of the whole page.
+    pub block: Option<str> = .None
+    /// The response's status, unless it's 200.
+    pub status: Option<u16> = .None
+    /// Headers of the response.
+    pub headers: Vec<(str, str)> = []
+}
+
+/// A view with data: a struct with `@derive(std.Json)`, a map, or [[Data]].
+///
+/// ```
+/// laravel.view.View.new("users.index", laravel.view.Data.new().with("users", users))
+/// ```
+///
+/// The template isn't looked for until the view renders.
+pub fn View.new<T: std.Json>(name: str, data: T) -> View { View { name: name.clone(), data: data_from(data) } }
+
+/// A view without data.
+pub fn View.page(name: str) -> View { View { name: name.clone() } }
+
+/// Data can nest in data, or in a view's.
+impl std.Json for Data {
+    fn to_json(d: Self, mut out: [u8], mut at: u64) {
+        std.Json.to_json(Value.Map(d.values.clone()).to_json(), mut out, mut at)
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> Data fails { std.json.Bad } { std.Json.from_json_at<Data>(bytes, mut at, 0)? }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Data fails { std.json.Bad } {
+        let json: std.json.Value = std.Json.from_json_at<std.json.Value>(bytes, mut at, depth)?
+        if Value.from_json(json) is .Map(values) { Data { values: values.clone() } } else { Data {} }
+    }
+    fn absent() -> Data fails { std.json.Bad } { Data {} }
+}
+
+priv fn data_from<T: std.Json>(given: T) -> Data {
+    match try Value.from(given) {
+        .Ok(.Map(values)) => Data { values: values.clone() }
+        .Ok(.Null) => Data {}
+        .Ok(other) => Data { error: "a view's data must be a struct or a map, not `$other`" }
+        .Err(e) => Data { error: "the view's data can't be serialized: ${e.detail}" }
+    }
+}
+
+/// Adds data under a name.
+pub fn View.with<T: std.Json>(move v: View, name: str, value: T) -> View {
+    v.data.set(name, value)
+    v
+}
+
+/// Gives the view markup to display without escaping, such as HTML rendered from trusted Markdown.
+/// It takes the place of data with the same name.
+pub fn View.with_html(move v: View, name: str, markup: Html) -> View {
+    v.added.set(name, .Safe(markup.markup.clone()))
+    v
+}
+
+/// Gives the view a template value as it is, such as [[Attributes]] or a map with markup in it. It
+/// takes the place of data and markup with the same name, and isn't part of the view's data.
+pub fn View.with_value(move v: View, name: str, value: Value) -> View {
+    v.added.set(name, value.clone())
+    v
+}
+
+/// Gives the view a form's messages by field, in place of the ones the session keeps. Templates
+/// read them with `error("email")`, or `error("email", form="login")` for a form with a name.
+pub fn View.with_errors<T: std.Json>(move v: View, errors: T, form: str = "default") -> View {
+    if form == "default" { v.data.set("errors", errors) }
+    let forms: Data = Data {}
+    forms.set(form, errors)
+    v.data.set("form_errors", forms)
+    v
+}
+
+/// Gives the view what the visitor typed, for `old(..)` in the template. Leave out passwords: the
+/// HTTP package's `with_input` does.
+pub fn View.with_old_input<T: std.Json>(move v: View, input: T) -> View {
+    v.old_input = .Some(data_from(input).values)
+    v
+}
+
+/// Responds with another status, such as 422.
+pub fn View.with_status(move v: View, status: u16) -> View {
+    v.status = .Some(status)
+    v
+}
+
+/// Adds a header to the response.
+pub fn View.with_header(move v: View, name: str, value: str) -> View {
+    v.headers.push((name.clone(), value.clone()))
+    v
+}
+
+/// Renders only the `{% block %}` with a name rather than the page, such as to replace part of a page
+/// from a script's request.
+pub fn View.fragment(move v: View, block: str) -> View {
+    v.block = .Some(block.clone())
+    v
+}
+
+/// Renders only one block when `condition` is true.
+pub fn View.fragment_if(move v: View, condition: bool, block: str) -> View {
+    if condition { return (move v).fragment(block) }
+    v
+}
+
+/// What a view renders as.
+@derive(Copy, Eq)
+pub enum Format {
+    Html
+    /// Text without escaping, such as an email's own text template.
+    PlainText
+    /// Text without escaping, from a template that's for both: `mail_text` is true in it.
+    TextVersion
+}
+
+/// Renders the view, with the data shared with it and the session's form errors.
+pub fn View.render(v: View) -> Html needs { Renderer } fails { laravel.Error } { Renderer.render(v, .Html, true)? }
+
+/// Renders the view for an email: without the request's shared data, session and form errors.
+pub fn View.render_for_mail(v: View, format: Format) -> Html needs { Renderer } fails { laravel.Error } {
+    Renderer.render(v, format, false)?
+}
