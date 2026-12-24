@@ -76,7 +76,13 @@ priv fn failure(request: Request, e: http.ClientError) -> Error {
             // Its target may hold secrets...
             .Downgrade { .. } => .Connection(ConnectionError { url, reason: "an https response redirected to http" })
             .BadRedirect { .. } => .Connection(ConnectionError { url, reason: "the response redirected to an invalid URL" })
-            other => .Connection(ConnectionError { url, reason: "$other" })
+            .Connect { detail } => .Connection(ConnectionError { url, reason: detail.clone() })
+            .Dns { host, detail } => .Connection(ConnectionError { url, reason: "the host `$host` can't be found: $detail" })
+            .Tls { detail, .. } => .Connection(ConnectionError { url, reason: "TLS failed: $detail" })
+            .TooManyRedirects { max } => .Connection(ConnectionError { url, reason: "more than $max redirects" })
+            .Transport { detail } => .Connection(ConnectionError { url, reason: detail.clone() })
+            .BodyRead { detail } => .Connection(ConnectionError { url, reason: detail.clone() })
+            .Cancelled => .Connection(ConnectionError { url, reason: "the request was cancelled" })
         }
         .Response { kind: .BodyTooLarge { max, .. }, .. } => {
             .Connection(ConnectionError { url, reason: "the response is larger than $max bytes" })

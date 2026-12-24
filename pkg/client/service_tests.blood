@@ -28,8 +28,8 @@ test "the live layer sends requests over the client, follows redirects and names
         let slow = get("https://slow.test").try_send()
         assert slow is .Err(e) && e.is_timeout()
         assert failure_of(slow) == "the HTTP request to https://slow.test/ failed: operation timed out"
-        let down = failure_of(get("https://down.test/a").query([("key", "secret")]).try_send())
-        assert down.starts_with("the HTTP request to https://down.test/a failed: ") && down.contains("connection refused")
+        assert failure_of(get("https://down.test/a").query([("key", "secret")]).try_send())
+            == "the HTTP request to https://down.test/a failed: connection refused"
         assert get("https://big.test/").send()?.text() == "0123456789"
     }
 }

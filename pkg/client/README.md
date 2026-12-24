@@ -3,8 +3,8 @@
 Outgoing HTTP requests with timeouts, retries and fakes, over Blood's `http.Client`.
 
 ```blood
-// main, around the application. Http.Live needs std.sys.Clock and std.Log.
-provide { http.Client.Live } {
+// main, around the application. Http.Live also needs a std.Log layer.
+provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, http.DnsLookup, http.Client.Live } {
     provide { laravel.client.Http.Live(laravel.client.Options {}) } { serve()? }
 }
 
