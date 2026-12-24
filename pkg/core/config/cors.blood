@@ -1,0 +1,104 @@
+/// The `cors` configuration section. It reads no environment variables.
+namespace laravel.config
+
+/// Cross-origin resource sharing (CORS), which controls the other origins whose browser code may
+/// call the application.
+@derive(Eq, Show)
+pub struct Cors {
+    /// The paths that answer cross-origin requests, where `*` is a wildcard.
+    pub paths: Vec<str> = ["api/*"]
+    /// The origins allowed to call the application. A `*` is a wildcard, as in
+    /// `https://*.example.com`.
+    pub origins: Cors.Allowed = .Any
+    /// Regular expressions that match more origins allowed to call the application.
+    pub origin_patterns: Vec<Cors.OriginPattern> = []
+    /// The methods that allowed origins may use.
+    pub methods: Cors.Allowed = .Any
+    /// The request headers that allowed origins may send.
+    pub headers: Cors.Allowed = .Any
+    /// The response headers that allowed origins' JavaScript may read.
+    pub exposed_headers: Vec<str> = []
+    /// How long browsers may cache the response to a preflight request, or `.None` to leave it to
+    /// each browser.
+    pub max_age: Option<laravel.time.ExactDuration> = .None
+    /// Whether requests may carry cookies and credentials.
+    pub credentials: bool = false
+}
+
+/// The values a CORS setting allows.
+@derive(Eq, Show)
+pub enum Cors.Allowed {
+    /// Any value.
+    Any
+    /// Only these values.
+    Only(Vec<str>)
+}
+
+/// A CORS value that can't be a method, header or origin.
+@derive(Eq, Show)
+pub struct InvalidCors { pub message: str }
+
+/// Checks that every method and header name is a valid HTTP token, and that no origin contains a
+/// space or control character.
+pub fn Cors.validate(cors: Cors) fails { InvalidCors } {
+    if cors.methods is .Only(methods) {
+        for method in methods { check_cors(method, is_token(method))? }
+    }
+    if cors.headers is .Only(headers) {
+        for header in headers { check_cors(header, is_token(header))? }
+    }
+    for header in cors.exposed_headers { check_cors(header, is_token(header))? }
+    if cors.origins is .Only(origins) {
+        for origin in origins { check_cors(origin, origin.is_ascii() && !origin.contains(" "))? }
+    }
+}
+
+priv fn check_cors(value: str, valid: bool) fails { InvalidCors } {
+    if !valid { fail InvalidCors { message: "`$value` isn't allowed in CORS" } }
+}
+
+/// Whether the text is an HTTP token, as method and header names are.
+priv fn is_token(text: str) -> bool {
+    for i in 0..text.len() {
+        let valid = match text.byte(i) {
+            '!' | '#' | '$' | '%' | '&' | '\'' | '*' | '+' | '-' | '.' | '^' | '_' | '`' | '|' | '~' => true
+            b => std.text.is_ascii_alnum(b)
+        }
+        if !valid { return false }
+    }
+    !text.is_empty()
+}
+
+/// A regular expression that matches whole origins, such as `https://pr-\d+\.preview\.dev`.
+pub struct Cors.OriginPattern {
+    priv pattern: str
+    priv matcher: regex.Matcher
+}
+
+/// A pattern isn't a valid regular expression.
+@derive(Eq, Show)
+pub struct InvalidPattern { pub message: str }
+
+/// Compiles a pattern.
+pub fn Cors.OriginPattern.new(pattern: str) -> Cors.OriginPattern fails { InvalidPattern } {
+    try {
+        Cors.OriginPattern { pattern: pattern.clone(), matcher: regex.Matcher.compile(pattern, regex.CompileOptions {})? }
+    } catch {
+        regex.Refused { why, .. } => fail InvalidPattern { message: "`$pattern` isn't a valid origin pattern: $why" }
+    }
+}
+
+/// Whether the whole origin matches the pattern.
+pub fn Cors.OriginPattern.matches(pattern: Cors.OriginPattern, origin: str) -> bool { pattern.matcher.matches(origin) }
+
+/// The pattern as it was given.
+pub fn Cors.OriginPattern.text(pattern: Cors.OriginPattern) -> str { pattern.pattern.clone() }
+
+/// Patterns are equal when their text is.
+impl std.Eq for Cors.OriginPattern {
+    fn eq(a: Cors.OriginPattern, b: Cors.OriginPattern) -> bool { a.pattern == b.pattern }
+}
+
+impl std.Show for Cors.OriginPattern {
+    fn show(pattern: Cors.OriginPattern, mut out: str) { out.push("OriginPattern(${pattern.pattern})") }
+}

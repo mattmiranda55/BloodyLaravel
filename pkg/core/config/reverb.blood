@@ -1,0 +1,138 @@
+/// The `reverb` configuration section.
+namespace laravel.config
+
+/// The Reverb server that `reverb:start` runs: the address it listens on and the applications it
+/// serves.
+@derive(Section, Show)
+pub struct Reverb {
+    /// The address to listen on.
+    @Section(env: "REVERB_SERVER_HOST")
+    pub host: str = "0.0.0.0"
+    /// The port to listen on.
+    @Section(env: "REVERB_SERVER_PORT")
+    pub port: u16 = 8080
+    /// A path that prefixes every route, such as `/reverb`.
+    @Section(env: "REVERB_SERVER_PATH")
+    pub path: str = ""
+    /// The largest HTTP request body the server accepts, in bytes.
+    @Section(env: "REVERB_MAX_REQUEST_SIZE")
+    pub max_request_size: u64 = 10000
+    /// The certificate to serve `wss://` and `https://` with, from `REVERB_SERVER_TLS_CERT` and
+    /// `REVERB_SERVER_TLS_KEY`, or `.None` to serve plaintext.
+    pub tls: Option<Reverb.Tls> = .None
+    /// The applications the server accepts connections and events for. The environment defines
+    /// one, once `REVERB_APP_ID` is set.
+    pub apps: Vec<Reverb.App> = []
+}
+
+/// Reads the section from the environment, starting from its defaults.
+pub fn Reverb.from_env(mut env: Env) -> Reverb {
+    let reverb = Section.from_env<Reverb>(mut env)
+    if env.get("REVERB_SERVER_TLS_CERT") is .Some(certificate) {
+        reverb.tls = .Some(Reverb.Tls { certificate, key: env.get("REVERB_SERVER_TLS_KEY") })
+    }
+    if env.get("REVERB_APP_ID") is .Some(_) { reverb.apps = [Reverb.App.from_env(mut env)] }
+    reverb
+}
+
+/// The certificate the Reverb server proves its identity with. A relative path is relative to
+/// the application's base path.
+@derive(Eq, Show)
+pub struct Reverb.Tls {
+    /// The PEM file holding the certificate, followed by any intermediate certificates.
+    pub certificate: str
+    /// The PEM file holding the private key, or `.None` to read it from the certificate's file.
+    pub key: Option<str> = .None
+}
+
+/// An application that connects to the Reverb server: its credentials and the limits on its
+/// connections.
+@derive(Eq, Section)
+pub struct Reverb.App {
+    /// The ID the application publishes events with.
+    @Section(env: "REVERB_APP_ID")
+    pub id: str = ""
+    /// The key browsers connect with.
+    @Section(env: "REVERB_APP_KEY")
+    pub key: str = ""
+    /// The secret that signs published events and channel authorizations.
+    @Section(env: "REVERB_APP_SECRET")
+    pub secret: str = ""
+    /// The hosts browsers may connect from, where `*` is a wildcard.
+    @Section(env: "REVERB_APP_ALLOWED_ORIGINS", separator: ",")
+    pub allowed_origins: Vec<str> = ["*"]
+    /// How long a connection may stay silent before the server pings it.
+    @Section(env: "REVERB_APP_PING_INTERVAL", seconds: true)
+    pub ping_interval: laravel.time.ExactDuration = laravel.time.ExactDuration.from_seconds(60)
+    /// How long browsers wait without hearing from the server before they ping it.
+    @Section(env: "REVERB_APP_ACTIVITY_TIMEOUT", seconds: true)
+    pub activity_timeout: laravel.time.ExactDuration = laravel.time.ExactDuration.from_seconds(30)
+    /// The largest message a browser may send, in bytes.
+    @Section(env: "REVERB_APP_MAX_MESSAGE_SIZE")
+    pub max_message_size: u64 = 10000
+    /// How many connections the application may hold open at once, or `.None` for no limit.
+    @Section(env: "REVERB_APP_MAX_CONNECTIONS")
+    pub max_connections: Option<u64> = .None
+    /// How many channels one connection may subscribe to.
+    @Section(env: "REVERB_APP_MAX_CHANNELS_PER_CONNECTION")
+    pub max_channels_per_connection: u64 = 1000
+    /// Which browsers may send client events, such as whispers.
+    @Section(env: "REVERB_APP_ACCEPT_CLIENT_EVENTS_FROM")
+    pub client_events: Reverb.ClientEvents = .Members
+    /// How many messages each connection may send, or `.None` for no limit.
+    /// `REVERB_APP_RATE_LIMITING_ENABLED` turns it on.
+    pub rate_limit: Option<Reverb.RateLimit> = .None
+}
+
+/// Reads the application from the environment, starting from its defaults.
+pub fn Reverb.App.from_env(mut env: Env) -> Reverb.App {
+    let app = Section.from_env<Reverb.App>(mut env)
+    if env.get_bool("REVERB_APP_RATE_LIMITING_ENABLED") ?? false {
+        app.rate_limit = .Some(Reverb.RateLimit.from_env(mut env))
+    }
+    app
+}
+
+/// Shows the application without its secret.
+impl std.Show for Reverb.App {
+    fn show(app: Reverb.App, mut out: str) {
+        out.push("App { id: ${app.id}, key: ${app.key}, secret: [redacted], allowed_origins: ${app.allowed_origins}, ping_interval: ${app.ping_interval}, activity_timeout: ${app.activity_timeout}, max_message_size: ${app.max_message_size}, max_connections: ${app.max_connections}, max_channels_per_connection: ${app.max_channels_per_connection}, client_events: ${app.client_events}, rate_limit: ${app.rate_limit} }")
+    }
+}
+
+/// Which browsers may send client events, the `client-` events that Echo's `whisper` sends.
+@derive(Copy, Eq, Show)
+pub enum Reverb.ClientEvents {
+    /// Any connection, even one that isn't subscribed to the channel.
+    All
+    /// Connections subscribed to the channel.
+    Members
+    /// No connection. The server answers each client event with an error.
+    None
+}
+
+impl Value for Reverb.ClientEvents {
+    fn from_env_text(raw: str) -> Reverb.ClientEvents fails { Unreadable } {
+        match raw {
+            "all" => .All
+            "members" => .Members
+            "none" => .None
+            _ => fail Unreadable { reason: "expected `all`, `members`, or `none`" }
+        }
+    }
+}
+
+/// How many messages a connection may send in each window.
+@derive(Copy, Eq, Section, Show)
+pub struct Reverb.RateLimit {
+    /// How many messages a connection may send in one window.
+    @Section(env: "REVERB_APP_RATE_LIMIT_MAX_ATTEMPTS")
+    pub max_attempts: u32 = 60
+    /// How long each window lasts, starting from its first message.
+    @Section(env: "REVERB_APP_RATE_LIMIT_DECAY_SECONDS", seconds: true)
+    pub decay: laravel.time.ExactDuration = laravel.time.ExactDuration.from_seconds(60)
+    /// Whether to close a connection that goes over the limit, instead of answering each extra
+    /// message with an error.
+    @Section(env: "REVERB_APP_RATE_LIMIT_TERMINATE")
+    pub terminate: bool = false
+}

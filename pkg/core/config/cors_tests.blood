@@ -1,0 +1,36 @@
+namespace laravel.config
+
+test "cors allows any origin to call the API" {
+    let cors = Cors {}
+    assert cors.paths == ["api/*"]
+    assert cors.origins == .Any && cors.methods == .Any && cors.headers == .Any
+    assert !cors.credentials && cors.max_age is .None && cors.exposed_headers.is_empty()
+    cors.validate()?
+}
+
+test "origin patterns match whole origins" {
+    let pattern = Cors.OriginPattern.new(r"https://(.+\.)?example\.com")?
+    assert pattern.matches("https://example.com")
+    assert pattern.matches("https://app.example.com")
+    assert !pattern.matches("https://example.com.attacker.dev")
+    assert !pattern.matches("http://example.com")
+    let previews = Cors.OriginPattern.new(r"https://pr-\d+\.preview\.dev")?
+    assert previews.matches("https://pr-42.preview.dev")
+    assert !previews.matches("https://pr-42.preview.dev.attacker.dev")
+}
+
+test "invalid origin patterns fail" {
+    let message = try { let _ = Cors.OriginPattern.new("https://(example.com")?; "" } catch { InvalidPattern { message } => message }
+    assert message.starts_with("`https://(example.com` isn't a valid origin pattern: ")
+}
+
+priv fn cors_problem(cors: Cors) -> str {
+    try { cors.validate()?; "" } catch { InvalidCors { message } => message }
+}
+
+test "values that HTTP can't carry aren't allowed in CORS" {
+    assert cors_problem(Cors { headers: .Only(["authorization", "not a header"]) }) == "`not a header` isn't allowed in CORS"
+    assert cors_problem(Cors { methods: .Only(["GET", ""]) }) == "`` isn't allowed in CORS"
+    assert cors_problem(Cors { origins: .Only(["https://*.example.org", "https://a b"]) }) == "`https://a b` isn't allowed in CORS"
+    assert cors_problem(Cors { methods: .Only(["*"]), headers: .Only(["*"]), exposed_headers: ["*"] }) == ""
+}

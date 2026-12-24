@@ -1,0 +1,55 @@
+namespace laravel.config
+
+test "reverb reads the server and one application from the environment" {
+    let env = Env.from_pairs([
+        ("REVERB_SERVER_HOST", "127.0.0.1"),
+        ("REVERB_SERVER_PORT", "9090"),
+        ("REVERB_SERVER_PATH", "/ws"),
+        ("REVERB_APP_ID", "app-1"),
+        ("REVERB_APP_KEY", "key"),
+        ("REVERB_APP_SECRET", "secret"),
+        ("REVERB_APP_ALLOWED_ORIGINS", "localhost, *.test"),
+        ("REVERB_APP_PING_INTERVAL", "15"),
+        ("REVERB_APP_MAX_CONNECTIONS", "100"),
+        ("REVERB_APP_ACCEPT_CLIENT_EVENTS_FROM", "all"),
+        ("REVERB_APP_RATE_LIMITING_ENABLED", "true"),
+        ("REVERB_APP_RATE_LIMIT_MAX_ATTEMPTS", "5"),
+    ])
+    let reverb = Reverb.from_env(mut env)
+    env.validate()?
+    assert reverb.host == "127.0.0.1" && reverb.port == 9090 && reverb.path == "/ws" && reverb.max_request_size == 10000
+    let expected = Reverb.App {
+        id: "app-1",
+        key: "key",
+        secret: "secret",
+        allowed_origins: ["localhost", "*.test"],
+        ping_interval: laravel.time.ExactDuration.from_seconds(15),
+        max_connections: .Some(100),
+        client_events: .All,
+        rate_limit: .Some(Reverb.RateLimit { max_attempts: 5 }),
+    }
+    assert reverb.apps == [expected]
+}
+
+priv fn tls_from(vars: [(str, str)]) -> Option<Reverb.Tls> {
+    let env = Env.from_pairs(vars)
+    Reverb.from_env(mut env).tls
+}
+
+test "reverb reads the certificate and its key from the environment" {
+    assert tls_from([("REVERB_SERVER_TLS_KEY", "key.pem")]) is .None
+    assert tls_from([("REVERB_SERVER_TLS_CERT", "localhost.pem")]) == .Some(Reverb.Tls { certificate: "localhost.pem" })
+    assert tls_from([("REVERB_SERVER_TLS_CERT", "certs/localhost.pem"), ("REVERB_SERVER_TLS_KEY", "certs/localhost-key.pem")]) == .Some(Reverb.Tls { certificate: "certs/localhost.pem", key: .Some("certs/localhost-key.pem") })
+}
+
+test "reverb reads no application without an ID and reports invalid values" {
+    let bare = Env.from_pairs([("REVERB_APP_KEY", "key")])
+    assert Reverb.from_env(mut bare).apps.is_empty()
+    let env = Env.from_pairs([("REVERB_APP_ID", "app"), ("REVERB_APP_ACCEPT_CLIENT_EVENTS_FROM", "everyone")])
+    assert Reverb.from_env(mut env).apps[0].client_events == .Members
+    assert (try { env.validate()?; false } catch { InvalidEnv { .. } => true })
+}
+
+test "showing a reverb application redacts its secret" {
+    assert !"${Reverb.App { id: "app", key: "key", secret: "unique-secret" }}".contains("unique-secret")
+}

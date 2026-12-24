@@ -1,0 +1,39 @@
+namespace laravel.config
+
+test "the configuration reads every section" {
+    let env = Env.from_pairs([("LARAVEL_CLOUD", "1"), ("APP_NAME", "Acme"), ("CACHE_STORE", "redis")])
+    let config = Config.from_env(mut env)
+    env.validate()?
+    assert !(Config {}).app.laravel_cloud
+    assert config.app.laravel_cloud
+    assert config.cache.prefix == "acme_cache_"
+    assert config.session.cookie == "acme_session"
+    assert config.mail.from.name == "Acme"
+    assert config.server.host == "::"
+    assert config.cors == Cors {}
+}
+
+test "lifetimes too long to hold are invalid" {
+    let env = Env.from_pairs([("SESSION_LIFETIME", "18446744073709551615")])
+    assert Config.from_env(mut env).session.lifetime.as_seconds() == 120 * 60
+    let problems = try { env.validate()?; [] } catch { InvalidEnv { problems } => problems }
+    assert problems[0].contains("too many minutes")
+}
+
+test "lengths of time that aren't whole numbers name their unit" {
+    let env = Env.from_pairs([("SESSION_LIFETIME", "2h"), ("SERVER_SHUTDOWN_TIMEOUT", "30s")])
+    let _ = Config.from_env(mut env)
+    let problems = try { env.validate()?; [] } catch { InvalidEnv { problems } => problems }
+    assert problems == [
+        "`SESSION_LIFETIME` is set to `2h`, which is invalid: it isn't a whole number of minutes",
+        "`SERVER_SHUTDOWN_TIMEOUT` is set to `30s`, which is invalid: it isn't a whole number of seconds",
+    ]
+}
+
+priv fn app_name() -> str needs { Settings } { current().app.name }
+
+test "the configuration is read from anywhere in the application" {
+    provide { Settings.Of(Config { app: App { name: "Acme" } }) } {
+        assert app_name() == "Acme"
+    }
+}

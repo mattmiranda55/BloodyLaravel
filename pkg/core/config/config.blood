@@ -1,0 +1,93 @@
+/// Every configuration section of the framework, read from the environment.
+///
+/// ```
+/// let env = laravel.config.Env.from_process()?
+/// let config = laravel.config.Config.from_env(mut env)
+/// config.cors.credentials = true
+/// env.validate()?
+/// ```
+namespace laravel.config
+
+/// The framework's configuration. Your own sections live next to it, in a struct of your
+/// application: see [[Section]].
+@derive(Show)
+pub struct Config {
+    pub app: App = App {}
+    pub broadcasting: Broadcasting = default_broadcasting()
+    pub session: Session = Session {}
+    pub cache: Cache = default_cache()
+    pub cloud: Cloud = Cloud {}
+    pub filesystems: Filesystems = default_filesystems()
+    pub database: Database = Database {}
+    pub cors: Cors = Cors {}
+    pub features: Features = Features {}
+    pub hashing: Hashing = Hashing {}
+    pub inertia: Inertia = Inertia {}
+    pub logging: Logging = Logging {}
+    pub mail: Mail = Mail {}
+    pub opentelemetry: OpenTelemetry = OpenTelemetry {}
+    pub queue: Queue = default_queue()
+    pub redis: Redis = default_redis()
+    pub reverb: Reverb = Reverb {}
+    pub server: Server = Server {}
+    pub slack: Slack = Slack {}
+    pub sms: Sms = default_sms()
+    pub social: Social = Social {}
+    pub workflow: Workflow = default_workflow()
+}
+
+/// Reads every section, starting from its defaults. Invalid values keep their defaults and are
+/// recorded in `env`, so call `env.validate()` before using the configuration.
+pub fn Config.from_env(mut env: Env) -> Config {
+    Config {
+        app: App.from_env(mut env),
+        broadcasting: Broadcasting.from_env(mut env),
+        session: Session.from_env(mut env),
+        cache: Cache.from_env(mut env),
+        cloud: Cloud.from_env(mut env),
+        filesystems: Filesystems.from_env(mut env),
+        database: Database.from_env(mut env),
+        features: Features.from_env(mut env),
+        hashing: Hashing.from_env(mut env),
+        inertia: Inertia.from_env(mut env),
+        logging: Logging.from_env(mut env),
+        mail: Mail.from_env(mut env),
+        opentelemetry: OpenTelemetry.from_env(mut env),
+        queue: Queue.from_env(mut env),
+        redis: Redis.from_env(mut env),
+        reverb: Reverb.from_env(mut env),
+        server: Server.from_env(mut env),
+        slack: Slack.from_env(mut env),
+        sms: Sms.from_env(mut env),
+        social: Social.from_env(mut env),
+        workflow: Workflow.from_env(mut env),
+    }
+}
+
+/// The configuration of the running application, which it provides once at startup:
+///
+/// ```
+/// provide { laravel.config.Settings.Of(config) } { serve()? }
+/// ```
+pub service Settings {
+    /// The application's configuration.
+    fn current() -> Config
+}
+
+/// Provides `config` to everything that runs inside.
+pub layer Settings.Of(config: Config): Settings {
+    fn current() -> Config { config.clone() }
+}
+
+/// The running application's configuration. Read one setting from it, such as
+/// `laravel.config.current().app.name`.
+pub fn current() -> Config needs { Settings } { Settings.current() }
+
+// A field default can only call a plain function.
+priv fn default_broadcasting() -> Broadcasting { std.Default.default<Broadcasting>() }
+priv fn default_cache() -> Cache { std.Default.default<Cache>() }
+priv fn default_filesystems() -> Filesystems { std.Default.default<Filesystems>() }
+priv fn default_queue() -> Queue { std.Default.default<Queue>() }
+priv fn default_redis() -> Redis { std.Default.default<Redis>() }
+priv fn default_sms() -> Sms { std.Default.default<Sms>() }
+priv fn default_workflow() -> Workflow { std.Default.default<Workflow>() }
