@@ -1,0 +1,324 @@
+namespace laravel.cache
+
+@derive(Eq, Show, std.Json)
+priv struct User { id: u64, name: str }
+
+priv fn taylor() -> User { User { id: 42, name: "Taylor" } }
+
+priv fn seconds(n: i64) -> std.time.Duration { std.time.seconds(n) }
+
+priv const MINUTE: std.time.Duration = std.time.Duration { ns: 60_000_000_000 }
+priv const HOUR: std.time.Duration = std.time.Duration { ns: 3_600_000_000_000 }
+
+priv fn travel(d: std.time.Duration) needs { std.sys.Clock.TestControl } { std.sys.Clock.Test.advance(d) }
+
+/// The message of a failure, or an empty string when nothing failed.
+priv fn error_of<T>(outcome: Result<T, laravel.Error>) -> str {
+    match outcome {
+        .Ok(_) => ""
+        .Err(e) => e.describe()
+    }
+}
+
+/// What every store with locks keeps. The database store's tests run it too.
+priv fn check_values() needs { Store, std.sys.Clock.TestControl } fails { laravel.Error } {
+    put<Vec<str>>("user", ["Taylor", "Abigail"], MINUTE)?
+    put<Vec<str>>("user", ["Taylor"], MINUTE)?
+    assert get<Vec<str>>("user")? == .Some(["Taylor"])
+    // Another type is an error...
+    assert error_of(try { get<i64>("user")? }) != ""
+    put("long", true, HOUR)?
+
+    assert add("claim", "first", MINUTE)?
+    assert !add("claim", "second", MINUTE)?
+    assert get<str>("claim")? == .Some("first")
+
+    assert increment("visits", 1)? == .None
+    assert !has("visits")?
+    let _ = add<i64>("visits", 0, MINUTE)?
+    assert increment("visits", 5)? == .Some(5)
+    assert decrement("visits", 2)? == .Some(3)
+    assert increment("visits", 0)? == .Some(3)
+    assert error_of(try { increment("user", 1)? }) == "the cached value of `user` isn't an integer"
+    put("max", std.i64.MAX, MINUTE)?
+    assert error_of(try { increment("max", 1)? }) == "incrementing the cached value of `max` overflows"
+    assert error_of(try { decrement("max", std.i64.MIN)? }).contains("overflows")
+    assert get<i64>("max")? == .Some(std.i64.MAX)
+
+    travel(seconds(59))
+    assert has("user")?
+    travel(seconds(1))
+    assert get<Vec<str>>("user")? == .None
+    // Counters keep their expiry...
+    assert increment("visits", 1)? == .None
+    assert add("claim", "third", MINUTE)?
+    assert get<str>("claim")? == .Some("third")
+    assert get<bool>("long")? == .Some(true)
+
+    put("expired", 1u64, seconds(1))?
+    travel(seconds(1))
+    assert !forget("expired")?
+    assert forget("long")?
+    assert !has("long")?
+}
+
+priv fn check_counters_and_lifetimes() needs { Store, std.sys.Clock.TestControl } fails { laravel.Error } {
+    assert increment_or_add("hits", 1, MINUTE)? == 1
+    assert increment_or_add("hits", 2, HOUR)? == 3
+    assert increment_or_add("stock", -1, MINUTE)? == -1
+    assert increment_or_add("zero", 1, seconds(0))? == 1
+    assert !has("zero")?
+    put("name", "Taylor", MINUTE)?
+    assert error_of(try { increment_or_add("name", 1, MINUTE)? }).contains("isn't an integer")
+    travel(MINUTE)
+    // The counter kept its first lifetime, then started again...
+    assert increment_or_add("hits", 1, MINUTE)? == 1
+
+    put("report", "ready", MINUTE)?
+    travel(seconds(50))
+    assert touch("report", MINUTE)?
+    travel(seconds(50))
+    assert has("report")?
+    travel(seconds(10))
+    assert !has("report")?
+    assert !touch("report", MINUTE)?
+    assert !touch("missing", MINUTE)?
+    put("removed", 1u64, MINUTE)?
+    assert touch("removed", seconds(0))?
+    assert !has("removed")?
+
+    put_many<i64>([("a", 1), ("b", 2), ("a", 3)], MINUTE)?
+    put_many<i64>([("b", 4)], MINUTE)?
+    assert many<i64>(["a", "missing", "b"])? == [.Some(3), .None, .Some(4)]
+    assert many<i64>([])?.is_empty()
+    put_many<i64>([("a", 1)], seconds(0))?
+    assert many<i64>(["a", "b"])? == [.None, .Some(4)]
+    travel(MINUTE)
+    assert many<i64>(["b"])? == [.None]
+
+    forever("motto", "ship it")?
+    travel(seconds(400_000_000))
+    assert get<str>("motto")? == .Some("ship it")
+}
+
+priv fn check_locks() needs { Store, std.sys.Clock.TestControl, std.sys.Random } fails { laravel.Error } {
+    let first = lock("reports", seconds(10))?
+    let second = lock("reports", seconds(10))?
+    assert first.owner != second.owner
+    assert first.acquire()?
+    assert !second.acquire()?
+    // A held lock isn't taken again, even by its owner...
+    assert !first.acquire()?
+    assert first.is_owned()? && !second.is_owned()?
+    assert second.is_locked()?
+    assert !second.release()?
+    assert first.release()?
+    assert !first.is_locked()?
+    assert second.acquire()?
+
+    travel(seconds(9))
+    assert second.refresh()?
+    travel(seconds(9))
+    assert !first.acquire()?
+    travel(seconds(1))
+    assert first.acquire()?
+    assert !second.refresh()?
+
+    put("value", 1u64, MINUTE)?
+    flush()?
+    assert !has("value")?
+    // Flushing keeps locks...
+    assert first.is_owned()?
+
+    let restored = restore_lock("reports", first.owner)
+    assert restored.refresh_for(MINUTE)?
+    assert restored.release()?
+    assert !first.is_locked()?
+    assert second.acquire()?
+    first.force_release()?
+    assert !second.is_locked()?
+    assert lock("reports", MINUTE)?.get() { 1u64 }? == .Some(1)
+    assert !first.is_locked()?
+}
+
+priv fn check_flexible() needs { Store, std.sys.Clock, std.sys.Clock.TestControl, std.sys.Random } fails { laravel.Error } {
+    let calls: u64 = 0
+    assert flexible("stats", seconds(5), seconds(10)) { calls += 1; calls }? == 1
+    travel(seconds(4))
+    assert flexible("stats", seconds(5), seconds(10)) { calls += 1; calls }? == 1
+    assert calls == 1
+    travel(seconds(2))
+
+    // Someone else is refreshing the value, so this caller gets the stale one...
+    let elsewhere = lock("laravel:flexible:lock:stats", seconds(10))?
+    assert elsewhere.acquire()?
+    assert flexible("stats", seconds(5), seconds(10)) { calls += 1; calls }? == 1
+    assert elsewhere.release()?
+
+    assert flexible("stats", seconds(5), seconds(10)) { calls += 1; calls }? == 2
+    assert !elsewhere.is_locked()?
+    assert flexible("stats", seconds(5), seconds(10)) { calls += 1; calls }? == 2
+    travel(seconds(11))
+    assert flexible("stats", seconds(5), seconds(10)) { calls += 1; calls }? == 3
+    let failed = error_of(try { flexible<u64>("failing", MINUTE, HOUR) { fail laravel.abort_with(503, "unavailable") }? })
+    assert failed == "unavailable"
+    assert !has("failing")?
+}
+
+test "the memory store keeps values for their lifetime" {
+    provide { std.sys.Clock.Test, Store.Memory } { check_values()? }
+}
+
+test "the memory store counts and gives values new lifetimes" {
+    provide { std.sys.Clock.Test, Store.Memory } { check_counters_and_lifetimes()? }
+}
+
+test "the memory store locks for one owner at a time" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, Store.Memory } { check_locks()? }
+}
+
+test "flexible refreshes a stale value once" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, Store.Memory } { check_flexible()? }
+}
+
+test "typed values round trip" {
+    provide { std.sys.Clock.Test, Store.Memory } {
+        assert get<User>("user:42")? == .None
+        put("user:42", taylor(), MINUTE)?
+        assert get<User>("user:42")? == .Some(taylor())
+        assert pull<User>("user:42")? == .Some(taylor())
+        assert !has("user:42")?
+        assert !forget("user:42")?
+    }
+}
+
+test "null values are cached rather than missing" {
+    provide { std.sys.Clock.Test, Store.Memory } {
+        put<Option<User>>("nobody", .None, MINUTE)?
+        assert get<Option<User>>("nobody")? == .Some(.None)
+        assert has("nobody")?
+    }
+}
+
+test "lifetimes of zero or less store nothing" {
+    provide { std.sys.Clock.Test, Store.Memory } {
+        put("key", 1u64, MINUTE)?
+        put("key", 2u64, seconds(0))?
+        assert !has("key")?
+        assert !add("key", 3u64, seconds(0))?
+        put("past", 1u64, seconds(-5))?
+        assert !has("past")?
+    }
+}
+
+test "remember stores what the callback returns" {
+    provide { std.sys.Clock.Test, Store.Memory } {
+        let calls: u64 = 0
+        assert remember("user", MINUTE) { calls += 1; taylor() }? == taylor()
+        assert remember("user", MINUTE) { calls += 1; taylor() }? == taylor()
+        assert calls == 1
+        let status = try { remember<User>("failing", MINUTE) { fail laravel.abort_with(503, "unavailable") }?; 200u16 } catch { e => e.status }
+        assert status == 503
+        assert !has("failing")?
+    }
+}
+
+test "remember and flexible replace a value cached as another type" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, Store.Memory } {
+        put("user", "Taylor", MINUTE)?
+        assert remember("user", MINUTE) { taylor() }? == taylor()
+        assert get<User>("user")? == .Some(taylor())
+
+        assert flexible("stats", MINUTE, HOUR) { "Taylor" }? == "Taylor"
+        assert flexible("stats", MINUTE, HOUR) { taylor() }? == taylor()
+        assert get<User>("stats")? == .Some(taylor())
+
+        put("visits", "many", MINUTE)?
+        let unreadable = "the cached value of `visits` in cache store `memory` can't be read: "
+        assert error_of(try { get<u64>("visits")? }).starts_with(unreadable)
+        assert error_of(try { many<u64>(["user:42", "visits"])? }).starts_with(unreadable)
+    }
+}
+
+test "the discard store keeps nothing" {
+    provide { std.sys.Random.Live, Store.Discard } {
+        put("key", 1u64, MINUTE)?
+        assert get<u64>("key")? == .None
+        assert !add("key", 1u64, MINUTE)?
+        assert increment("key", 1)? == .None
+        assert increment_or_add("key", 1, MINUTE)? == 1
+        assert !forget("key")?
+        assert remember("key", MINUTE) { 7u64 }? == 7
+        let held = lock("reports", MINUTE)?
+        assert held.acquire()?
+        assert lock("reports", MINUTE)?.acquire()?
+        assert !held.is_locked()?
+        assert held.release()?
+    }
+}
+
+test "a prefix goes before keys and lock names" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, Store.Memory } {
+        let owner = provide { Store.Prefixed("my_app_cache_"), Store.Named("shared") } {
+            put("key", "value", MINUTE)?
+            put_many<u64>([("a", 1), ("b", 2)], MINUTE)?
+            assert many<u64>(["b", "a"])? == [.Some(2), .Some(1)]
+            assert increment("a", 1)? == .Some(2)
+            assert error_of(try { get<u64>("key")? }).contains("in cache store `shared`")
+            let held = lock("reports", MINUTE)?
+            assert held.acquire()?
+            held.owner
+        }
+        assert Store.get("my_app_cache_key")? == .Some("\"value\"")
+        assert Store.get("key")? == .None
+        assert Store.get("my_app_cache_a")? == .Some("2")
+        assert Store.lock_owner("my_app_cache_reports")? == .Some(owner)
+    }
+}
+
+/// A driver that only defines what it must.
+priv layer Plain: Store needs { Store } {
+    fn name() -> str { "plain" }
+    fn get(key: str) -> Option<str> fails { StoreError } { Store.get(key)? }
+    fn put(key: str, value: str, ttl: std.time.Duration) fails { StoreError } { Store.put(key, value, ttl)? }
+    fn add(key: str, value: str, ttl: std.time.Duration) -> bool fails { StoreError } { Store.add(key, value, ttl)? }
+    fn increment(key: str, by: i64) -> Option<i64> fails { StoreError } { Store.increment(key, by)? }
+    fn forget(key: str) -> bool fails { StoreError } { Store.forget(key)? }
+    fn flush() fails { StoreError } { Store.flush()? }
+}
+
+test "a driver gets the operations it doesn't define, except locks and swaps" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, Store.Memory, Plain } {
+        put_many<i64>([("a", 1), ("b", 2)], MINUTE)?
+        assert many<i64>(["a", "b"])? == [.Some(1), .Some(2)]
+        assert touch("a", MINUTE)?
+        assert !touch("missing", MINUTE)?
+        assert increment_or_add("count", 2, MINUTE)? == 2
+        assert increment_or_add("count", 2, MINUTE)? == 4
+        assert !prune()?
+        assert error_of(try { lock("reports", MINUTE)?.acquire()? }).contains("doesn't support locks")
+        let swapped = try { Store.compare_and_swap("a", .None, "1", MINUTE)? } catch { e => {
+            assert e.into_error().message.contains("can't compare and swap `a`")
+            false
+        } }
+        assert !swapped
+    }
+}
+
+test "prune removes expired values and locks" {
+    provide { std.sys.Clock.Test, Store.Memory } {
+        put("old", 1u64, seconds(1))?
+        put("kept", 1u64, MINUTE)?
+        travel(seconds(2))
+        assert prune()?
+        assert get<u64>("kept")? == .Some(1)
+    }
+}
+
+test "writes sweep expired values" {
+    let entries = Entries {}
+    for i in 0..10 { insert_value(mut entries, "$i", "1", std.time.Duration { ns: 1 }, 0) }
+    for i in 10..80 { insert_value(mut entries, "$i", "1", MINUTE, 5) }
+    assert entries.values.len() < 80
+    assert live_entry(mut entries.values, "79", 5).is_some()
+}

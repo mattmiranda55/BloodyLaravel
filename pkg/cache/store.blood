@@ -1,0 +1,170 @@
+/// The service every cache driver implements, and the layers that wrap one.
+namespace laravel.cache
+
+/// Why a store operation failed.
+@derive(Eq, Show)
+pub enum StoreError {
+    /// The store couldn't answer, so [[Store.Failover]] asks the next one.
+    Failed(laravel.Error)
+    /// The store answered that its value can't be used, such as incrementing text. The next store
+    /// wouldn't know better, so [[Store.Failover]] returns this error.
+    Unusable(laravel.Error)
+}
+
+/// The error a caller of the cache sees.
+pub fn StoreError.into_error(move e: StoreError) -> laravel.Error {
+    match move e {
+        .Failed(error) => error
+        .Unusable(error) => error
+    }
+}
+
+/// A store failure with a message.
+pub fn StoreError.msg(message: str) -> StoreError { .Failed(laravel.Error.msg(message)) }
+
+/// Where the cache keeps encoded values and locks.
+///
+/// Provide one of the built-in layers, or write your own for a backend Laravel doesn't have. A
+/// layer must define `name`, `get`, `put`, `add`, `increment`, `forget` and `flush`. Define
+/// `acquire_lock` and the other lock operations to support [[Lock]], and `compare_and_swap` to
+/// support `laravel.rate_limit`. Every lifetime a store receives is longer than zero.
+pub service Store {
+    /// The store's name, for messages and logs.
+    fn name() -> str
+    /// The value of a key, or `None` when it's missing or expired.
+    fn get(key: str) -> Option<str> fails { StoreError }
+    fn put(key: str, value: str, ttl: std.time.Duration) fails { StoreError }
+    /// Stores a value only when the key has none, atomically, and says whether it did.
+    fn add(key: str, value: str, ttl: std.time.Duration) -> bool fails { StoreError }
+    /// Adds to an integer atomically and keeps its expiry. `None` when the key is missing.
+    fn increment(key: str, by: i64) -> Option<i64> fails { StoreError }
+    /// Removes a key and says whether it had a value that hadn't expired.
+    fn forget(key: str) -> bool fails { StoreError }
+    /// Removes every value and keeps locks.
+    fn flush() fails { StoreError }
+
+    /// Adds to an integer, or stores `by` for `ttl` when the key is missing.
+    fn increment_or_add(key: str, by: i64, ttl: std.time.Duration) -> i64 fails { StoreError } {
+        for _ in 0..3 {
+            if Store.increment(key, by)? is .Some(value) { return value }
+            if Store.add(key, "$by", ttl)? { return by }
+        }
+        fail StoreError.msg("the cached value of `$key` kept changing while it was incremented")
+    }
+
+    /// Stores `new` only when the key's encoded value is `current`, atomically, where `None` means
+    /// that the key is missing.
+    fn compare_and_swap(key: str, current: Option<str>, new: str, ttl: std.time.Duration) -> bool fails { StoreError } {
+        fail StoreError.msg("the cache store can't compare and swap `$key`, which rate limiting needs")
+    }
+
+    /// Gives a value a new lifetime and says whether the key had one.
+    fn touch(key: str, ttl: std.time.Duration) -> bool fails { StoreError } {
+        let .Some(value) = Store.get(key)? else { return false }
+        Store.put(key, value, ttl)?
+        true
+    }
+
+    /// The values of several keys, in the order of `keys`.
+    fn many(keys: [str]) -> Vec<Option<str>> fails { StoreError } {
+        let values: Vec<Option<str>> = []
+        for key in keys { values.push(Store.get(key)?) }
+        values
+    }
+
+    fn put_many(values: [(str, str)], ttl: std.time.Duration) fails { StoreError } {
+        for pair in values { Store.put(pair.0, pair.1, ttl)? }
+    }
+
+    /// Removes expired entries, and says whether the store leaves that to its callers.
+    fn prune() -> bool fails { StoreError } { false }
+
+    /// Takes a free lock for `owner` until `ttl` passes, and says whether it was free.
+    fn acquire_lock(name: str, owner: str, ttl: std.time.Duration) -> bool fails { StoreError } { fail locks_unsupported() }
+    /// Releases a lock that `owner` holds.
+    fn release_lock(name: str, owner: str) -> bool fails { StoreError } { fail locks_unsupported() }
+    fn force_release_lock(name: str) fails { StoreError } { fail locks_unsupported() }
+    /// Extends a lock that `owner` still holds to `ttl` from now.
+    fn refresh_lock(name: str, owner: str, ttl: std.time.Duration) -> bool fails { StoreError } { fail locks_unsupported() }
+    /// Who holds a lock, or `None` when it's free.
+    fn lock_owner(name: str) -> Option<str> fails { StoreError } { fail locks_unsupported() }
+}
+
+priv fn locks_unsupported() -> StoreError { StoreError.msg("this cache store doesn't support locks") }
+
+/// Adds `by` to an integer a store keeps as text, for a driver without counters of its own.
+pub fn add_to_integer(key: str, value: str, by: i64) -> i64 fails { StoreError } {
+    let current = try { std.num.parse_i64(value)? } catch {
+        std.Malformed { .. } | std.Overflow { .. } => fail not_an_integer(key)
+    }
+    try { current.checked_add(by)? } catch { std.Overflow { .. } => fail overflows(key) }
+}
+
+priv fn not_an_integer(key: str) -> StoreError {
+    .Unusable(laravel.Error.msg("the cached value of `$key` isn't an integer"))
+}
+
+priv fn overflows(key: str) -> StoreError {
+    .Unusable(laravel.Error.msg("incrementing the cached value of `$key` overflows"))
+}
+
+/// Keeps nothing, so every read misses. Provide it to turn caching off. Its locks exclude nobody.
+pub layer Store.Discard: Store {
+    fn name() -> str { "discard" }
+    fn get(_key: str) -> Option<str> { .None }
+    fn put(_key: str, _value: str, _ttl: std.time.Duration) {}
+    fn add(_key: str, _value: str, _ttl: std.time.Duration) -> bool { false }
+    fn increment(_key: str, _by: i64) -> Option<i64> { .None }
+    fn forget(_key: str) -> bool { false }
+    fn flush() {}
+    fn increment_or_add(_key: str, by: i64, _ttl: std.time.Duration) -> i64 { by }
+    fn compare_and_swap(_key: str, current: Option<str>, _new: str, _ttl: std.time.Duration) -> bool { current.is_none() }
+    fn acquire_lock(_name: str, _owner: str, _ttl: std.time.Duration) -> bool { true }
+    fn release_lock(_name: str, _owner: str) -> bool { true }
+    fn force_release_lock(_name: str) {}
+    fn refresh_lock(_name: str, _owner: str, _ttl: std.time.Duration) -> bool { true }
+    fn lock_owner(_name: str) -> Option<str> { .None }
+}
+
+/// Puts `prefix` before every key and lock name, so applications that share a store don't
+/// overwrite each other's values. Flushing still empties the whole store.
+pub layer Store.Prefixed(move prefix: str): Store needs { Store } {
+    fn get(key: str) -> Option<str> fails { StoreError } { Store.get("$prefix$key")? }
+    fn put(key: str, value: str, ttl: std.time.Duration) fails { StoreError } { Store.put("$prefix$key", value, ttl)? }
+    fn add(key: str, value: str, ttl: std.time.Duration) -> bool fails { StoreError } { Store.add("$prefix$key", value, ttl)? }
+    fn increment(key: str, by: i64) -> Option<i64> fails { StoreError } { Store.increment("$prefix$key", by)? }
+    fn forget(key: str) -> bool fails { StoreError } { Store.forget("$prefix$key")? }
+    fn increment_or_add(key: str, by: i64, ttl: std.time.Duration) -> i64 fails { StoreError } {
+        Store.increment_or_add("$prefix$key", by, ttl)?
+    }
+    fn compare_and_swap(key: str, current: Option<str>, new: str, ttl: std.time.Duration) -> bool fails { StoreError } {
+        Store.compare_and_swap("$prefix$key", current, new, ttl)?
+    }
+    fn touch(key: str, ttl: std.time.Duration) -> bool fails { StoreError } { Store.touch("$prefix$key", ttl)? }
+    fn many(keys: [str]) -> Vec<Option<str>> fails { StoreError } {
+        let prefixed: Vec<str> = []
+        for key in keys { prefixed.push("$prefix$key") }
+        Store.many(prefixed)?
+    }
+    fn put_many(values: [(str, str)], ttl: std.time.Duration) fails { StoreError } {
+        let prefixed: Vec<(str, str)> = []
+        for pair in values { prefixed.push(("$prefix${pair.0}", pair.1.clone())) }
+        Store.put_many(prefixed, ttl)?
+    }
+    fn acquire_lock(name: str, owner: str, ttl: std.time.Duration) -> bool fails { StoreError } {
+        Store.acquire_lock("$prefix$name", owner, ttl)?
+    }
+    fn release_lock(name: str, owner: str) -> bool fails { StoreError } { Store.release_lock("$prefix$name", owner)? }
+    fn force_release_lock(name: str) fails { StoreError } { Store.force_release_lock("$prefix$name")? }
+    fn refresh_lock(name: str, owner: str, ttl: std.time.Duration) -> bool fails { StoreError } {
+        Store.refresh_lock("$prefix$name", owner, ttl)?
+    }
+    fn lock_owner(name: str) -> Option<str> fails { StoreError } { Store.lock_owner("$prefix$name")? }
+    ..
+}
+
+/// Gives the store a name of its own, such as `reports`, for messages and logs.
+pub layer Store.Named(move called: str): Store needs { Store } {
+    fn name() -> str { called.clone() }
+    ..
+}

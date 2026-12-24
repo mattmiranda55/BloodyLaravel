@@ -1,0 +1,135 @@
+/// Atomic locks that every process sharing the store respects.
+namespace laravel.cache
+
+/// A named lock, held by its owner until it's released or its lifetime passes.
+///
+/// Making a `Lock` does no I/O. Take it with [[Lock.acquire]], [[Lock.get]] or [[Lock.block]]. A lock
+/// taken with `acquire` or `block` stays held until you release it or it expires, so choose a
+/// lifetime longer than the work, or [[Lock.refresh]] it as the work goes on.
+@derive(Eq, Show)
+pub struct Lock {
+    pub name: str
+    /// Identifies this holder. Pass it to another process, such as a queued job, which can release
+    /// the lock with [[restore_lock]].
+    pub owner: str
+    pub ttl: std.time.Duration
+    /// How long [[Lock.block]] waits between attempts.
+    pub between_attempts: std.time.Duration = std.time.Duration { ns: 250_000_000 }
+}
+
+/// A lock in the store, held for `ttl` once it's taken.
+pub fn lock(name: str, ttl: std.time.Duration) -> Lock needs { std.sys.Random } fails { laravel.Error } {
+    Lock { name: name.clone(), owner: owner_token()?, ttl }
+}
+
+/// A lock that `owner` took, perhaps in another process. It doesn't know its lifetime, so extend it
+/// with [[Lock.refresh_for]].
+pub fn restore_lock(name: str, owner: str) -> Lock {
+    Lock { name: name.clone(), owner: owner.clone(), ttl: std.time.Duration { ns: 0 } }
+}
+
+/// A random token of 32 characters.
+pub fn owner_token() -> str needs { std.sys.Random } fails { laravel.Error } {
+    let bytes = try { std.sys.Random.bytes(16)? } catch { e => fail laravel.Error.from_show(e).context("making a lock's owner token") }
+    std.enc.hex_str(bytes)
+}
+
+/// Waits this long between attempts while blocking. The default is 250 milliseconds.
+pub fn Lock.retry_every(move held: Lock, wait: std.time.Duration) -> Lock {
+    held.between_attempts = wait
+    held
+}
+
+/// Takes the lock unless it's already held, even by this owner, and says whether it did.
+pub fn Lock.acquire(held: Lock) -> bool needs { Store } fails { laravel.Error } {
+    let ttl = positive_ttl(held, held.ttl)?
+    try { Store.acquire_lock(held.name, held.owner, ttl)? } catch { e => fail e.into_error() }
+}
+
+/// Takes the lock, runs the callback, and releases the lock even when the callback fails. Returns
+/// `None` without running the callback when someone else holds the lock.
+pub fn Lock.get<T>(held: Lock, callback: () -> T fails E) -> Option<T> needs { Store } fails { laravel.Error, E } {
+    if !held.acquire()? { return .None }
+    .Some(run_and_release<T>(held, callback)?)
+}
+
+/// Waits up to `wait` for the lock and takes it. Fails with `423 Locked` when it isn't free in time,
+/// which [[is_lock_timeout]] recognizes.
+pub fn Lock.block(held: Lock, wait: std.time.Duration) needs { Store, std.sys.Clock } fails { laravel.Error } {
+    let started = std.sys.Clock.now()
+    while !held.acquire()? {
+        let elapsed = std.time.nanos(std.sys.Clock.now() - started)
+        let next = elapsed.ns.checked_add(held.between_attempts.ns) ?? std.i64.MAX
+        if next > wait.ns { fail lock_timeout() }
+        std.sys.Clock.sleep(held.between_attempts)
+    }
+}
+
+/// Waits up to `wait` for the lock, runs the callback, and releases the lock even when the callback
+/// fails.
+pub fn Lock.block_get<T>(held: Lock, wait: std.time.Duration, callback: () -> T fails E) -> T needs { Store, std.sys.Clock } fails { laravel.Error, E } {
+    held.block(wait)?
+    run_and_release<T>(held, callback)?
+}
+
+/// Releases the lock if this owner holds it, and says whether it did.
+pub fn Lock.release(held: Lock) -> bool needs { Store } fails { laravel.Error } {
+    try { Store.release_lock(held.name, held.owner)? } catch { e => fail e.into_error() }
+}
+
+/// Releases the lock, whoever holds it.
+pub fn Lock.force_release(held: Lock) needs { Store } fails { laravel.Error } {
+    try { Store.force_release_lock(held.name)? } catch { e => fail e.into_error() }
+}
+
+/// Extends the lock to its lifetime from now if this owner still holds it, and says whether it did.
+pub fn Lock.refresh(held: Lock) -> bool needs { Store } fails { laravel.Error } { held.refresh_for(held.ttl)? }
+
+/// Extends the lock to `ttl` from now if this owner still holds it, and says whether it did.
+pub fn Lock.refresh_for(held: Lock, ttl: std.time.Duration) -> bool needs { Store } fails { laravel.Error } {
+    let lifetime = positive_ttl(held, ttl)?
+    try { Store.refresh_lock(held.name, held.owner, lifetime)? } catch { e => fail e.into_error() }
+}
+
+/// Whether anyone holds the lock.
+pub fn Lock.is_locked(held: Lock) -> bool needs { Store } fails { laravel.Error } { current_owner(held)?.is_some() }
+
+/// Whether this owner holds the lock.
+pub fn Lock.is_owned(held: Lock) -> bool needs { Store } fails { laravel.Error } {
+    current_owner(held)? is .Some(owner) && owner == held.owner
+}
+
+/// Takes the lock and keeps it held for another process, unless `send` fails. Returns `false`
+/// without sending when someone else holds the lock.
+pub fn Lock.hand_off(held: Lock, send: () -> () fails E) -> bool needs { Store } fails { laravel.Error, E } {
+    if !held.acquire()? { return false }
+    errdefer release_quietly(held)
+    send()?
+    true
+}
+
+/// Whether an error is [[Lock.block]] giving up on a lock that stayed held.
+pub fn is_lock_timeout(e: laravel.Error) -> bool { e.status == 423 }
+
+priv fn lock_timeout() -> laravel.Error { laravel.Error.new(423, "This resource is busy. Please try again.") }
+
+priv fn current_owner(held: Lock) -> Option<str> needs { Store } fails { laravel.Error } {
+    try { Store.lock_owner(held.name)? } catch { e => fail e.into_error() }
+}
+
+priv fn run_and_release<T>(held: Lock, callback: () -> T fails E) -> T needs { Store } fails { laravel.Error, E } {
+    // The callback's error matters more than a lock that expires by itself...
+    errdefer release_quietly(held)
+    let value = callback()?
+    let _ = held.release()?
+    value
+}
+
+priv fn release_quietly(held: Lock) needs { Store } {
+    let _ = held.release() ?? false
+}
+
+priv fn positive_ttl(held: Lock, ttl: std.time.Duration) -> std.time.Duration fails { laravel.Error } {
+    if ttl.ns <= 0 { fail laravel.Error.msg("the cache lock `${held.name}` needs a duration longer than zero") }
+    ttl
+}

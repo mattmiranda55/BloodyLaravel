@@ -1,0 +1,191 @@
+/// The `memory` driver.
+namespace laravel.cache
+
+priv struct Entry {
+    value: str
+    /// When the entry expires, in nanoseconds since the Unix epoch.
+    expires_at: i64
+}
+
+priv struct Entries {
+    // A sorted map, so keys a client chose can't make lookups slow...
+    values: std.BTreeMap<str, Entry> = std.BTreeMap.new()
+    locks: std.BTreeMap<str, Entry> = std.BTreeMap.new()
+    writes_since_sweep: u64 = 0
+}
+
+/// The time `ttl` from now, in nanoseconds since the Unix epoch. A lifetime that's too long to
+/// represent never ends.
+priv fn expires_at(now: i64, ttl: std.time.Duration) -> i64 { now.checked_add(ttl.ns) ?? std.i64.MAX }
+
+priv fn is_live(entry: Entry, now: i64) -> bool { entry.expires_at > now || entry.expires_at == std.i64.MAX }
+
+/// The entry under `key`, removed first when it has expired.
+priv fn live_entry(mut entries: std.BTreeMap<str, Entry>, key: str, now: i64) -> Option<Entry> {
+    let .Some(entry) = entries.get_cloned(key) else { return .None }
+    if is_live(entry, now) { return .Some(entry) }
+    let _ = entries.remove(key)
+    .None
+}
+
+priv fn drop_expired(mut entries: std.BTreeMap<str, Entry>, now: i64) {
+    let expired: Vec<str> = []
+    entries.for_each { key, entry => if !is_live(entry, now) { expired.push(key.clone()) } }
+    for key in expired { let _ = entries.remove(key) }
+}
+
+priv fn sweep(mut entries: Entries, now: i64) {
+    drop_expired(mut entries.values, now)
+    drop_expired(mut entries.locks, now)
+    entries.writes_since_sweep = 0
+}
+
+priv fn insert_value(mut entries: Entries, key: str, value: str, ttl: std.time.Duration, now: i64) {
+    entries.values.insert(key.clone(), Entry { value: value.clone(), expires_at: expires_at(now, ttl) })
+    entries.writes_since_sweep += 1
+    let kept = entries.values.len() + entries.locks.len()
+    if entries.writes_since_sweep >= std.num.max<u64>(kept, 64) { sweep(mut entries, now) }
+}
+
+/// Keeps values in this process's memory for as long as the layer lives.
+///
+/// Every `provide` starts empty, so tests never see each other's values, and other processes never
+/// see this one's. The store removes an expired value when it reads it, and removes every expired
+/// value after a batch of writes. Locks are kept apart from values, so flushing keeps them.
+pub layer Store.Memory: Store needs { std.sys.Clock } {
+    let state: Shared<Mutex<Entries>> = Shared.new_mutex(Entries {})
+
+    fn name() -> str { "memory" }
+
+    fn get(key: str) -> Option<str> {
+        let now = std.time.wall_ns()
+        Shared.with_mutex(state) { mut entries => live_entry(mut entries.values, key, now).map { move entry => entry.value } }
+    }
+
+    fn put(key: str, value: str, ttl: std.time.Duration) {
+        let now = std.time.wall_ns()
+        Shared.with_mutex(state) { mut entries => insert_value(mut entries, key, value, ttl, now) }
+    }
+
+    fn add(key: str, value: str, ttl: std.time.Duration) -> bool {
+        let now = std.time.wall_ns()
+        Shared.with_mutex(state) { mut entries => swap_value(mut entries, key, .None, value, ttl, now) }
+    }
+
+    fn increment(key: str, by: i64) -> Option<i64> fails { StoreError } {
+        let now = std.time.wall_ns()
+        Shared.with_mutex(state) { mut entries => increment_value(mut entries, key, by, now)? }
+    }
+
+    fn forget(key: str) -> bool {
+        let now = std.time.wall_ns()
+        Shared.with_mutex(state) { mut entries =>
+            let .Some(entry) = entries.values.remove(key) else { return false }
+            is_live(entry, now)
+        }
+    }
+
+    fn flush() { Shared.with_mutex(state) { mut entries => entries.values.clear() } }
+
+    fn increment_or_add(key: str, by: i64, ttl: std.time.Duration) -> i64 fails { StoreError } {
+        let now = std.time.wall_ns()
+        Shared.with_mutex(state) { mut entries =>
+            if increment_value(mut entries, key, by, now)? is .Some(value) { return value }
+            insert_value(mut entries, key, "$by", ttl, now)
+            by
+        }
+    }
+
+    fn compare_and_swap(key: str, current: Option<str>, new: str, ttl: std.time.Duration) -> bool {
+        let now = std.time.wall_ns()
+        Shared.with_mutex(state) { mut entries => swap_value(mut entries, key, current, new, ttl, now) }
+    }
+
+    fn touch(key: str, ttl: std.time.Duration) -> bool {
+        let now = std.time.wall_ns()
+        Shared.with_mutex(state) { mut entries =>
+            let .Some(entry) = live_entry(mut entries.values, key, now) else { return false }
+            entries.values.insert(key.clone(), Entry { value: entry.value.clone(), expires_at: expires_at(now, ttl) })
+            true
+        }
+    }
+
+    fn many(keys: [str]) -> Vec<Option<str>> {
+        let now = std.time.wall_ns()
+        Shared.with_mutex(state) { mut entries =>
+            let values: Vec<Option<str>> = []
+            for key in keys { values.push(live_entry(mut entries.values, key, now).map { move entry => entry.value }) }
+            values
+        }
+    }
+
+    fn put_many(values: [(str, str)], ttl: std.time.Duration) {
+        let now = std.time.wall_ns()
+        Shared.with_mutex(state) { mut entries =>
+            for pair in values { insert_value(mut entries, pair.0, pair.1, ttl, now) }
+        }
+    }
+
+    fn prune() -> bool {
+        let now = std.time.wall_ns()
+        Shared.with_mutex(state) { mut entries => sweep(mut entries, now) }
+        true
+    }
+
+    fn acquire_lock(name: str, owner: str, ttl: std.time.Duration) -> bool {
+        let now = std.time.wall_ns()
+        Shared.with_mutex(state) { mut entries =>
+            if live_entry(mut entries.locks, name, now).is_some() { return false }
+            entries.locks.insert(name.clone(), Entry { value: owner.clone(), expires_at: expires_at(now, ttl) })
+            true
+        }
+    }
+
+    fn release_lock(name: str, owner: str) -> bool {
+        let now = std.time.wall_ns()
+        Shared.with_mutex(state) { mut entries =>
+            if !holds_lock(mut entries, name, owner, now) { return false }
+            entries.locks.remove(name).is_some()
+        }
+    }
+
+    fn force_release_lock(name: str) {
+        Shared.with_mutex(state) { mut entries => { let _ = entries.locks.remove(name) } }
+    }
+
+    fn refresh_lock(name: str, owner: str, ttl: std.time.Duration) -> bool {
+        let now = std.time.wall_ns()
+        Shared.with_mutex(state) { mut entries =>
+            if !holds_lock(mut entries, name, owner, now) { return false }
+            entries.locks.insert(name.clone(), Entry { value: owner.clone(), expires_at: expires_at(now, ttl) })
+            true
+        }
+    }
+
+    fn lock_owner(name: str) -> Option<str> {
+        let now = std.time.wall_ns()
+        Shared.with_mutex(state) { mut entries => live_entry(mut entries.locks, name, now).map { move lock => lock.value } }
+    }
+}
+
+priv fn holds_lock(mut entries: Entries, name: str, owner: str, now: i64) -> bool {
+    let .Some(lock) = live_entry(mut entries.locks, name, now) else { return false }
+    lock.value == owner
+}
+
+priv fn increment_value(mut entries: Entries, key: str, by: i64, now: i64) -> Option<i64> fails { StoreError } {
+    let .Some(entry) = live_entry(mut entries.values, key, now) else { return .None }
+    let value = add_to_integer(key, entry.value, by)?
+    entries.values.insert(key.clone(), Entry { value: "$value", expires_at: entry.expires_at })
+    .Some(value)
+}
+
+priv fn swap_value(mut entries: Entries, key: str, current: Option<str>, new: str, ttl: std.time.Duration, now: i64) -> bool {
+    let stored = live_entry(mut entries.values, key, now)
+    let matches = match stored {
+        .Some(entry) => current is .Some(value) && value == entry.value
+        .None => current.is_none()
+    }
+    if matches { insert_value(mut entries, key, new, ttl, now) }
+    matches
+}

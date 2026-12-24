@@ -1,0 +1,76 @@
+namespace laravel.cache
+
+test "get runs the callback holding the lock and releases it" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, Store.Memory } {
+        let held = lock("invoices", MINUTE)?
+        let other = lock("invoices", MINUTE)?
+        let sent = held.get() {
+            assert other.get() { true }? == .None
+            3u64
+        }?
+        assert sent == .Some(3)
+        assert !held.is_locked()?
+
+        let status = try { held.get<u64>() { fail laravel.abort_with(503, "unavailable") }?; 200u16 } catch { e => e.status }
+        assert status == 503
+        assert !held.is_locked()?
+    }
+}
+
+test "block waits for the lock or times out" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, Store.Memory } {
+        let holder = lock("reports", MINUTE)?
+        let waiter = lock("reports", MINUTE)?.retry_every(std.time.millis(5))
+        assert holder.acquire()?
+
+        let before = std.sys.Clock.now()
+        let timeout = try { waiter.block(std.time.millis(20))?; laravel.Error {} } catch { e => e }
+        assert timeout.status == 423
+        assert is_lock_timeout(timeout)
+        assert timeout.message == "This resource is busy. Please try again."
+        assert std.sys.Clock.now() - before == 20_000_000
+
+        // The holder's lifetime ends while this caller waits...
+        assert waiter.block_get(HOUR) { "generated" }? == "generated"
+        assert !waiter.is_locked()?
+    }
+}
+
+test "a lock that timed out can be taken again and stays held" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, Store.Memory } {
+        let holder = lock("reports", MINUTE)?
+        let waiter = lock("reports", MINUTE)?
+        assert holder.acquire()?
+        assert error_of(try { waiter.block(std.time.millis(1))? }) != ""
+        assert holder.release()?
+        waiter.block(std.time.millis(1))?
+        assert waiter.is_owned()?
+    }
+}
+
+test "a restored lock releases and refreshes for its owner" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, Store.Memory } {
+        let held = lock("processing", MINUTE)?
+        assert held.acquire()?
+        let restored = restore_lock("processing", held.owner)
+        assert restored.is_owned()?
+        assert error_of(try { restored.acquire()? }) == "the cache lock `processing` needs a duration longer than zero"
+        assert error_of(try { restored.refresh()? }) != ""
+        assert restored.refresh_for(MINUTE)?
+        assert restored.release()?
+        assert !held.is_locked()?
+    }
+}
+
+test "hand_off keeps the lock unless sending fails" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, Store.Memory } {
+        let held = lock("podcast", MINUTE)?
+        assert error_of(try { held.hand_off() { fail laravel.abort(500) }? }) != ""
+        assert !held.is_locked()?
+        assert held.hand_off() {}?
+        assert held.is_owned()?
+        let other = lock("podcast", MINUTE)?
+        assert !other.hand_off() { fail laravel.abort(500) }?
+        assert held.is_owned()?
+    }
+}

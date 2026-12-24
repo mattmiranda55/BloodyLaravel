@@ -1,2 +1,214 @@
-/// Cache stores, locks, Redis connections and rate limiting.
+/// Store slow results, such as a report or an API response, and read them back on later requests.
+///
+/// Every function here uses the [[Store]] in scope. Values are kept as JSON, so anything that
+/// derives `std.Json` can be cached. To use another store for some of the work, wrap it in a
+/// `provide` with that store's layer.
+///
+/// ```blood
+/// let users = cache.remember("users:count", std.time.seconds(600)) { User.query().count()? }?
+/// ```
 namespace laravel.cache
+
+/// A lifetime that never ends.
+pub const FOREVER: std.time.Duration = std.time.Duration { ns: std.i64.MAX }
+
+/// The value of a key, or `None` when it's missing or expired.
+///
+/// Fails when the value isn't a `T`. [[remember]] and [[flexible]] compute a new one instead.
+pub fn get<T: std.Json>(key: str) -> Option<T> needs { Store } fails { laravel.Error } {
+    let .Some(value) = read(key)? else { return .None }
+    .Some(decoded<T>(key, value)?)
+}
+
+/// Whether a key has a value that hasn't expired.
+pub fn has(key: str) -> bool needs { Store } fails { laravel.Error } { read(key)?.is_some() }
+
+/// The values of several keys, in the order of `keys`, with `None` for each key that's missing.
+pub fn many<T: std.Json>(keys: [str]) -> Vec<Option<T>> needs { Store } fails { laravel.Error } {
+    let found: Vec<Option<T>> = []
+    if keys.len() == 0 { return found }
+    let values = try { Store.many(keys)? } catch { e => fail e.into_error() }
+    for i in 0..keys.len() {
+        let value: Option<str> = values.get(i) ?? .None
+        match value {
+            .Some(text) => found.push(.Some(decoded<T>(keys[i], text)?))
+            .None => found.push(.None)
+        }
+    }
+    found
+}
+
+/// Removes a key and returns the value it had.
+pub fn pull<T: std.Json>(key: str) -> Option<T> needs { Store } fails { laravel.Error } {
+    let value = get<T>(key)?
+    let _ = forget(key)?
+    value
+}
+
+/// Stores a value for `ttl`. A lifetime of zero or less removes the key instead.
+pub fn put<T: std.Json>(key: str, value: T, ttl: std.time.Duration) needs { Store } fails { laravel.Error } {
+    if ttl.ns <= 0 {
+        let _ = forget(key)?
+        return
+    }
+    write(key, std.json.encode<T>(value), ttl)?
+}
+
+/// Stores a value until it's forgotten or the store is flushed.
+pub fn forever<T: std.Json>(key: str, value: T) needs { Store } fails { laravel.Error } { put<T>(key, value, FOREVER)? }
+
+/// Stores several values for `ttl`. A lifetime of zero or less removes the keys instead.
+pub fn put_many<T: std.Json>(values: [(str, T)], ttl: std.time.Duration) needs { Store } fails { laravel.Error } {
+    if values.len() == 0 { return }
+    let encoded: Vec<(str, str)> = []
+    for i in 0..values.len() {
+        if ttl.ns <= 0 {
+            let _ = forget(values[i].0)?
+        } else {
+            encoded.push((values[i].0.clone(), std.json.encode<T>(values[i].1)))
+        }
+    }
+    if encoded.len() == 0 { return }
+    try { Store.put_many(encoded, ttl)? } catch { e => fail e.into_error() }
+}
+
+/// Stores a value only when the key has none, and says whether it did. The check and the write are
+/// one atomic operation, so concurrent callers can use `add` as a claim. A lifetime of zero or
+/// less stores nothing.
+pub fn add<T: std.Json>(key: str, value: T, ttl: std.time.Duration) -> bool needs { Store } fails { laravel.Error } {
+    if ttl.ns <= 0 { return false }
+    try { Store.add(key, std.json.encode<T>(value), ttl)? } catch { e => fail e.into_error() }
+}
+
+/// Adds `by` to an integer atomically, keeps its expiry, and returns the result, or `None` when the
+/// key is missing.
+pub fn increment(key: str, by: i64) -> Option<i64> needs { Store } fails { laravel.Error } {
+    try { Store.increment(key, by)? } catch { e => fail e.into_error() }
+}
+
+/// Subtracts `by` from an integer atomically. See [[increment]].
+pub fn decrement(key: str, by: i64) -> Option<i64> needs { Store } fails { laravel.Error } {
+    if by == std.i64.MIN { fail laravel.Error.msg("decrementing `$key` by $by overflows") }
+    increment(key, -by)?
+}
+
+/// Adds `by` to an integer atomically, or stores `by` for `ttl` when the key is missing. The
+/// lifetime applies only when the key is added. A negative `by` counts down.
+pub fn increment_or_add(key: str, by: i64, ttl: std.time.Duration) -> i64 needs { Store } fails { laravel.Error } {
+    if ttl.ns <= 0 { return increment(key, by)? ?? by }
+    try { Store.increment_or_add(key, by, ttl)? } catch { e => fail e.into_error() }
+}
+
+/// Removes a key, and says whether it had a value that hadn't expired.
+pub fn forget(key: str) -> bool needs { Store } fails { laravel.Error } {
+    try { Store.forget(key)? } catch { e => fail e.into_error() }
+}
+
+/// Gives a value a new lifetime without rewriting it, and says whether the key had a value. A
+/// lifetime of zero or less removes the key.
+pub fn touch(key: str, ttl: std.time.Duration) -> bool needs { Store } fails { laravel.Error } {
+    if ttl.ns <= 0 { return forget(key)? }
+    try { Store.touch(key, ttl)? } catch { e => fail e.into_error() }
+}
+
+/// Removes every value in the store, including values stored under other prefixes. Locks stay.
+pub fn flush() needs { Store } fails { laravel.Error } {
+    try { Store.flush()? } catch { e => fail e.into_error() }
+}
+
+/// Removes expired values and locks now. Returns `false` when the store expires them itself, so
+/// there was nothing to do.
+pub fn prune() -> bool needs { Store } fails { laravel.Error } {
+    try { Store.prune()? } catch { e => fail e.into_error() }
+}
+
+/// The cached value of a key, or else the callback's value, stored for `ttl`.
+///
+/// A callback that fails stores nothing. A cached value that isn't a `T`, such as one cached
+/// before the type changed, counts as a miss. Concurrent misses each run the callback, so use a
+/// [[lock]] or [[add]] for work that must happen once.
+pub fn remember<T: std.Json>(key: str, ttl: std.time.Duration, callback: () -> T fails E) -> T needs { Store } fails { laravel.Error, E } {
+    if readable<T>(read(key)?) is .Some(value) { return value }
+    let value = callback()?
+    put<T>(key, value, ttl)?
+    value
+}
+
+/// Like [[remember]], for a value that never expires.
+pub fn remember_forever<T: std.Json>(key: str, callback: () -> T fails E) -> T needs { Store } fails { laravel.Error, E } {
+    remember<T>(key, FOREVER, callback)?
+}
+
+/// The cached value of a key, refreshed by one caller at a time once it's stale.
+///
+/// For `fresh` after the callback computes a value, `flexible` returns the cached value. After
+/// that, until `stale` has passed since the value was computed, one caller takes a lock, runs the
+/// callback and returns the new value, while everyone else still gets the stale value at once. Once
+/// `stale` has passed, the value has expired, and every caller runs the callback, as in [[remember]].
+pub fn flexible<T: std.Json + std.Clone>(
+    key: str,
+    fresh: std.time.Duration,
+    stale: std.time.Duration,
+    callback: () -> T fails E,
+) -> T needs { Store, std.sys.Clock, std.sys.Random } fails { laravel.Error, E } {
+    let created_key = flexible_created_key(key)
+    let keys: Vec<str> = [key.clone(), created_key.clone()]
+    let found = try { Store.many(keys)? } catch { e => fail e.into_error() }
+    let cached: Option<T> = readable<T>(found.get(0) ?? .None)
+    let created: Option<i64> = readable<i64>(found.get(1) ?? .None)
+    if cached is .Some(value) && created is .Some(at) {
+        if now_ms() < (at.checked_add(fresh.ns / 1_000_000) ?? std.i64.MAX) { return value.clone() }
+        let refresh = lock("laravel:flexible:lock:$key", longer(stale, std.time.seconds(1)))?
+        if !refresh.acquire()? { return value.clone() }
+        defer release_quietly(refresh)
+        // Someone else may have refreshed the value while this caller waited for the store...
+        let current = readable<i64>(read(created_key)?)
+        if current != created { return readable<T>(read(key)?) ?? value.clone() }
+        let refreshed = callback()?
+        put_flexible<T>(key, refreshed, stale)?
+        return refreshed
+    }
+    let value = callback()?
+    put_flexible<T>(key, value, stale)?
+    value
+}
+
+priv fn put_flexible<T: std.Json>(key: str, value: T, stale: std.time.Duration) needs { Store, std.sys.Clock } fails { laravel.Error } {
+    let created_key = flexible_created_key(key)
+    if stale.ns <= 0 {
+        let _ = forget(created_key)?
+        let _ = forget(key)?
+        return
+    }
+    let values: Vec<(str, str)> = [(key.clone(), std.json.encode<T>(value)), (created_key, "${now_ms()}")]
+    try { Store.put_many(values, stale)? } catch { e => fail e.into_error() }
+}
+
+/// Where `flexible` keeps the time a value was computed, in milliseconds since the Unix epoch.
+priv fn flexible_created_key(key: str) -> str { "laravel:flexible:created:$key" }
+
+priv fn now_ms() -> i64 needs { std.sys.Clock } { std.time.wall_ns() / 1_000_000 }
+
+priv fn longer(a: std.time.Duration, b: std.time.Duration) -> std.time.Duration { if a.ns > b.ns { a } else { b } }
+
+priv fn read(key: str) -> Option<str> needs { Store } fails { laravel.Error } {
+    try { Store.get(key)? } catch { e => fail e.into_error() }
+}
+
+priv fn write(key: str, value: str, ttl: std.time.Duration) needs { Store } fails { laravel.Error } {
+    try { Store.put(key, value, ttl)? } catch { e => fail e.into_error() }
+}
+
+/// The value as a `T`, or `None` when it's missing or something else.
+priv fn readable<T: std.Json>(value: Option<str>) -> Option<T> {
+    match value {
+        .Some(text) => (try std.json.decode<T>(text)).ok()
+        .None => .None
+    }
+}
+
+priv fn decoded<T: std.Json>(key: str, value: str) -> T needs { Store } fails { laravel.Error } {
+    try { std.json.decode<T>(value)? } catch {
+        bad => fail laravel.Error.msg(bad.format()).context("the cached value of `$key` in cache store `${Store.name()}` can't be read")
+    }
+}
