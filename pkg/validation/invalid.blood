@@ -1,0 +1,113 @@
+/// The errors of failed validation, by field.
+namespace laravel.validation
+
+/// Validation stops at this many failed fields, so a huge list of bad items can't make the response
+/// many times larger than the request.
+pub const MAX_FAILED_FIELDS: u64 = 1_000
+
+/// Validation also stops at this many bytes of keys and messages.
+pub const MAX_ERROR_BYTES: u64 = 256 * 1024
+
+/// The messages for each invalid field, in the order the fields failed. A nested field has a dotted
+/// path, such as `items.0.quantity`.
+pub struct Invalid {
+    priv fields: Vec<(str, Vec<str>)> = []
+    priv index: std.BTreeMap<str, u64> = std.BTreeMap.new()
+    priv form: Option<str> = .None
+    priv bytes: u64 = 0
+}
+
+impl Default for Invalid {
+    fn default() -> Invalid { Invalid.new() }
+}
+
+impl Eq for Invalid {
+    fn eq(a: Invalid, b: Invalid) -> bool { a.fields == b.fields && a.form == b.form }
+}
+
+/// The summary that a JSON response has as `message`: the first message, and how many more there are.
+impl Show for Invalid {
+    fn show(x: Invalid, mut s: str) { s.push(laravel.Error.invalid(x.fields).message) }
+}
+
+pub fn Invalid.new() -> Invalid {
+    Invalid { fields: [], index: std.BTreeMap.new(), form: .None, bytes: 0 }
+}
+
+/// One message for one field, to fail with after a check of your own:
+/// `fail laravel.validation.Invalid.of("starts_on", "The room is already booked.")`.
+pub fn Invalid.of(field: str, message: str) -> Invalid {
+    let errors = Invalid.new()
+    errors.add(field, message)
+    errors
+}
+
+/// Adds a message for a field, after the ones it has.
+pub fn Invalid.add(mut e: Invalid, field: str, message: str) {
+    e.bytes += message.len()
+    if e.index.get_cloned(field) is .Some(at) {
+        e.fields[at].1.push(message.clone())
+        return
+    }
+    e.bytes += field.len()
+    e.index.insert(field.clone(), e.fields.len())
+    e.fields.push((field.clone(), [message.clone()]))
+}
+
+/// Adds a message for a field, unless the field already has the same one.
+priv fn add_once(mut e: Invalid, field: str, message: str) {
+    for existing in e.get(field) {
+        if existing == message { return }
+    }
+    e.add(field, message)
+}
+
+/// Each field and its messages.
+pub fn Invalid.errors(e: Invalid) -> [(str, Vec<str>)] { e.fields.view_of() }
+
+/// The messages of one field, or none.
+pub fn Invalid.get(e: Invalid, field: str) -> Vec<str> {
+    let .Some(at) = e.index.get_cloned(field) else { return [] }
+    e.fields[at].1.clone()
+}
+
+pub fn Invalid.has(e: Invalid, field: str) -> bool { e.index.contains(field) }
+
+/// The first message of one field.
+pub fn Invalid.first(e: Invalid, field: str) -> Option<str> {
+    let messages = e.get(field)
+    if messages.is_empty() { .None } else { .Some(messages[0].clone()) }
+}
+
+pub fn Invalid.is_empty(e: Invalid) -> bool { e.fields.is_empty() }
+
+/// Whether validation should stop adding errors.
+priv fn bag_is_full(e: Invalid) -> bool {
+    e.fields.len() >= MAX_FAILED_FIELDS || e.bytes >= MAX_ERROR_BYTES
+}
+
+/// Marks the errors as those of one of several forms on a page.
+pub fn Invalid.for_form(move e: Invalid, form: str) -> Invalid {
+    e.form = .Some(form.clone())
+    e
+}
+
+/// The form the errors belong to, or `default`.
+pub fn Invalid.form(e: Invalid) -> str { if e.form is .Some(form) { form.clone() } else { "default" } }
+
+/// The framework's error for a failed validation: status 422, kind `InvalidInput`, with these messages.
+pub fn Invalid.into_error(e: Invalid) -> laravel.Error { laravel.Error.invalid(e.fields) }
+
+/// The JSON body of a 422 response: `{"message": .., "errors": {"email": [..]}}`.
+pub fn Invalid.to_json(e: Invalid) -> str {
+    let errors = std.json.object()
+    for (field, messages) in e.fields {
+        let list: buf<std.json.Value> = std.buf.new()
+        for message in messages { list.push(.Str { value: message.clone() }) }
+        errors.push(field, .List { items: move list })
+    }
+    let body = std.json.object()
+    body.push("message", .Str { value: "$e" })
+    body.push("errors", (move errors).finish())
+    (move body).finish().encode()
+}

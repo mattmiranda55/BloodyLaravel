@@ -6,7 +6,7 @@ namespace laravel.validation
 ///
 /// The rules of a missing field don't run, `required` included. With `@derive(std.Json)` alone, give
 /// the field a default: `name: Sometimes<str> = .Missing`.
-@derive(Eq, Show)
+@derive(Copy, Eq, Show)
 pub enum Sometimes<T> {
     Missing
     Present(T)

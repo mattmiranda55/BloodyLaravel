@@ -1,0 +1,190 @@
+/// Messages: a template with placeholders, the values that fill them, and how fields are named.
+namespace laravel.validation
+
+/// What a failed rule says: a template with placeholders such as `:attribute`, and their values.
+pub struct Message {
+    /// The template, or `""` for the default message of `rule`.
+    priv text: str = ""
+    priv rule: str = ""
+    priv replacements: Vec<(str, str)> = []
+    /// Set when the field's type refused the value, not a rule. The field's `invalid` replaces it.
+    priv from_type: bool = false
+}
+
+/// How a field is shown in messages.
+@derive(Eq, Default)
+pub struct Presentation {
+    /// Replaces the field's name.
+    pub label: Option<str> = .None
+    /// Replaces the message for a value that doesn't fit the field's type.
+    pub invalid: Option<str> = .None
+}
+
+/// A message of your own. `:attribute`, `:index` and `:position` are filled in; add others with
+/// [[Message.with]].
+pub fn Message.new(text: str) -> Message { Message { text: text.clone() } }
+
+/// The default message of a built-in rule.
+pub fn Message.rule(rule: str) -> Message { Message { rule: rule.clone() } }
+
+/// The default message of a type check, which the field's `invalid` text replaces.
+pub fn Message.from_type(rule: str) -> Message { Message { rule: rule.clone(), from_type: true } }
+
+/// Gives a placeholder its value: `with("max", "10")` fills `:max`. The first value of a name wins.
+pub fn Message.with(move m: Message, name: str, value: str) -> Message {
+    m.replacements.push((name.clone(), value.clone()))
+    m
+}
+
+/// The message for the field at `path`. `custom` replaces the rule's own template.
+pub fn Message.render(m: Message, path: str, shown: Presentation, custom: Option<str>) -> str from {} {
+    let values: Vec<(str, str)> = [("attribute", label_text(path, shown.label))]
+    if first_index(path) is .Some(index) {
+        values.push(("index", "$index"))
+        values.push(("position", "${index.checked_add(1) ?? index}"))
+    }
+    for (name, value) in m.replacements {
+        if is_reserved(name) { continue }
+        values.push((name.clone(), value.clone()))
+    }
+    fill(m.template(shown, custom), values)
+}
+
+/// Whether validation fills the placeholder itself, so a rule can't.
+priv fn is_reserved(name: str) -> bool {
+    match name {
+        "attribute" | "Attribute" | "ATTRIBUTE" | "index" | "position" => true
+        _ => false
+    }
+}
+
+priv fn Message.template(m: Message, shown: Presentation, custom: Option<str>) -> str from {} {
+    if m.from_type || (m.rule == "invalid" && custom is .None) {
+        if shown.invalid is .Some(text) { return text.clone() }
+    } else if custom is .Some(text) { return text.clone() }
+    if m.rule.is_empty() { m.text.clone() } else { template(m.rule) }
+}
+
+/// The name a message uses for the field at `path`: its label, or else its name in words. A path
+/// with a list index is shown as it is.
+pub fn label_text(path: str, label: Option<str>) -> str from {} {
+    if label is .Some(text) { return text.clone() }
+    if first_index(path) is .Some(_) { return path.clone() }
+    in_words(path)
+}
+
+/// `lastName` and `last_name` as `last name`.
+priv fn in_words(name: str) -> str from {} {
+    let out = ""
+    let starts_word = true
+    for c in name.chars() {
+        if std.text.is_whitespace(std.text.Char(c)) {
+            starts_word = true
+            continue
+        }
+        let upper = c >= 'A' && c <= 'Z'
+        if (upper || (starts_word && c >= 'a' && c <= 'z')) && !out.is_empty() { out.push(" ") }
+        out.push_scalar(if c == '_' { ' ' } else { c })
+        starts_word = false
+    }
+    out.lower()
+}
+
+/// The first list index in a path: 2 in `items.2.sku`.
+priv fn first_index(path: str) -> Option<u64> {
+    for segment in path.split_views(".") {
+        let index = parse_index(segment) ?? continue
+        return .Some(index)
+    }
+    .None
+}
+
+/// Fills `:name`, `:Name` and `:NAME` in `template`. A value goes in as it is, and a placeholder
+/// without a value stays.
+priv fn fill(template: str, values: Vec<(str, str)>) -> str from {} {
+    let out = ""
+    let at: u64 = 0
+    loop {
+        let colon = template.find_from(":", at) ?? break
+        out.push(template[at..colon])
+        let end = colon + 1
+        while end < template.len() && is_name_byte(template.byte(end)) { end += 1 }
+        let name = template[colon + 1..end].clone()
+        if placeholder(name, values) is .Some(value) { out.push(value) } else { out.push(template[colon..end]) }
+        at = end
+    }
+    out.push(template[at..template.len()])
+    out
+}
+
+priv fn is_name_byte(b: u8) -> bool { std.text.is_ascii_alnum(b) || b == '_' }
+
+priv fn placeholder(name: str, values: Vec<(str, str)>) -> Option<str> from {} {
+    if name.is_empty() { return .None }
+    for (key, value) in values {
+        if key == name { return .Some(value.clone()) }
+    }
+    for (key, value) in values {
+        if name == upper_first(key) { return .Some(upper_first(value)) }
+        if name == key.upper() { return .Some(value.upper()) }
+    }
+    .None
+}
+
+priv fn upper_first(text: str) -> str from {} {
+    let out = ""
+    let first = true
+    for c in text.chars() {
+        if first { out.push(std.text.from_scalar(c).upper()) } else { out.push_scalar(c) }
+        first = false
+    }
+    out
+}
+
+/// How a message shows a value: text and whole numbers as they are, `empty` for null, and `array`
+/// for a list or an object.
+pub fn Value.display(v: Value) -> str from {} {
+    match v {
+        .Null => "empty"
+        .List(_) | .Object(_) => "array"
+        .Text(text) => text.clone()
+        .Bool(value) => if value { "true" } else { "false" }
+        .File(file) => file.name.clone()
+        .Number(text) => number_text(text)
+    }
+}
+
+/// A number as PHP prints it: a whole number that fits 64 bits in full, any other with up to 14
+/// significant digits.
+priv fn number_text(text: str) -> str from {} {
+    let whole = text.parse_i64() ?? {
+        let value = std.num.parse_f64(text) ?? return text.clone()
+        return float_text(value)
+    }
+    "$whole"
+}
+
+/// A float as PHP prints it: at most 14 significant digits, and `1.0E+25` outside `0.0001..1e14`.
+priv fn float_text(value: f64) -> str from {} {
+    if !std.f64.is_finite(value) { return if value < 0.0 { "-INF" } else { "INF" } }
+    let scientific = ""
+    scientific.push_f64_sci(value, 13)
+    let e = scientific.find("e") ?? return scientific
+    let exponent = scientific[e + 1..scientific.len()].parse_i64() ?? 0
+    if exponent < -4 || exponent >= 14 {
+        let mantissa = trim_fraction(scientific[0..e])
+        let fraction = if mantissa.contains(".") { "" } else { ".0" }
+        let sign = if exponent < 0 { "" } else { "+" }
+        return "$mantissa${fraction}E$sign$exponent"
+    }
+    let fixed = std.text.fmt_f64_fixed(value, (13 - exponent).to_u64())
+    if fixed.contains(".") { trim_fraction(fixed) } else { fixed }
+}
+
+/// Drops the zeros at the end of a fraction, and its point when nothing is left.
+priv fn trim_fraction(number: str) -> str from {} {
+    let end = number.len()
+    while end > 0 && number.byte(end - 1) == '0' { end -= 1 }
+    if end > 0 && number.byte(end - 1) == '.' { end -= 1 }
+    number[0..end].clone()
+}

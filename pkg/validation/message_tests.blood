@@ -1,0 +1,104 @@
+/// Placeholders, field names, values in messages, and the error bag.
+namespace laravel.validation
+
+priv fn render(message: Message, path: str) -> str { message.render(path, Presentation {}, .None) }
+
+priv fn number(text: str) -> str { Value.Number(text.clone()).display() }
+
+test "fills placeholders and their capitalized forms" {
+    let values: Vec<(str, str)> = [("name", "taylor")]
+    assert fill(":Name, :name, :NAME: :missing :name_full", values) == "Taylor, taylor, TAYLOR: :missing :name_full"
+    assert fill("At 10:30, a ratio of 2:", values) == "At 10:30, a ratio of 2:"
+}
+
+test "a value with a placeholder goes in as it is, and the first value of a name wins" {
+    let message = Message.new(":first :first").with("first", ":second").with("second", "x").with("first", "late")
+    assert render(message, "a") == ":second :second"
+}
+
+test "fields are named in words, or by their label" {
+    let required = Message.rule("required")
+    assert render(required, "last_name") == "The last name field is required."
+    assert render(required, "lastName") == "The last name field is required."
+    assert render(required, "author.name") == "The author.name field is required."
+    assert render(required, "items.0.unit_price") == "The items.0.unit_price field is required."
+    let shown = Presentation { label: .Some("email address") }
+    assert required.render("email", shown, .None) == "The email address field is required."
+    assert required.render("email", shown, .Some("Need :Attribute, :ATTRIBUTE.")) == "Need Email address, EMAIL ADDRESS."
+}
+
+test "list items have an index and a position that a rule can't replace" {
+    let message = Message.new(":index :position :attribute").with("index", "x").with("position", "x").with("attribute", "x")
+    assert render(message, "tags.4") == "4 5 tags.4"
+    assert render(message, "teams.2.members.7") == "2 3 teams.2.members.7"
+    assert render(message, "name") == ":index :position name"
+}
+
+test "a field's invalid text replaces only its type's message" {
+    let shown = Presentation { invalid: .Some("Enter a whole number.") }
+    assert Message.from_type("integer").render("n", shown, .Some("custom")) == "Enter a whole number."
+    assert Message.from_type("integer").render("n", Presentation {}, .Some("custom")) == "The n field must be an integer."
+    assert Message.rule("integer").render("n", shown, .Some("custom")) == "custom"
+    assert Message.rule("integer").render("n", shown, .None) == "The n field must be an integer."
+    assert Message.rule("invalid").render("n", shown, .None) == "Enter a whole number."
+}
+
+test "values are shown as PHP prints them" {
+    assert Value.Null.display() == "empty"
+    assert Value.List([]).display() == "array"
+    assert Value.object().display() == "array"
+    assert Value.Bool(true).display() == "true"
+    assert Value.File(File { name: "a.png" }).display() == "a.png"
+    assert number("12") == "12"
+    assert number("-0") == "0"
+    assert number("1.50") == "1.5"
+    assert number("2.0") == "2"
+    assert number("0.1") == "0.1"
+    assert number("0.00001") == "1.0E-5"
+    assert number("0.0001") == "0.0001"
+    assert number("12345678901234567890") == "1.2345678901235E+19"
+    assert number("1e25") == "1.0E+25"
+    assert number("1e400") == "INF"
+    assert number("3.14159265358979") == "3.1415926535898"
+}
+
+test "summaries show the first message and count the rest" {
+    let errors = Invalid.new()
+    assert "$errors" == "The given data was invalid."
+    errors.add("name", "The name field is required.")
+    assert "$errors" == "The name field is required."
+    errors.add("email", "The email field is required.")
+    assert "$errors" == "The name field is required. (and 1 more error)"
+    errors.add("email", "The email must be valid.")
+    assert "$errors" == "The name field is required. (and 2 more errors)"
+    assert errors.first("email") == .Some("The email field is required.")
+    assert errors.get("email").len() == 2
+    assert errors.get("missing").is_empty()
+}
+
+test "the bag becomes a 422 error and its json" {
+    let errors = Invalid.of("items.0.qty", "Too few.")
+    errors.add("items.0.qty", "Must be even.")
+    assert errors.to_json() ==
+        r#"{"message":"Too few. (and 1 more error)","errors":{"items.0.qty":["Too few.","Must be even."]}}"#
+    let error = errors.into_error()
+    assert error.status == 422
+    assert error.kind == "InvalidInput"
+    assert error.errors[0].0 == "items.0.qty"
+}
+
+test "errors belong to the default form until they are given another" {
+    assert Invalid.new().form() == "default"
+    assert Invalid.of("a", "b").for_form("login").form() == "login"
+}
+
+test "the bag is full at 1000 fields or 256 KiB" {
+    let errors = Invalid.new()
+    for i in 0..999 { errors.add("f$i", "m") }
+    assert !bag_is_full(errors)
+    errors.add("f999", "m")
+    assert bag_is_full(errors)
+    let long = Invalid.of("a", "x".repeat(MAX_ERROR_BYTES - 1))
+    assert bag_is_full(long)
+    assert !bag_is_full(Invalid.of("a", "x".repeat(1000)))
+}
