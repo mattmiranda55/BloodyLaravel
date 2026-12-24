@@ -1,0 +1,87 @@
+/// IP networks, for telling proxies from clients.
+namespace laravel.http
+
+/// An IP address or network, such as `10.0.0.0/8`.
+@derive(Eq, Show)
+pub struct Network {
+    priv octets: Vec<u8>
+    priv bits: u64
+}
+
+/// Parses an address or a network. `.None` when it's neither.
+pub fn Network.parse(text: str) -> Option<Network> {
+    let slash = std.text.find_byte_in(text, 0, text.len(), '/')
+    let address = text[0..slash].clone()
+    let octets = octets_of(address)?
+    if slash == text.len() {
+        let bits = octets.len() * 8
+        return .Some(Network { octets, bits })
+    }
+    let digits = text[slash + 1..].clone()
+    let bits = std.num.parse_u64(digits) ?? return .None
+    if bits > octets.len() * 8 { return .None }
+    .Some(Network { octets, bits })
+}
+
+/// Whether the network holds the address. An IPv4 address written as IPv6 counts as IPv4.
+pub fn Network.contains(network: Network, address: str) -> bool {
+    let .Some(octets) = octets_of(address) else { return false }
+    if octets.len() != network.octets.len() { return false }
+    for i in 0..octets.len() {
+        let covered = std.num.min(std.u64.saturating_sub(network.bits, i * 8), 8)
+        let ignored = (8 - covered).to_u32()
+        if (octets[i].to_u32() >> ignored) != (network.octets[i].to_u32() >> ignored) { return false }
+    }
+    true
+}
+
+/// The network an address belongs to, for limits a client can't dodge by changing address: the
+/// `/64` of an IPv6 address, and an IPv4 address itself.
+pub fn network_of(address: str) -> str {
+    let .Some(octets) = octets_of(address) else { return address.clone() }
+    if octets.len() == 4 { return canonical_address(address) ?? address.clone() }
+    let kept: [u8; 16] = [0; 16]
+    for i in 0..8u64 { kept[i] = octets[i] }
+    "${std.sys.Ipv6Addr.from_octets(kept).text()}/64"
+}
+
+/// An address in its usual form. `.None` when it isn't one.
+pub fn canonical_address(address: str) -> Option<str> {
+    let octets = octets_of(address)?
+    if octets.len() == 4 {
+        return .Some(std.sys.Ipv4Addr.from_octets([octets[0], octets[1], octets[2], octets[3]]).text())
+    }
+    let all: [u8; 16] = [0; 16]
+    for i in 0..16u64 { all[i] = octets[i] }
+    .Some(std.sys.Ipv6Addr.from_octets(all).text())
+}
+
+/// The address in an entry of `X-Forwarded-For`, which may have a port.
+pub fn forwarded_address(entry: str) -> Option<str> {
+    let text = entry.trim()
+    if canonical_address(text) is .Some(address) { return .Some(address) }
+    if text.starts_with("[") {
+        let close = std.text.find_byte_in(text, 0, text.len(), ']')
+        if close >= text.len() { return .None }
+        let inside = text[1..close].clone()
+        return canonical_address(inside)
+    }
+    let address = text[0..std.text.find_byte_in(text, 0, text.len(), ':')].clone()
+    canonical_address(address)
+}
+
+// Four octets for IPv4, including IPv4 written as `::ffff:10.0.0.1`, and sixteen for IPv6.
+priv fn octets_of(address: str) -> Option<Vec<u8>> {
+    let parsed = std.sys.IpAddr.parse(address) ?? return .None
+    let octets: Vec<u8> = []
+    match parsed {
+        .V4(v4) => { for octet in v4.octets() { octets.push(octet) } }
+        .V6(v6) => {
+            let all = v6.octets()
+            let mapped = all[10] == 0xff && all[11] == 0xff
+            for i in 0..10u64 { if all[i] != 0 { mapped = false } }
+            for i in 0..16u64 { if !mapped || i >= 12 { octets.push(all[i]) } }
+        }
+    }
+    .Some(octets)
+}

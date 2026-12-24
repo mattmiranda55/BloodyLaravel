@@ -1,0 +1,37 @@
+namespace laravel.http
+
+fn within(network: str, address: str) -> bool {
+    let .Some(parsed) = Network.parse(network) else { return false }
+    parsed.contains(address)
+}
+
+test "networks hold the addresses that share their prefix" {
+    assert within("10.0.0.0/8", "10.200.1.1")
+    assert !within("10.0.0.0/8", "11.0.0.1")
+    assert within("10.0.0.0/8", "::ffff:10.0.0.1")
+    assert within("192.168.0.1", "192.168.0.1")
+    assert !within("192.168.0.1", "192.168.0.2")
+    assert within("172.16.0.0/12", "172.31.255.255")
+    assert !within("172.16.0.0/12", "172.32.0.0")
+    assert within("2001:db8::/33", "2001:db8:7fff::1")
+    assert !within("2001:db8::/33", "2001:db8:8000::1")
+    assert within("0.0.0.0/0", "8.8.8.8")
+    assert !within("0.0.0.0/0", "::1")
+}
+
+test "text that isn't a network is refused" {
+    for text in ["proxy.internal", "10.0.0.0/33", "10.0.0.0/", "10.0.0/8", "", "::/129"] { assert Network.parse(text) is .None }
+}
+
+test "limits count a whole IPv6 network as one client" {
+    assert network_of("2001:db8:1:2:abcd::9") == "2001:db8:1:2::/64"
+    assert network_of("203.0.113.7") == "203.0.113.7"
+}
+
+test "forwarded addresses may have a port" {
+    assert forwarded_address(" 203.0.113.7:54321") == .Some("203.0.113.7")
+    assert forwarded_address("[2001:db8::1]:443") == .Some("2001:db8::1")
+    assert forwarded_address("[2001:db8::1]") == .Some("2001:db8::1")
+    assert forwarded_address("2001:db8::1") == .Some("2001:db8::1")
+    assert forwarded_address("unknown") is .None
+}

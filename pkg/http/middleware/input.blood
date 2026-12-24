@@ -1,0 +1,73 @@
+/// Middleware that changes a request's method and input before its route reads them.
+namespace laravel.http
+
+/// Lets HTML forms send `PUT`, `PATCH` and `DELETE`: a `POST` with one of them in its `_method`
+/// field, or in an `X-HTTP-Method-Override` header, is routed as that method.
+pub layer SpoofMethods: Kernel needs { Kernel } {
+    fn handle(mut request: Request) -> Response {
+        if request.method is .Post { if spoofed_method(request) is .Some(method) { request.method = method } }
+        Kernel.handle(mut request)
+    }
+}
+
+/// Drops spaces around submitted text, except in passwords and the fields in `except`.
+pub layer TrimStrings(move except: Vec<str>): Kernel needs { Kernel } {
+    fn handle(mut request: Request) -> Response {
+        let kept = [name.clone() for name in PASSWORD_FIELDS]
+        for path in except { kept.push(path.clone()) }
+        request.transforms.push(.Trim { except: kept })
+        Kernel.handle(mut request)
+    }
+}
+
+/// Makes empty submitted text null, except in the fields in `except`.
+pub layer ConvertEmptyStringsToNull(move except: Vec<str>): Kernel needs { Kernel } {
+    fn handle(mut request: Request) -> Response {
+        request.transforms.push(.EmptyToNull { except: except.clone() })
+        Kernel.handle(mut request)
+    }
+}
+
+priv fn spoofed_method(request: Request) -> Option<http.Method> {
+    if request.header("x-http-method-override") is .Some(method) { return spoofable(method) }
+    if method_field(request) is .Some(method) { return spoofable(method) }
+    let query = parse_form(request.query_string)
+    match input_at(query, "_method") {
+        .Some(.Str { value }) => spoofable(value)
+        _ => .None
+    }
+}
+
+// Reads only the `_method` field, so that a large form isn't parsed before its route is known.
+priv fn method_field(request: Request) -> Option<str> {
+    let found: Vec<(str, str)> = []
+    match request.body_kind() {
+        .Form => {
+            if request.content.len() > (Limits {}).body { return .None }
+            let text = std.text.from_utf8_lossy(request.content)
+            for part in text.split("&") {
+                if !part.contains("_method") && !part.contains("%") { continue }
+                for (key, value) in http.Form.parse(part) { if key.starts_with("_method") { found.push((key.clone(), value.clone())) } }
+            }
+        }
+        .Multipart => {
+            if std.bytes.rfind(request.content, "name=\"_method\"") is .None { return .None }
+            let form = parse_multipart(request.content, request.header("content-type") ?? "", Limits {}) ?? return .None
+            for (key, value) in form.fields { if key == "_method" { found.push((key.clone(), value.clone())) } }
+        }
+        _ => {}
+    }
+    match input_at(parse_pairs(found), "_method") {
+        .Some(.Str { value }) => .Some(value.clone())
+        _ => .None
+    }
+}
+
+priv fn spoofable(name: str) -> Option<http.Method> {
+    match name.ascii_upper_str() {
+        "PUT" => .Some(.Put)
+        "PATCH" => .Some(.Patch)
+        "DELETE" => .Some(.Delete)
+        _ => .None
+    }
+}

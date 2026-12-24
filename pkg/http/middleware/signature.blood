@@ -1,0 +1,23 @@
+/// Refuses links that someone changed.
+namespace laravel.http
+
+/// Refuses requests to routes with the `signed` middleware unless their URL is signed, unchanged and
+/// hasn't expired. The middleware's arguments are query parameters that anyone may add, such as
+/// `signed:utm_source`.
+pub layer ValidateSignature: Kernel needs { Kernel, laravel.url.Urls, std.sys.Clock } {
+    fn handle(mut request: Request) -> Response {
+        if request.route_middleware("signed") is .Some(ignored) { request.check_signature(ignored) catch { e => return Response.failed(e) } }
+        Kernel.handle(mut request)
+    }
+}
+
+/// Fails with 403 unless the request's URL is one that [[laravel.url.signed_route]] made.
+pub fn Request.check_signature(request: Request, ignore: Vec<str> = []) needs { laravel.url.Urls, std.sys.Clock } fails { laravel.Error } {
+    let now = std.time.wall_ns() / 1_000_000_000
+    laravel.url.check_signature(laravel.url.Urls.app(), request.origin(), request.path, request.query_string, ignore, now)?
+}
+
+/// Whether the request's URL is signed, unchanged and still valid.
+pub fn Request.has_valid_signature(request: Request, ignore: Vec<str> = []) -> bool needs { laravel.url.Urls, std.sys.Clock } {
+    try { request.check_signature(ignore)?; true } catch { laravel.Error { .. } => false }
+}

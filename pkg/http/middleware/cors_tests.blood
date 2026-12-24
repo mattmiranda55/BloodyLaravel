@@ -1,0 +1,83 @@
+namespace laravel.http
+
+priv layer Users: Kernel {
+    fn handle(mut request: Request) -> Response { Response.text("users") }
+}
+
+fn cors_answer(cors: laravel.config.Cors, method: http.Method, path: str, headers: Vec<(str, str)>) -> Response {
+    provide { Users, HandleCors(cors.clone()) } {
+        let request = Request.new(method, path)
+        for (name, value) in headers { request.set_header(name, value) }
+        Kernel.handle(mut request)
+    }
+}
+
+fn has(response: Response, name: str, value: str) -> bool { (response.header(name) ?? "-") == value }
+
+fn spa(method: str) -> Vec<(str, str)> {
+    [
+        ("origin", "https://spa.example.com"),
+        ("access-control-request-method", method.clone()),
+        ("access-control-request-headers", "authorization,content-type"),
+    ]
+}
+
+test "preflights allow the headers and method asked for" {
+    let response = cors_answer(laravel.config.Cors {}, .Options, "/api/users", spa("DELETE"))
+    assert response.status == 200
+    assert (response.body_text() ?? "") == ""
+    assert has(response, "access-control-allow-origin", "*")
+    assert has(response, "access-control-allow-methods", "DELETE")
+    assert has(response, "access-control-allow-headers", "authorization,content-type")
+    assert has(response, "vary", "origin, access-control-request-method, access-control-request-headers")
+}
+
+test "options requests that aren't preflights and other paths pass" {
+    let origin: Vec<(str, str)> = [("origin", "https://spa.example.com")]
+    let options = cors_answer(laravel.config.Cors {}, .Options, "/api/users", origin)
+    assert (options.body_text() ?? "") == "users"
+    assert has(options, "access-control-allow-origin", "*")
+    assert has(options, "vary", "access-control-request-method, access-control-request-headers")
+    assert cors_answer(laravel.config.Cors {}, .Get, "/", origin).header("access-control-allow-origin") is .None
+}
+
+test "listed methods, headers and ages are sent" {
+    let cors = laravel.config.Cors {
+        methods: .Only(["GET", "POST"])
+        headers: .Only(["x-token"])
+        exposed_headers: ["X-Total"]
+        max_age: .Some(laravel.time.ExactDuration.from_seconds(600))
+    }
+    let sent = cors_answer(cors, .Options, "/api/users", spa("DELETE"))
+    assert has(sent, "access-control-allow-methods", "GET,POST")
+    assert has(sent, "access-control-allow-headers", "x-token")
+    assert has(sent, "access-control-max-age", "600")
+    let read = cors_answer(cors, .Get, "/api/users", [])
+    assert has(read, "access-control-expose-headers", "x-total")
+    assert read.header("vary") is .None
+}
+
+test "credentials mirror the request's origin" {
+    let cors = laravel.config.Cors { credentials: true, exposed_headers: ["*"], methods: .Only(["*"]), headers: .Only(["*"]) }
+    let read = cors_answer(cors, .Get, "/api/users", spa("GET"))
+    assert has(read, "access-control-allow-origin", "https://spa.example.com")
+    assert has(read, "access-control-allow-credentials", "true")
+    assert read.header("access-control-expose-headers") is .None
+    assert has(cors_answer(cors, .Options, "/api/users", spa("DELETE")), "access-control-allow-methods", "DELETE")
+}
+
+test "origins may be wildcards and patterns" {
+    let cors = laravel.config.Cors {
+        origins: .Only(["https://spa.example.com", "https://*.example.org"])
+        origin_patterns: [laravel.config.Cors.OriginPattern.new("https://pr-[0-9]+\\.preview\\.dev")?]
+    }
+    let expected = [
+        ("https://spa.example.com", true), ("https://app.example.org", true), ("https://pr-42.preview.dev", true),
+        ("https://example.org.attacker.dev", false), ("https://pr-42.preview.dev.attacker.dev", false),
+        ("https://other.example.com", false),
+    ]
+    for (origin, allowed) in expected {
+        let response = cors_answer(cors, .Get, "/api/users", [("origin", origin.clone())])
+        assert ((response.header("access-control-allow-origin") ?? "-") == origin) == allowed
+    }
+}

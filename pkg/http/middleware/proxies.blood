@@ -1,0 +1,111 @@
+/// Which proxies' forwarded headers the application believes.
+namespace laravel.http
+
+/// The headers a proxy describes the original request in.
+pub const FORWARDED_HEADERS: [str; 6] = [
+    "forwarded", "x-forwarded-for", "x-forwarded-host", "x-forwarded-port", "x-forwarded-prefix", "x-forwarded-proto",
+]
+
+/// Removes `X-Forwarded-*` headers that a trusted proxy didn't send, and finds the client's address
+/// in those it did. List it last, so it runs before every other middleware.
+///
+/// `proxies` are addresses and networks, such as `10.0.0.0/8`, or `*` for whichever proxy calls the
+/// application. With `*`, the client is the last address the proxy added.
+///
+/// Blood's server doesn't tell an application who connected, so behind it only `*` can trust a
+/// proxy: a listed network never matches an unknown address.
+pub layer TrustProxies(proxies: Vec<str>): Kernel needs { Kernel } fails { laravel.Error } {
+    let trusted: TrustedProxies = TrustedProxies.new(proxies, all_forwarded_headers())?
+
+    fn handle(mut request: Request) -> Response {
+        trusted.apply(mut request)
+        Kernel.handle(mut request)
+    }
+}
+
+/// Like [[TrustProxies]], but believes only `headers`, for proxies that pass the others along as the
+/// client sent them.
+pub layer TrustForwardedHeaders(proxies: Vec<str>, headers: Vec<str>): Kernel needs { Kernel } fails { laravel.Error } {
+    let trusted: TrustedProxies = TrustedProxies.new(proxies, headers)?
+
+    fn handle(mut request: Request) -> Response {
+        trusted.apply(mut request)
+        Kernel.handle(mut request)
+    }
+}
+
+/// Every header in [[FORWARDED_HEADERS]].
+pub fn all_forwarded_headers() -> Vec<str> { [name.clone() for name in FORWARDED_HEADERS] }
+
+priv fn is_forwarded(header: str) -> bool {
+    for name in FORWARDED_HEADERS { if name == header { return true } }
+    false
+}
+
+/// The proxies and headers that [[TrustProxies]] believes.
+pub struct TrustedProxies {
+    priv all: bool
+    priv networks: Vec<Network>
+    priv headers: Vec<str>
+}
+
+/// Fails when a proxy isn't an address or network, or a header isn't a forwarded one.
+pub fn TrustedProxies.new(proxies: Vec<str>, headers: Vec<str>) -> TrustedProxies fails { laravel.Error } {
+    let trusted = TrustedProxies { all: false, networks: [], headers: [] }
+    for proxy in proxies {
+        let name = proxy.trim()
+        if name == "*" {
+            trusted.all = true
+        } else {
+            match Network.parse(name) {
+                .Some(network) => trusted.networks.push(network)
+                .None => fail laravel.Error.msg("`$name` isn't an IP address or network, such as `10.0.0.0/8`")
+            }
+        }
+    }
+    for header in headers {
+        let name = header.trim().ascii_lower_str()
+        if !is_forwarded(name) {
+            fail laravel.Error.msg("`${header.trim()}` isn't a forwarded header, such as `X-Forwarded-For`")
+        }
+        trusted.headers.push(name)
+    }
+    trusted
+}
+
+priv fn TrustedProxies.trust(trusted: TrustedProxies, address: str) -> bool {
+    for network in trusted.networks { if network.contains(address) { return true } }
+    false
+}
+
+/// Drops the headers that aren't believed and records the client.
+pub fn TrustedProxies.apply(trusted: TrustedProxies, mut request: Request) {
+    let peer: Option<str> = match request.peer {
+        .Some(address) => canonical_address(address)
+        .None => .None
+    }
+    let believed = trusted.all || match peer {
+        .Some(address) => trusted.trust(address)
+        .None => false
+    }
+    request.headers.retain { h => !is_forwarded(h.0) || (believed && trusted.headers.contains(h.0)) }
+    if !believed { return }
+
+    let forwarded: Vec<str> = []
+    for (name, value) in request.headers {
+        if name == "x-forwarded-for" {
+            for entry in value.split(",") { if forwarded_address(entry) is .Some(address) { forwarded.push(address) } }
+        }
+    }
+    if forwarded.len() == 0 { return }
+    // The nearest address that isn't a proxy's. The ones before it may be the client's inventions.
+    for back in 1..=forwarded.len() {
+        let address = forwarded[forwarded.len() - back].clone()
+        let is_proxy = if trusted.all { peer == .Some(address.clone()) } else { trusted.trust(address) }
+        if !is_proxy {
+            request.client = .Some(address)
+            return
+        }
+    }
+    request.client = .Some(forwarded[0].clone())
+}

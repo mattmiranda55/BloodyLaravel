@@ -9,6 +9,15 @@ pub fn Request.ip(request: Request) -> Option<view str> {
     if request.client is .Some(_) { view_text(request.client) } else { view_text(request.peer) }
 }
 
+/// The client's network: the `/64` of an IPv6 address, which one client may use all of, or an IPv4
+/// address itself. Empty when the address isn't known.
+pub fn Request.ip_network(request: Request) -> str {
+    match request.ip() {
+        .Some(address) => network_of(address.to_owned())
+        .None => ""
+    }
+}
+
 priv fn view_text(text: Option<str>) -> Option<view str> {
     match text {
         .Some(value) => .Some(value)

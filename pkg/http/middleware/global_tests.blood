@@ -1,0 +1,125 @@
+namespace laravel.http
+
+/// Answers with what the middleware around it made of the request.
+priv layer Seen: Kernel {
+    fn handle(mut request: Request) -> Response {
+        if request.path == "/unframeable" { return Response.text("").with_header("x-frame-options", "DENY") }
+        if request.path == "/broken" { return Response.failed(laravel.abort(500)) }
+        Response.text("${request.method.name()} ${request.ip() ?? "-"} ${request.origin()}")
+    }
+}
+
+fn seen(response: Response) -> str { response.body_text() ?? "" }
+
+fn head(response: Response, name: str) -> str { (response.header(name) ?? "-").to_owned() }
+
+fn from_proxy(peer: Option<str>, forwarded: str) -> Request {
+    let request = Request.new(.Get, "/").with_header("host", "app.test").with_header("x-forwarded-for", forwarded)
+    request.set_header("x-forwarded-proto", "https")
+    request.peer = peer.clone()
+    request
+}
+
+fn client(proxies: Vec<str>, peer: str, forwarded: str) -> str fails { laravel.Error } {
+    let request = from_proxy(.Some(peer.clone()), forwarded)
+    TrustedProxies.new(proxies, all_forwarded_headers())?.apply(mut request)
+    match request.client {
+        .Some(address) => address.clone()
+        .None => "-"
+    }
+}
+
+test "the client is the nearest untrusted hop" {
+    let any: Vec<str> = ["*"]
+    let networks: Vec<str> = ["10.0.0.0/8"]
+    assert client(any, "10.0.0.1", "203.0.113.7")? == "203.0.113.7"
+    assert client(any, "10.0.0.1", "198.51.100.9, 203.0.113.7")? == "203.0.113.7"
+    assert client(any, "10.0.0.1", "198.51.100.9, 203.0.113.7, 10.0.0.1")? == "203.0.113.7"
+    assert client(networks, "10.0.0.1", "198.51.100.9, 203.0.113.7, 10.0.0.3, 10.0.0.2")? == "203.0.113.7"
+    assert client(networks, "10.0.0.1", "10.0.0.9, 10.0.0.2")? == "10.0.0.9"
+    assert client(networks, "10.0.0.1", "198.51.100.9, 203.0.113.7:54321")? == "203.0.113.7"
+    assert client(networks, "10.0.0.1", "[2001:db8::1]:443")? == "2001:db8::1"
+    assert client(networks, "::ffff:10.0.0.1", "::ffff:203.0.113.7, 10.0.0.2")? == "203.0.113.7"
+    assert client(networks, "198.51.100.1", "203.0.113.7")? == "-"
+    assert client([], "10.0.0.1", "203.0.113.7")? == "-"
+}
+
+test "forwarded headers count only from trusted proxies" {
+    provide { Seen, TrustProxies(["10.0.0.0/8"]) } {
+        assert seen(Kernel.handle(mut from_proxy(.Some("10.0.0.1"), "203.0.113.7"))) == "GET 203.0.113.7 https://app.test"
+        assert seen(Kernel.handle(mut from_proxy(.Some("127.0.0.1"), "203.0.113.7"))) == "GET 127.0.0.1 http://app.test"
+        assert seen(Kernel.handle(mut from_proxy(.None, "203.0.113.7"))) == "GET - http://app.test"
+    }
+    provide { Seen, TrustProxies(["*"]) } {
+        assert seen(Kernel.handle(mut from_proxy(.None, "198.51.100.9, 203.0.113.7"))) == "GET 203.0.113.7 https://app.test"
+    }
+}
+
+test "only the listed forwarded headers are trusted" {
+    provide { Seen, TrustForwardedHeaders(["*"], ["X-Forwarded-For", "x-forwarded-proto"]) } {
+        let request = from_proxy(.None, "203.0.113.7").with_header("x-forwarded-host", "evil.test")
+        assert seen(Kernel.handle(mut request)) == "GET 203.0.113.7 https://app.test"
+    }
+}
+
+test "invalid proxies and headers are refused" {
+    assert refusal(["192.168.0.1", "proxy.internal"], []) == "`proxy.internal` isn't an IP address or network, such as `10.0.0.0/8`"
+    assert refusal([], ["X-Real-IP"]) == "`X-Real-IP` isn't a forwarded header, such as `X-Forwarded-For`"
+}
+
+fn refusal(proxies: Vec<str>, headers: Vec<str>) -> str {
+    try {
+        let _trusted = TrustedProxies.new(proxies, headers)?
+        "accepted"
+    } catch { e => e.message }
+}
+
+fn answers_host(app: laravel.config.App, hosts: Vec<str>, name: str, value: str) -> u16 {
+    provide { Seen, TrustHosts(app.clone(), hosts.clone()) } {
+        let request = Request.new(.Get, "/").with_header(name, value)
+        Kernel.handle(mut request).status
+    }
+}
+
+test "production answers its own host and subdomains" {
+    let app = laravel.config.App { url: "https://example.com:8443/path" }
+    assert answers_host(app, [], "host", "example.com") == 200
+    assert answers_host(app, [], "host", "API.example.com:443") == 200
+    assert answers_host(app, [], "host", "evil.com") == 400
+    assert answers_host(app, [], "host", "evilexample.com") == 400
+    assert answers_host(app, [], "host", "example.com:@evil.com") == 400
+    let local = laravel.config.App { env: .Local, ..app.clone() }
+    assert answers_host(local, [], "host", "127.0.0.1:8000") == 200
+}
+
+test "listed hosts replace the application's" {
+    let app = laravel.config.App { url: "https://app.test" }
+    let hosts: Vec<str> = ["Shop.test", "*.example.com"]
+    assert answers_host(app, hosts, "host", "shop.test") == 200
+    assert answers_host(app, hosts, "host", "a.b.example.com") == 200
+    assert answers_host(app, hosts, "host", "example.com") == 400
+    assert answers_host(app, hosts, "host", "app.test") == 400
+    assert answers_host(app, ["*"], "host", "anything.test") == 200
+    assert host_in_url("http://[::1]:8000") == "[::1]"
+}
+
+test "Laravel Cloud checks only a forwarded host" {
+    let app = laravel.config.App { url: "https://example.com", laravel_cloud: true }
+    assert answers_host(app, [], "host", "other.test") == 200
+    assert answers_host(app, [], "x-forwarded-host", "evil.test") == 400
+    assert answers_host(app, ["shop.test"], "host", "other.test") == 400
+}
+
+test "every response carries the security headers and an ID" {
+    provide { Seen, std.sys.Random.Fixed, std.sys.Clock.Fixed, SecurityHeaders, AssignRequestId } {
+        let broken = Kernel.handle(mut Request.new(.Get, "/broken"))
+        assert head(broken, "x-frame-options") == "SAMEORIGIN"
+        assert head(broken, "x-content-type-options") == "nosniff"
+        assert head(broken, "x-request-id").len() == 32
+        assert head(Kernel.handle(mut Request.new(.Get, "/unframeable")), "x-frame-options") == "DENY"
+        let kept = Request.new(.Get, "/").with_header("x-request-id", "abc-1.2:3")
+        assert head(Kernel.handle(mut kept), "x-request-id") == "abc-1.2:3"
+        let forged = Request.new(.Get, "/").with_header("x-request-id", "1 INFO forged")
+        assert head(Kernel.handle(mut forged), "x-request-id").len() == 32
+    }
+}

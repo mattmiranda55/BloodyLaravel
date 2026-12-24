@@ -1,0 +1,49 @@
+namespace laravel.http
+
+priv layer Method: Kernel {
+    fn handle(mut request: Request) -> Response {
+        request.load_input() catch { e => return Response.failed(e) }
+        Response.text("${request.method.name()} ${request.all().encode()}")
+    }
+}
+
+fn posted(content_type: str, body: str) -> str {
+    provide { Method, SpoofMethods } {
+        let request = Request.new(.Post, "/posts").with_body(content_type, body)
+        let text = Kernel.handle(mut request).body_text() ?? ""
+        text[0..std.text.find_byte_in(text, 0, text.len(), ' ')].clone()
+    }
+}
+
+test "forms spoof by the last method field" {
+    let form = "application/x-www-form-urlencoded"
+    for (body, method) in [
+        ("_method=DELETE", "DELETE"), ("_method=PATCH&_method=PUT", "PUT"), ("_method[x]=1&_method=PUT", "PUT"),
+        ("_method=PUT&_method[x]=1", "POST"), ("_method=PUT&_method[]=1", "POST"), ("_method[=PUT", "PUT"),
+        ("_methods=PUT", "POST"), ("_method=GET", "POST"), ("%5Fmethod=put", "PUT"),
+    ] {
+        assert posted(form, body) == method
+    }
+    assert posted("Application/X-Www-Form-Urlencoded; charset=utf-8", "_method=DELETE") == "DELETE"
+    assert posted("application/json", "{\"_method\":\"DELETE\"}") == "POST"
+}
+
+test "multipart forms and headers spoof too" {
+    let body = "--b\r\nContent-Disposition: form-data; name=\"_method\"\r\n\r\nPUT\r\n--b--\r\n"
+    assert posted("multipart/form-data; boundary=b", body) == "PUT"
+    provide { Method, SpoofMethods } {
+        let request = Request.new(.Post, "/").with_header("x-http-method-override", "delete")
+        assert (Kernel.handle(mut request).body_text() ?? "") == "DELETE {}"
+        let read = Request.new(.Get, "/").with_header("x-http-method-override", "delete")
+        assert (Kernel.handle(mut read).body_text() ?? "") == "GET {}"
+    }
+}
+
+test "input is trimmed and empty strings become null" {
+    provide { Method, ConvertEmptyStringsToNull([]), TrimStrings(["secret"]) } {
+        let body = "{\"name\":\"  Taylor \",\"bio\":\" \",\"password\":\" x \",\"secret\":\" y \"}"
+        let request = Request.new(.Post, "/").with_body("application/json", body)
+        assert (Kernel.handle(mut request).body_text() ?? "") == "POST {\"name\":\"Taylor\",\"bio\":null,\"password\":\" x \",\"secret\":\" y \"}"
+        assert (Kernel.handle(mut Request.new(.Get, "/?name=%20Taylor%20&page=")).body_text() ?? "") == "GET {\"name\":\"Taylor\",\"page\":null}"
+    }
+}

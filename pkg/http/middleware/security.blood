@@ -1,0 +1,40 @@
+/// Headers every response carries.
+namespace laravel.http
+
+/// Adds `X-Frame-Options: SAMEORIGIN`, against clickjacking, and `X-Content-Type-Options: nosniff`,
+/// unless the response has its own.
+pub layer SecurityHeaders: Kernel needs { Kernel } {
+    fn handle(mut request: Request) -> Response {
+        let response = Kernel.handle(mut request)
+        if response.header("x-frame-options") is .None { response.set_header("x-frame-options", "SAMEORIGIN") }
+        if response.header("x-content-type-options") is .None { response.set_header("x-content-type-options", "nosniff") }
+        response
+    }
+}
+
+/// Gives each request an ID, and puts it in the response's `X-Request-Id` header and the log
+/// [[laravel.context]]. The ID a client or proxy sent is kept when it's reasonable.
+pub layer AssignRequestId: Kernel needs { Kernel, std.sys.Random, std.sys.Clock } {
+    fn handle(mut request: Request) -> Response {
+        let given = request.header("x-request-id") ?? ""
+        let id = if is_reasonable_id(given) { given.to_owned() } else { new_request_id() }
+        request.id = .Some(id.clone())
+        let response = Kernel.handle(mut request)
+        if response.header("x-request-id") is .None { response.set_header("x-request-id", id) }
+        response
+    }
+}
+
+priv fn new_request_id() -> str needs { std.sys.Random, std.sys.Clock } {
+    try { std.enc.hex_str(std.sys.Random.bytes(16)?) } catch { std.os.Errno { .. } => "${std.time.wall_ns()}" }
+}
+
+// Anything else could forge lines in a log.
+priv fn is_reasonable_id(id: str) -> bool {
+    if id.is_empty() || id.len() > 128 { return false }
+    for i in 0..id.len() {
+        let byte = id.byte(i)
+        if !std.text.is_ascii_alnum(byte) && !(byte is '-' | '_' | '.' | ':') { return false }
+    }
+    true
+}

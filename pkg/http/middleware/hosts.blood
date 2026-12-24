@@ -1,0 +1,52 @@
+/// Rejects requests for hosts the application doesn't serve, so that a forged `Host` can't end up in
+/// the URLs it generates.
+namespace laravel.http
+
+/// Answers only the host of `APP_URL` and its subdomains, or `hosts` when any are listed. Others get
+/// `400 Bad Request`. `*.example.com` stands for every subdomain, and `*` for any host.
+///
+/// Hosts aren't checked in the `local` and `testing` environments.
+pub layer TrustHosts(move app: laravel.config.App, move hosts: Vec<str>): Kernel needs { Kernel } {
+    fn handle(mut request: Request) -> Response {
+        check_host(app, hosts, request) catch { e => return Response.failed(e) }
+        Kernel.handle(mut request)
+    }
+}
+
+/// Fails with 400 when the request's host isn't trusted. See [[TrustHosts]].
+pub fn check_host(app: laravel.config.App, hosts: Vec<str>, request: Request) fails { laravel.Error } {
+    if app.env is .Local | .Testing || hosts.contains("*") { return }
+    // Laravel Cloud routes only the environment's own domains here, but the visitor may still forge
+    // X-Forwarded-Host.
+    if hosts.len() == 0 && app.laravel_cloud && (request.header("x-forwarded-host") ?? "").is_empty() { return }
+    let host = request.host()
+    if hosts.len() == 0 {
+        let own = host_in_url(app.url)
+        if host.eq_ignore_ascii_case(own) || is_subdomain(host, own) { return }
+    }
+    for pattern in hosts { if host_matches(pattern, host) { return } }
+    fail laravel.abort_with(400, "Bad request.").context("the host `${host.ascii_lower_str()}` isn't trusted")
+}
+
+/// Whether a host is the pattern, or a subdomain of what follows its `*.`.
+pub fn host_matches(pattern: str, host: str) -> bool {
+    if !pattern.starts_with("*.") { return host.eq_ignore_ascii_case(pattern) }
+    let parent = pattern[2..].clone()
+    is_subdomain(host, parent)
+}
+
+priv fn is_subdomain(host: str, parent: str) -> bool {
+    if host.len() < parent.len() + 2 { return false }
+    let dot = host.len() - parent.len() - 1
+    host.byte(dot) == '.' && host[dot + 1..].eq_ignore_ascii_case(parent)
+}
+
+/// The host in a URL, without its port.
+pub fn host_in_url(url: str) -> str {
+    let scheme = std.text.find_sub_in(url, 0, url.len(), "://") ?? url.len()
+    let start = if scheme < url.len() { scheme + 3 } else { 0 }
+    let end = start
+    while end < url.len() && !(url.byte(end) is '/' | '?' | '#') { end += 1 }
+    let authority = url[start..end].clone()
+    host_of(authority)
+}

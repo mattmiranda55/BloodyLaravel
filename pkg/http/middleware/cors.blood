@@ -1,0 +1,77 @@
+/// Cross-origin resource sharing: which other sites' JavaScript may call the application.
+namespace laravel.http
+
+/// Answers preflight requests to the paths in the `cors` configuration, and adds the CORS headers
+/// to other responses there.
+pub layer HandleCors(move cors: laravel.config.Cors): Kernel needs { Kernel } {
+    fn handle(mut request: Request) -> Response {
+        if !covers(cors, request) { return Kernel.handle(mut request) }
+        if request.method is .Options && request.header("access-control-request-method") is .Some(_) {
+            return preflight(cors, request)
+        }
+        let origin = allowed_origin(cors, request)
+        let response = Kernel.handle(mut request)
+        for name in varying(cors) { response.vary(name) }
+        if cors.credentials { response.set_header("access-control-allow-credentials", "true") }
+        // Browsers refuse a wildcard alongside credentials.
+        let exposed = [name.ascii_lower_str() for name in cors.exposed_headers if !(cors.credentials && name == "*")]
+        if exposed.len() > 0 { response.set_header("access-control-expose-headers", std.text.join(exposed, ", ")) }
+        if origin is .Some(value) { response.set_header("access-control-allow-origin", value) }
+        response
+    }
+}
+
+priv fn covers(cors: laravel.config.Cors, request: Request) -> bool {
+    for path in cors.paths { if request.resembles(path) { return true } }
+    false
+}
+
+priv fn preflight(cors: laravel.config.Cors, request: Request) -> Response {
+    let response = Response.empty(200)
+        .with_header("vary", "origin, access-control-request-method, access-control-request-headers")
+    if allowed_origin(cors, request) is .Some(origin) { response.set_header("access-control-allow-origin", origin) }
+    if cors.credentials { response.set_header("access-control-allow-credentials", "true") }
+    let methods = granted(cors.methods, request, "access-control-request-method")
+    if methods is .Some(value) { response.set_header("access-control-allow-methods", value) }
+    let headers = granted(cors.headers, request, "access-control-request-headers")
+    if headers is .Some(value) { response.set_header("access-control-allow-headers", value) }
+    if cors.max_age is .Some(age) { response.set_header("access-control-max-age", "${age.as_seconds()}") }
+    response
+}
+
+// The listed values, or whatever the browser asked for when any are allowed.
+priv fn granted(allowed: laravel.config.Cors.Allowed, request: Request, asked: str) -> Option<str> {
+    if listed(allowed) is .Some(values) { return .Some(std.text.join(values, ",")) }
+    match request.header(asked) {
+        .Some(value) => .Some(value.to_owned())
+        .None => .None
+    }
+}
+
+priv fn listed(allowed: laravel.config.Cors.Allowed) -> Option<Vec<str>> {
+    match allowed {
+        .Any => .None
+        .Only(values) => if values.contains("*") { .None } else { .Some(values.clone()) }
+    }
+}
+
+priv fn allowed_origin(cors: laravel.config.Cors, request: Request) -> Option<str> {
+    let origin: Option<str> = match request.header("origin") {
+        .Some(value) => .Some(value.to_owned())
+        .None => .None
+    }
+    let .Only(origins) = cors.origins else { return if cors.credentials { origin } else { .Some("*") } }
+    let asked = origin?
+    for allowed in origins { if laravel.str.resembles(asked, allowed) { return .Some(asked) } }
+    for pattern in cors.origin_patterns { if pattern.matches(asked) { return .Some(asked) } }
+    .None
+}
+
+// The request headers a response depends on, so caches keep different answers apart.
+priv fn varying(cors: laravel.config.Cors) -> Vec<str> {
+    let names: Vec<str> = []
+    if cors.credentials || cors.origins is .Only(_) { names.push("origin") }
+    if listed(cors.methods) is .None { names.push("access-control-request-method") }
+    if listed(cors.headers) is .None { names.push("access-control-request-headers") }
+    names
+}

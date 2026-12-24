@@ -1,0 +1,53 @@
+namespace laravel.http
+
+priv layer Quiet: Kernel {
+    fn handle(mut request: Request) -> Response { Response.text("ok") }
+}
+
+fn limited(middleware: str, address: str) -> Request {
+    let request = Request.new(.Get, "/")
+    request.peer = .Some(address.clone())
+    request.matched = .Some(laravel.routing.Route.get("/", "x").with_middleware(middleware))
+    request
+}
+
+test "requests over the limit are refused until the allowance fills up" {
+    provide { std.sys.Clock.Test, laravel.cache.Store.Memory, Quiet, ThrottleRequests } {
+        let first = Kernel.handle(mut limited("throttle:2,1", "203.0.113.7"))
+        assert (first.header("x-ratelimit-limit") ?? "") == "2"
+        assert (first.header("x-ratelimit-remaining") ?? "") == "1"
+        assert (Kernel.handle(mut limited("throttle:2,1", "203.0.113.7")).header("x-ratelimit-remaining") ?? "") == "0"
+        let refused = Kernel.handle(mut limited("throttle:2,1", "203.0.113.7"))
+        assert refused.status == 429
+        let .Some(error) = refused.error else { return }
+        assert error.headers.contains(("retry-after", "30"))
+        assert Kernel.handle(mut limited("throttle:2,1", "203.0.113.8")).status == 200
+        assert Kernel.handle(mut limited("throttle:2,1,logins", "203.0.113.7")).status == 200
+        std.sys.Clock.Test.advance(std.time.seconds(30))
+        assert Kernel.handle(mut limited("throttle:2,1", "203.0.113.7")).status == 200
+    }
+}
+
+test "one IPv6 network is one client and users have their own allowance" {
+    provide { std.sys.Clock.Test, laravel.cache.Store.Memory, Quiet, ThrottleRequests } {
+        assert Kernel.handle(mut limited("throttle:1,1", "2001:db8:1:2::1")).status == 200
+        assert Kernel.handle(mut limited("throttle:1,1", "2001:db8:1:2::2")).status == 429
+        let user = limited("throttle:1,1", "2001:db8:1:2::3")
+        user.user = .Some("7")
+        assert Kernel.handle(mut user).status == 200
+        assert Kernel.handle(mut limited("throttle:many", "::1")).status == 500
+    }
+}
+
+test "every limit has to allow a request and refused ones don't count" {
+    provide { std.sys.Clock.Test, laravel.cache.Store.Memory } {
+        let throttle = Throttle { limits: [laravel.rate_limit.per_hour(3), laravel.rate_limit.per_minute(2)], key: .Global }
+        let request = Request.new(.Get, "/")
+        assert throttle.attempt(request)?.remaining == 1
+        assert throttle.attempt(request)?.remaining == 0
+        let refused = try { throttle.attempt(request)?.remaining.to_u16() } catch { e => e.status }
+        assert refused == 429
+        std.sys.Clock.Test.advance(std.time.seconds(60))
+        assert throttle.attempt(request)?.remaining == 0
+    }
+}

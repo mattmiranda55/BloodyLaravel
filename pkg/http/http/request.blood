@@ -139,6 +139,15 @@ pub fn Request.current_route(request: Request) -> Option<view laravel.routing.Ro
     }
 }
 
+/// The arguments of the middleware `name` on the matched route, such as `60` and `1` for
+/// `throttle:60,1`. `None` when the route doesn't run it, so its layer should pass the request on.
+pub fn Request.route_middleware(request: Request, name: str) -> Option<Vec<str>> {
+    match request.matched {
+        .Some(route) => route.middleware_args(name)
+        .None => .None
+    }
+}
+
 /// A route parameter, decoded. `None` when the route has none by that name or it was left out.
 pub fn Request.route(request: Request, name: str) -> Option<view str> {
     for i in 0..request.params.len() {

@@ -1,0 +1,117 @@
+/// Cache control and conditional responses.
+namespace laravel.http
+
+/// Adds `Cache-Control` and an `ETag` to successful reads of routes with the `cache.headers`
+/// middleware, and answers `304 Not Modified` when the client has the contents already:
+///
+/// ```blood
+/// route.add(Route.get("/pricing", "pricing").with_middleware("cache.headers:public;max_age=300;etag"))
+/// ```
+///
+/// Options are `public`, `private`, `no_cache`, `no_store`, `must_revalidate`, `immutable`,
+/// `max_age=<seconds>`, `s_maxage=<seconds>` and `etag`. When two disagree, the last wins.
+pub layer CacheHeaders: Kernel needs { Kernel } {
+    fn handle(mut request: Request) -> Response {
+        let .Some(args) = request.route_middleware("cache.headers") else { return Kernel.handle(mut request) }
+        let options = CacheOptions.parse(std.text.join(args, ";")) catch { e => return Response.failed(e) }
+        let is_read = request.method is .Get | .Head
+        let response = Kernel.handle(mut request)
+        if is_read { options.apply(mut response, request) }
+        response
+    }
+}
+
+/// What [[CacheHeaders]] adds to a response.
+@derive(Eq, Show)
+pub struct CacheOptions {
+    /// `public` or `private`.
+    pub visibility: Option<str> = .None
+    pub no_cache: bool = false
+    pub no_store: bool = false
+    pub must_revalidate: bool = false
+    /// In seconds.
+    pub max_age: Option<u64> = .None
+    /// How long a shared cache may keep the response, in seconds.
+    pub s_maxage: Option<u64> = .None
+    pub immutable: bool = false
+    /// Whether to tag the response with a digest of its contents.
+    pub etag: bool = false
+}
+
+/// Reads options separated by semicolons. See [[CacheHeaders]].
+pub fn CacheOptions.parse(text: str) -> CacheOptions fails { laravel.Error } {
+    let options = CacheOptions {}
+    for part in text.split(";") {
+        let option = part.trim()
+        let mark = std.text.find_byte_in(option, 0, option.len(), '=')
+        let name = option[0..mark].clone().replace("-", "_")
+        let value = if mark < option.len() { option[mark + 1..].clone() } else { "" }
+        match name {
+            "" => {}
+            "public" | "private" => options.visibility = .Some(name)
+            "no_cache" => options.no_cache = true
+            "no_store" => options.no_store = true
+            "must_revalidate" => options.must_revalidate = true
+            "immutable" => options.immutable = true
+            "etag" => options.etag = true
+            "max_age" => options.max_age = .Some(seconds_in(option, value)?)
+            "s_maxage" => options.s_maxage = .Some(seconds_in(option, value)?)
+            _ => fail laravel.Error.msg("`$option` isn't an option of the `cache.headers` middleware")
+        }
+    }
+    options
+}
+
+priv fn seconds_in(option: str, value: str) -> u64 fails { laravel.Error } {
+    std.num.parse_u64(value) ?? fail laravel.Error.msg("`$option` needs a number of seconds")
+}
+
+/// The value of the `Cache-Control` header.
+pub fn CacheOptions.cache_control(options: CacheOptions) -> str {
+    let directives: Vec<str> = []
+    if options.visibility is .Some(visibility) { directives.push(visibility.clone()) }
+    if options.no_cache { directives.push("no-cache") }
+    if options.no_store { directives.push("no-store") }
+    if options.must_revalidate { directives.push("must-revalidate") }
+    if options.max_age is .Some(age) { directives.push("max-age=$age") }
+    if options.s_maxage is .Some(age) { directives.push("s-maxage=$age") }
+    if options.immutable { directives.push("immutable") }
+    std.text.join(directives, ", ")
+}
+
+/// Adds the headers to a successful response to a read. A header the handler set itself stays.
+pub fn CacheOptions.apply(options: CacheOptions, mut response: Response, request: Request) {
+    if !response.is_successful() || response.error is .Some(_) { return }
+    let control = options.cache_control()
+    if control.len() > 0 && response.header("cache-control") is .None { response.set_header("cache-control", control) }
+    if !options.etag || response.status != 200 || response.header("etag") is .Some(_) { return }
+    let .Some(etag) = etag_of(response.content) else { return }
+    response.set_header("etag", etag)
+    if matches_etag(request.header("if-none-match") ?? "", etag) {
+        response.status = 304
+        response.content = .Empty
+        for name in ["content-length", "content-type", "content-encoding"] { response.remove_header(name) }
+    }
+}
+
+const ETAG_LIMIT: u64 = 1_048_576
+
+// Streams, files and large bodies get no tag.
+priv fn etag_of(content: Content) -> Option<str> {
+    let digest = match content {
+        .Text { value } => if value.len() > ETAG_LIMIT { return .None } else { std.crypto.sha256(std.bytes.of_str(value)) }
+        .Bytes { value } => if value.len() > ETAG_LIMIT { return .None } else { std.crypto.sha256(value) }
+        .Empty => std.crypto.sha256(std.bytes.of_str(""))
+        _ => return .None
+    }
+    .Some("\"${std.enc.hex_str(digest[..16])}\"")
+}
+
+priv fn matches_etag(tags: str, etag: str) -> bool {
+    for part in tags.split(",") {
+        let tag = part.trim()
+        while tag.starts_with("W/") { tag = tag[2..].clone() }
+        if tag == "*" || tag == etag { return true }
+    }
+    false
+}

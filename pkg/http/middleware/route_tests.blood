@@ -1,0 +1,78 @@
+namespace laravel.http
+
+priv layer Prices: Kernel {
+    fn handle(mut request: Request) -> Response {
+        match request.path {
+            "/missing" => Response.failed(laravel.abort(404))
+            "/own" => Response.text("mine").with_header("cache-control", "no-store")
+            "/partial" => Response.text("abc").with_status(206)
+            _ => Response.text("Pro")
+        }
+    }
+}
+
+fn routed(method: http.Method, uri: str, middleware: str) -> Request {
+    let request = Request.new(method, uri).with_header("host", "localhost")
+    request.matched = .Some(laravel.routing.Route.get("/x", "x").with_middleware(middleware))
+    request
+}
+
+const CACHED: str = "cache.headers:public;max_age=300;etag"
+
+test "responses get cache control and an etag" {
+    provide { Prices, CacheHeaders } {
+        let response = Kernel.handle(mut routed(.Get, "/pricing", CACHED))
+        assert (response.header("cache-control") ?? "") == "public, max-age=300"
+        let etag = (response.header("etag") ?? "").to_owned()
+        assert etag.len() == 34 && etag.starts_with("\"") && etag.ends_with("\"")
+        assert (Kernel.handle(mut routed(.Head, "/pricing", CACHED)).header("etag") ?? "") == etag
+        for tags in [etag.clone(), "W/$etag, \"other\"", "*"] {
+            let again = Kernel.handle(mut routed(.Get, "/pricing", CACHED).with_header("if-none-match", tags))
+            assert again.status == 304
+            assert (again.header("etag") ?? "") == etag
+            assert again.header("content-type") is .None
+            assert (again.body_text() ?? "") == ""
+        }
+        assert Kernel.handle(mut routed(.Get, "/pricing", CACHED).with_header("if-none-match", "\"stale\"")).status == 200
+    }
+}
+
+test "only successful reads are cached and the handler's own header wins" {
+    provide { Prices, CacheHeaders } {
+        assert Kernel.handle(mut routed(.Post, "/pricing", CACHED)).header("cache-control") is .None
+        let missing = Kernel.handle(mut routed(.Get, "/missing", CACHED))
+        assert missing.header("cache-control") is .None && missing.header("etag") is .None
+        assert (Kernel.handle(mut routed(.Get, "/own", CACHED)).header("cache-control") ?? "") == "no-store"
+        let partial = Kernel.handle(mut routed(.Get, "/partial", CACHED).with_header("if-none-match", "*"))
+        assert partial.status == 206 && partial.header("etag") is .None
+        assert Kernel.handle(mut routed(.Get, "/pricing", "auth")).header("cache-control") is .None
+        let revised = routed(.Get, "/pricing", "cache.headers:public;max_age=60;private;max_age=300;s_maxage=3600")
+        assert (Kernel.handle(mut revised).header("cache-control") ?? "") == "private, max-age=300, s-maxage=3600"
+        assert Kernel.handle(mut routed(.Get, "/pricing", "cache.headers:publik")).status == 500
+    }
+}
+
+priv layer SignedRoutes: Routes {
+    fn map(mut route: laravel.routing.Router) {
+        route.add(laravel.routing.Route.get("/unsubscribe/{user}", "unsubscribe").with_middleware("signed:utm_source"))
+    }
+}
+
+test "signed routes refuse changed and expired links" {
+    let app = laravel.config.App { key: .Some("base64:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=") }
+    provide { std.sys.Clock.Test, Prices, SignedRoutes, laravel.routing.RouteTable.Live, laravel.url.Urls.Live(app), ValidateSignature } {
+        let url = laravel.url.temporary_signed_route("unsubscribe", .After(laravel.time.minutes(1)), [("user", "1")])?
+        let link = url["http://localhost".len()..].clone()
+        assert Kernel.handle(mut routed(.Get, link, "signed:utm_source")).status == 200
+        assert Kernel.handle(mut routed(.Get, "$link&utm_source=news", "signed:utm_source")).status == 200
+        assert Kernel.handle(mut routed(.Get, "$link&utm_medium=email", "signed:utm_source")).status == 403
+        assert Kernel.handle(mut routed(.Get, link.replace("/1?", "/2?"), "signed")).status == 403
+        assert Kernel.handle(mut routed(.Get, "/unsubscribe/1", "signed")).status == 403
+        assert Kernel.handle(mut routed(.Get, "/unsubscribe/1", "auth")).status == 200
+        assert routed(.Get, link, "auth").has_valid_signature()
+        assert !routed(.Get, "/unsubscribe/1", "auth").has_valid_signature()
+        std.sys.Clock.Test.advance(std.time.seconds(120))
+        let .Some(expired) = Kernel.handle(mut routed(.Get, link, "signed")).error else { assert false; return }
+        assert expired.message == "This link has expired."
+    }
+}
