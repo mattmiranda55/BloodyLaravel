@@ -1,0 +1,44 @@
+namespace laravel.config
+
+test "mail goes to the log from the application by default" {
+    let env = Env.from_pairs([])
+    let mail = Mail.from_env(mut env)
+    assert mail.mailer("") == .Some(.Log)
+    assert mail.from == Mail.Sender { address: "hello@example.com", name: "Laravel" }
+    assert mail.tries == 3 && mail.backoff == seconds_of([10, 60])
+    assert mail.mailers.len() == 4
+    assert mail.mailer("failover") == .Some(.Failover(["resend", "ses"]))
+}
+
+test "the environment selects the mailer, sender and credentials" {
+    let env = Env.from_pairs([("MAIL_MAILER", "resend"), ("MAIL_FROM_ADDRESS", "orders@example.com"), ("APP_NAME", "Acme"), ("RESEND_API_KEY", "re_123"), ("MAIL_QUEUE", "mail"), ("MAIL_TRIES", "8"), ("MAIL_BACKOFF", "10, 60,600")])
+    let mail = Mail.from_env(mut env)
+    assert mail.from == Mail.Sender { address: "orders@example.com", name: "Acme" }
+    assert mail.queue == .Some("mail")
+    assert mail.tries == 8
+    assert mail.backoff == seconds_of([10, 60, 600])
+    assert mail.mailer("") == .Some(.Resend(Mail.Resend { key: "re_123" }))
+    assert !"$mail".contains("re_123")
+}
+
+test "invalid tries and backoff are reported" {
+    let env = Env.from_pairs([("MAIL_TRIES", "0"), ("MAIL_BACKOFF", "10,1m")])
+    let mail = Mail.from_env(mut env)
+    assert mail.tries == 3 && mail.backoff == seconds_of([10, 60])
+    let problems = try { env.validate()?; [] } catch { InvalidEnv { problems } => problems }
+    assert problems.len() == 2
+    assert problems[0].contains("`MAIL_TRIES` is set to `0`")
+    assert problems[1].contains("`MAIL_BACKOFF` is set to `10,1m`")
+}
+
+test "the sender name prefers MAIL_FROM_NAME" {
+    let env = Env.from_pairs([("APP_NAME", "Acme"), ("MAIL_FROM_NAME", "Acme Orders")])
+    assert Mail.from_env(mut env).from.name == "Acme Orders"
+}
+
+test "ses reads its region, credentials and configuration set" {
+    let env = Env.from_pairs([("AWS_DEFAULT_REGION", "eu-west-1"), ("AWS_ACCESS_KEY_ID", "AKIA"), ("AWS_SECRET_ACCESS_KEY", "hidden"), ("AWS_SESSION_TOKEN", "t"), ("SES_CONFIGURATION_SET", "events")])
+    let ses = Mail.Ses.from_env(mut env)
+    assert ses == Mail.Ses { r#region: .Some("eu-west-1"), credentials: .Some(AwsCredentials { key: "AKIA", secret: "hidden", token: .Some("t") }), configuration_set: .Some("events") }
+    assert !"$ses".contains("hidden")
+}

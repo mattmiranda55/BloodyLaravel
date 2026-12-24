@@ -1,0 +1,178 @@
+/// The `filesystems` configuration section.
+namespace laravel.config
+
+/// File storage: the default disk and the named disks.
+///
+/// `FILESYSTEM_DISK` names the default disk, `local`.
+@derive(Show)
+pub struct Filesystems {
+    /// The name of the disk used when none is named.
+    pub default: str
+    /// The disks, by name.
+    pub disks: Map<str, Filesystems.Disk>
+}
+
+/// Reads the section from the environment, starting from its defaults, with an `s3` disk. Laravel
+/// Cloud's `LARAVEL_CLOUD_DISK_CONFIG` adds a disk for each of its buckets.
+pub fn Filesystems.from_env(mut env: Env) -> Filesystems {
+    let filesystems = std.Default.default<Filesystems>()
+    filesystems.default = env.get("FILESYSTEM_DISK") ?? filesystems.default
+    filesystems.add_disk("s3", .S3(Filesystems.S3Disk.from_env(mut env)))
+    let buckets = (env.get_as<CloudBuckets>("LARAVEL_CLOUD_DISK_CONFIG") ?? CloudBuckets { buckets: [] }).buckets
+    for bucket in buckets {
+        if bucket.is_default { filesystems.default = bucket.disk.clone() }
+        filesystems.add_disk(bucket.disk, .LaravelCloud(Filesystems.CloudDisk {
+            bucket: bucket.bucket.clone(),
+            endpoint: bucket.endpoint.clone(),
+            r#region: bucket.r#region.clone() ?? "auto",
+            credentials: AwsCredentials { key: bucket.access_key_id.clone(), secret: bucket.access_key_secret.clone() },
+            public_url: filled(bucket.url),
+        }))
+    }
+    filesystems
+}
+
+impl std.Default for Filesystems {
+    fn default() -> Filesystems {
+        let filesystems = Filesystems { default: "local", disks: Map.new() }
+        filesystems.add_disk("local", .Local(Filesystems.LocalDisk { root: "storage/app/private", mount: .Some("/storage/private/local") }))
+        filesystems.add_disk("public", .Local(Filesystems.LocalDisk { root: "storage/app/public", mount: .Some("/storage"), public: true }))
+        filesystems
+    }
+}
+
+/// Adds a named disk, replacing any disk with the same name.
+pub fn Filesystems.add_disk(mut filesystems: Filesystems, name: str, move disk: Filesystems.Disk) {
+    filesystems.disks.insert(name.clone(), disk)
+}
+
+/// The disk named `name`, or the default one for `""`.
+pub fn Filesystems.disk(filesystems: Filesystems, name: str) -> Option<Filesystems.Disk> {
+    filesystems.disks.lookup(if name.is_empty() { filesystems.default } else { name })
+}
+
+/// Where a named disk stores its files.
+@derive(Eq, Show)
+pub enum Filesystems.Disk {
+    /// A directory on the server. Paths can't reach outside the disk's root.
+    Local(Filesystems.LocalDisk)
+    /// An S3-compatible bucket.
+    S3(Filesystems.S3Disk)
+    /// A Laravel Cloud Object Storage bucket.
+    LaravelCloud(Filesystems.CloudDisk)
+    /// A primary disk, reading files that it doesn't have from a fallback disk.
+    ReadThrough(Filesystems.ReadThroughDisk)
+}
+
+/// A disk that stores files in a directory on the server.
+@derive(Eq, Show)
+pub struct Filesystems.LocalDisk {
+    /// The directory that holds the disk's files.
+    pub root: str
+    /// The URL path that the application serves the files from, or `.None` to not serve them.
+    pub mount: Option<str> = .None
+    /// Whether anyone may download the files. When `false`, only signed temporary URLs work.
+    pub public: bool = false
+}
+
+/// A disk that stores files in an S3-compatible bucket.
+@derive(Eq, Section, Show)
+pub struct Filesystems.S3Disk {
+    /// The bucket's name.
+    @Section(env: "AWS_BUCKET")
+    pub bucket: str = ""
+    /// The region that requests are signed for.
+    @Section(env: "AWS_DEFAULT_REGION")
+    pub r#region: str = "us-east-1"
+    /// The path prefix within the bucket.
+    @Section(env: "AWS_PREFIX")
+    pub prefix: str = ""
+    /// The endpoint of an S3-compatible service other than AWS.
+    @Section(env: "AWS_ENDPOINT")
+    pub endpoint: Option<str> = .None
+    /// Whether URLs put the bucket in the path instead of the host.
+    @Section(env: "AWS_USE_PATH_STYLE_ENDPOINT")
+    pub path_style: bool = false
+    /// The credentials, or `.None` for the credentials of the instance or container.
+    pub credentials: Option<AwsCredentials> = .None
+    /// The base of the disk's public URLs, such as a CDN's URL.
+    @Section(env: "AWS_URL")
+    pub public_url: Option<str> = .None
+    /// How long opening a connection may take, or `.None` for the client's default.
+    pub connect_timeout: Option<laravel.time.ExactDuration> = .None
+    /// How long each attempt at a request may take, or `.None` to wait without a limit.
+    pub timeout: Option<laravel.time.ExactDuration> = .None
+    /// The server-side encryption to request for files, such as `AES256` or `aws:kms`.
+    pub server_side_encryption: Option<str> = .None
+    /// The ID, ARN or alias of the KMS key to encrypt files with.
+    pub kms_key_id: Option<str> = .None
+    /// Whether to encrypt files with an S3 Bucket Key, which makes fewer requests to KMS.
+    pub bucket_key_enabled: bool = false
+    /// The storage class of the files that the disk writes, such as `STANDARD_IA`.
+    pub storage_class: Option<str> = .None
+}
+
+/// Reads the disk from the environment, with the credentials of [[AwsCredentials.from_env]].
+pub fn Filesystems.S3Disk.from_env(mut env: Env) -> Filesystems.S3Disk {
+    let disk = Section.from_env<Filesystems.S3Disk>(mut env)
+    disk.credentials = AwsCredentials.from_env(mut env)
+    disk
+}
+
+/// A disk that stores files in a Laravel Cloud Object Storage bucket.
+@derive(Eq, Show)
+pub struct Filesystems.CloudDisk {
+    /// The bucket's name.
+    pub bucket: str
+    /// The bucket's S3-compatible endpoint, without the bucket's name.
+    pub endpoint: str
+    /// The region that requests are signed for.
+    pub r#region: str = "auto"
+    /// The access key that signs the disk's requests.
+    pub credentials: AwsCredentials
+    /// The base of the disk's public URLs, or `.None` for a private bucket.
+    pub public_url: Option<str> = .None
+}
+
+/// A disk that reads from a fallback disk while you move files to a primary disk.
+@derive(Eq, Show)
+pub struct Filesystems.ReadThroughDisk {
+    /// The disk that receives writes and promoted files.
+    pub primary: str
+    /// The disk that reads use when the primary doesn't have a file.
+    pub fallback: str
+    /// What a read does with a file that it finds on the fallback.
+    pub promotion: Filesystems.Promotion = .BestEffort
+}
+
+/// Whether a read-through disk copies a file that it reads from its fallback to its primary.
+@derive(Copy, Eq, Show)
+pub enum Filesystems.Promotion {
+    /// Serves the fallback's file without copying it.
+    Disabled
+    /// Copies the file. If the copy fails, the disk reports the error and serves the file anyway.
+    BestEffort
+    /// Copies the file, and fails the read if the copy fails.
+    Required
+}
+
+/// The buckets in `LARAVEL_CLOUD_DISK_CONFIG`.
+priv struct CloudBuckets { buckets: Vec<CloudBucket> }
+
+@derive(std.Json)
+priv struct CloudBucket {
+    disk: str
+    bucket: str
+    endpoint: str
+    access_key_id: str
+    access_key_secret: str
+    url: Option<str> = .None
+    r#region: Option<str> = .None
+    is_default: bool = false
+}
+
+impl Value for CloudBuckets {
+    fn from_env_text(raw: str) -> CloudBuckets fails { Unreadable } {
+        CloudBuckets { buckets: from_json<Vec<CloudBucket>>(raw)? }
+    }
+}

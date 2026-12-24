@@ -1,0 +1,75 @@
+namespace laravel.config
+
+test "the queue defaults define every built-in connection" {
+    let env = Env.from_pairs([])
+    let queue = Queue.from_env(mut env)
+    assert queue.default == "database"
+    assert queue.connections.len() == 5
+    assert queue.connection("") == .Some(.Database(Queue.Table { table: "jobs", queue: "default" }))
+    assert queue.connection("redis") == .Some(.Redis(Queue.RedisQueue { connection: "default", queue: "default" }))
+    assert queue.connection("sync") == .Some(.Sync)
+    assert queue.failed == .Database(Queue.FailedTable { table: "failed_jobs" })
+    assert queue.batches == Queue.BatchTables { table: "job_batches", jobs_table: "job_batch_jobs" }
+}
+
+test "the environment chooses the default connection and database settings" {
+    let env = Env.from_pairs([
+        ("QUEUE_CONNECTION", "sync"),
+        ("DB_QUEUE_CONNECTION", "jobs"),
+        ("DB_QUEUE_TABLE", "queued_jobs"),
+        ("DB_QUEUE", "emails"),
+        ("DB_QUEUE_FAILED_CONNECTION", "audit"),
+        ("DB_QUEUE_FAILED_TABLE", "dead_jobs"),
+        ("REDIS_QUEUE_CONNECTION", "queues"),
+        ("REDIS_QUEUE", "mail"),
+    ])
+    let queue = Queue.from_env(mut env)
+    assert queue.default == "sync"
+    assert queue.connection("database") == .Some(.Database(Queue.Table { connection: .Some("jobs"), table: "queued_jobs", queue: "emails" }))
+    assert queue.connection("redis") == .Some(.Redis(Queue.RedisQueue { connection: "queues", queue: "mail" }))
+    assert queue.failed == .Database(Queue.FailedTable { connection: .Some("audit"), table: "dead_jobs" })
+}
+
+priv const MANAGED: str = "{\"driver\":\"cloud\",\"connection\":{\"driver\":\"sqs\",\"region\":\"us-east-2\",\"prefix\":\"https://sqs.us-east-2.amazonaws.com/1234567\",\"suffix\":\"-env-8280\",\"queue\":\"default\"},\"queues\":{\"default\":{},\"emails\":{}},\"agent\":{\"enabled\":true}}"
+
+test "the environment configures sqs and laravel cloud's managed queues" {
+    let env = Env.from_pairs([
+        ("AWS_DEFAULT_REGION", "eu-west-1"),
+        ("AWS_ACCESS_KEY_ID", "AKIAEXAMPLE"),
+        ("AWS_SECRET_ACCESS_KEY", "secret"),
+        ("SQS_PREFIX", "https://sqs.eu-west-1.amazonaws.com/123456789012"),
+        ("SQS_SUFFIX", "-production"),
+        ("SQS_QUEUE", "emails"),
+        ("SQS_OVERFLOW_ENABLED", "true"),
+        ("SQS_OVERFLOW_STORE", "redis"),
+        ("CLOUD_QUEUE_OVERFLOW_ENABLED", "true"),
+        ("LARAVEL_CLOUD_LOG_SOCKET", "unix:///run/cloud-events.sock"),
+        ("LARAVEL_CLOUD_MANAGED_QUEUES_CONFIG", MANAGED),
+    ])
+    let queue = Queue.from_env(mut env)
+    let sqs = Queue.SqsQueue {
+        r#region: .Some("eu-west-1"),
+        prefix: "https://sqs.eu-west-1.amazonaws.com/123456789012",
+        suffix: "-production",
+        queue: "emails",
+        credentials: .Some(AwsCredentials { key: "AKIAEXAMPLE", secret: "secret" }),
+        overflow: .Some(Queue.SqsOverflow { store: .Some("redis") }),
+    }
+    assert !"$sqs".contains("secret")
+    assert queue.connection("sqs") == .Some(.Sqs(sqs))
+    // Laravel Cloud's own credentials apply, so the environment's aren't used.
+    let managed = Queue.SqsQueue {
+        r#region: .Some("us-east-2"),
+        prefix: "https://sqs.us-east-2.amazonaws.com/1234567",
+        suffix: "-env-8280",
+        overflow: .Some(Queue.SqsOverflow {}),
+    }
+    assert queue.connection("cloud") == .Some(.Cloud(Queue.CloudQueue { connection: managed, agent: .Some("/tmp/cloud-agent.sock"), events: "unix:///run/cloud-events.sock" }))
+    env.validate()?
+}
+
+test "invalid managed queue config is reported" {
+    let env = Env.from_pairs([("LARAVEL_CLOUD_MANAGED_QUEUES_CONFIG", "{\"connection\":")])
+    assert Queue.from_env(mut env).connection("cloud") is .None
+    assert (try { env.validate()?; false } catch { InvalidEnv { .. } => true })
+}

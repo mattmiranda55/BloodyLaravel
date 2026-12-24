@@ -1,0 +1,21 @@
+namespace laravel.config
+
+test "broadcasts are discarded by default" {
+    let env = Env.from_pairs([])
+    let broadcasting = Broadcasting.from_env(mut env)
+    assert broadcasting.connection("") == .Some(.Discard)
+    assert broadcasting.connection("log") == .Some(.Log)
+    assert broadcasting.connection("reverb") == .Some(.Reverb(Broadcasting.Reverb { endpoint: "http://localhost:8080" }))
+}
+
+test "broadcasting reads broadcast and reverb environment settings" {
+    let env = Env.from_pairs([("BROADCAST_CONNECTION", "reverb"), ("BROADCAST_QUEUE_CONNECTION", "redis"), ("BROADCAST_QUEUE", "broadcasts"), ("REVERB_APP_ID", "app-1"), ("REVERB_APP_KEY", "key"), ("REVERB_APP_SECRET", "secret"), ("REVERB_HOST", "::1"), ("REVERB_PORT", "8443"), ("REVERB_SCHEME", "https")])
+    let broadcasting = Broadcasting.from_env(mut env)
+    assert broadcasting.queue_connection == .Some("redis") && broadcasting.queue == .Some("broadcasts")
+    assert broadcasting.connection("") == .Some(.Reverb(Broadcasting.Reverb { app_id: "app-1", key: "key", secret: "secret", endpoint: "https://[::1]:8443" }))
+}
+
+test "showing a reverb connection redacts its credentials and endpoint" {
+    let shown = "${Broadcasting.Reverb { app_id: "unique-app", key: "unique-key", secret: "unique-secret", endpoint: "https://unique-user:unique-password@localhost" }}"
+    assert !shown.contains("unique")
+}

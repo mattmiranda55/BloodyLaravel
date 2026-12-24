@@ -1,0 +1,114 @@
+/// Queue connections that keep jobs in Amazon SQS, including Laravel Cloud's managed queues.
+namespace laravel.config
+
+/// A connection that keeps jobs in Amazon SQS queues.
+@derive(Eq, Section, Show)
+pub struct Queue.SqsQueue {
+    /// The AWS region, or `.None` for the region that the environment's AWS settings name.
+    @Section(env: "AWS_DEFAULT_REGION")
+    pub r#region: Option<str> = .None
+    /// The start of every queue's URL, up to the queue's name, or empty to look up URLs by name.
+    @Section(env: "SQS_PREFIX")
+    pub prefix: str = ""
+    /// The text added to the end of every queue's name, such as an environment's name.
+    @Section(env: "SQS_SUFFIX")
+    pub suffix: str = ""
+    /// The queue that jobs join when they don't name one.
+    @Section(env: "SQS_QUEUE")
+    pub queue: str = "default"
+    /// Another SQS endpoint, such as a local emulator's `http://localhost:4566`.
+    @Section(env: "AWS_ENDPOINT_URL_SQS")
+    pub endpoint: Option<str> = .None
+    /// An access key, or `.None` for the credentials of the instance or container.
+    pub credentials: Option<AwsCredentials> = .None
+    /// Where payloads too large for an SQS message are kept, or `.None` to make dispatching them
+    /// fail. `SQS_OVERFLOW_ENABLED` turns it on, and `SQS_OVERFLOW_STORE` names the store.
+    pub overflow: Option<Queue.SqsOverflow> = .None
+}
+
+/// Reads the connection from the environment, starting from its defaults.
+pub fn Queue.SqsQueue.from_env(mut env: Env) -> Queue.SqsQueue {
+    let queue = Section.from_env<Queue.SqsQueue>(mut env)
+    queue.credentials = AwsCredentials.from_env(mut env)
+    if env.get_bool("SQS_OVERFLOW_ENABLED") ?? false {
+        queue.overflow = .Some(Queue.SqsOverflow { store: env.get("SQS_OVERFLOW_STORE") })
+    }
+    queue
+}
+
+/// The cache store where an SQS connection keeps payloads too large for an SQS message.
+@derive(Eq, Show)
+pub struct Queue.SqsOverflow {
+    /// The cache store, or `.None` for the default store.
+    pub store: Option<str> = .None
+    /// Whether every payload goes into the cache, not only the payloads too large for SQS.
+    pub always: bool = false
+}
+
+/// A connection to Laravel Cloud's managed queues.
+@derive(Eq, Show)
+pub struct Queue.CloudQueue {
+    /// The SQS connection behind the managed queues.
+    pub connection: Queue.SqsQueue
+    /// The agent's Unix socket, when the agent is enabled.
+    pub agent: Option<str> = .None
+    /// The socket where Laravel Cloud receives queue events and failed jobs.
+    pub events: str = "unix:///tmp/cloud-init.sock"
+}
+
+impl Value for Queue.CloudQueue {
+    fn from_env_text(raw: str) -> Queue.CloudQueue fails { Unreadable } {
+        let config = from_json<ManagedQueues>(raw)?
+        let connection = config.connection
+        let queue = Queue.SqsQueue { r#region: connection.r#region, prefix: connection.prefix, suffix: connection.suffix, queue: connection.queue }
+        if filled(connection.key) is .Some(key) && filled(connection.secret) is .Some(secret) {
+            queue.credentials = .Some(AwsCredentials { key, secret, token: filled(connection.token) })
+        }
+        if connection.overflow is .Some(overflow) && overflow.enabled {
+            queue.overflow = .Some(Queue.SqsOverflow { store: filled(overflow.store), always: overflow.always })
+        }
+        let cloud = Queue.CloudQueue { connection: queue }
+        if config.agent is .Some(agent) && agent.enabled {
+            cloud.agent = .Some(agent.socket ?? "/tmp/cloud-agent.sock")
+        }
+        cloud
+    }
+}
+
+/// The text, or `.None` when it's missing or empty.
+priv fn filled(text: Option<str>) -> Option<str> {
+    let .Some(value) = text else { return .None }
+    if value.is_empty() { .None } else { .Some(value.clone()) }
+}
+
+/// Laravel Cloud's description of an application's managed queues.
+@derive(std.Json)
+priv struct ManagedQueues {
+    connection: ManagedConnection
+    agent: Option<ManagedAgent> = .None
+}
+
+@derive(std.Json)
+priv struct ManagedConnection {
+    r#region: Option<str> = .None
+    prefix: str = ""
+    suffix: str = ""
+    queue: str = "default"
+    key: Option<str> = .None
+    secret: Option<str> = .None
+    token: Option<str> = .None
+    overflow: Option<ManagedOverflow> = .None
+}
+
+@derive(std.Json)
+priv struct ManagedOverflow {
+    enabled: bool = false
+    store: Option<str> = .None
+    always: bool = false
+}
+
+@derive(std.Json)
+priv struct ManagedAgent {
+    enabled: bool = false
+    socket: Option<str> = .None
+}

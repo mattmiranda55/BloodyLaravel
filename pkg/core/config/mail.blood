@@ -1,0 +1,170 @@
+/// The `mail` configuration section.
+namespace laravel.config
+
+/// The default sender and the named mailers.
+@derive(Section, Show)
+pub struct Mail {
+    /// The name of the mailer used when a send doesn't name one.
+    @Section(env: "MAIL_MAILER")
+    pub default: str = "log"
+    /// The sender of every email that doesn't set its own, from `MAIL_FROM_ADDRESS`, and
+    /// `MAIL_FROM_NAME` or `APP_NAME`.
+    pub from: Mail.Sender = Mail.Sender {}
+    /// The queue connection for queued email, or `.None` for the default queue connection.
+    @Section(env: "MAIL_QUEUE_CONNECTION")
+    pub queue_connection: Option<str> = .None
+    /// The queue for queued email, or `.None` for the queue connection's default queue.
+    @Section(env: "MAIL_QUEUE")
+    pub queue: Option<str> = .None
+    /// How many times a worker may try to send a queued email that doesn't set its own `tries`.
+    pub tries: u32 = 3
+    /// How long to wait before each retry, from `MAIL_BACKOFF`, such as `10,60,600`. The last
+    /// delay repeats.
+    pub backoff: Vec<laravel.time.ExactDuration> = default_backoff()
+    /// The URL of the image that the message view shows in its header, or `.None` for the
+    /// application's name.
+    @Section(env: "MAIL_LOGO_URL")
+    pub logo: Option<str> = .None
+    /// The mailers, by name.
+    pub mailers: Map<str, Mail.Mailer> = built_in_mailers()
+}
+
+/// Reads the section from the environment, starting from its defaults.
+pub fn Mail.from_env(mut env: Env) -> Mail {
+    let mail = Section.from_env<Mail>(mut env)
+    mail.from.address = env.get("MAIL_FROM_ADDRESS") ?? mail.from.address
+    if env.get("MAIL_FROM_NAME") is .Some(name) {
+        mail.from.name = name
+    } else if env.get("APP_NAME") is .Some(name) {
+        mail.from.name = name
+    }
+    if env.get_u32("MAIL_TRIES") is .Some(tries) {
+        if tries == 0 {
+            env.record_invalid("MAIL_TRIES", "0", "number would be zero for non-zero type")
+        } else {
+            mail.tries = tries
+        }
+    }
+    if env.get("MAIL_BACKOFF") is .Some(delays) {
+        if backoff_of(delays) is .Some(backoff) {
+            mail.backoff = backoff.clone()
+        } else {
+            env.record_invalid("MAIL_BACKOFF", delays, "expected whole seconds separated by commas, such as `10,60,600`")
+        }
+    }
+    mail.add_mailer("resend", .Resend(Mail.Resend.from_env(mut env)))
+    mail.add_mailer("ses", .Ses(Mail.Ses.from_env(mut env)))
+    mail
+}
+
+impl std.Default for Mail {
+    fn default() -> Mail { Mail {} }
+}
+
+/// Adds a named mailer, replacing any mailer with the same name.
+pub fn Mail.add_mailer(mut mail: Mail, name: str, move mailer: Mail.Mailer) {
+    mail.mailers.insert(name.clone(), mailer)
+}
+
+/// The mailer named `name`, or the default one for `""`.
+pub fn Mail.mailer(mail: Mail, name: str) -> Option<Mail.Mailer> {
+    mail.mailers.lookup(if name.is_empty() { mail.default } else { name })
+}
+
+/// Who email comes from.
+@derive(Eq, Show)
+pub struct Mail.Sender {
+    pub address: str = "hello@example.com"
+    pub name: str = "Laravel"
+}
+
+/// How a named mailer sends email.
+@derive(Eq, Show)
+pub enum Mail.Mailer {
+    /// Through Resend's HTTP API.
+    Resend(Mail.Resend)
+    /// Through Amazon SES.
+    Ses(Mail.Ses)
+    /// To the application's log, sending nothing.
+    Log
+    /// Through the first of these mailers that works.
+    Failover(Vec<str>)
+    /// Through a transport that the application or a package provides.
+    Custom(str)
+}
+
+/// The name of the transport that sends the mailer's email.
+pub fn Mail.Mailer.driver(mailer: Mail.Mailer) -> str {
+    match mailer {
+        .Resend(_) => "resend"
+        .Ses(_) => "ses"
+        .Log => "log"
+        .Failover(_) => "failover"
+        .Custom(driver) => driver.clone()
+    }
+}
+
+/// A mailer that sends email through Resend's HTTP API.
+@derive(Eq, Section)
+pub struct Mail.Resend {
+    /// The API key.
+    @Section(env: "RESEND_API_KEY")
+    pub key: str = ""
+    /// The API's origin. Change it for a test server or a proxy.
+    pub endpoint: str = "https://api.resend.com"
+    /// How long one request may take.
+    pub timeout: laravel.time.ExactDuration = laravel.time.ExactDuration.from_seconds(10)
+}
+
+/// Shows the mailer without its key.
+impl std.Show for Mail.Resend {
+    fn show(r: Mail.Resend, mut out: str) {
+        out.push("Resend { key: [redacted], endpoint: ${r.endpoint}, timeout: ${r.timeout} }")
+    }
+}
+
+/// A mailer that sends email through Amazon SES.
+@derive(Eq, Section, Show)
+pub struct Mail.Ses {
+    /// The AWS region, or `.None` for the region that the environment's AWS settings name.
+    @Section(env: "AWS_DEFAULT_REGION")
+    pub r#region: Option<str> = .None
+    /// Another SES endpoint, such as a local emulator's.
+    @Section(env: "AWS_ENDPOINT_URL_SESV2")
+    pub endpoint: Option<str> = .None
+    /// An access key, or `.None` for the credentials of the instance or container.
+    pub credentials: Option<AwsCredentials> = .None
+    /// The configuration set that every email uses.
+    @Section(env: "SES_CONFIGURATION_SET")
+    pub configuration_set: Option<str> = .None
+}
+
+/// Reads the mailer from the environment, with the credentials of [[AwsCredentials.from_env]].
+pub fn Mail.Ses.from_env(mut env: Env) -> Mail.Ses {
+    let ses = Section.from_env<Mail.Ses>(mut env)
+    ses.credentials = AwsCredentials.from_env(mut env)
+    ses
+}
+
+priv fn built_in_mailers() -> Map<str, Mail.Mailer> {
+    let mailers: Map<str, Mail.Mailer> = Map.new()
+    mailers.insert("resend", .Resend(Mail.Resend {}))
+    mailers.insert("ses", .Ses(Mail.Ses {}))
+    mailers.insert("log", .Log)
+    mailers.insert("failover", .Failover(["resend", "ses"]))
+    mailers
+}
+
+priv fn default_backoff() -> Vec<laravel.time.ExactDuration> { seconds_of([10, 60]) }
+
+priv fn seconds_of(seconds: [i64]) -> Vec<laravel.time.ExactDuration> {
+    let delays: Vec<laravel.time.ExactDuration> = []
+    for n in seconds { delays.push(laravel.time.ExactDuration.from_seconds(n)) }
+    delays
+}
+
+priv fn backoff_of(list: str) -> Option<Vec<laravel.time.ExactDuration>> {
+    let delays: Vec<laravel.time.ExactDuration> = []
+    for delay in list.split(",") { delays.push(whole(delay.trim(), "seconds", 1) ?? return .None) }
+    .Some(delays)
+}

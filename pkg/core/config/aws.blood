@@ -1,0 +1,26 @@
+/// The AWS access key that the queue, mail and storage sections share.
+namespace laravel.config
+
+/// An AWS access key.
+@derive(Eq)
+pub struct AwsCredentials {
+    /// The access key's ID.
+    pub key: str
+    /// The secret access key.
+    pub secret: str
+    /// A session token, for temporary credentials.
+    pub token: Option<str> = .None
+}
+
+/// Reads the key from `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY` and `AWS_SESSION_TOKEN`, or
+/// `.None` when its ID or secret isn't set.
+pub fn AwsCredentials.from_env(mut env: Env) -> Option<AwsCredentials> {
+    let .Some(key) = env.get("AWS_ACCESS_KEY_ID") else { return .None }
+    let .Some(secret) = env.get("AWS_SECRET_ACCESS_KEY") else { return .None }
+    .Some(AwsCredentials { key, secret, token: env.get("AWS_SESSION_TOKEN") })
+}
+
+/// Shows only the key's ID.
+impl std.Show for AwsCredentials {
+    fn show(credentials: AwsCredentials, mut out: str) { out.push("AwsCredentials { key: ${credentials.key}, .. }") }
+}

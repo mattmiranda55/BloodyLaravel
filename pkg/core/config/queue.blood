@@ -1,0 +1,169 @@
+/// The `queue` configuration section.
+namespace laravel.config
+
+/// The named queue connections, and where failed jobs and batches are kept.
+///
+/// `QUEUE_CONNECTION` names the default connection, `database`.
+@derive(Show)
+pub struct Queue {
+    /// The name of the connection that jobs join when they don't choose one.
+    pub default: str
+    /// The connections, by name.
+    pub connections: Map<str, Queue.Connection>
+    /// Where jobs that have failed for good are kept.
+    pub failed: Queue.Failed = .Database(Queue.FailedTable {})
+    /// Where batches keep their job counts and the outcome of each of their jobs.
+    pub batches: Queue.BatchTables = Queue.BatchTables {}
+}
+
+/// Reads the section from the environment, starting from its defaults. Laravel Cloud's
+/// `LARAVEL_CLOUD_MANAGED_QUEUES_CONFIG` adds a `cloud` connection.
+pub fn Queue.from_env(mut env: Env) -> Queue {
+    let queue = std.Default.default<Queue>()
+    queue.default = env.get("QUEUE_CONNECTION") ?? queue.default
+    queue.add_connection("database", .Database(Queue.Table.from_env(mut env)))
+    queue.add_connection("redis", .Redis(Queue.RedisQueue.from_env(mut env)))
+    queue.add_connection("sqs", .Sqs(Queue.SqsQueue.from_env(mut env)))
+    if env.get_as<Queue.CloudQueue>("LARAVEL_CLOUD_MANAGED_QUEUES_CONFIG") is .Some(cloud) {
+        cloud.events = env.get("LARAVEL_CLOUD_LOG_SOCKET") ?? cloud.events
+        if cloud.connection.overflow is .None && (env.get_bool("CLOUD_QUEUE_OVERFLOW_ENABLED") ?? false) {
+            cloud.connection.overflow = .Some(Queue.SqsOverflow { store: env.get("CLOUD_QUEUE_OVERFLOW_STORE"), always: env.get_bool("CLOUD_QUEUE_OVERFLOW_ALWAYS") ?? false })
+        }
+        queue.add_connection("cloud", .Cloud(cloud))
+    }
+    queue.failed = .Database(Queue.FailedTable.from_env(mut env))
+    queue
+}
+
+impl std.Default for Queue {
+    fn default() -> Queue {
+        let queue = Queue { default: "database", connections: Map.new() }
+        queue.add_connection("database", .Database(Queue.Table {}))
+        queue.add_connection("redis", .Redis(Queue.RedisQueue {}))
+        queue.add_connection("sqs", .Sqs(Queue.SqsQueue {}))
+        queue.add_connection("sync", .Sync)
+        queue.add_connection("discard", .Discard)
+        queue
+    }
+}
+
+/// Adds a named connection, replacing any connection with the same name.
+pub fn Queue.add_connection(mut queue: Queue, name: str, move connection: Queue.Connection) {
+    queue.connections.insert(name.clone(), connection)
+}
+
+/// The connection named `name`, or the default one for `""`.
+pub fn Queue.connection(queue: Queue, name: str) -> Option<Queue.Connection> {
+    queue.connections.lookup(if name.is_empty() { queue.default } else { name })
+}
+
+/// Where a named connection keeps its jobs.
+@derive(Eq, Show)
+pub enum Queue.Connection {
+    /// A database table.
+    Database(Queue.Table)
+    /// Redis, through a named Redis connection.
+    Redis(Queue.RedisQueue)
+    /// Amazon SQS queues.
+    Sqs(Queue.SqsQueue)
+    /// Laravel Cloud's managed queues, which are SQS queues.
+    Cloud(Queue.CloudQueue)
+    /// Nowhere. Each job runs as soon as it's dispatched, in the dispatching process.
+    Sync
+    /// Nowhere. Each job is discarded.
+    Discard
+    /// A driver that the application or a package provides.
+    Custom(Queue.CustomQueue)
+}
+
+/// The name of the connection's driver.
+pub fn Queue.Connection.driver(connection: Queue.Connection) -> str {
+    match connection {
+        .Database(_) => "database"
+        .Redis(_) => "redis"
+        .Sqs(_) => "sqs"
+        .Cloud(_) => "cloud"
+        .Sync => "sync"
+        .Discard => "discard"
+        .Custom(custom) => custom.driver.clone()
+    }
+}
+
+/// The queue that the connection's jobs join when neither the job nor its dispatch names one.
+pub fn Queue.Connection.queue(connection: Queue.Connection) -> str {
+    match connection {
+        .Database(database) => database.queue.clone()
+        .Redis(redis) => redis.queue.clone()
+        .Sqs(sqs) => sqs.queue.clone()
+        .Cloud(cloud) => cloud.connection.queue.clone()
+        .Sync | .Discard => "default"
+        .Custom(custom) => custom.queue.clone()
+    }
+}
+
+/// A connection whose driver the application or a package provides.
+@derive(Eq, Show)
+pub struct Queue.CustomQueue {
+    /// The driver's name.
+    pub driver: str
+    /// The queue that jobs join when they don't name one.
+    pub queue: str = "default"
+}
+
+/// A connection that keeps jobs in a database table.
+@derive(Eq, Section, Show)
+pub struct Queue.Table {
+    /// The database connection, or `.None` for the default connection.
+    @Section(env: "DB_QUEUE_CONNECTION")
+    pub connection: Option<str> = .None
+    /// The table, optionally qualified by its schema, such as `queue.jobs`.
+    @Section(env: "DB_QUEUE_TABLE")
+    pub table: str = "jobs"
+    /// The queue that jobs join when they don't name one.
+    @Section(env: "DB_QUEUE")
+    pub queue: str = "default"
+}
+
+/// A connection that keeps jobs in Redis.
+@derive(Eq, Section, Show)
+pub struct Queue.RedisQueue {
+    /// The Redis connection.
+    @Section(env: "REDIS_QUEUE_CONNECTION")
+    pub connection: str = "default"
+    /// The queue that jobs join when they don't name one.
+    @Section(env: "REDIS_QUEUE")
+    pub queue: str = "default"
+    /// How long a worker waits for a job when none is available, or `.None` to return at once.
+    pub block_for: Option<laravel.time.ExactDuration> = .None
+}
+
+/// Where jobs that have failed for good are kept.
+@derive(Eq, Show)
+pub enum Queue.Failed {
+    /// A database table.
+    Database(Queue.FailedTable)
+    /// Nowhere. A job that fails for good is reported, then discarded.
+    Discard
+}
+
+/// The database table where failed jobs are kept.
+@derive(Eq, Section, Show)
+pub struct Queue.FailedTable {
+    /// The database connection, or `.None` for the default connection.
+    @Section(env: "DB_QUEUE_FAILED_CONNECTION")
+    pub connection: Option<str> = .None
+    /// The table, optionally qualified by its schema, such as `queue.failed_jobs`.
+    @Section(env: "DB_QUEUE_FAILED_TABLE")
+    pub table: str = "failed_jobs"
+}
+
+/// The database tables where batches are kept.
+@derive(Eq, Show)
+pub struct Queue.BatchTables {
+    /// The database connection, or `.None` for the default connection.
+    pub connection: Option<str> = .None
+    /// The table of batches, optionally qualified by its schema.
+    pub table: str = "job_batches"
+    /// The table of the batches' jobs, optionally qualified by its schema.
+    pub jobs_table: str = "job_batch_jobs"
+}

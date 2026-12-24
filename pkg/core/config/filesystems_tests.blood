@@ -1,0 +1,45 @@
+namespace laravel.config
+
+test "files are stored locally by default" {
+    let env = Env.from_pairs([])
+    let filesystems = Filesystems.from_env(mut env)
+    assert filesystems.disk("") == .Some(.Local(Filesystems.LocalDisk { root: "storage/app/private", mount: .Some("/storage/private/local") }))
+    assert filesystems.disk("public") == .Some(.Local(Filesystems.LocalDisk { root: "storage/app/public", mount: .Some("/storage"), public: true }))
+    assert filesystems.disk("s3") == .Some(.S3(Filesystems.S3Disk { r#region: "us-east-1" }))
+}
+
+test "the s3 disk reads the AWS variables" {
+    let env = Env.from_pairs([("FILESYSTEM_DISK", "s3"), ("AWS_BUCKET", "files"), ("AWS_DEFAULT_REGION", "eu-west-1"), ("AWS_PREFIX", "app"), ("AWS_ENDPOINT", "http://minio:9000"), ("AWS_URL", "https://cdn.test"), ("AWS_USE_PATH_STYLE_ENDPOINT", "true"), ("AWS_ACCESS_KEY_ID", "AKIA"), ("AWS_SECRET_ACCESS_KEY", "hidden")])
+    let filesystems = Filesystems.from_env(mut env)
+    assert filesystems.disk("") == .Some(.S3(Filesystems.S3Disk {
+        bucket: "files",
+        r#region: "eu-west-1",
+        prefix: "app",
+        endpoint: .Some("http://minio:9000"),
+        path_style: true,
+        credentials: .Some(AwsCredentials { key: "AKIA", secret: "hidden" }),
+        public_url: .Some("https://cdn.test"),
+    }))
+    assert !"$filesystems".contains("hidden")
+}
+
+priv const BUCKETS: str = "[{\"disk\":\"s3\",\"access_key_id\":\"key-1\",\"access_key_secret\":\"secret-1\",\"bucket\":\"fls-private\",\"url\":null,\"endpoint\":\"https://account.r2.cloudflarestorage.com\",\"is_default\":true},{\"disk\":\"avatars\",\"access_key_id\":\"key-2\",\"access_key_secret\":\"secret-2\",\"bucket\":\"fls-public\",\"url\":\"https://fls-public.laravel.cloud\",\"endpoint\":\"https://account.r2.cloudflarestorage.com\",\"region\":\"eu\",\"is_default\":false,\"credentials\":null}]"
+
+test "laravel cloud's buckets become disks and choose the default" {
+    let env = Env.from_pairs([("FILESYSTEM_DISK", "local"), ("LARAVEL_CLOUD_DISK_CONFIG", BUCKETS)])
+    let filesystems = Filesystems.from_env(mut env)
+    assert filesystems.default == "s3"
+    let endpoint = "https://account.r2.cloudflarestorage.com"
+    assert filesystems.disk("s3") == .Some(.LaravelCloud(Filesystems.CloudDisk { bucket: "fls-private", endpoint: endpoint.clone(), credentials: AwsCredentials { key: "key-1", secret: "secret-1" } }))
+    assert filesystems.disk("avatars") == .Some(.LaravelCloud(Filesystems.CloudDisk { bucket: "fls-public", endpoint, r#region: "eu", credentials: AwsCredentials { key: "key-2", secret: "secret-2" }, public_url: .Some("https://fls-public.laravel.cloud") }))
+    assert filesystems.disk("public") is .Some(.Local(_))
+    env.validate()?
+}
+
+test "invalid laravel cloud disk config is reported and adds no disks" {
+    let env = Env.from_pairs([("LARAVEL_CLOUD_DISK_CONFIG", "[{\"disk\":\"s3\"}]")])
+    let filesystems = Filesystems.from_env(mut env)
+    assert filesystems.disk("s3") is .Some(.S3(_))
+    assert filesystems.default == "local"
+    assert (try { env.validate()?; false } catch { InvalidEnv { .. } => true })
+}

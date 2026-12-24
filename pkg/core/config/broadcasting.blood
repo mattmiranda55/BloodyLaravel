@@ -1,0 +1,95 @@
+/// The `broadcasting` configuration section.
+namespace laravel.config
+
+/// The named broadcast connections, and the queue that delivers broadcast events.
+///
+/// | Variable | Setting |
+/// | --- | --- |
+/// | `BROADCAST_CONNECTION` | `default`, `discard` |
+/// | `BROADCAST_QUEUE_CONNECTION`, `BROADCAST_QUEUE` | `queue_connection` and `queue` |
+@derive(Show)
+pub struct Broadcasting {
+    /// The name of the connection that broadcasts use.
+    pub default: str
+    /// The connections, by name.
+    pub connections: Map<str, Broadcasting.Connection>
+    /// The queue connection for broadcast jobs, or `.None` for the default queue connection.
+    pub queue_connection: Option<str> = .None
+    /// The queue for broadcast jobs, or `.None` for the queue connection's default queue.
+    pub queue: Option<str> = .None
+}
+
+/// Reads the section from the environment, starting from its defaults.
+pub fn Broadcasting.from_env(mut env: Env) -> Broadcasting {
+    let broadcasting = std.Default.default<Broadcasting>()
+    broadcasting.default = env.get("BROADCAST_CONNECTION") ?? broadcasting.default
+    broadcasting.queue_connection = env.get("BROADCAST_QUEUE_CONNECTION")
+    broadcasting.queue = env.get("BROADCAST_QUEUE")
+    broadcasting.add_connection("reverb", .Reverb(Broadcasting.Reverb.from_env(mut env)))
+    broadcasting
+}
+
+impl std.Default for Broadcasting {
+    fn default() -> Broadcasting {
+        let broadcasting = Broadcasting { default: "discard", connections: Map.new() }
+        broadcasting.add_connection("reverb", .Reverb(Broadcasting.Reverb {}))
+        broadcasting.add_connection("log", .Log)
+        broadcasting.add_connection("discard", .Discard)
+        broadcasting
+    }
+}
+
+/// Adds a named connection, replacing any connection with the same name.
+pub fn Broadcasting.add_connection(mut broadcasting: Broadcasting, name: str, move connection: Broadcasting.Connection) {
+    broadcasting.connections.insert(name.clone(), connection)
+}
+
+/// The connection named `name`, or the default one for `""`.
+pub fn Broadcasting.connection(broadcasting: Broadcasting, name: str) -> Option<Broadcasting.Connection> {
+    broadcasting.connections.lookup(if name.is_empty() { broadcasting.default } else { name })
+}
+
+/// How a named broadcast connection delivers events.
+@derive(Eq, Show)
+pub enum Broadcasting.Connection {
+    /// Publishes events to a Reverb server.
+    Reverb(Broadcasting.Reverb)
+    /// Logs each event, and delivers nothing.
+    Log
+    /// Delivers nothing, and logs nothing.
+    Discard
+}
+
+/// The credentials and HTTP endpoint of a Reverb server.
+@derive(Eq, Section)
+pub struct Broadcasting.Reverb {
+    /// The application ID.
+    @Section(env: "REVERB_APP_ID")
+    pub app_id: str = ""
+    /// The application key that authenticates requests.
+    @Section(env: "REVERB_APP_KEY")
+    pub key: str = ""
+    /// The secret that signs requests.
+    @Section(env: "REVERB_APP_SECRET")
+    pub secret: str = ""
+    /// The server's HTTP or HTTPS origin, from `REVERB_SCHEME`, `REVERB_HOST` and `REVERB_PORT`.
+    pub endpoint: str = "http://localhost:8080"
+    /// How long each request to the server may take.
+    pub timeout: laravel.time.ExactDuration = laravel.time.ExactDuration.from_seconds(10)
+}
+
+/// Reads the connection from the environment, starting from its defaults.
+pub fn Broadcasting.Reverb.from_env(mut env: Env) -> Broadcasting.Reverb {
+    let reverb = Section.from_env<Broadcasting.Reverb>(mut env)
+    let host = env.get("REVERB_HOST") ?? "localhost"
+    // A host with a colon can only be an IPv6 address, which URLs put in brackets.
+    if host.contains(":") && !host.starts_with("[") { host = "[$host]" }
+    let port = env.get_u16("REVERB_PORT") ?? 8080
+    reverb.endpoint = "${env.get("REVERB_SCHEME") ?? "http"}://$host:$port"
+    reverb
+}
+
+/// Shows the connection without its credentials or endpoint.
+impl std.Show for Broadcasting.Reverb {
+    fn show(reverb: Broadcasting.Reverb, mut out: str) { out.push("Reverb { [redacted], timeout: ${reverb.timeout} }") }
+}
