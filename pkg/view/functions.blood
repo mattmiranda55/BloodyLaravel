@@ -1,0 +1,188 @@
+/// The functions that need nothing from the application: Jinja's own, `attributes` and `error`.
+namespace laravel.view
+
+/// How many numbers `range` makes at most.
+const MAX_RANGE: i64 = 100000
+
+priv fn is_language_function(name: str) -> bool {
+    is_one_of(name, ["range", "dict", "debug", "namespace", "attributes", "error"])
+}
+
+priv fn call_language_function(mut r: Render, name: str, args: Args) -> Option<Value> fails { TemplateError } {
+    match name {
+        "range" => .Some(number_range(args)?)
+        "dict" => .Some(.Map(given_map(args)?))
+        "debug" => .Some(.Str(debugged(r, args)))
+        "namespace" => {
+            r.namespaces.push(given_map(args)?)
+            .Some(.Object(.Namespace(r.namespaces.len() - 1)))
+        }
+        "attributes" => .Some(attributes_from(args)?)
+        "error" => .Some(error_message(r, args)?)
+        _ => .None
+    }
+}
+
+/// The map that `dict(..)` and `namespace(..)` are given: a map, keyword arguments or both.
+priv fn given_map(args: Args) -> Dict fails { TemplateError } {
+    if args.len() > 1 { fail TemplateError.new(.TooManyArguments, "") }
+    let values: Dict = Dict {}
+    match args.item(0) {
+        .Undefined => { if args.len() > 0 { fail TemplateError.new(.Undefined, "") } }
+        .Map(map) => { values = map.clone() }
+        other => fail TemplateError.invalid("expected object or keyword arguments, got ${other.kind()}")
+    }
+    values.extend(args.named.clone())
+    values
+}
+
+/// `range(stop)` or `range(start, stop, step)`.
+priv fn number_range(args: Args) -> Value fails { TemplateError } {
+    args.accept(3, [])?
+    let start: i64 = args.int(0)?
+    let stop: i64 = 0
+    if args.item(1) is .Undefined | .Null { stop = std.mem.replace(mut start, 0) } else { stop = args.int(1)? }
+    let step: i64 = if args.item(2) is .Undefined | .Null { 1 } else { args.int(2)? }
+    if step == 0 { fail TemplateError.invalid("cannot create range with step of 0") }
+    let numbers: Vec<Value> = []
+    let at: i64 = start
+    while if step > 0 { at < stop } else { at > stop } {
+        if numbers.len() >= MAX_RANGE.to_u64() { fail TemplateError.invalid("range has too many elements") }
+        numbers.push(.Int(at))
+        at = at.checked_add(step) ?? break
+    }
+    .List(move numbers)
+}
+
+/// What `debug()` shows: the values it's given, or every variable in scope.
+priv fn debugged(r: Render, args: Args) -> str {
+    if args.len() == 1 { return pretty(args.items[0]) }
+    if args.len() > 1 { return pretty(.List(args.items.clone())) }
+    let scope: Dict = r.root.clone()
+    for frame in r.frames {
+        if frame.barrier { scope = Dict {} }
+        if frame.enclosed is .Some(closure) { scope.extend(r.closures[closure].clone()) }
+        scope.extend(frame.locals.clone())
+    }
+    pretty(.Map(move scope))
+}
+
+/// The first message of `error("email")`, or of `error("email", form="login")`, or nothing.
+priv fn error_message(r: Render, args: Args) -> Value fails { TemplateError } {
+    args.accept(1, ["form"])?
+    let field: str = args.text(0)?
+    let form: Value = args.option("form")
+    let errors: Value = .Undefined
+    if form.is_undefined() || form is .Null {
+        if find_variable(r, "errors") is .Ok(found) { errors = found.to_owned() }
+    } else if find_variable(r, "form_errors") is .Ok(forms) {
+        errors = item_of(forms, form) ?? .Undefined
+    }
+    let messages: Value = item_of(errors, .Str(move field)) ?? .Undefined
+    if messages is .List(list) && list.len() > 0 { return list[0].clone() } else { .Null }
+}
+
+/// The attributes `attributes(..)` is given.
+priv fn attributes_from(args: Args) -> Value fails { TemplateError } {
+    args.accept(1, [])?
+    match args.item(0) {
+        .Undefined | .Silent | .Null => .Attributes(Attributes.new())
+        .Attributes(given) => .Attributes(given.clone())
+        given => {
+            let attributes: Attributes = Attributes.new()
+            insert_attributes(mut attributes, given)?
+            .Attributes(move attributes)
+        }
+    }
+}
+
+/// Calls `attributes(..).merge(..)` and its other methods.
+priv fn attributes_method(a: Attributes, method: str, args: Args) -> Value fails { TemplateError } {
+    match method {
+        "merge" => {
+            if args.len() > 1 { fail TemplateError.new(.TooManyArguments, "") }
+            let defaults: Attributes = Attributes.new()
+            if !(args.item(0) is .Undefined | .Silent | .Null) { insert_attributes(mut defaults, args.item(0))? }
+            for entry in args.named.entries { insert_attribute(mut defaults, "${entry.key}", entry.value)? }
+            .Attributes(a.merge(move defaults))
+        }
+        "only" => .Attributes(a.only(given_strings(args)?))
+        "except" => .Attributes(a.except(given_strings(args)?))
+        "has" => {
+            args.accept(1, [])?
+            .Bool(a.has(args.text(0)?))
+        }
+        "get" => {
+            args.accept(1, [])?
+            match a.get(args.text(0)?) {
+                .Some(.Text(text)) => .Str(text.clone())
+                .Some(.Html(markup)) => .Safe(markup.clone())
+                .Some(.Flag(on)) => .Bool(on)
+                .None => .Null
+            }
+        }
+        _ => fail TemplateError.new(.UnknownMethod, "plain object has no method named $method")
+    }
+}
+
+/// A function's arguments as one list of strings. Each is a string or a list of strings.
+priv fn given_strings(args: Args) -> Vec<str> fails { TemplateError } {
+    let strings: Vec<str> = []
+    for arg in args.items {
+        if arg.as_text() is .Some(text) {
+            strings.push(text.to_owned())
+            continue
+        }
+        for item in items_of(arg)? { strings.push("$item") }
+    }
+    strings
+}
+
+priv fn insert_attributes(mut attributes: Attributes, given: Value) fails { TemplateError } {
+    let .Map(map) = given else {
+        fail TemplateError.invalid("attributes are a map of names and values, not ${given.kind()}")
+    }
+    for entry in map.entries { insert_attribute(mut attributes, "${entry.key}", entry.value)? }
+}
+
+priv fn insert_attribute(mut attributes: Attributes, name: str, given: Value) fails { TemplateError } {
+    let value: AttributeValue = match given {
+        .Undefined | .Silent | .Null => .Flag(false)
+        .Bool(on) => .Flag(on)
+        .Safe(markup) => .Html(markup.clone())
+        .Str(_) | .Int(_) | .Float(_) | .Exact(_) => .Text("$given")
+        .List(_) | .Map(_) => {
+            if name != "class" {
+                fail TemplateError.invalid("the attribute `$name` is a ${given.kind()}: only `class` may be a list or map")
+            }
+            .Text(std.text.join(classes_of(given)?, " "))
+        }
+        _ => fail TemplateError.invalid("the attribute `$name` is a ${given.kind()}: only `class` may be a list or map")
+    }
+    try { attributes.insert(name, move value)? } catch { e => fail TemplateError.invalid(e.message) }
+}
+
+/// The classes of `["btn", {"active": on}]` or of a map of classes to conditions.
+priv fn classes_of(given: Value) -> Vec<str> fails { TemplateError } {
+    let classes: Vec<str> = []
+    if given is .Map(map) { push_classes(mut classes, map) }
+    if given is .List(items) {
+        for item in items {
+            match item {
+                .Map(map) => push_classes(mut classes, map)
+                .Undefined | .Silent | .Null | .Bool(false) => ()
+                .Str(_) | .Safe(_) | .Int(_) | .Float(_) | .Exact(_) => classes.push("$item")
+                _ => fail TemplateError.invalid(
+                    "a class is a string, or a map of classes to conditions, not a ${item.kind()}"
+                )
+            }
+        }
+    }
+    classes
+}
+
+priv fn push_classes(mut classes: Vec<str>, map: Dict) {
+    for entry in map.entries {
+        if entry.value.is_true() { classes.push("${entry.key}") }
+    }
+}

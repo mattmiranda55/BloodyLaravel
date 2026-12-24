@@ -18,47 +18,11 @@ impl std.Show for Html {
 }
 
 /// Escapes text for HTML content and quoted attributes.
-pub fn escape(text: str) -> str {
-    let out: str = std.text.with_capacity(text.len())
-    escape_into(mut out, text)
-    out
-}
+pub fn escape(text: str) -> str { laravel.html.escape(text) }
 
 /// Escapes text onto the end of some markup.
-pub fn escape_into(mut out: str, text: str) {
-    let start: u64 = 0
-    for i in 0..text.len() {
-        let entity: view str = match text.byte(i) {
-            '&' => "&amp;"
-            '<' => "&lt;"
-            '>' => "&gt;"
-            '"' => "&quot;"
-            '\'' => "&#039;"
-            _ => ""
-        }
-        if entity.len() == 0 { continue }
-        if start < i {
-            let plain: view str = text[start..i]
-            out.push(plain)
-        }
-        out.push(entity)
-        start = i + 1
-    }
-    if start < text.len() {
-        let rest: view str = text[start..]
-        out.push(rest)
-    }
-}
+pub fn escape_into(mut out: str, text: str) { laravel.html.escape_into(text, mut out) }
 
 /// Whether a name can be written as an attribute's name. Names can't be escaped, so one with a
 /// space or a quote could add attributes of its own.
-pub fn is_attribute_name(name: str) -> bool {
-    if name.len() == 0 { return false }
-    for c in name.chars() {
-        let control: bool = c < 32 || (c >= 127 && c < 160)
-        let quoting: bool = c == ' ' || c == '"' || c == '\'' || c == '>' || c == '/' || c == '='
-        let noncharacter: bool = (c >= 0xFDD0 && c <= 0xFDEF) || (c & 0xFFFE) == 0xFFFE
-        if control || quoting || noncharacter { return false }
-    }
-    true
-}
+pub fn is_attribute_name(name: str) -> bool { laravel.html.is_attribute_name(name) }

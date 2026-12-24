@@ -88,34 +88,12 @@ priv fn call_method(mut r: Render, holder: Value, method: str, args: Args) -> Va
         }
         if method == "changed" { return .Bool(loop_changed(mut r, info, args)) }
     }
+    if holder is .Attributes(attributes) { return attributes_method(attributes, method, args)? }
     if holder is .Map(_) | .Object(_) {
         let found: Value = attribute_of(r, holder, method)?
         if !found.is_undefined() { return call_value(mut r, found, args)? }
     }
     fail TemplateError.new(.UnknownMethod, "${holder.kind()} has no method named $method")
-}
-
-/// The functions that are part of the template language.
-priv fn is_language_function(name: str) -> bool {
-    is_one_of(name, ["range", "dict", "debug", "namespace"])
-}
-
-priv fn call_language_function(mut r: Render, name: str, args: Args) -> Option<Value> fails { TemplateError } {
-    match name {
-        "namespace" => {
-            if args.len() > 1 { fail TemplateError.new(.TooManyArguments, "") }
-            let values: Dict = args.named.clone()
-            if args.len() > 0 {
-                let .Map(map) = args.items[0] else {
-                    fail TemplateError.invalid("expected object or keyword arguments, got ${args.items[0].kind()}")
-                }
-                for entry in map.entries { values.insert(entry.key.clone(), entry.value.clone()) }
-            }
-            r.namespaces.push(move values)
-            .Some(.Object(.Namespace(r.namespaces.len() - 1)))
-        }
-        _ => .None
-    }
 }
 
 /// Makes a macro's value, with the names it can read from here.

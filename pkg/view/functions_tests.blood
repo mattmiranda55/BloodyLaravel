@@ -1,0 +1,94 @@
+namespace laravel.view
+
+/// Renders `page` of a few templates with JSON data, or gives the error.
+priv fn rendered_files(files: [(str, str)], data: str = "{}") -> str {
+    let pages: Dict = Dict.new()
+    for file in files { pages.set(file.0, .Str(file.1.clone())) }
+    rendered_pages(std.json.encode(Value.Map(move pages).to_json()), data)
+}
+
+test "ranges" {
+    assert rendered("{{ range(3) }}{{ range(1, 4) }}{{ range(0, 10, 4) }}{{ range(3, 0, -2) }}{{ range(3, 0) }}") == "[0, 1, 2][1, 2, 3][0, 4, 8][3, 1][]"
+    assert rendered("{{ range(100001) }}") == "invalid operation: range has too many elements (page.html:1)"
+    assert rendered("{{ range(1, 2, 0) }}") == "invalid operation: cannot create range with step of 0 (page.html:1)"
+    assert rendered("{{ range() }}") == "missing argument (page.html:1)"
+}
+
+test "maps, namespaces and debugging" {
+    assert rendered("{% autoescape false %}{{ dict(size='large', n=1) }}{{ dict({'a': 1}, b=2) }}{% endautoescape %}") == "{\"size\": \"large\", \"n\": 1}{\"a\": 1, \"b\": 2}"
+    assert rendered("{% set t = namespace(paid=0) %}{% for n in [1, 2] %}{% set t.paid = t.paid + n %}{% endfor %}{{ t.paid }}") == "3"
+    assert rendered("{% set b = 2 %}{{ debug() }}", "{\"a\": 1}") == "{\n    &quot;a&quot;: 1,\n    &quot;b&quot;: 2,\n}"
+    assert rendered("{{ debug([1]) }}") == "[\n    1,\n]"
+}
+
+const BUTTON: str = r#"{% macro button(variant="primary", attrs={}) -%}<button {{ attributes(attrs).merge(type="button", class=["btn", {"btn-primary": variant == "primary", "btn-ghost": variant == "ghost"}]) }}>{{ caller() }}</button>{%- endmacro %}"#
+
+test "safe attributes are markup that can't end the attribute" {
+    let source = r#"<a {{ attributes({"title": title, "data-html": html|safe, "data-attack": attack|safe}) }}></a>"#
+    let data = r#"{"title": "<b>", "html": "a&amp;b", "attack": "x\" onclick=\"alert(1)"}"#
+    assert rendered(source, data) == r#"<a title="&lt;b&gt;" data-html="a&amp;b" data-attack="x&quot; onclick=&quot;alert(1)"></a>"#
+}
+
+test "attributes pass through components and can be picked" {
+    let icon = r#"{% from "components.button" import button %}{% macro icon_button(icon, attrs={}) -%}{% set attrs = attributes(attrs).merge({"aria-label": icon}, class="icon-button") %}{% call button(attrs=attrs.except("id")) %}<i class="icon-{{ icon }}"></i>{% endcall %}<span {{ attrs.only(["id"]) }}></span>{%- endmacro %}"#
+    let page = r#"{% from "components.icon_button" import icon_button %}{{ icon_button("trash", attrs={"id": "delete", "class": "ml-2"}) }}|{% set attrs = attributes({"id": "a", "hidden": true}) %}{{ attrs.has("id") }} {{ attrs.has("class") }} {{ attrs.get("id") }} {{ attrs.get("hidden") }} [{{ attrs.get("title") }}]|{% if attributes() %}some{% else %}none{% endif %} [{{ attributes(none) }}] [{{ attributes({"class": ["a", none, {"b": false}]})|e }}]"#
+    let shown = rendered_files([("components.button", BUTTON), ("components.icon_button", icon), ("page", page)])
+    assert shown == r#"<button type="button" class="btn btn-primary icon-button ml-2" aria-label="trash"><i class="icon-trash"></i></button><span id="delete"></span>|true false a true []|none [] [class="a"]"#
+}
+
+test "attributes that can't be displayed are template errors" {
+    assert rendered(r#"<a {{ attributes({"x onclick": "1"}) }}>"#).contains("`x onclick` isn't a valid attribute name")
+    assert rendered(r#"<a {{ attributes({"title": ["a"]}) }}>"#).contains("the attribute `title` is a sequence: only `class` may be a list or map")
+    assert rendered(r#"<a {{ attributes("title") }}>"#).contains("attributes are a map of names and values, not string")
+    assert rendered(r#"<a {{ attributes({"class": [[1]]}) }}>"#).contains("a class is a string, or a map of classes to conditions, not a sequence")
+}
+
+test "the component attribute guide is accurate" {
+    let components = r#"{% macro button(variant="primary", attrs={}) -%}
+    <button {{ attributes(attrs).merge(type="button", class=["btn", {"btn-primary": variant == "primary", "btn-ghost": variant == "ghost"}]) }}>
+        {{ caller() }}
+    </button>
+{%- endmacro %}
+
+{% macro icon_button(icon, attrs={}) -%}
+    {% call button(attrs=attributes(attrs).merge({"aria-label": icon}, class="icon-button")) %}
+        <i class="icon-{{ icon }}"></i>
+    {% endcall %}
+{%- endmacro %}"#
+    let page = r#"{% from "components.button" import button, icon_button %}
+
+{% call button(variant="ghost", attrs={
+    "class": "mr-2",
+    "type": "submit",
+    "data-order": order.id,
+    "title": "Ship to " ~ order.customer,
+    "disabled": not order.can_ship,
+    "hidden": order.hidden,
+}) %}
+    Ship order
+{% endcall %}
+{{ icon_button("trash", attrs={"class": "ml-2"}) }}
+{% call button(attrs={
+    "title": "Tom &amp; Jerry"|safe,
+    "data-label": ("&times; " ~ label)|safe,
+    "data-unmarked": "&times; " ~ label|safe,
+}) %}
+    Close
+{% endcall %}"#
+    let data = r#"{"order": {"id": 42, "customer": "O'Brien & Sons", "can_ship": false}, "label": "Close"}"#
+    let shown = laravel.str.squish(rendered_files([("components.button", components), ("page", page)], data))
+    assert shown == r#"<button type="submit" class="btn btn-ghost mr-2" data-order="42" title="Ship to O&#039;Brien &amp; Sons" disabled> Ship order </button> <button type="button" class="btn btn-primary icon-button ml-2" aria-label="trash"> <i class="icon-trash"></i> </button> <button type="button" class="btn btn-primary" title="Tom &amp; Jerry" data-label="&times; Close" data-unmarked="&amp;times; Close"> Close </button>"#
+}
+
+test "error shows a field's first message or nothing" {
+    let source = "[{{ error('address.city') }}][{{ error('name') }}]{% if error('name') %}!{% endif %}[{{ error('email', form='login') }}][{{ error('email', form='register') }}]"
+    let data = r#"{"errors": {"address.city": ["Required.", "Too short."]}, "form_errors": {"login": {"email": ["Bad login."]}}}"#
+    assert rendered(source, data) == "[Required.][][Bad login.][]"
+    assert rendered(source) == "[][][][]"
+    assert rendered("{{ error('email', from='login') }}") == "too many arguments: unknown keyword argument `from` (page.html:1)"
+}
+
+test "view data may share a function's name" {
+    assert rendered("{{ error }}", r#"{"error": "Payment failed"}"#) == "Payment failed"
+    assert rendered("{{ error('email') }}", r#"{"error": "Payment failed"}"#) == "`error` is view data here, which hides the `error()` helper: rename the data (page.html:1)"
+}
