@@ -1,0 +1,134 @@
+/// A [[Decimal]] as text, in JSON, and in SQL parameters and rows.
+namespace laravel.numeric
+
+/// Writes plain digits, with an exponent only when there would be more than [[MAX_DECIMAL_DIGITS]].
+impl std.Show for Decimal {
+    fn show(value: Self, mut out: str) {
+        let digits = "${value.digits.abs()}"
+        if value.is_zero() {
+            out.push("0")
+            if value.scale > 0 && value.scale.to_u64() < MAX_DECIMAL_DIGITS {
+                out.push(".")
+                out.push(std.text.repeat("0", value.scale.to_u64()))
+            }
+            return
+        }
+        if value.digits.is_neg() { out.push("-") }
+        if value.scale <= 0 {
+            // The lowest i64 has no positive form, so it's negated as bits.
+            let zeros = value.scale.cast_unsigned().wrapping_neg()
+            if zeros > MAX_DECIMAL_DIGITS || digits.len() + zeros > MAX_DECIMAL_DIGITS {
+                return push_scientific(mut out, digits, value.scale)
+            }
+            out.push(digits)
+            out.push(std.text.repeat("0", zeros))
+            return
+        }
+        let scale = value.scale.to_u64()
+        if scale >= MAX_DECIMAL_DIGITS && scale >= digits.len() {
+            return push_scientific(mut out, digits, value.scale)
+        }
+        if scale >= digits.len() {
+            out.push("0.")
+            out.push(std.text.repeat("0", scale - digits.len()))
+            out.push(digits)
+            return
+        }
+        let point = digits.len() - scale
+        out.push(digits[0..point])
+        out.push(".")
+        out.push(digits[point..])
+    }
+}
+
+/// `1.5E-2000`.
+priv fn push_scientific(mut out: str, digits: str, scale: i64) {
+    out.push(digits[0..1])
+    if digits.len() > 1 {
+        out.push(".")
+        out.push(digits[1..])
+    }
+    let exponent = whole_digits(digits.len() - 1, scale)
+    out.push(if exponent.is_neg() { "E$exponent" } else { "E+$exponent" })
+}
+
+/// Writes a string, and reads a string or the exact digits of a number.
+impl std.Json for Decimal {
+    fn to_json(value: Self, mut out: [u8], mut at: u64) { std.json.put_str(mut out, mut at, "$value") }
+    fn from_json(bytes: [u8], mut at: u64) -> Decimal fails { std.json.Bad } {
+        std.Json.from_json_at<Decimal>(bytes, mut at, 0)?
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, _depth: u64) -> Decimal fails { std.json.Bad } {
+        let start = std.json.skip_ws(bytes, at)
+        at = start
+        let text = if start < bytes.len() && bytes[start] == '"' {
+            std.json.get_str(bytes, mut at)?
+        } else {
+            read_number(bytes, mut at)?
+        }
+        Decimal.parse(text) catch {
+            laravel.Error { .. } => fail std.json.Bad { at: start, field: .None, expected: "decimal", found: .Str }
+        }
+    }
+    fn absent() -> Decimal fails { std.json.Bad } {
+        fail std.json.Bad { at: 0, field: .None, expected: "decimal", found: .Missing }
+    }
+}
+
+/// The text of a JSON number.
+priv fn read_number(bytes: [u8], mut at: u64) -> str fails { std.json.Bad } {
+    let start = at
+    std.json.skip_value(bytes, mut at)?
+    if bytes[start] != '-' && (bytes[start] < '0' || bytes[start] > '9') {
+        fail std.json.Bad { at: start, field: .None, expected: "decimal", found: .Other }
+    }
+    std.bytes.to_str(bytes[start..at]) ?? ""
+}
+
+impl sql.ToVal for Decimal {
+    fn to_val(value: Decimal) -> sql.Val fails { sql.Error } { .Text("$value") }
+}
+
+/// Reads the text that SQLite and MySQL answer with, a number, and both forms of PostgreSQL's
+/// `numeric`.
+impl sql.FromVal for Decimal {
+    fn from_val(v: sql.Val) -> Decimal fails { sql.Error } {
+        match v {
+            .Text(text) => decoded(text)?
+            .Int(number) => Decimal.from_i64(number)
+            .Real(number) => decoded("$number")?
+            .Ext { tag, binary, bytes, .. } => {
+                if tag != PG_NUMERIC { fail sql.Error.Decode }
+                if binary { pg_binary(bytes)? } else { decoded(std.bytes.to_str(bytes) ?? "")? }
+            }
+            _ => fail sql.Error.Decode
+        }
+    }
+}
+
+priv const PG_NUMERIC: u32 = 1700
+
+/// The sign field of a negative `numeric`. Zero is positive, and the rest are NaN and infinities.
+priv const PG_NEGATIVE: u64 = 0x4000
+
+priv fn decoded(text: str) -> Decimal fails { sql.Error } {
+    Decimal.parse(text) catch { laravel.Error { .. } => fail sql.Error.Decode }
+}
+
+/// Reads groups of four digits: how many, the first one's power of 10000, the sign, the digits after
+/// the point, then the groups.
+priv fn pg_binary(bytes: [u8]) -> Decimal fails { sql.Error } {
+    if bytes.len() < 8 { fail sql.Error.Decode }
+    let count = pg_u16(bytes, 0)
+    let first = pg_u16(bytes, 2).to_i64()
+    let weight = if first >= 32768 { first - 65536 } else { first }
+    let sign = pg_u16(bytes, 4)
+    if bytes.len() != 8 + count * 2 || (sign != 0 && sign != PG_NEGATIVE) { fail sql.Error.Decode }
+    let digits = std.bigint.BigInt.zero()
+    let group = std.bigint.BigInt.from_u64(10000)
+    for i in 0..count { digits = digits.mul(group).add(std.bigint.BigInt.from_u64(pg_u16(bytes, 8 + i * 2))) }
+    let value = Decimal { digits, scale: (count.to_i64() - 1 - weight) * 4 }.with_scale(pg_u16(bytes, 6).to_i64())
+    if sign == PG_NEGATIVE { value.neg() } else { value }
+}
+
+priv fn pg_u16(bytes: [u8], at: u64) -> u64 { bytes[at].to_u64() << 8 | bytes[at + 1].to_u64() }

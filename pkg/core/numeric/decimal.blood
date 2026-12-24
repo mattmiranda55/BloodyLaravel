@@ -1,0 +1,264 @@
+/// Exact decimals for money, rates, and other values that binary floats would round.
+namespace laravel.numeric
+
+/// The largest exponent, in either direction, that [[Decimal.parse]] accepts.
+pub const MAX_DECIMAL_EXPONENT: i64 = 1000
+
+/// The most digits before the exponent that [[Decimal.parse]] accepts.
+pub const MAX_DECIMAL_DIGITS: u64 = 1024
+
+/// The digits that [[Decimal.div]] gives a result that doesn't end.
+priv const DIVISION_DIGITS: u64 = 100
+
+/// An exact decimal of any precision.
+///
+/// It's read from a decimal string or a JSON number, and written as a string so that clients keep
+/// its precision. Parse one from text rather than converting a float.
+///
+/// ```
+/// let amount = laravel.numeric.Decimal.parse("19.99")?
+/// let fee = laravel.numeric.Decimal.parse("0.01")?
+/// assert "${amount.add(fee)}" == "20.00"
+/// ```
+pub struct Decimal {
+    /// The digits without a decimal point.
+    priv digits: std.bigint.BigInt
+    /// How many of the digits are after the point. Below zero, zeros follow them.
+    priv scale: i64
+}
+
+/// The decimal `digits` / 10^`scale`: `Decimal.new(1999, 2)` is 19.99.
+pub fn Decimal.new(digits: i64, scale: i64 = 0) -> Decimal {
+    Decimal { digits: std.bigint.BigInt.from_i64(digits), scale }
+}
+
+pub fn Decimal.from_i64(value: i64) -> Decimal { Decimal.new(value) }
+
+pub fn Decimal.from_u64(value: u64) -> Decimal { Decimal { digits: std.bigint.BigInt.from_u64(value), scale: 0 } }
+
+/// The exact value of a float, which is rarely the number someone typed: 0.1 has 55 digits. It
+/// fails for infinity and NaN.
+pub fn Decimal.from_f64(value: f64) -> Decimal fails { laravel.Error } {
+    if !value.is_finite() { fail laravel.Error.new(422, "decimal must be finite") }
+    let bits = value.to_bits()
+    let exponent = (bits >> 52 & 0x7FF).to_i64()
+    let fraction = bits & 0xF_FFFF_FFFF_FFFF
+    // A float is a whole number times a power of two.
+    let whole = if exponent == 0 { fraction } else { fraction | 1 << 52 }
+    if whole == 0 { return Decimal.default() }
+    let power = larger(exponent, 1) - 1075
+    while whole & 1 == 0 {
+        whole = whole >> 1
+        power += 1
+    }
+    let digits = std.bigint.BigInt.from_u64(whole)
+    let positive = if power >= 0 {
+        Decimal { digits: digits.shl(power.to_u64()), scale: 0 }
+    } else {
+        Decimal { digits: digits.mul(std.bigint.BigInt.from_u64(5).pow((-power).to_u32())), scale: -power }
+    }
+    if bits >> 63 == 1 { positive.neg() } else { positive }
+}
+
+/// Reads an optional sign, digits with at most one point, and an optional exponent. It fails with a
+/// 422 for anything else, for more than [[MAX_DECIMAL_DIGITS]] digits, and for an exponent beyond
+/// [[MAX_DECIMAL_EXPONENT]].
+pub fn Decimal.parse(text: str) -> Decimal fails { laravel.Error } {
+    let negative = text.starts_with("-")
+    let at: u64 = if negative || text.starts_with("+") { 1 } else { 0 }
+    let digits = ""
+    let scale: i64 = 0
+    let has_point = false
+    while at < text.len() {
+        let b = text.byte(at)
+        if b == '.' && !has_point {
+            has_point = true
+        } else if b >= '0' && b <= '9' {
+            digits.push(text[at..at + 1])
+            if has_point { scale += 1 }
+        } else {
+            break
+        }
+        at += 1
+    }
+    if digits.is_empty() { fail invalid("invalid decimal") }
+    let exponent: i64 = if at < text.len() { read_exponent(text[at..])? } else { 0 }
+    if digits.len() > MAX_DECIMAL_DIGITS { fail invalid("decimal exceeds maximum digit count") }
+
+    let whole = std.bigint.BigInt.parse(digits) catch { _ => fail invalid("invalid decimal") }
+    Decimal { digits: if negative { whole.neg() } else { whole }, scale: scale - exponent }
+}
+
+/// Reads `e5`, `E+5` or `e-5`.
+priv fn read_exponent(text: str) -> i64 fails { laravel.Error } {
+    if text.byte(0) != 'e' && text.byte(0) != 'E' { fail invalid("invalid decimal") }
+    let negative = text[1..].starts_with("-")
+    let digits = if negative || text[1..].starts_with("+") { text[2..] } else { text[1..] }
+    if digits.is_empty() { fail invalid("invalid decimal") }
+    let value: i64 = 0
+    for i in 0..digits.len() {
+        let b = digits.byte(i)
+        if b < '0' || b > '9' { fail invalid("invalid decimal") }
+        // Once it's out of range it stays there, so the number can't overflow.
+        if value <= MAX_DECIMAL_EXPONENT { value = value * 10 + (b - '0').to_i64() }
+    }
+    if value > MAX_DECIMAL_EXPONENT { fail invalid("decimal exponent out of range") }
+    if negative { -value } else { value }
+}
+
+priv fn invalid(message: str) -> laravel.Error { laravel.Error.new(422, message) }
+
+pub fn Decimal.add(a: Decimal, b: Decimal) -> Decimal {
+    let scale = larger(a.scale, b.scale)
+    Decimal { digits: digits_at(a, scale).add(digits_at(b, scale)), scale }
+}
+
+pub fn Decimal.sub(a: Decimal, b: Decimal) -> Decimal { a.add(b.neg()) }
+
+pub fn Decimal.mul(a: Decimal, b: Decimal) -> Decimal {
+    Decimal { digits: a.digits.mul(b.digits), scale: a.scale + b.scale }
+}
+
+/// The quotient, exact when it ends and rounded to 100 digits when it doesn't. It fails when `b` is
+/// zero.
+pub fn Decimal.div(a: Decimal, b: Decimal) -> Decimal fails { laravel.Error } {
+    if b.is_zero() { fail laravel.Error.msg("division by zero") }
+    if a.is_zero() { return Decimal.default() }
+    let ten = std.bigint.BigInt.from_u64(10)
+    let divisor = b.digits.abs()
+    let left = a.digits.abs()
+    let scale = a.scale - b.scale
+    while left < divisor {
+        left = left.mul(ten)
+        scale += 1
+    }
+    let (quotient, rest) = left.div_rem(divisor) ?? (left.clone(), std.bigint.BigInt.zero())
+    let count = digit_count(quotient)
+    while !rest.is_zero() && count < DIVISION_DIGITS {
+        let (digit, next) = rest.mul(ten).div_rem(divisor) ?? (ten.clone(), std.bigint.BigInt.zero())
+        quotient = quotient.mul(ten).add(digit)
+        rest = next
+        count += 1
+        scale += 1
+    }
+    if !rest.is_zero() && rest.add(rest) >= divisor { quotient = quotient.add(std.bigint.BigInt.one()) }
+    let negative = a.digits.is_neg() != b.digits.is_neg()
+    Decimal { digits: if negative { quotient.neg() } else { quotient }, scale }
+}
+
+pub fn Decimal.neg(value: Decimal) -> Decimal { Decimal { digits: value.digits.neg(), scale: value.scale } }
+
+pub fn Decimal.abs(value: Decimal) -> Decimal { Decimal { digits: value.digits.abs(), scale: value.scale } }
+
+/// The sum of `values`, or 0 when there are none.
+pub fn Decimal.sum(values: [Decimal]) -> Decimal {
+    let total = Decimal.default()
+    for value in values { total = total.add(value) }
+    total
+}
+
+/// The decimal rounded to `places` after the point, with halves away from zero: 2.5 becomes 3, and
+/// -2.5 becomes -3. Below zero, it rounds to tens, hundreds and so on.
+pub fn Decimal.round(value: Decimal, places: i64) -> Decimal {
+    if places >= value.scale { return value.with_scale(places) }
+    let unit = power_of_ten((value.scale - places).to_u64())
+    let half = value.digits.abs().add(value.digits.abs()).add(unit)
+    let rounded = half.div(unit.add(unit)) ?? std.bigint.BigInt.zero()
+    Decimal { digits: if value.digits.is_neg() { rounded.neg() } else { rounded }, scale: places }
+}
+
+/// The decimal with `scale` digits after the point. It drops the digits that don't fit.
+pub fn Decimal.with_scale(value: Decimal, scale: i64) -> Decimal { Decimal { digits: digits_at(value, scale), scale } }
+
+/// The decimal without zeros at its end.
+pub fn Decimal.normalized(value: Decimal) -> Decimal {
+    let (digits, scale) = significant(value)
+    if value.is_zero() { return Decimal.default() }
+    Decimal { digits: std.bigint.BigInt.parse(digits) ?? value.digits.clone(), scale }
+}
+
+pub fn Decimal.is_zero(value: Decimal) -> bool { value.digits.is_zero() }
+
+pub fn Decimal.is_negative(value: Decimal) -> bool { value.digits.is_neg() }
+
+/// Whether there's nothing but zeros after the point.
+pub fn Decimal.is_integer(value: Decimal) -> bool {
+    let (_, scale) = significant(value)
+    value.is_zero() || scale <= 0
+}
+
+/// How many digits are after the point.
+pub fn Decimal.fractional_digit_count(value: Decimal) -> i64 { value.scale }
+
+/// The whole part, or `.None` when it doesn't fit.
+pub fn Decimal.to_i64(value: Decimal) -> Option<i64> {
+    // 19 digits is the most an i64 has, so don't write out a longer number.
+    let size = whole_digits(digit_count(value.digits), value.scale)
+    if !value.is_zero() && size > std.bigint.BigInt.from_u64(19) { return .None }
+    (try digits_at(value, 0).to_i64_checked()).ok()
+}
+
+/// The nearest float, or `.None` when it's too large for one.
+pub fn Decimal.to_f64(value: Decimal) -> Option<f64> {
+    let float = std.num.parse_f64("${value.digits}e${-value.scale}") ?? std.f64.INFINITY
+    if float.is_finite() { .Some(float) } else { .None }
+}
+
+/// The digits when `scale` of them are after the point, without the ones that don't fit.
+priv fn digits_at(value: Decimal, scale: i64) -> std.bigint.BigInt {
+    if scale == value.scale || value.is_zero() { return value.digits.clone() }
+    if scale > value.scale { return value.digits.mul(power_of_ten((scale - value.scale).to_u64())) }
+    let dropped = (value.scale - scale).to_u64()
+    if dropped >= digit_count(value.digits) { return std.bigint.BigInt.zero() }
+    value.digits.div(power_of_ten(dropped)) ?? std.bigint.BigInt.zero()
+}
+
+priv fn power_of_ten(exponent: u64) -> std.bigint.BigInt { std.bigint.BigInt.from_u64(10).pow(exponent.to_u32()) }
+
+/// How many of `count` digits are before the point. Below zero, zeros come after the point first. An
+/// extreme scale would overflow an i64 here.
+priv fn whole_digits(count: u64, scale: i64) -> std.bigint.BigInt {
+    std.bigint.BigInt.from_u64(count).sub(std.bigint.BigInt.from_i64(scale))
+}
+
+priv fn larger(a: i64, b: i64) -> i64 { if a > b { a } else { b } }
+
+priv fn digit_count(digits: std.bigint.BigInt) -> u64 { "${digits.abs()}".len() }
+
+/// The digits without zeros at their end, and the scale that goes with them. Zero is `0` and 0.
+priv fn significant(value: Decimal) -> (str, i64) {
+    if value.is_zero() { return ("0", 0) }
+    let digits = "${value.digits}"
+    let end = digits.len()
+    while digits.byte(end - 1) == '0' { end -= 1 }
+    (digits[0..end].clone(), value.scale - (digits.len() - end).to_i64())
+}
+
+impl std.Default for Decimal {
+    fn default() -> Self { Decimal { digits: std.bigint.BigInt.zero(), scale: 0 } }
+}
+
+impl std.Eq for Decimal {
+    fn eq(a: Self, b: Self) -> bool { significant(a) == significant(b) }
+}
+
+impl std.Ord for Decimal {
+    fn cmp(a: Self, b: Self) -> Ordering {
+        if a.digits.is_neg() != b.digits.is_neg() || a.is_zero() || b.is_zero() { return a.digits.cmp(b.digits) }
+        // The position of the first digit decides most comparisons without writing out zeros.
+        let a_size = whole_digits(digit_count(a.digits), a.scale)
+        let b_size = whole_digits(digit_count(b.digits), b.scale)
+        if a_size != b_size { return if a.digits.is_neg() { b_size.cmp(a_size) } else { a_size.cmp(b_size) } }
+        let scale = larger(a.scale, b.scale)
+        digits_at(a, scale).cmp(digits_at(b, scale))
+    }
+    fn unordered(_value: Self) -> bool { false }
+}
+
+/// Equal decimals have the same hash, whatever zeros they end with.
+impl std.Hash for Decimal {
+    fn hash(value: Self) -> u64 {
+        let (digits, scale) = significant(value)
+        std.Hash.hash("${digits}e$scale")
+    }
+}

@@ -1,0 +1,199 @@
+namespace laravel.numeric
+
+priv fn dec(text: str) -> Decimal fails { laravel.Error } { Decimal.parse(text)? }
+
+test "arithmetic is exact" {
+    assert "${dec("19.99")?.add(dec("0.01")?)}" == "20.00"
+    assert "${dec("0.1")?.add(dec("0.2")?)}" == "0.3"
+    assert "${dec("1")?.sub(dec("0.001")?)}" == "0.999"
+    assert "${dec("19.99")?.mul(dec("3")?)}" == "59.97"
+    assert "${dec("-1.5")?.mul(dec("1.5")?)}" == "-2.25"
+    assert "${Decimal.sum([dec("1.10")?, dec("2.2")?, dec("-0.3")?])}" == "3.00"
+    assert "${Decimal.sum([])}" == "0"
+}
+
+test "division ends or rounds to a hundred digits" {
+    assert "${dec("1")?.div(dec("8")?)?}" == "0.125"
+    assert "${dec("-10")?.div(dec("4")?)?}" == "-2.5"
+    assert "${dec("10")?.div(dec("2")?)?}" == "5"
+    assert "${dec("1")?.div(dec("3")?)?}" == "0.${std.text.repeat("3", 100)}"
+    assert "${dec("2")?.div(dec("3")?)?}" == "0.${std.text.repeat("6", 99)}7"
+    assert dec("0")?.div(dec("3")?)?.is_zero()
+    assert (try dec("1")?.div(dec("0.00")?)).is_err()
+}
+
+test "round rounds halves away from zero" {
+    let cases: Vec<(str, i64, str)> = [
+        ("2.5", 0, "3")
+        ("-2.5", 0, "-3")
+        ("3.5", 0, "4")
+        ("1.005", 2, "1.01")
+        ("1.004", 2, "1.00")
+        ("19.995", 2, "20.00")
+        ("1.5", 3, "1.500")
+        ("1250", -2, "1300")
+        ("0.04", 0, "0")
+    ]
+    for (value, places, expected) in cases { assert "${dec(value)?.round(places)}" == expected }
+}
+
+test "equal decimals hash the same" {
+    let ten = dec("10")?
+    for text in ["10.000", "1e1", "0.1e2"] {
+        assert dec(text)? == ten
+        assert std.Hash.hash(dec(text)?) == std.Hash.hash(ten)
+    }
+    for text in ["-0.000", "0e500"] {
+        assert dec(text)? == dec("0")?
+        assert std.Hash.hash(dec(text)?) == std.Hash.hash(dec("0")?)
+    }
+    let extreme = Decimal.new(1, -std.i64.MAX)
+    assert std.Hash.hash(extreme) != std.Hash.hash(Decimal.new(1, std.i64.MAX))
+    assert extreme != Decimal.new(1, std.i64.MAX)
+}
+
+test "decimals sort by value" {
+    let sorted = ["-1e1000", "-10", "-9.99", "-0.5", "0", "1e-1000", "0.5", "0.51", "9.999", "10", "1e1000"]
+    for i in 1..sorted.len() {
+        assert dec(sorted[i - 1])? < dec(sorted[i])?
+        assert !(dec(sorted[i])? < dec(sorted[i - 1])?)
+    }
+    assert dec("1.20")?.cmp(dec("1.2")?) == .Equal
+}
+
+test "json numbers decode to the decimal they spell" {
+    let cases: Vec<(str, str)> = [
+        ("19.99", "19.99")
+        ("0.1", "0.1")
+        ("-1234.5678", "-1234.5678")
+        ("1e-7", "0.0000001")
+        ("5e-324", "5e-324")
+        ("1.7976931348623157e308", "1.7976931348623157e308")
+        ("\"0.10\"", "0.10")
+        ("12345678901234567890.123456789", "12345678901234567890.123456789")
+    ]
+    for (json, expected) in cases { assert std.json.decode<Decimal>(json)? == dec(expected)? }
+    for json in ["true", "null", "[1]", "01", "1.", "\"\"", "\"1_000\""] {
+        assert (try std.json.decode<Decimal>(json)).is_err()
+    }
+}
+
+test "decimals show plain digits instead of an exponent" {
+    let cases: Vec<(str, str)> = [
+        ("0.0000001", "0.0000001")
+        ("0.0000001000", "0.0000001000")
+        ("-5e-7", "-0.0000005")
+        ("1e20", "100000000000000000000")
+        ("0e500", "0")
+        ("-0.000", "0.000")
+        ("19.99", "19.99")
+        ("0.00", "0.00")
+        ("-0.00", "0.00")
+        ("+0.00", "0.00")
+        (".00", "0.00")
+        ("0", "0")
+        ("-0", "0")
+        ("0e-3", "0.000")
+        ("+.5", "0.5")
+        ("5.", "5")
+        ("0.000000000000000000000000000000", "0.000000000000000000000000000000")
+    ]
+    for (text, plain) in cases {
+        let value = dec(text)?
+        assert "$value" == plain
+        assert std.json.encode(value) == "\"$plain\""
+        assert dec(plain)? == value
+    }
+}
+
+test "digits that wouldn't parse back keep the exponent" {
+    for text in ["1e-1000", "1e1000", "-1.5e-999"] {
+        let value = dec(text)?
+        let plain = "$value"
+        assert !plain.contains("E")
+        assert dec(plain)? == value
+    }
+    let long = dec("1.${std.text.repeat("1", 100)}e-1000")?
+    assert "$long" == "1.${std.text.repeat("1", 100)}E-1000"
+    assert dec("$long")? == long
+    assert "${Decimal.new(1, std.i64.MAX)}" == "1E-9223372036854775807"
+    assert "${Decimal.new(1, std.i64.MIN)}" == "1E+9223372036854775808"
+    assert "${Decimal.new(0, 5000)}" == "0"
+}
+
+test "zero keeps its scale" {
+    let price = dec("3.00")?
+    assert "${price.sub(price)}" == "0.00"
+    assert "${price.mul(Decimal.from_i64(0))}" == "0.00"
+    assert "${Decimal.default()}" == "0"
+    assert "${Decimal.from_i64(0).with_scale(2)}" == "0.00"
+    assert "${dec("0.004")?.round(2)}" == "0.00"
+}
+
+test "strict grammar rejects malformed and unbounded text" {
+    for text in ["0", "19.99", "-0.5", "+.5", "5.", "1e309", "10e308", "1e1000", "1e-1000", "1E+5"] {
+        assert (try dec(text)).is_ok()
+    }
+    let invalid: Vec<str> = [
+        ""
+        " "
+        " 1"
+        "1 "
+        "."
+        ".+5"
+        ".-5"
+        "1_000"
+        "1.0_0"
+        "1.2.3"
+        "1e1_0"
+        "1e"
+        "1e+"
+        "e5"
+        "1e1001"
+        "1e-1001"
+        "1e9223372036854775807"
+        "1e9223372036854775808"
+        "1e-9223372036854775808"
+        std.text.repeat("9", 1025)
+    ]
+    for text in invalid {
+        assert (try dec(text)).is_err()
+        assert (try std.json.decode<Decimal>(std.json.encode(text))).is_err()
+    }
+    assert (try dec("1e1001")) is .Err(e) && e.message == "decimal exponent out of range"
+}
+
+test "conversions keep or drop digits" {
+    assert dec("12.99")?.to_i64() == .Some(12)
+    assert dec("-12.99")?.to_i64() == .Some(-12)
+    assert dec("9223372036854775807.9")?.to_i64() == .Some(std.i64.MAX)
+    assert dec("9223372036854775808")?.to_i64() == .None
+    assert dec("1e1000")?.to_i64() == .None
+    assert dec("0.1")?.to_f64() == .Some(0.1)
+    assert dec("1e309")?.to_f64() == .None
+    assert Decimal.from_f64(0.5)? == dec("0.5")?
+    assert Decimal.from_f64(-3.0)? == dec("-3")?
+    assert "${Decimal.from_f64(0.1)?}" == "0.1000000000000000055511151231257827021181583404541015625"
+    assert (try Decimal.from_f64(std.f64.NAN)).is_err()
+    assert "${Decimal.from_u64(18446744073709551615)}" == "18446744073709551615"
+    assert "${dec("12.500")?.normalized()}" == "12.5"
+    assert "${dec("-100")?.normalized()}" == "-100"
+    assert "${dec("12.999")?.with_scale(1)}" == "12.9"
+    assert dec("12.00")?.is_integer() && !dec("12.01")?.is_integer()
+    assert dec("12.00")?.fractional_digit_count() == 2
+    assert "${dec("-1.5")?.abs()}" == "1.5"
+}
+
+test "decimals read from every database" {
+    assert sql.FromVal.from_val<Decimal>(sql.ToVal.to_val(dec("19.90")?)?)? == dec("19.9")?
+    assert sql.FromVal.from_val<Decimal>(sql.Val.Int(3))? == dec("3")?
+    assert sql.FromVal.from_val<Decimal>(sql.Val.Real(19.99))? == dec("19.99")?
+    // -12345.6700 has the groups 1, 2345 and 6700, and four digits after the point.
+    let bytes: [u8; 14] = [0, 3, 0, 1, 0x40, 0, 0, 4, 0, 1, 9, 41, 26, 44]
+    assert "${pg_binary(bytes)?}" == "-12345.6700"
+    // 0.0005 has one group, a place after the point.
+    let small: [u8; 10] = [0, 1, 0xFF, 0xFF, 0, 0, 0, 4, 0, 5]
+    assert "${pg_binary(small)?}" == "0.0005"
+    let nan: [u8; 8] = [0, 0, 0, 0, 0xC0, 0, 0, 0]
+    assert (try pg_binary(nan)).is_err()
+}
