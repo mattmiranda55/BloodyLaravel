@@ -1,0 +1,112 @@
+namespace laravel.logging
+
+priv const TIME: str = "2026-11-25T15:02:58.476885Z"
+
+priv fn line_at(level: std.log.Level, target: str, message: str) -> Line {
+    Line { level, target: target.clone(), message: message.clone() }
+}
+
+priv fn context_values() -> Map<str, std.json.Value> {
+    let values = Map.new<str, std.json.Value>()
+    values.insert("user_id", std.json.Value.from_u64(42))
+    values.insert("tenant", .Str { value: "acme\nINFO forged" })
+    values.insert("odd key", .Bool { value: true })
+    values
+}
+
+test "text lines carry the context's values after their fields" {
+    let charged = Line {
+        fields: [("cents", std.json.Value.from_u64(500))], context: context_values(),
+        ..line_at(.Info, "app::orders", "charged")
+    }
+    assert text_line(charged, TIME, false) ==
+        "$TIME  INFO app::orders: charged cents=500 user_id=42 tenant=\"acme\\nINFO forged\" \"odd key\"=true"
+    assert text_line(line_at(.Warn, "app", "before"), TIME, false) == "$TIME  WARN app: before"
+    assert text_line(charged, TIME, true).contains("\x1b[3muser_id\x1b[0m\x1b[2m=\x1b[0m42")
+}
+
+test "text lines start with their work" {
+    let declined = Line {
+        work: [Work.request(.Some("req-1"), "GET", "/orders/7", .Some("/orders/{order}")), Work.new("charge").with("cents", 500u64)],
+        context: context_values(),
+        ..line_at(.Warn, "app", "the card was declined")
+    }
+    assert text_line(declined, TIME, false).starts_with(
+        "$TIME  WARN request{id=\"req-1\" method=\"GET\" path=\"/orders/7\" route=\"/orders/{order}\"}:charge{cents=500}: app: the card was declined user_id=42")
+}
+
+test "a message can't forge a line or move the cursor" {
+    assert text_line(line_at(.Info, "app", "a\nERROR b\x1b[2J é"), TIME, false) == "$TIME  INFO app: a\\nERROR b\\x1b[2J é"
+}
+
+test "json lines carry the work, fields and context as objects" {
+    let shipped = Line {
+        fields: [("order.id", std.json.Value.from_u64(42))],
+        work: [Work.request(.Some("4bf9"), "POST", "/orders/42/ship", .Some("/orders/{order}/ship"))],
+        context: context_values(),
+        ..line_at(.Info, "app::orders", "Order shipped")
+    }
+    assert json_line(shipped, TIME) ==
+        "{\"time\":\"$TIME\",\"level\":\"info\",\"message\":\"Order shipped\",\"target\":\"app::orders\",\"request\":{\"id\":\"4bf9\",\"method\":\"POST\",\"path\":\"/orders/42/ship\",\"route\":\"/orders/{order}/ship\"},\"fields\":{\"order.id\":42},\"context\":{\"user_id\":42,\"tenant\":\"acme\\nINFO forged\",\"odd key\":true}}"
+    assert json_line(line_at(.Warn, "app", "slow"), TIME) ==
+        "{\"time\":\"$TIME\",\"level\":\"warning\",\"message\":\"slow\",\"target\":\"app\"}"
+}
+
+priv fn json_work(work: Vec<Work>) -> str {
+    let line = json_line(Line { work: work.clone(), ..line_at(.Info, "app", "x") }, TIME)
+    let start = "{\"time\":\"$TIME\",\"level\":\"info\",\"message\":\"x\",\"target\":\"app\",".len()
+    line[start..line.len() - 1].clone()
+}
+
+test "json lines name each kind of work" {
+    assert json_work([Work.tick("flush-view-counts")]) == "\"tick\":{\"name\":\"flush-view-counts\"}"
+    assert json_work([Work.command("schedule:run"), Work.scheduled_task("prune")]) ==
+        "\"command\":{\"name\":\"schedule:run\"},\"scheduled_task\":{\"name\":\"prune\"}"
+    assert json_work([Work.job("job-1", "podcasts.process", "redis", "podcasts", 2)]) ==
+        "\"job\":{\"name\":\"podcasts.process\",\"id\":\"job-1\",\"connection\":\"redis\",\"queue\":\"podcasts\",\"attempt\":2}"
+    assert json_work([Work.workflow("run-1", "orders.fulfil"), Work.step("charge", 2)]) ==
+        "\"workflow\":{\"name\":\"orders.fulfil\",\"run\":\"run-1\",\"step\":\"charge\",\"attempt\":2}"
+}
+
+test "the application's own work stays apart from the framework's" {
+    let work: Vec<Work> = [Work.request(.None, "GET", "/orders", .None, .Some("cloud-42")), Work.new("request").with("upstream", "stripe"), Work.new("charge")]
+    assert json_work(work) ==
+        "\"request\":{\"cloud_request_id\":\"cloud-42\",\"method\":\"GET\",\"path\":\"/orders\"},\"spans\":{\"request\":{\"upstream\":\"stripe\"},\"charge\":{}}"
+}
+
+test "json lines carry a trace that the caller gives" {
+    let trace = std.log.parse_traceparent("00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01")
+    assert json_line(Line { trace, ..line_at(.Info, "app", "x") }, TIME)
+        .contains("\"trace_id\":\"4bf92f3577b34da6a3ce929d0e0e4736\",\"span_id\":\"00f067aa0ba902b7\"")
+}
+
+priv fn finished(method: str, path: str, status: u64) -> Line {
+    Line {
+        fields: [("status", std.json.Value.from_u64(status)), ("duration_ms", std.json.Value.from_f64(0.5))],
+        ..line_at(.Info, "laravel::request", "$method $path $status 0.5ms")
+    }
+}
+
+test "finished requests have a short form" {
+    assert request_line(finished("GET", "/users/7", 200), false) == .Some("GET     200  /users/7  0.5ms")
+    assert request_line(finished("OPTIONS", "/a b", 404), false) == .Some("OPTIONS 404  /a b  0.5ms")
+    assert request_line(finished("GET", "/", 500), true) ==
+        .Some("\x1b[38;5;117mGET    \x1b[0m \x1b[38;5;204m500\x1b[0m  /  \x1b[38;5;243m0.5ms\x1b[0m")
+    assert request_line(Line { level: .Warn, ..finished("GET", "/", 200) }, false) == .None
+    assert request_line(line_at(.Info, "laravel::request", "GET / 200 1ms"), false) == .None
+    assert request_line(Line { target: "app", ..finished("GET", "/", 200) }, false) == .None
+}
+
+priv fn allowed(filter: str, level: std.log.Level, target: str) -> bool fails { laravel.config.Unreadable } {
+    allows(levels_of(laravel.config.Logging.Level.parse(filter)?), level, target)
+}
+
+test "filters choose the level of the longest matching target" {
+    assert allowed("info", .Info, "app")? && !allowed("info", .Debug, "app")?
+    assert allowed("info,laravel::cache=debug", .Debug, "laravel::cache")?
+    assert !allowed("info,laravel::cache=debug", .Debug, "laravel::queue")?
+    assert !allowed("debug,laravel=warn", .Info, "laravel::queue")?
+    assert allowed("laravel=warn,laravel::queue=trace", .Trace, "laravel::queue")?
+    assert !allowed("off", .Error, "app")? && !allowed("info,app=off", .Error, "app::x")?
+    assert !allowed("app=debug", .Error, "other")? && allowed("WARNING", .Warn, "app")?
+}

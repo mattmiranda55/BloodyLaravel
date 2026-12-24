@@ -1,0 +1,99 @@
+/// The logger: `std.Log`, with the work and the context that each line belongs to.
+///
+/// Log with Blood's own functions, such as `std.Log.info("Post published", [.Uint("post.id", 42)])`.
+/// [[Logger.Channels]] writes the lines, and [[Logger.In]] tags those of one request, command or
+/// job.
+namespace laravel.logging
+
+/// One log line, before a channel formats it.
+@derive(Eq, Show)
+pub struct Line {
+    pub level: std.log.Level
+    /// The part of the application that logged it, such as `laravel::cache`.
+    pub target: str
+    pub message: str
+    pub fields: Vec<(str, std.json.Value)> = []
+    /// The work it belongs to, outermost first.
+    pub work: Vec<Work> = []
+    /// The values from `laravel.context.add`.
+    pub context: Map<str, std.json.Value> = Map.new<str, std.json.Value>()
+    /// The trace it belongs to, when the caller gave one.
+    pub trace: Option<std.log.SpanContext> = .None
+    /// The console showed it already, so `stderr` and `stdout` leave it out of their text.
+    pub printed: bool = false
+}
+
+/// Takes each line to its channels.
+///
+/// To send lines elsewhere too, such as to an error tracker, wrap a layer:
+/// `pub layer Logger.Tracker: Logger needs { Logger, .. } { .. }`.
+pub shareable service Logger {
+    fn wants(level: std.log.Level, target: str) -> bool
+    fn write(line: Line)
+}
+
+/// The target of a line that names none, as Blood's `std.Log.info` and its siblings don't.
+pub const DEFAULT_TARGET: str = "app"
+
+/// Tags every line with `work`, and with the values of the context.
+///
+/// Provide it with the `Context.Scoped` of each request, command or job. It provides `std.Log`
+/// again, so that lines pass through it. Work inside other work, such as a scheduled task of a
+/// command, carries both.
+pub layer Logger.In(move work: Work): Logger, std.Log needs { Logger, laravel.context.Context } {
+    fn wants(level: std.log.Level, target: str) -> bool { Logger.wants(level, target) }
+    fn write(line: Line) { Logger.write(tagged(line, work, laravel.context.all())) }
+    fn enabled(level: std.log.Level, target: str) -> bool { Logger.wants(level, named(target)) }
+    fn emit(level: std.log.Level, target: str, ctx: Option<std.log.SpanContext>, msg: str, fields: [std.log.Field]) {
+        Logger.write(tagged(Line.of(level, target, ctx, msg, fields), work, laravel.context.all()))
+    }
+    fn begin_span(_level: std.log.Level, _target: str, _parent: Option<std.log.SpanContext>, _name: str, _fields: [std.log.Field]) -> Option<std.log.SpanOpen> { .None }
+    fn end_span(move open: std.log.SpanOpen, _status: std.log.SpanStatus, _fields: [std.log.Field]) { let _ = std.log.SpanOpen.into_parts(move open) }
+}
+
+/// Marks lines as shown by the console already. A command that prints its own error reports it
+/// inside this layer, so the terminal doesn't show it twice. Files and JSON lines keep it.
+pub layer Logger.Printed: Logger, std.Log needs { Logger } {
+    fn wants(level: std.log.Level, target: str) -> bool { Logger.wants(level, target) }
+    fn write(line: Line) { Logger.write(Line { printed: true, ..line.clone() }) }
+    fn enabled(level: std.log.Level, target: str) -> bool { Logger.wants(level, named(target)) }
+    fn emit(level: std.log.Level, target: str, ctx: Option<std.log.SpanContext>, msg: str, fields: [std.log.Field]) {
+        Logger.write(Line { printed: true, ..Line.of(level, target, ctx, msg, fields) })
+    }
+    fn begin_span(_level: std.log.Level, _target: str, _parent: Option<std.log.SpanContext>, _name: str, _fields: [std.log.Field]) -> Option<std.log.SpanOpen> { .None }
+    fn end_span(move open: std.log.SpanOpen, _status: std.log.SpanStatus, _fields: [std.log.Field]) { let _ = std.log.SpanOpen.into_parts(move open) }
+}
+
+/// The line of a `std.Log` event.
+pub fn Line.of(level: std.log.Level, target: str, trace: Option<std.log.SpanContext>, message: str, fields: [std.log.Field]) -> Line {
+    let line = Line { level, target: named(target), message: message.clone(), trace }
+    for field in fields {
+        line.fields.push((field.key().to_owned(), match field {
+            .Str(key, text) => {
+                let value: str = text.to_owned()
+                if is_causes(target, key) { parsed(value) } else { .Str { value } }
+            }
+            .Int(_, value) => std.json.Value.from_i64(value)
+            .Uint(_, value) => std.json.Value.from_u64(value)
+            .Float(_, value) => std.json.Value.from_f64(value)
+            .Bool(_, value) => .Bool { value }
+        }))
+    }
+    line
+}
+
+priv fn named(target: str) -> str { if target.is_empty() { DEFAULT_TARGET } else { target.clone() } }
+
+/// The reporter gives an error's causes as JSON text, since a field can't be a list.
+priv fn is_causes(target: str, key: str) -> bool { target == ERRORS_TARGET && key == "causes" }
+
+priv const ERRORS_TARGET: str = "laravel::errors"
+
+priv fn parsed(text: str) -> std.json.Value { std.json.Value.parse(text) ?? .Str { value: text.clone() } }
+
+priv fn tagged(line: Line, work: Work, context: Map<str, std.json.Value>) -> Line {
+    let outer: Vec<Work> = [work.clone()]
+    for inner in line.work { outer.push(inner.clone()) }
+    // Work inside this work has its context, which the line has already...
+    Line { work: outer, context: if line.context.is_empty() { context.clone() } else { line.context.clone() }, ..line.clone() }
+}

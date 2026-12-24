@@ -1,0 +1,44 @@
+/// Which lines a channel writes, from a level or a filter such as `info,laravel::cache=debug`.
+namespace laravel.logging
+
+/// The lowest level that a target's lines need. `.None` writes none of them.
+priv struct Rule { target: str, lowest: Option<std.log.Level> }
+
+/// A channel's levels by target. The rule with the longest target that a line's starts with applies.
+priv struct Levels { rules: Vec<Rule> }
+
+priv fn levels_of(level: laravel.config.Logging.Level) -> Levels {
+    let rules: Vec<Rule> = []
+    for directive in level.text().split(",") {
+        let at = directive.rfind("=") ?? 0
+        let name: str = if at == 0 { directive.clone() } else { directive[at + 1..].clone() }
+        rules.push(Rule { target: directive[..at].clone(), lowest: level_named(name) })
+    }
+    Levels { rules }
+}
+
+priv fn allows(levels: Levels, level: std.log.Level, target: str) -> bool {
+    let lowest: Option<std.log.Level> = .None
+    let longest: u64 = 0
+    for rule in levels.rules {
+        if target.starts_with(rule.target) && rule.target.len() >= longest {
+            longest = rule.target.len()
+            lowest = rule.lowest
+        }
+    }
+    match lowest {
+        .Some(least) => level.severity() >= least.severity()
+        .None => false
+    }
+}
+
+priv fn level_named(name: str) -> Option<std.log.Level> {
+    match std.text.ascii_lower_str(name) {
+        "trace" => .Some(.Trace)
+        "debug" => .Some(.Debug)
+        "info" => .Some(.Info)
+        "warn" => .Some(.Warn)
+        "error" => .Some(.Error)
+        _ => .None
+    }
+}

@@ -1,0 +1,150 @@
+namespace laravel.logging
+
+priv fn channel(destination: laravel.config.Logging.Destination, level: str, format: laravel.config.Logging.Format) -> laravel.config.Logging.Channel {
+    laravel.config.Logging.Channel {
+        destination, format: .Some(format),
+        level: (try laravel.config.Logging.Level.parse(level)).ok(),
+    }
+}
+
+priv fn with_channels(channels: Vec<laravel.config.Logging.Channel>) -> Settings {
+    Settings { logging: laravel.config.Logging { channels: channels.clone() }, base_path: "/srv/app" }
+}
+
+test "each line goes to the channels whose level allows it" {
+    let settings = with_channels([channel(.Stderr, "info", .Text), channel(.Stdout, "warn", .Json), channel(.Daily, "error", .Text)])
+    provide { std.sys.Clock.Fixed, std.sys.MemFs(), std.sys.Stdio.Capture } {
+        provide { Logger.Channels(settings) } {
+            std.Log.debug("hidden")
+            std.Log.info("published", [.Uint("post.id", 42)])
+            std.Log.warn("slow")
+            std.Log.log(.Error, "app::mail", "bounced", [.Str("reason", "no such user"), .Bool("retry", false)])
+        }
+        let day = laravel.now().format("%Y-%m-%d")?
+        let time = laravel.now().format("%Y-%m-%dT%H:%M:%S%.6fZ")?
+        let bounced = "$time ERROR app::mail: bounced reason=\"no such user\" retry=false\n"
+        assert std.sys.Stdio.Capture.stderr_text()? == "$time  INFO app: published post.id=42\n$time  WARN app: slow\n$bounced"
+        assert std.sys.Stdio.Capture.stdout_text()? ==
+            "{\"time\":\"$time\",\"level\":\"warning\",\"message\":\"slow\",\"target\":\"app\"}\n{\"time\":\"$time\",\"level\":\"error\",\"message\":\"bounced\",\"target\":\"app::mail\",\"fields\":{\"reason\":\"no such user\",\"retry\":false}}\n"
+        assert std.sys.Fs.read_text("/srv/app/storage/logs/laravel.$day.log")? == bounced
+    }
+}
+
+test "lines carry the work and context they're logged in" {
+    provide { std.sys.Clock.Fixed, std.sys.MemFs(), std.sys.Stdio.Capture } {
+        provide { Logger.Channels(with_channels([channel(.Stderr, "info", .Text)])) } {
+            std.Log.info("before")
+            provide { laravel.context.Context.Scoped(laravel.context.Values {}), Logger.In(Work.command("schedule:run")) } {
+                std.Log.info("no values yet")
+                laravel.context.add("tenant", "acme")
+                laravel.context.add_hidden("token", "secret")
+                provide { Logger.In(Work.scheduled_task("prune")) } { std.Log.info("pruned", [.Int("rows", 7)]) }
+            }
+        }
+        let lines = std.sys.Stdio.Capture.stderr_text()?.lines()
+        assert lines[0].ends_with("INFO app: before")
+        assert lines[1].ends_with("INFO command{command=\"schedule:run\"}: app: no values yet")
+        assert lines[2].ends_with("INFO command{command=\"schedule:run\"}:scheduled_task{task=\"prune\"}: app: pruned rows=7 tenant=\"acme\"")
+        assert lines.len() == 3
+    }
+}
+
+test "a reported error's type and causes are its error" {
+    provide { std.sys.Clock.Fixed, std.sys.MemFs(), std.sys.Stdio.Capture } {
+        provide { Logger.Channels(with_channels([channel(.Stderr, "info", .Json), channel(.Stdout, "info", .Text)])), laravel.errors.Reporter.Log } {
+            assert laravel.errors.report(laravel.Error.msg("connection refused").with_kind("ConnectionFailed").context("migration failed"))
+        }
+        assert std.sys.Stdio.Capture.stderr_text()?.ends_with(
+            "\"level\":\"error\",\"message\":\"migration failed: connection refused\",\"target\":\"laravel::errors\",\"error\":{\"type\":\"ConnectionFailed\",\"causes\":[\"connection refused\"]}}\n")
+        assert std.sys.Stdio.Capture.stdout_text()?.ends_with(
+            "ERROR laravel::errors: migration failed: connection refused type=\"ConnectionFailed\" causes=[\"connection refused\"]\n")
+    }
+}
+
+test "text on the console leaves out what the console printed" {
+    provide { std.sys.Clock.Fixed, std.sys.MemFs(), std.sys.Stdio.Capture } {
+        provide { Logger.Channels(with_channels([channel(.Stderr, "info", .Text), channel(.Stdout, "info", .Json), channel(.Daily, "info", .Text)])) } {
+            provide { Logger.Printed } { std.Log.error("shown already") }
+            std.Log.error("separate")
+        }
+        assert !std.sys.Stdio.Capture.stderr_text()?.contains("shown already")
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("separate")
+        assert std.sys.Stdio.Capture.stdout_text()?.contains("shown already")
+        assert std.sys.Fs.read_text("/srv/app/storage/logs/laravel.${laravel.now().format("%Y-%m-%d")?}.log")?.contains("shown already")
+    }
+}
+
+test "finished requests are short only in a local terminal's text" {
+    for local in [true, false] {
+        let settings = Settings { local, ..with_channels([channel(.Stderr, "info", .Text), channel(.Stdout, "info", .Json)]) }
+        provide { std.sys.Clock.Fixed, std.sys.MemFs(), std.sys.Stdio.Capture } {
+            provide { Logger.Channels(settings) } {
+                std.Log.log(.Info, "laravel::request", "GET /users/7 200 0.5ms", [.Uint("status", 200), .Float("duration_ms", 0.5)])
+            }
+            assert (std.sys.Stdio.Capture.stderr_text()? == "GET     200  /users/7  0.5ms\n") == local
+            assert std.sys.Stdio.Capture.stdout_text()?.contains("\"message\":\"GET /users/7 200 0.5ms\"")
+        }
+    }
+}
+
+priv fn keep_days(days: u64) -> Settings {
+    let daily = with_channels([channel(.Daily, "info", .Text)])
+    Settings { logging: laravel.config.Logging { days, ..daily.logging.clone() }, ..daily.clone() }
+}
+
+test "the daily channel starts a file each day and keeps the newest" {
+    for days in [2u64, 0] {
+        provide { std.sys.Clock.Test, std.sys.MemFs(), std.sys.Stdio.Null } {
+            std.sys.Fs.make_dir_all("/srv/app/storage/logs")?
+            std.sys.Fs.write("/srv/app/storage/logs/laravel.log", std.bytes.of_str("other"))?
+            std.sys.Fs.write("/srv/app/storage/logs/laravel.0001-01-01.log", std.bytes.of_str("oldest"))?
+            provide { Logger.Channels(keep_days(days)) } {
+                for _ in 0..3 {
+                    std.Log.info("one")
+                    std.Log.info("two")
+                    std.sys.Clock.Test.advance(std.time.seconds(86_400))
+                }
+            }
+            let names: Vec<str> = []
+            for entry in std.sys.Fs.list("/srv/app/storage/logs")? { names.push(entry.name.clone()) }
+            assert names.contains("laravel.log")
+            assert names.contains("laravel.0001-01-01.log") == (days == 0)
+            assert names.len() == if days == 0 { 5 } else { 3 }
+        }
+    }
+}
+
+priv fn refusal(channels: Vec<laravel.config.Logging.Channel>) -> str needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+    try { provide { Logger.Channels(with_channels(channels)) } { "" } } catch { e => e.describe() }
+}
+
+test "channels that can't work stop the application" {
+    provide { std.sys.Clock.Fixed, std.sys.MemFs(), std.sys.Stdio.Null } {
+        let stderr = channel(.Stderr, "info", .Text)
+        assert refusal([stderr.clone(), channel(.Daily, "info", .Text), stderr.clone()]) ==
+            "the `stderr` log channel is listed twice: each destination may have one channel"
+        assert refusal([channel(.LaravelCloudSocket, "info", .Json)]) ==
+            "the `laravel-cloud-socket` log channel isn't available: use `stderr` with `LOG_FORMAT=json`"
+    }
+    provide { std.sys.Clock.Fixed, std.sys.MemFs(), std.sys.Stdio.Null } {
+        std.sys.Fs.write("/srv", std.bytes.of_str("a file"))?
+        assert refusal([channel(.Daily, "info", .Text)]).starts_with("log files can't be written in `/srv/app/storage/logs`: ")
+    }
+}
+
+test "colors follow the environment, then the terminal" {
+    for (force, no_color, colored) in [
+        ("", "", true), ("0", "", false), ("1", "", true), ("2", "", true), ("1", "1", false),
+    ] {
+        provide { std.sys.Env.Test, std.sys.Stdio.Capture } {
+            std.sys.Env.Test.set("FORCE_COLOR", force)
+            std.sys.Env.Test.set("NO_COLOR", no_color)
+            assert Colors.detect() == Colors { stderr: colored, stdout: colored }
+        }
+    }
+    provide { std.sys.Env.Test, std.sys.Stdio.Capture } {
+        assert Colors.detect() == Colors {}
+        std.sys.Stdio.Capture.set_tty(true)
+        assert Colors.detect() == Colors { stderr: true, stdout: true }
+    }
+}

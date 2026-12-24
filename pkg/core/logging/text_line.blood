@@ -1,0 +1,114 @@
+/// The `text` format: one readable line per event, for people.
+namespace laravel.logging
+
+priv const REQUEST_TARGET: str = "laravel::request"
+
+/// A line as text, without its newline:
+/// `2026-11-25T15:02:58.476885Z  INFO command{command="reports:generate"}: app: Generating rows=7 tenant="acme"`.
+///
+/// `colors` styles it for a terminal.
+pub fn text_line(line: Line, time: str, colors: bool) -> str {
+    let out = ""
+    styled(mut out, colors, "2", time)
+    out.push(" ")
+    let (color, level) = match line.level {
+        .Trace => ("35", "TRACE")
+        .Debug => ("34", "DEBUG")
+        .Info => ("32", " INFO")
+        .Warn => ("33", " WARN")
+        .Error => ("31", "ERROR")
+    }
+    styled(mut out, colors, color, level)
+    out.push(" ")
+    for work in line.work {
+        styled(mut out, colors, "1", if work.fields.is_empty() { work.kind } else { "${work.kind}{" })
+        for i in 0..work.fields.len() {
+            if i > 0 { out.push(" ") }
+            push_field(mut out, colors, work.fields[i].0, work.fields[i].1)
+        }
+        if !work.fields.is_empty() { styled(mut out, colors, "1", "}") }
+        styled(mut out, colors, "2", ":")
+    }
+    if !line.work.is_empty() { out.push(" ") }
+    styled(mut out, colors, "2", "${line.target}:")
+    out.push(" ")
+    out.push(printable(line.message))
+    for (key, value) in line.fields {
+        out.push(" ")
+        push_field(mut out, colors, key, value)
+    }
+    line.context.for_each { key, value =>
+        out.push(" ")
+        push_field(mut out, colors, key, value)
+    }
+    out
+}
+
+/// A finished request in short, such as `GET     200  /users/7  12ms`, for a developer's terminal.
+/// There's none when the line isn't a finished request's.
+pub fn request_line(line: Line, colors: bool) -> Option<str> {
+    if line.target != REQUEST_TARGET || !(line.level is .Info || line.level is .Debug) { return .None }
+    if !has_field(line, "status") || !has_field(line, "duration_ms") { return .None }
+    // The message is `GET /users/7 200 12ms`, and the path may hold spaces...
+    let message = printable(line.message)
+    let duration = (try message.rfind(" ")).ok()?
+    let status = (try message[..duration].rfind(" ")).ok()?
+    let method = (try message[..status].find(" ")).ok()?
+    let out = ""
+    styled(mut out, colors, "38;5;117", laravel.str.pad_end(message[..method], 7, " "))
+    out.push(" ")
+    let code: str = message[status + 1..duration].clone()
+    let color = match code[..code.floor_char_boundary(1)] {
+        "2" => "38;5;42"
+        "3" => "38;5;75"
+        "4" => "38;5;214"
+        "5" => "38;5;204"
+        _ => ""
+    }
+    styled(mut out, colors && !color.is_empty(), color, code)
+    out.push("  ")
+    out.push(message[method + 1..status])
+    out.push("  ")
+    styled(mut out, colors, "38;5;243", message[duration + 1..])
+    .Some(out)
+}
+
+priv fn has_field(line: Line, name: str) -> bool { line.fields.any { field => field.0 == name } }
+
+priv fn styled(mut out: str, colors: bool, style: str, text: str) {
+    if colors { out.push("\x1b[${style}m$text\x1b[0m") } else { out.push(text) }
+}
+
+/// `key=value`, with the value as JSON, so that a string is quoted and can't start a line.
+priv fn push_field(mut out: str, colors: bool, key: str, value: std.json.Value) {
+    styled(mut out, colors, "3", if is_plain_key(key) { key.clone() } else { std.json.encode(key) })
+    styled(mut out, colors, "2", "=")
+    out.push(value.encode())
+}
+
+priv fn is_plain_key(key: str) -> bool {
+    for byte in std.bytes.of_str(key) {
+        if !(std.text.is_ascii_alnum(byte) || byte == '_' || byte == '-' || byte == '.' || byte >= 128) { return false }
+    }
+    !key.is_empty()
+}
+
+/// The text without control characters that could move a terminal's cursor or forge a line.
+priv fn printable(text: str) -> str {
+    let out = ""
+    let start: u64 = 0
+    let bytes = std.bytes.of_str(text)
+    for i in 0..bytes.len() {
+        if bytes[i] >= ' ' && bytes[i] != 127 { continue }
+        out.push(text[start..i])
+        out.push(match bytes[i] {
+            '\n' => "\\n"
+            '\r' => "\\r"
+            '\t' => "\t"
+            other => "\\x${std.text.fmt_hex_u64(other.to_u64(), 2)}"
+        })
+        start = i + 1
+    }
+    out.push(text[start..])
+    out
+}

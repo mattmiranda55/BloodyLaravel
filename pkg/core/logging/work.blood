@@ -1,0 +1,69 @@
+/// What a log line belongs to: a request, a command, a job.
+namespace laravel.logging
+
+/// A piece of work and the fields that identify it.
+@derive(Eq, Show)
+pub struct Work {
+    /// `request`, `command`, `job`, `scheduled_task`, `tick`, `workflow` or `step`, or the
+    /// application's own.
+    pub kind: str
+    pub fields: Vec<(str, std.json.Value)> = []
+    /// The field that names the work, which JSON lines write as `name`.
+    pub name_field: str = ""
+    /// Whether it's the application's own. JSON lines write those in `spans`.
+    pub custom: bool = false
+}
+
+/// The application's own work, such as `Work.new("charge").with("cents", 500u64)`.
+pub fn Work.new(kind: str) -> Work { Work { kind: kind.clone(), custom: true } }
+
+/// Adds a field.
+pub fn Work.with<T: std.Json>(move work: Work, key: str, value: T) -> Work {
+    work.fields.push((key.clone(), std.json.Value.parse(std.json.encode(value)) ?? .Null))
+    work
+}
+
+/// Adds a field when there's a value for it.
+pub fn Work.with_some<T: std.Json>(move work: Work, key: str, value: Option<T>) -> Work {
+    match value {
+        .Some(v) => work.with(key, v)
+        .None => work
+    }
+}
+
+/// An HTTP request. `route` is the matched route's path, such as `/users/{user}`.
+pub fn Work.request(id: Option<str>, method: str, path: str, route: Option<str>, cloud_request_id: Option<str> = .None) -> Work {
+    Work { kind: "request" }
+        .with_some("id", id)
+        .with_some("cloud_request_id", cloud_request_id)
+        .with("method", method)
+        .with("path", path)
+        .with_some("route", route)
+}
+
+/// A console command.
+pub fn Work.command(name: str) -> Work { Work { kind: "command", name_field: "command" }.with("command", name) }
+
+/// A scheduled task, by its description.
+pub fn Work.scheduled_task(task: str) -> Work { Work { kind: "scheduled_task", name_field: "task" }.with("task", task) }
+
+/// A tick of a long-running command.
+pub fn Work.tick(name: str) -> Work { Work { kind: "tick", name_field: "tick" }.with("tick", name) }
+
+/// An attempt at a queued job.
+pub fn Work.job(id: str, name: str, connection: str, queue: str, attempt: u64) -> Work {
+    Work { kind: "job", name_field: "job" }
+        .with("id", id)
+        .with("job", name)
+        .with("connection", connection)
+        .with("queue", queue)
+        .with("attempt", attempt)
+}
+
+/// A run of a workflow.
+pub fn Work.workflow(run: str, name: str) -> Work {
+    Work { kind: "workflow", name_field: "name" }.with("run", run).with("name", name)
+}
+
+/// An attempt at a step, inside its [[Work.workflow]]. JSON lines add it to the workflow's object.
+pub fn Work.step(step: str, attempt: u64) -> Work { Work { kind: "step" }.with("step", step).with("attempt", attempt) }

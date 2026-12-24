@@ -1,0 +1,161 @@
+/// The channels that log lines go to: standard error, standard output and daily files.
+namespace laravel.logging
+
+/// A channel with its level and format settled.
+priv struct Channel {
+    destination: laravel.config.Logging.Destination
+    levels: Levels
+    json: bool
+    colors: bool
+}
+
+priv struct Channels {
+    all: Vec<Channel>
+    directory: str
+    days: u64
+    /// Whether finished requests show in short on `stderr` and `stdout`.
+    local: bool
+    /// The day whose file is being written, so that a new day removes the oldest file.
+    day: std.sync.Shared<std.sync.Mutex<str>>
+}
+
+/// What [[Logger.Channels]] writes, and where.
+@derive(Eq, Show)
+pub struct Settings {
+    /// The `logging` section.
+    pub logging: laravel.config.Logging
+    /// The application's root directory, where the section's `path` starts.
+    pub base_path: str = "."
+    /// Whether finished requests show in short in the terminal, for `APP_ENV=local`.
+    pub local: bool = false
+    pub colors: Colors = Colors {}
+}
+
+/// Writes each line to every channel of the `logging` section whose level allows it.
+///
+/// Fails when the `daily` channel's directory can't be written, when a destination is listed
+/// twice, or for the `laravel-cloud-socket` channel, which isn't ported.
+///
+/// A line that can't be written is dropped, so that logging never fails the work.
+pub layer Logger.Channels(settings: Settings): Logger, std.Log
+    needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { laravel.Error }
+{
+    let channels: Channels = opened(settings)?
+    defer closed(move channels)
+
+    fn wants(level: std.log.Level, target: str) -> bool { channels.wants(level, target) }
+    fn write(line: Line) { channels.write(line) }
+    fn enabled(level: std.log.Level, target: str) -> bool { channels.wants(level, named(target)) }
+    fn emit(level: std.log.Level, target: str, ctx: Option<std.log.SpanContext>, msg: str, fields: [std.log.Field]) {
+        channels.write(Line.of(level, target, ctx, msg, fields))
+    }
+    fn begin_span(_level: std.log.Level, _target: str, _parent: Option<std.log.SpanContext>, _name: str, _fields: [std.log.Field]) -> Option<std.log.SpanOpen> { .None }
+    fn end_span(move open: std.log.SpanOpen, _status: std.log.SpanStatus, _fields: [std.log.Field]) { let _ = std.log.SpanOpen.into_parts(move open) }
+}
+
+priv fn opened(settings: Settings) -> Channels needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { laravel.Error } {
+    let all: Vec<Channel> = []
+    let directory = std.path.join(settings.base_path, settings.logging.path)
+    for channel in settings.logging.channels {
+        let name = channel.destination.name()
+        for earlier in all {
+            if earlier.destination == channel.destination {
+                fail laravel.Error.msg("the `$name` log channel is listed twice: each destination may have one channel")
+            }
+        }
+        let colors = match channel.destination {
+            .Stderr => settings.colors.stderr
+            .Stdout => settings.colors.stdout
+            .Daily => false
+            .LaravelCloudSocket => fail laravel.Error.msg("the `$name` log channel isn't available: use `stderr` with `LOG_FORMAT=json`")
+        }
+        if channel.destination is .Daily {
+            try { std.sys.Fs.make_dir_all(directory)? } catch { e => fail laravel.Error.msg("$e").context("log files can't be written in `$directory`") }
+        }
+        let format = channel.format ?? settings.logging.format
+        all.push(Channel { destination: channel.destination, levels: levels_of(channel.level ?? settings.logging.level), json: format is .Json, colors })
+    }
+    Channels { all, directory, days: settings.logging.days, local: settings.local, day: std.sync.Shared.new_mutex<str>("") }
+}
+
+priv fn closed(move channels: Channels) {
+    let Channels { all: _, directory: _, days: _, local: _, day } = move channels
+    std.sync.Shared.release_mutex(move day)
+}
+
+/// Which outputs show colors. [[Colors.detect]] asks the environment and the terminal.
+@derive(Copy, Eq, Show)
+pub struct Colors {
+    pub stderr: bool = false
+    pub stdout: bool = false
+}
+
+/// Colors for the outputs that are a terminal. `FORCE_COLOR=1` turns them on for any output, and a
+/// `NO_COLOR` that isn't empty turns them off, even with `FORCE_COLOR`.
+pub fn Colors.detect() -> Colors needs { std.sys.Env, std.sys.Stdio } {
+    Colors { stderr: uses_colors(2), stdout: uses_colors(1) }
+}
+
+/// `NO_COLOR` wins over `FORCE_COLOR`, which wins over whether the output is a terminal.
+priv fn uses_colors(fd: i32) -> bool needs { std.sys.Env, std.sys.Stdio } {
+    if std.sys.Env.var("NO_COLOR") is .Some(value) && !value.is_empty() { return false }
+    match std.sys.Env.var("FORCE_COLOR") {
+        .Some(value) => value != "0"
+        .None => std.sys.Stdio.is_tty(fd)
+    }
+}
+
+priv fn Channels.wants(channels: Channels, level: std.log.Level, target: str) -> bool {
+    channels.all.any { channel => allows(channel.levels, level, target) }
+}
+
+priv fn Channels.write(channels: Channels, line: Line) needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+    let now = laravel.now()
+    let time = now.format("%Y-%m-%dT%H:%M:%S%.6fZ") ?? now.to_rfc3339()
+    let day: str = time[..10].clone()
+    for channel in channels.all {
+        if !allows(channel.levels, line.level, line.target) { continue }
+        let console = !(channel.destination is .Daily)
+        if console && !channel.json && line.printed { continue }
+        let short: Option<str> = if console && channels.local && !channel.json { request_line(line, channel.colors) } else { .None }
+        let text = if short is .Some(request) { request } else if channel.json { json_line(line, time) } else { text_line(line, time, channel.colors) }
+        text.push("\n")
+        let written = match channel.destination {
+            .Stderr => (try std.sys.Stdio.write_err_bytes(std.bytes.of_str(text))).ok()
+            .Stdout => (try std.sys.Stdio.write_out(std.bytes.of_str(text))).ok()
+            _ => (try channels.append(text, day)).ok()
+        }
+        let _ = written
+    }
+}
+
+/// Adds `text` to the file of `day`, such as `2026-10-04`. The first line of a day removes the
+/// files that are too old.
+priv fn Channels.append(channels: Channels, text: str, day: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let starts = std.sync.Shared.with_mutex(channels.day) { mut last =>
+        let starts = last != day
+        if starts { last = day.clone() }
+        starts
+    }
+    let file = std.sys.Fs.open(std.path.join(channels.directory, "laravel.$day.log"), .Append)?
+    let written = try std.sys.Fs.write_all(file, std.bytes.of_str(text))
+    std.sys.Fs.close(move file)?
+    if starts { channels.prune()? }
+    written?
+}
+
+/// Removes the oldest daily files past the number of days to keep. Zero keeps them all.
+priv fn Channels.prune(channels: Channels) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if channels.days == 0 { return }
+    let files: Vec<str> = []
+    for entry in std.sys.Fs.list(channels.directory)? { if is_daily_file(entry.name) { files.push(entry.name.clone()) } }
+    files.sort()
+    let extra = if files.len() > channels.days { files.len() - channels.days } else { 0 }
+    for name in files[..extra] { std.sys.Fs.remove(std.path.join(channels.directory, name))? }
+}
+
+/// Whether the name is `laravel.YYYY-MM-DD.log`, so that no other file is ever removed.
+priv fn is_daily_file(name: str) -> bool {
+    if name.len() != 22 || !name.starts_with("laravel.") || !name.ends_with(".log") { return false }
+    (try laravel.time.Date.parse(name[8..18])) is .Ok(_)
+}

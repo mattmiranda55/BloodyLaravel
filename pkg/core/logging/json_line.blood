@@ -1,0 +1,88 @@
+/// The `json` format: one object per line, for log collectors.
+namespace laravel.logging
+
+/// A line as a JSON object, without its newline:
+///
+/// ```
+/// {"time":"2026-11-25T15:02:58.476885Z","level":"info","message":"Order shipped","target":"app::orders",
+///  "request":{"id":"4bf9","method":"POST","path":"/orders/42/ship","route":"/orders/{order}/ship"},
+///  "fields":{"order.id":42},"context":{"tenant":"acme"}}
+/// ```
+///
+/// A reported error's type and causes are its `error`. Empty objects are left out.
+pub fn json_line(line: Line, time: str) -> str {
+    let out = Object.new()
+    out.text("time", time)
+    out.text("level", if line.level is .Warn { "warning" } else { line.level.as_str() })
+    out.text("message", line.message)
+    out.text("target", line.target)
+    if line.trace is .Some(trace) {
+        out.text("trace_id", trace.trace_id.to_hex())
+        out.text("span_id", trace.span_id.to_hex())
+    }
+    let error = Object.new()
+    let fields = Object.new()
+    for (key, value) in line.fields {
+        if line.target == ERRORS_TARGET && (key == "type" || key == "causes") { error.value(key, value) } else { fields.value(key, value) }
+    }
+    out.object("error", error)
+    push_work(mut out, line.work)
+    out.object("fields", fields)
+    let context = Object.new()
+    line.context.for_each { key, value => context.value(key, value) }
+    out.object("context", context)
+    out.end()
+}
+
+/// Each kind of work as an object, a step's fields with its workflow's, and the application's own
+/// work in `spans`.
+priv fn push_work(mut out: Object, work: Vec<Work>) {
+    let spans = Object.new()
+    for i in 0..work.len() {
+        if work[i].kind == "step" && !work[i].custom { continue }
+        let object = Object.new()
+        for (key, value) in work[i].fields { if key == work[i].name_field { object.value("name", value) } }
+        for (key, value) in work[i].fields { if key != work[i].name_field { object.value(key, value) } }
+        if work[i].custom {
+            spans.object_always(work[i].kind, object)
+            continue
+        }
+        if work[i].kind == "workflow" {
+            for step in work[i + 1..] {
+                if step.kind == "step" && !step.custom { for (key, value) in step.fields { object.value(key, value) } }
+            }
+        }
+        out.object(work[i].kind, object)
+    }
+    out.object("spans", spans)
+}
+
+/// A JSON object being written. The last value of a key would win, so callers write each once.
+priv struct Object { text: str }
+
+priv fn Object.new() -> Object { Object { text: "" } }
+
+priv fn Object.key(mut o: Object, key: str) {
+    o.text.push(if o.text.is_empty() { "{" } else { "," })
+    o.text.push(std.json.encode(key))
+    o.text.push(":")
+}
+
+priv fn Object.text(mut o: Object, key: str, value: str) {
+    o.key(key)
+    o.text.push(std.json.encode(value))
+}
+
+priv fn Object.value(mut o: Object, key: str, value: std.json.Value) {
+    o.key(key)
+    o.text.push(value.encode())
+}
+
+priv fn Object.object(mut o: Object, key: str, value: Object) { if !value.text.is_empty() { o.object_always(key, value) } }
+
+priv fn Object.object_always(mut o: Object, key: str, value: Object) {
+    o.key(key)
+    o.text.push(value.end())
+}
+
+priv fn Object.end(o: Object) -> str { if o.text.is_empty() { "{}" } else { "${o.text}}" } }
