@@ -1,0 +1,158 @@
+/// Defining commands.
+///
+/// A command's arguments and options are a struct with `@derive(cli.Command)`, whose doc comments
+/// become its help. The application's [[Commands]] layer lists its commands, and runs the one that
+/// was asked for with a `match` on its name.
+namespace laravel.console
+
+/// The commands an application has.
+///
+/// Wrap another layer to add to its commands: put its `all()` first, and pass on what you don't match.
+///
+/// ```blood
+/// layer AppCommands: Commands needs { Commands, Console } {
+///     fn all() -> Vec<Definition> {
+///         let all = Commands.all()
+///         all.push(laravel.console.command<PublishPost>("posts:publish").alias("publish"))
+///         all
+///     }
+///
+///     fn run(input: Input) -> u8 fails { laravel.Error } {
+///         match input.command {
+///             "posts:publish" => publish_post(input.decode<PublishPost>()?)?
+///             _ => Commands.run(input)?
+///         }
+///     }
+/// }
+/// ```
+pub service Commands {
+    /// Every command. Of two with the same name, the later one is used.
+    fn all() -> Vec<Definition>
+    /// Runs a command and returns its exit status: 0 for success.
+    fn run(input: Input) -> u8 fails { laravel.Error }
+}
+
+/// The innermost layer, which has no commands.
+pub layer Commands.None: Commands {
+    fn all() -> Vec<Definition> { [] }
+    fn run(input: Input) -> u8 fails { laravel.Error } {
+        fail laravel.Error.msg("command `${input.command}` is listed, but no `Commands` layer runs it")
+    }
+}
+
+/// How a command is called and described, from [[command]].
+pub struct Definition {
+    pub name: str
+    /// The first line of the arguments' doc comment.
+    pub about: str
+    pub aliases: Vec<str> = []
+    /// Whether `list` leaves it out. It still runs.
+    pub hidden: bool = false
+    pub isolation: Option<Isolation> = .None
+    priv spec: cli.Spec
+}
+
+/// Keeps a second run of a command from starting while the first one runs.
+@derive(Eq)
+pub struct Isolation {
+    /// Whether to take the lock even without `--isolated`.
+    pub by_default: bool = false
+    /// The exit status when another run holds the lock and `--isolated` gave none.
+    pub exit_code: u8 = 0
+    /// How long the lock lasts when a run dies without releasing it.
+    pub expires: std.time.Duration = one_hour()
+    /// The arguments whose values are part of the lock's name.
+    pub fields: Vec<str> = []
+}
+
+priv fn one_hour() -> std.time.Duration { std.time.seconds(3600) }
+
+/// A command called `name`, with the arguments and options of `T`.
+pub fn command<T: cli.Command>(name: str) -> Definition {
+    Definition { name: name.clone(), about: cli.Command.header<T>().about, spec: cli.describe<T>(name) }
+}
+
+/// A command called `name` without arguments.
+pub fn plain_command(name: str, about: str) -> Definition {
+    Definition { name: name.clone(), about: about.clone(), spec: cli.root(name.clone(), about.clone()) }
+}
+
+/// Adds another name for the command, which `list` shows next to it.
+pub fn Definition.alias(move command: Definition, name: str) -> Definition {
+    command.aliases.push(name.clone())
+    command
+}
+
+/// Leaves the command out of `list`.
+pub fn Definition.hide(move command: Definition) -> Definition {
+    command.hidden = true
+    command
+}
+
+/// Adds the `--isolated` option, which runs the command only if no other run holds its lock.
+///
+/// The lock is in the application's cache, so use a shared store to isolate runs in separate processes.
+pub fn Definition.isolatable(move command: Definition) -> Definition {
+    command.isolation = .Some(command.isolation ?? Isolation {})
+    command
+}
+
+/// Isolates every run, with or without `--isolated`.
+pub fn Definition.isolated(move command: Definition) -> Definition {
+    let isolation = command.isolation ?? Isolation {}
+    isolation.by_default = true
+    command.isolation = .Some(isolation)
+    command
+}
+
+/// Sets the exit status of a run that is skipped. It's 0 otherwise.
+pub fn Definition.isolated_exit_code(move command: Definition, code: u8) -> Definition {
+    let isolation = command.isolation ?? Isolation {}
+    isolation.exit_code = code
+    command.isolation = .Some(isolation)
+    command
+}
+
+/// Sets how long the lock lasts when a run dies. Use longer than the command takes. It's an hour otherwise.
+pub fn Definition.isolated_for(move command: Definition, expires: std.time.Duration) -> Definition {
+    let isolation = command.isolation ?? Isolation {}
+    isolation.expires = expires
+    command.isolation = .Some(isolation)
+    command
+}
+
+/// Isolates only runs that got the same values for these arguments, named by their fields.
+pub fn Definition.isolated_by(move command: Definition, fields: [str]) -> Definition {
+    let isolation = command.isolation ?? Isolation {}
+    isolation.fields = []
+    for field in fields { isolation.fields.push(field.clone()) }
+    command.isolation = .Some(isolation)
+    command
+}
+
+/// The command that was asked for, and what was typed after it.
+pub struct Input {
+    /// The command's name, also when an alias was typed.
+    pub command: str
+    priv matches: cli.Matches
+}
+
+/// Reads the arguments and options. A value of the wrong type is a usage error, with exit status 2.
+pub fn Input.decode<T: cli.Command>(input: Input) -> T fails { laravel.Error } {
+    try { cli.Command.decode<T>(input.matches, cli.ROOT_CMD)? } catch {
+        usage => fail usage_error(parse_refusal(input.matches.spec, usage))
+    }
+}
+
+/// Refuses arguments that don't go together, as a usage error with exit status 2.
+pub fn Input.refuse(input: Input, message: str) -> laravel.Error {
+    usage_error(with_usage(message, cli.usage(input.matches.spec, cli.ROOT_CMD)))
+}
+
+/// The texts typed for an argument or option, named by its field.
+pub fn Input.texts(input: Input, field: str) -> Vec<str> { cli.texts(input.matches, cli.ROOT_CMD, field) }
+
+priv fn usage_error(message: str) -> laravel.Error { laravel.Error.msg(message).with_kind("Usage") }
+
+/// Whether an error is a command line that can't be read. The command exits with status 2.
+pub fn is_usage_error(e: laravel.Error) -> bool { e.kind == "Usage" }

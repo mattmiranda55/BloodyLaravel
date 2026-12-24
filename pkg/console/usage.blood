@@ -1,0 +1,162 @@
+/// The options every command has, and what a refused command line says.
+namespace laravel.console
+
+/// The options every command has: field, short name, long name and help.
+priv struct GlobalOption { field: str, short: str, long: str, help: str }
+
+priv fn global_options() -> Vec<GlobalOption> {
+    [
+        GlobalOption { field: "quiet", short: "q", long: "quiet", help: "Show errors only" },
+        GlobalOption { field: "verbose", short: "v", long: "verbose", help: "Increase output detail (-v, -vv, -vvv)" },
+        GlobalOption {
+            field: "no_interaction",
+            short: "n",
+            long: "no-interaction",
+            help: "Use prompt defaults without asking questions",
+        },
+    ]
+}
+
+/// The command's arguments, `--isolated` when it has it, and the options every command has.
+priv fn full_spec(program: str, command: Definition) -> cli.Spec {
+    let spec = command.spec.clone()
+    spec.cmds[0].name = "$program ${command.name}"
+    if command.isolation is .Some(_) {
+        let role = cli.ArgRole.Option { long: "isolated", value_name: "CODE" }
+        let help = "Do not run the command if another instance of the command is already running"
+        let opts = cli.ArgOptions { default_missing: LOCK_CODE }
+        let _ = cli.arg(mut spec, cli.ROOT_CMD, "isolated", .Maybe, cli.Attrs { role, help, opts })
+    }
+    for option in global_options() {
+        let role = if option.field == "verbose" {
+            cli.ArgRole.Count { short: option.short.clone(), long: option.long.clone() }
+        } else {
+            cli.ArgRole.Flag { short: option.short.clone(), long: option.long.clone() }
+        }
+        let conflicts: Vec<str> = if option.field == "quiet" { ["verbose"] } else { [] }
+        let attrs = cli.Attrs { role, help: option.help.clone(), opts: cli.ArgOptions { conflicts } }
+        let _ = cli.arg(mut spec, cli.ROOT_CMD, option.field.clone(), .Flag, attrs)
+    }
+    spec
+}
+
+/// What `--isolated` without a status reads as.
+priv const LOCK_CODE: str = "default"
+
+/// Whether an argument is made of the options every command has: `--quiet`, `-n` or `-nvv`.
+pub fn is_global_option(argument: str) -> bool {
+    if argument.starts_with("--") { return argument == "--quiet" || argument == "--verbose" || argument == "--no-interaction" }
+    if !argument.starts_with("-") || argument.len() < 2 { return false }
+    for byte in std.bytes.of_str(argument[1..]) { if byte != 'q' && byte != 'v' && byte != 'n' { return false } }
+    true
+}
+
+/// Checks that no two commands share a name, and that none takes the options every command has.
+pub fn check_commands(commands: [Definition]) fails { laravel.Error } {
+    let owners: Map<str, str> = Map.new()
+    for command in commands {
+        check_reserved(command)?
+        let names: Vec<str> = [command.name.clone()]
+        for alias in command.aliases { names.push(alias.clone()) }
+        for name in names {
+            if (try owners.get(name)).ok() is .Some(owner) {
+                fail laravel.Error.msg("the application's console commands are invalid: command `$name` is registered by both `$owner` and `${command.name}`")
+            }
+            let _ = owners.insert(name.clone(), command.name.clone())
+        }
+    }
+}
+
+priv fn check_reserved(command: Definition) fails { laravel.Error } {
+    let scopes: Vec<cli.CmdId> = [cli.ROOT_CMD]
+    for child in command.spec.cmds { if command.spec.find_child(cli.ROOT_CMD, child.name) is .Some(id) { scopes.push(id) } }
+    for scope in scopes {
+        for option in global_options() {
+            let clash = command.spec.find_arg(scope, option.field)
+            for spelling in ["-${option.short}", "--${option.long}"] {
+                if command.spec.find_option(scope, spelling) is .Some(found) { clash = .Some(found) }
+            }
+            let argument = clash ?? continue
+            fail laravel.Error.msg("the application's console commands are invalid: command `${command.name}` defines argument `${command.spec.field(argument)}`, which conflicts with the console's reserved quiet, verbose, or no-interaction options; remove it and use `laravel.console.verbosity()` or `laravel.console.is_interactive()` instead")
+        }
+    }
+}
+
+/// The message of a refused command line, with how the command is used.
+priv fn parse_refusal(spec: cli.Spec, usage: cli.Usage) -> str {
+    let message = match usage.kind {
+        .Error { err } => headline(spec, err, usage.message)
+        _ => usage.message.clone()
+    }
+    with_usage(message, usage.usage)
+}
+
+priv fn with_usage(message: str, usage: str) -> str {
+    let shown = usage.trim()
+    let line = if shown.starts_with("Usage:") { shown.clone() } else { "Usage: $shown" }
+    "$message\n\n$line\n\nFor more information, try `--help`."
+}
+
+/// Laravel's words for a parse error. `rendered` is the parser's own, which names the arguments
+/// between quotes and with their placeholders.
+priv fn headline(spec: cli.Spec, err: cli.ParseError, rendered: str) -> str {
+    let names = quoted_names(rendered)
+    match err {
+        .UnknownFlag { flag, .. } => "unexpected argument `$flag`"
+        .UnknownSubcommand { name, .. } => "unknown command `$name`"
+        .UnexpectedArgument { token, .. } => "unexpected argument `$token`"
+        .UnexpectedValue { flag, value, .. } => "unexpected value `$value` for `$flag`; no more values were expected"
+        .MissingValue { need, got, flag, .. } => {
+            let name = first_or(names, flag)
+            if need == 1 { "argument `$name` requires a value" } else { "argument `$name` requires $need values; received $got" }
+        }
+        .InvalidValue { raw, expected, detail, flag, .. } => {
+            let reason = if !detail.is_empty() {
+                detail.clone()
+            } else if (try std.text.strip_prefix(expected, "one of: ")).ok() is .Some(choices) {
+                "Valid values: $choices"
+            } else if expected == "a number" {
+                "expected a whole number"
+            } else {
+                "expected $expected"
+            }
+            let start = "error: invalid value '$raw' for '"
+            let name = if (try std.text.strip_prefix(rendered, start)).ok() is .Some(rest) { placeholderless(rest) } else { flag.clone() }
+            "invalid value `$raw` for `$name`\n$reason"
+        }
+        .Duplicate { flag, .. } => "argument `${first_or(names, flag)}` can't be used multiple times"
+        .MissingRequired { .. } => {
+            let missing: Vec<str> = []
+            for row in std.text.lines(rendered) {
+                if row.starts_with("  <") || row.starts_with("  -") { missing.push(placeholderless(row.trim())) }
+            }
+            if missing.len() == 1 { "missing required argument `${missing[0]}`" } else { "missing required arguments:\n  ${std.text.join(missing, "\n  ")}" }
+        }
+        .MissingSubcommand { cmd } => "command `${spec.command_name(cmd)}` requires a subcommand"
+        .Conflict { first_flag, second_flag, .. } => {
+            let first = first_or(names, first_flag)
+            let second = if names.len() > 1 { names[1].clone() } else { second_flag.clone() }
+            "argument `$first` can't be used with `$second`"
+        }
+        .MissingDependency { flag, required, .. } => "argument `$flag` requires `${spec.field(required)}`"
+        .Custom { message, .. } => message.clone()
+    }
+}
+
+/// The arguments between single quotes on the first line, without their placeholders.
+priv fn quoted_names(rendered: str) -> Vec<str> {
+    let first = first_or(std.text.lines(rendered), "")
+    let names: Vec<str> = []
+    let parts = std.text.split(first, "'")
+    for index in 0..parts.len() { if index % 2 == 1 { names.push(placeholderless(parts[index])) } }
+    names
+}
+
+priv fn first_or(names: [str], fallback: str) -> str { if names.is_empty() { fallback.clone() } else { names[0].clone() } }
+
+/// `--queue` for `--queue <QUEUE>`, and `<USER>` for `<USER>...`.
+priv fn placeholderless(argument: str) -> str {
+    let end = if argument.starts_with("-") { " " } else { ">" }
+    let at = std.text.find(argument, end) ?? return argument.clone()
+    if end == ">" { argument[..at + 1].clone() } else { argument[..at].clone() }
+}

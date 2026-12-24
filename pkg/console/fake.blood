@@ -9,6 +9,8 @@ pub service Transcript {
     fn questions() -> Vec<str>
     /// The scripted prompts that went wrong or weren't asked.
     fn unmet() -> Vec<str>
+    /// Forgets all of that, and answers the next prompts from this script.
+    fn restart(script: Vec<Expected>)
 }
 
 priv struct Recording {
@@ -63,6 +65,9 @@ pub layer Console.Fake(script: Vec<Expected>): Console, Transcript {
     fn stderr() -> str { std.sync.Shared.with_mutex(state) { mut seen => seen.stderr.clone() } }
     fn questions() -> Vec<str> { std.sync.Shared.with_mutex(state) { mut seen => seen.questions.clone() } }
     fn unmet() -> Vec<str> { std.sync.Shared.with_mutex(state) { mut seen => unmet_prompts(seen) } }
+    fn restart(script: Vec<Expected>) {
+        std.sync.Shared.with_mutex(state) { mut seen => seen = Recording { script: script.clone(), scripted: !script.is_empty() } }
+    }
 }
 
 priv fn next_answer(mut seen: Recording, question: str, kind: PromptKind) -> Result<Option<Answer>, str> {

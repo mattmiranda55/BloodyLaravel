@@ -1,0 +1,98 @@
+/// Running commands in tests.
+///
+/// ```blood
+/// provide { Commands.None, AppCommands, Console.Fake([]), .. } {
+///     let result = laravel.console.call("posts:publish 42 --force")
+///     result.assert_successful()
+///     result.assert_error_output_contains("Post `42` published.")
+/// }
+/// ```
+namespace laravel.console
+
+/// What a command that a test ran did.
+pub struct CommandResult {
+    /// The command line.
+    pub line: str
+    pub code: u8
+    pub stdout: str
+    pub stderr: str
+    /// The questions it asked, in order.
+    pub questions: Vec<str>
+}
+
+/// Runs a command line in the test's [[Console.Fake]], and fails the test if a prompt expects an answer.
+pub fn call(line: str) -> CommandResult needs { Commands, Console, Transcript, laravel.errors.Reporter, laravel.cache.Store, std.sys.Random, std.test.Asserts } {
+    call_with(line, [])
+}
+
+/// Runs a command line whose prompts get these answers. Fails the test when the command asks for
+/// something else, or doesn't ask for all of them.
+pub fn call_with(line: str, script: Vec<Expected>) -> CommandResult needs { Commands, Console, Transcript, laravel.errors.Reporter, laravel.cache.Store, std.sys.Random, std.test.Asserts } {
+    let words = split_words(line) catch { e => { std.test.fail_msg(e.message); [] } }
+    let result = call_words(words, script)
+    let unmet = Transcript.unmet()
+    std.test.assert_msg(unmet.is_empty(), "`$line`: ${std.text.join(unmet, "\n")}")
+    result
+}
+
+/// Runs a command from its words, and leaves what went wrong with its prompts in [[Transcript.unmet]].
+priv fn call_words(words: Vec<str>, script: Vec<Expected>) -> CommandResult needs { Commands, Console, Transcript, laravel.errors.Reporter, laravel.cache.Store, std.sys.Random } {
+    Transcript.restart(script)
+    let code = run(words)
+    CommandResult {
+        line: std.text.join(words, " "),
+        code,
+        stdout: Transcript.stdout(),
+        stderr: Transcript.stderr(),
+        questions: Transcript.questions(),
+    }
+}
+
+/// Checks that the command exited with status 0.
+pub fn CommandResult.assert_successful(result: CommandResult) needs { std.test.Asserts } { result.assert_exit_code(0) }
+
+/// Checks that the command exited with another status than 0.
+pub fn CommandResult.assert_failed(result: CommandResult) needs { std.test.Asserts } {
+    std.test.assert_msg(result.code != 0, explain(result, "expected the command to fail"))
+}
+
+/// Checks the exit status.
+pub fn CommandResult.assert_exit_code(result: CommandResult, code: u8) needs { std.test.Asserts } {
+    std.test.assert_msg(result.code == code, explain(result, "expected exit code $code"))
+}
+
+/// Checks that stdout contains `text`.
+pub fn CommandResult.assert_output_contains(result: CommandResult, text: str) needs { std.test.Asserts } {
+    std.test.assert_msg(result.stdout.contains(text), explain(result, "expected stdout to contain ${quoted(text)}"))
+}
+
+/// Checks that stdout doesn't contain `text`.
+pub fn CommandResult.assert_output_missing(result: CommandResult, text: str) needs { std.test.Asserts } {
+    std.test.assert_msg(!result.stdout.contains(text), explain(result, "expected stdout not to contain ${quoted(text)}"))
+}
+
+/// Checks that stderr, which has status messages and errors, contains `text`.
+pub fn CommandResult.assert_error_output_contains(result: CommandResult, text: str) needs { std.test.Asserts } {
+    std.test.assert_msg(result.stderr.contains(text), explain(result, "expected stderr to contain ${quoted(text)}"))
+}
+
+/// Checks that stderr doesn't contain `text`.
+pub fn CommandResult.assert_error_output_missing(result: CommandResult, text: str) needs { std.test.Asserts } {
+    std.test.assert_msg(!result.stderr.contains(text), explain(result, "expected stderr not to contain ${quoted(text)}"))
+}
+
+/// Checks that the command wrote nothing.
+pub fn CommandResult.assert_no_output(result: CommandResult) needs { std.test.Asserts } {
+    std.test.assert_msg(result.stdout.is_empty() && result.stderr.is_empty(), explain(result, "expected no output"))
+}
+
+/// Checks that the command asked this question.
+pub fn CommandResult.assert_asked(result: CommandResult, question: str) needs { std.test.Asserts } {
+    let asked = std.text.join(result.questions, ", ")
+    std.test.assert_msg(result.questions.contains(question), explain(result, "expected the question ${quoted(question)}; asked: $asked"))
+}
+
+/// The reason a check failed, with everything the command did.
+priv fn explain(result: CommandResult, reason: str) -> str {
+    "$reason\ncommand: ${result.line}\nexit code: ${result.code}\nstdout:\n${result.stdout}\nstderr:\n${result.stderr}"
+}

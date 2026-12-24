@@ -3,6 +3,7 @@ Package {
     name: "laravel.console"
     deps: [
         Dep { name: "laravel.core", caps: [.Clock, .Fs] }
+        Dep { name: "laravel.cache", caps: [.Clock, .Fs, .Net, .Random, .Stdio] }
         Dep { name: "ansi", source: .Blood }
     ]
 }

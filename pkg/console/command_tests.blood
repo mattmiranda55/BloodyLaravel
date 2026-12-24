@@ -1,0 +1,401 @@
+/// Commands from the command line to their exit status.
+namespace laravel.console
+
+/// Send marketing emails to a user.
+@derive(cli.Command)
+priv struct SendEmails {
+    /// The user to send to.
+    @cli.Command(positional)
+    user: u64,
+    /// The queue to use.
+    @cli.Command(default: "default")
+    queue: str,
+    /// Send even if the user unsubscribed.
+    force: bool,
+    /// Extra recipients.
+    cc: Vec<str>,
+}
+
+@derive(cli.Value, Copy)
+priv enum Format { Json, Text }
+
+/// Try the parser.
+@derive(cli.Command)
+priv struct ParserProbe {
+    @cli.Command(value_name: "FORMAT")
+    format: Option<Format>,
+    @cli.Command(conflicts: "right")
+    left: bool,
+    right: bool,
+    @cli.Command(arity: 2)
+    pair: Option<(str, str)>,
+}
+
+/// Serve the application.
+@derive(cli.Command, Copy)
+priv struct Serve {
+    port: Option<u16>
+}
+
+@derive(cli.Command, Copy)
+priv struct Import {
+    @cli.Command(positional)
+    team: u64,
+    fail: bool,
+}
+
+@derive(cli.Command)
+priv struct Echo {
+    @cli.Command(positional)
+    value: str
+}
+
+/// Task commands.
+@derive(cli.Command, Copy)
+priv enum Task {
+    /// Check the tasks.
+    Check,
+}
+
+priv fn setup(defaults: bool) -> u8 needs { Console } fails { laravel.Error } {
+    let name = ask("Name?")
+    let queue = choice("Queue?", ["default", "high"])
+    let send = confirm("Send?")
+    if defaults {
+        name = name.default("Taylor")
+        queue = queue.default("default")
+        send = send.default(false)
+    }
+    let picked = (name.answer()?, queue.answer()?)
+    if send.answer()? {
+        table(["Name", "Queue"], [[picked.0, picked.1]])
+        info("Sent.")
+    } else {
+        warn("Not sent.")
+    }
+    0
+}
+
+/// Set up the application.
+@derive(cli.Command, Copy)
+priv struct Setup { defaults: bool }
+
+priv layer TestCommands: Commands needs { Commands, Console } {
+    fn all() -> Vec<Definition> {
+        let all = Commands.all()
+        all.push(command<SendEmails>("mail:send").alias("email:send"))
+        all.push(command<ParserProbe>("parser:probe"))
+        all.push(command<Serve>("serve"))
+        all.push(command<Import>("users:import").alias("import").isolated().isolated_exit_code(8).isolated_for(std.time.seconds(900)).isolated_by(["team"]))
+        all.push(plain_command("users:import-42", "").isolatable().isolated_for(std.time.seconds(600)))
+        all.push(command<Echo>("echo"))
+        all.push(command<Setup>("setup"))
+        all.push(command<Task>("nested"))
+        all.push(plain_command("reports:private", "").hide())
+        all.push(plain_command("reports:cache:refresh", "Refresh cached reports.").alias("refresh-reports"))
+        all.push(plain_command("zebra", ""))
+        all.push(plain_command("reject", ""))
+        all.push(plain_command("cancel", ""))
+        all.push(plain_command("outcome", ""))
+        all
+    }
+
+    fn run(input: Input) -> u8 fails { laravel.Error } {
+        match input.command {
+            "mail:send" => {
+                let send = input.decode<SendEmails>()?
+                if send.user == 0 { fail input.refuse("a user's ID is at least 1") }
+                line("user ${send.user} on ${send.queue} force=${send.force} cc=${std.text.join(send.cc, ",")}")
+                verbose("detail")
+                0
+            }
+            "parser:probe" => {
+                let _ = input.decode<ParserProbe>()?
+                0
+            }
+            "serve" => {
+                line("port ${input.decode<Serve>()?.port ?? 8000}")
+                0
+            }
+            "users:import" => {
+                if input.decode<Import>()?.fail { fail laravel.Error.msg("import failed") }
+                line("imported")
+                0
+            }
+            "echo" => {
+                line(input.decode<Echo>()?.value)
+                0
+            }
+            "setup" => setup(input.decode<Setup>()?.defaults)?
+            "nested" => {
+                let _ = input.decode<Task>()?
+                line("${verbosity()}")
+                0
+            }
+            "reject" => fail laravel.Error.msg("payload \x1b]0;pwned\x07 rejected")
+            "cancel" => fail cancelled()
+            "users:import-42" => 3
+            "outcome" => 9
+            "zebra" | "reports:private" | "reports:cache:refresh" => 0
+            _ => Commands.run(input)?
+        }
+    }
+}
+
+priv layer Around = { std.sys.Random.Live, std.sys.Clock.Test, laravel.cache.Store.Memory, laravel.errors.Reporter.Fake }
+
+test "arguments options and aliases reach the command" {
+    provide { Around, Console.Fake([]), Commands.None, TestCommands } {
+        let result = call("mail:send 42 --queue=high --force --cc a@example.com --cc b@example.com")
+        result.assert_successful()
+        assert result.stdout == "user 42 on high force=true cc=a@example.com,b@example.com\n"
+        call("email:send 7").assert_output_contains("user 7 on default force=false cc=")
+        call("outcome").assert_exit_code(9)
+        call("echo 'hello $$HOME $$(whoami)'").assert_output_contains("hello $$HOME $$(whoami)")
+    }
+}
+
+test "listings sort commands under their first namespace and hide private commands" {
+    provide { Around, Console.Fake([]), Commands.None, TestCommands } {
+        for invocation in ["list", "help", "--help", "-h", "-v --help"] {
+            let result = call(invocation)
+            result.assert_successful()
+            assert result.stderr == ""
+            assert result.stdout.starts_with("Laravel for Blood $VERSION\n\nUsage: app [OPTIONS] <COMMAND>\n\nOptions:\n  -q, --quiet ")
+            let names: Vec<str> = []
+            for row in std.text.lines(result.stdout[std.text.find(result.stdout, "Commands:\n")? + 10..]) {
+                let words = split_words(row)?
+                if !words.is_empty() { names.push(words[0].clone()) }
+            }
+            assert names == ["cancel", "echo", "help", "list", "nested", "outcome", "reject", "serve", "setup", "zebra", "mail", "mail:send", "parser", "parser:probe", "reports", "reports:cache:refresh", "users", "users:import", "users:import-42"]
+            result.assert_output_contains("Refresh cached reports [aliases: refresh-reports]")
+            result.assert_output_contains("  mail:send              Send marketing emails to a user [aliases: email:send]\n")
+            result.assert_output_missing("reports:private")
+        }
+        call("reports:private").assert_successful()
+        call("refresh-reports").assert_successful()
+        for invocation in ["--version", "-V", "-v --version"] {
+            assert call(invocation).stdout == "Laravel for Blood $VERSION\n"
+        }
+    }
+}
+
+test "help describes a command and its arguments" {
+    provide { Around, Console.Fake([]), Commands.None, TestCommands } {
+        for name in ["mail:send", "email:send", "users:import", "list", "help", "serve"] {
+            let help = call("help $name")
+            help.assert_successful()
+            assert call("$name --help").stdout == help.stdout
+            assert call("$name -h").stdout == help.stdout
+        }
+        let help = call("help mail:send")
+        for text in ["Send marketing emails to a user.", "Usage: app mail:send [OPTIONS] <USER>", "The user to send to", "--queue <QUEUE>", "The queue to use", "[default: default]", "Send even if the user unsubscribed", "-n, --no-interaction", "-q, --quiet"] {
+            help.assert_output_contains(text)
+        }
+        help.assert_output_missing("--isolated")
+        call("help users:import").assert_output_contains("--isolated")
+        call("help parser:probe").assert_output_contains("[possible values: json, text]")
+        let missing = call("help missing")
+        missing.assert_exit_code(2)
+        missing.assert_error_output_contains("unknown command `missing`")
+    }
+}
+
+test "parse errors have consistent headlines and the command's usage" {
+    provide { Around, Console.Fake([]), Commands.None, TestCommands } {
+        let probe = "Usage: app parser:probe [OPTIONS]"
+        let send = "Usage: app mail:send [OPTIONS] <USER>"
+        let serve = "Usage: app serve [OPTIONS]"
+        let cases: Vec<(str, str, str)> = [
+            ("route:lis", "unknown command `route:lis`", ROOT_USAGE),
+            ("help route:lis", "unknown command `route:lis`", ROOT_USAGE),
+            ("serve --por 8000", "unexpected argument `--por`", serve.clone()),
+            ("mail:send", "missing required argument `<USER>`", send.clone()),
+            ("-v mail:send", "missing required argument `<USER>`", send.clone()),
+            ("mail:send 42 --nope", "unexpected argument `--nope`", send.clone()),
+            ("mail:send 42 43", "unexpected argument `43`", send.clone()),
+            ("mail:send 42 --force=1", "unexpected value `1` for `--force`; no more values were expected", send.clone()),
+            ("mail:send 0", "a user's ID is at least 1", send.clone()),
+            ("list -q -v", "argument `--quiet` can't be used with `--verbose`", "Usage: app list [OPTIONS]"),
+            ("-q list -v", "argument `--quiet` can't be used with `--verbose`", "Usage: app list [OPTIONS]"),
+            ("serve --port 80 --port 81", "argument `--port` can't be used multiple times", serve.clone()),
+            ("serve --port oops", "invalid value `oops` for `--port`\nexpected a whole number", serve.clone()),
+            ("parser:probe --format xml", "invalid value `xml` for `--format`\nValid values: json, text", probe.clone()),
+            ("parser:probe --format", "argument `--format` requires a value", probe.clone()),
+            ("parser:probe --pair one", "argument `--pair` requires 2 values; received 1", probe.clone()),
+            ("parser:probe --left --right", "argument `--left` can't be used with `--right`", probe.clone()),
+            ("mail:send 42 --isolated", "unexpected argument `--isolated`", send.clone()),
+            ("users:import 42 --isolated=300", "invalid value `300` for `--isolated`\nexpected a number from 0 to 255", "Usage: app users:import [OPTIONS] <TEAM>"),
+        ]
+        for (typed, headline, usage) in cases {
+            let result = call(typed)
+            result.assert_exit_code(2)
+            assert result.stdout == ""
+            assert result.stderr == "$headline\n\n$usage\n\nFor more information, try `--help`.\n"
+        }
+        laravel.errors.assert_nothing_reported()
+    }
+}
+
+test "global options work on both sides of the command and default to serve" {
+    provide { Around, Console.Fake([]), Commands.None, TestCommands } {
+        for invocation in ["-v mail:send 1", "mail:send 1 --verbose", "-nv mail:send 1", "mail:send -vvv 1"] {
+            assert call(invocation).stderr == "detail\n"
+        }
+        for invocation in ["-q mail:send 1", "mail:send 1 --quiet", "-qn mail:send 1", "-q list", "list --quiet", "help mail:send -q", "--quiet --help", "--help --quiet", "mail:send -q --help", "mail:send --help -q"] {
+            let result = call(invocation)
+            result.assert_successful()
+            result.assert_no_output()
+        }
+        for invocation in ["", "-vv", "--quiet -n --verbose=x", "-nv"] {
+            let result = call(invocation)
+            if invocation.contains("=") { result.assert_exit_code(2) } else { result.assert_output_contains("port 8000") }
+        }
+        call("-n --port 80").assert_output_contains("port 80")
+        call("-v --port=invalid").assert_exit_code(2)
+        call("nested check -vv").assert_output_contains("VeryVerbose")
+        call("-v nested check -v").assert_output_contains("VeryVerbose")
+        call("nested check --help").assert_output_contains("Usage: app nested check")
+        call("nested -q check -v").assert_exit_code(2)
+        call("nested").assert_error_output_contains("requires a subcommand")
+    }
+}
+
+test "failures are reported and printed without terminal escapes" {
+    provide { Around, Console.Fake([]), Commands.None, TestCommands } {
+        let cancelled = call("cancel")
+        cancelled.assert_exit_code(130)
+        cancelled.assert_no_output()
+        laravel.errors.assert_nothing_reported()
+        for invocation in ["reject", "reject -q"] {
+            let result = call(invocation)
+            result.assert_exit_code(1)
+            assert result.stderr == "payload  rejected\n"
+        }
+        assert laravel.errors.reported().len() == 2
+    }
+}
+
+test "scripted prompts drive the real command" {
+    provide { Around, Console.Fake([]), Commands.None, TestCommands } {
+        let script: Vec<Expected> = [expect_question("Name?", "Taylor Otwell"), expect_choice("Queue?", "high"), expect_confirmation("Send?", true)]
+        let result = call_with("setup", script)
+        result.assert_successful()
+        result.assert_asked("Queue?")
+        result.assert_output_contains("Taylor Otwell")
+        result.assert_output_contains("high")
+        assert result.stderr == "Sent.\n"
+        assert result.questions == ["Name?", "Queue?", "Send?"]
+        for invocation in ["setup --defaults", "-n setup --defaults", "--no-interaction setup --defaults", "setup --defaults -n"] {
+            let defaults = call(invocation)
+            defaults.assert_successful()
+            assert defaults.stderr == "Not sent.\n"
+        }
+        let unanswered = call("setup")
+        unanswered.assert_exit_code(1)
+        unanswered.assert_error_output_contains("can't ask `Name?`")
+        // The wrong prompt, and one that is asked after the script ends.
+        let wrong: Vec<Vec<Expected>> = [[expect_confirmation("Name?", true)], [expect_question("Name?", "Taylor")]]
+        for script in wrong {
+            call_words(["setup"], script).assert_failed()
+            assert std.text.join(Transcript.unmet(), "\n").contains("unexpected prompt")
+        }
+        // An answer that nothing asked for.
+        call_words(["list"], [expect_question("Name?", "Taylor")]).assert_successful()
+        assert Transcript.unmet().len() == 1
+    }
+}
+
+test "failed checks show the exit code and both streams" {
+    let result = CommandResult { line: "setup", code: 1, stdout: "out", stderr: "err", questions: [] }
+    assert explain(result, "expected no output") == "expected no output\ncommand: setup\nexit code: 1\nstdout:\nout\nstderr:\nerr"
+}
+
+test "isolated runs wait for the lock of the same arguments" {
+    provide { Around, Console.Fake([]), Commands.None, TestCommands } {
+        // Another run of `users:import 42` holds its lock.
+        let first = laravel.cache.lock("framework/command:12:users:import:42", std.time.seconds(900))?
+        assert first.acquire()?
+        call("users:import 43").assert_output_contains("imported")
+        std.sys.Clock.Test.advance(std.time.seconds(899))
+        let skipped = call("import 42")
+        skipped.assert_exit_code(8)
+        assert skipped.stdout == "The [users:import] command is already running.\n"
+        call("users:import 42 --isolated=9").assert_exit_code(9)
+        std.sys.Clock.Test.advance(std.time.seconds(1))
+        call("users:import 42").assert_output_contains("imported")
+        // A run that fails releases its lock too.
+        call("users:import 42 --fail").assert_exit_code(1)
+        call("users:import 42").assert_output_contains("imported")
+    }
+}
+
+test "isolation is opt in and only changes the exit code on contention" {
+    provide { Around, Console.Fake([]), Commands.None, TestCommands } {
+        call("users:import-42 --isolated=12").assert_exit_code(3)
+        let first = laravel.cache.lock("framework/command:15:users:import-42", std.time.seconds(600))?
+        assert first.acquire()?
+        call("users:import-42").assert_exit_code(3)
+        let skipped = call("users:import-42 --isolated")
+        skipped.assert_successful()
+        assert skipped.stdout == "The [users:import-42] command is already running.\n"
+        call("users:import-42 --isolated=12").assert_exit_code(12)
+    }
+}
+
+priv layer Replacing(added: Vec<Definition>): Commands needs { Commands } {
+    fn all() -> Vec<Definition> {
+        let all = Commands.all()
+        for command in added { all.push(command.clone()) }
+        all
+    }
+    fn run(input: Input) -> u8 fails { laravel.Error } { if input.command == "list" { 5 } else { Commands.run(input)? } }
+}
+
+@derive(cli.Command)
+priv struct ShadowId { quiet: str }
+
+@derive(cli.Command, Copy)
+priv struct ShadowFlag {
+    @cli.Command(short: "v")
+    detail: bool
+}
+
+@derive(cli.Command, Copy)
+priv struct ShadowAlias {
+    @cli.Command(alias: "quiet")
+    hide: bool
+}
+
+@derive(cli.Command, Copy)
+priv struct ShadowInteraction {
+    @cli.Command(short: "n")
+    dry_run: bool
+}
+
+test "commands replace earlier ones and can't share aliases or global options" {
+    let reserved = "reserved quiet, verbose, or no-interaction options"
+    let cases: Vec<(Definition, u8, str)> = [
+        (plain_command("list", "My list."), 5, ""),
+        (command<Echo>("mail:send"), 0, ""),
+        (plain_command("other", "").alias("email:send"), 1, "command `email:send` is registered by both `mail:send` and `other`"),
+        (command<ShadowId>("a"), 1, reserved.clone()),
+        (command<ShadowFlag>("b"), 1, reserved.clone()),
+        (command<ShadowAlias>("c"), 1, reserved.clone()),
+        (command<ShadowInteraction>("d"), 1, reserved.clone()),
+    ]
+    for (added, code, problem) in cases {
+        provide { Around, Console.Fake([]), Commands.None, TestCommands, Replacing([added.clone()]) } {
+            let result = call("list")
+            result.assert_exit_code(code)
+            result.assert_error_output_contains(problem)
+        }
+    }
+}
+
+test "command lines split as a shell does" {
+    assert split_words("  a  'b c' \"d \\\"e\\\" \\n\" f\\ g '' h'i'")? == ["a", "b c", "d \"e\" \\n", "f g", "", "hi"]
+    for open in ["mail:send 'Taylor", "a \"b", "a \\"] {
+        assert (try split_words(open)) is .Err(e) && e.message == "`$open` has an unmatched quote or escape"
+    }
+}

@@ -1,0 +1,210 @@
+/// Running a command line.
+namespace laravel.console
+
+/// Laravel for Blood's version, which `--version` prints.
+pub const VERSION: str = "0.1.0"
+
+/// Runs the command that `args` names, without the program's own name, and returns the exit status.
+///
+/// - 0: success, or what the command returned.
+/// - 1: the command failed. The error is reported, and printed to stderr.
+/// - 2: the command line can't be read.
+/// - 130: a prompt was cancelled.
+/// - 141: nothing reads the output any more.
+///
+/// Without a command this runs `serve` when the application has it, and lists the commands otherwise.
+pub fn run(args: [str]) -> u8 needs { Commands, Console, laravel.errors.Reporter, laravel.cache.Store, std.sys.Random } {
+    try {
+        let code = dispatch(args)?
+        ensure_written()?
+        code
+    } catch {
+        e => command_failed(e)
+    }
+}
+
+priv fn command_failed(e: laravel.Error) -> u8 needs { Console, laravel.errors.Reporter } {
+    if is_cancelled(e) { return 130 }
+    if is_output_closed(e) { return 141 }
+    if is_usage_error(e) {
+        error(e.message)
+        return 2
+    }
+    let _ = laravel.errors.report(e)
+    error(clean(e.describe()))
+    1
+}
+
+/// Every command by its name, with `list` and `help`. Of two with the same name, the later one stays.
+priv fn all_commands() -> Vec<Definition> needs { Commands } fails { laravel.Error } {
+    let listed = [
+        plain_command("list", "List the available commands."),
+        command<HelpArguments>("help"),
+    ]
+    for added in Commands.all() {
+        let known: Option<u64> = .None
+        for index in 0..listed.len() { if listed[index].name == added.name { known = .Some(index) } }
+        match known {
+            .Some(index) => { listed[index] = added.clone() }
+            .None => listed.push(added.clone())
+        }
+    }
+    check_commands(listed)?
+    listed
+}
+
+/// Display help for a command.
+@derive(cli.Command)
+priv struct HelpArguments {
+    /// The command to describe; omit it to list all commands.
+    @cli.Command(positional)
+    command: Option<str>
+}
+
+priv fn find_command(commands: [Definition], name: str) -> Option<Definition> {
+    for command in commands { if command.name == name || command.aliases.contains(name) { return .Some(command.clone()) } }
+    .None
+}
+
+priv fn dispatch(args: [str]) -> u8 needs { Commands, Console, laravel.cache.Store, std.sys.Random } fails { laravel.Error } {
+    let commands = all_commands()?
+    // What comes before the command is for every command. Without a command, it's for `serve`.
+    let at: u64 = 0
+    while at < args.len() && is_global_option(args[at]) { at += 1 }
+    let rest: Vec<str> = []
+    for index in 0..args.len() { if index != at { rest.push(args[index].clone()) } }
+    let first = if at < args.len() { args[at].clone() } else { "" }
+    let help = first == "-h" || first == "--help"
+    if help || first == "-V" || first == "--version" {
+        set_options_of(rest)
+        line(if help { render_list(commands) } else { title() })
+        return 0
+    }
+    if first.is_empty() || first.starts_with("-") {
+        let serve = find_command(commands, "serve")
+        if serve is .None {
+            if first.is_empty() {
+                set_options_of(rest)
+                line(render_list(commands))
+                return 0
+            }
+            fail usage_error(with_usage("unexpected argument `$first`", ROOT_USAGE))
+        }
+        return run_command(commands, serve ?? plain_command("serve", ""), args)?
+    }
+    let command = find_command(commands, first) ?? fail unknown_command(first)
+    run_command(commands, command, rest)?
+}
+
+priv const ROOT_USAGE: str = "Usage: app [OPTIONS] <COMMAND>"
+
+priv fn unknown_command(name: str) -> laravel.Error { usage_error(with_usage("unknown command `$name`", ROOT_USAGE)) }
+
+priv fn title() -> str { "Laravel for Blood $VERSION" }
+
+/// Applies the options every command has, wherever they are on a line that only shows help.
+priv fn set_options_of(args: [str]) needs { Console } {
+    let quiet = false
+    let verbose: u64 = 0
+    for arg in args {
+        if arg == "--" { break }
+        if !is_global_option(arg) { continue }
+        if arg == "--quiet" || (!arg.starts_with("--") && arg.contains("q")) { quiet = true }
+        if arg == "--verbose" || (!arg.starts_with("--") && arg.contains("v")) { verbose += 1 }
+    }
+    Console.set_options(Options { verbosity: Verbosity.of(quiet, verbose) })
+}
+
+priv fn run_command(commands: [Definition], command: Definition, args: [str]) -> u8 needs { Commands, Console, laravel.cache.Store, std.sys.Random } fails { laravel.Error } {
+    let spec = full_spec("app", command)
+    let typed: Vec<str> = []
+    for arg in args { typed.push(arg.clone()) }
+    let matches = try { cli.matches(spec.clone(), typed)? } catch {
+        usage => {
+            if usage.kind is .Error { .. } { fail usage_error(parse_refusal(spec, usage)) }
+            set_options_of(args)
+            line(usage.message.trim_end())
+            return 0
+        }
+    }
+    let quiet = cli.count_hits(matches, cli.ROOT_CMD, "quiet") > 0
+    let verbose = cli.count_hits(matches, cli.ROOT_CMD, "verbose")
+    let no_interaction = cli.count_hits(matches, cli.ROOT_CMD, "no_interaction") > 0
+    Console.set_options(Options { verbosity: Verbosity.of(quiet, verbose), no_interaction })
+    let isolated: Option<str> = .None
+    for text in cli.texts(matches, cli.ROOT_CMD, "isolated") { isolated = .Some(text.clone()) }
+    let input = Input { command: command.name.clone(), matches }
+    // The application may replace these two, and then runs its own.
+    let own = find_command(Commands.all(), command.name)
+    if own is .None && command.name == "list" {
+        line(render_list(commands))
+        return 0
+    }
+    if own is .None && command.name == "help" { return show_help(commands, input)? }
+    let isolation = command.isolation ?? return Commands.run(input)?
+    let skipped = isolation.exit_code
+    if isolated is .Some(text) && text != LOCK_CODE {
+        skipped = std.num.parse_u8(text) ?? fail usage_error(with_usage("invalid value `$text` for `--isolated`\nexpected a number from 0 to 255", cli.usage(spec, cli.ROOT_CMD)))
+    }
+    if isolated is .None && !isolation.by_default { return Commands.run(input)? }
+    let key = "framework/command:${command.name.len()}:${command.name}"
+    for field in isolation.fields { key.push(":${std.text.join(input.texts(field), ",")}") }
+    let held = laravel.cache.lock(key, isolation.expires)?
+    let ran = held.get(|| Commands.run(input)?)?
+    if ran is .Some(code) { return code }
+    line("The [${command.name}] command is already running.")
+    skipped
+}
+
+priv fn show_help(commands: [Definition], input: Input) -> u8 needs { Console } fails { laravel.Error } {
+    let name = input.decode<HelpArguments>()?.command
+    match name {
+        .None => line(render_list(commands))
+        .Some(name) => {
+            let command = find_command(commands, name) ?? fail unknown_command(name)
+            line(cli.help(full_spec("app", command), cli.ROOT_CMD, .Long).trim_end())
+        }
+    }
+    0
+}
+
+/// The page `list` shows: the usage, the options every command has, and the commands under their
+/// first namespaces.
+priv fn render_list(commands: [Definition]) -> str needs { Console } {
+    let colors = Console.surface(.Stdout).colors
+    let shown: Vec<Definition> = []
+    for command in commands { if !command.hidden { shown.push(command.clone()) } }
+    shown.sort_by_key { command => "${namespace_of(command.name)}\0${command.name}" }
+    let width = "-n, --no-interaction".len()
+    for command in shown { width = std.num.max(width, command.name.len()) }
+    let out = "${title()}\n\n${heading("Usage:", colors)} app [OPTIONS] <COMMAND>\n\n${heading("Options:", colors)}\n"
+    for option in global_options() { out.push(list_row("-${option.short}, --${option.long}", option.help, width, colors)) }
+    out.push(list_row("-h, --help", "Print help", width, colors))
+    out.push(list_row("-V, --version", "Print version", width, colors))
+    out.push("\n${heading("Commands:", colors)}\n")
+    let previous = ""
+    for command in shown {
+        let group = namespace_of(command.name)
+        if group != previous {
+            out.push("\n${heading(" $group", colors)}\n")
+            previous = group
+        }
+        let about = std.text.strip_suffix(command.about, ".") ?? command.about
+        let aliases = if command.aliases.is_empty() { "" } else { " [aliases: ${std.text.join(command.aliases, ", ")}]" }
+        out.push(list_row(command.name, "$about$aliases", width, colors))
+    }
+    out.trim_end()
+}
+
+priv fn heading(text: str, colors: Colors) -> str { if colors is .Plain { text.clone() } else { "\x1b[1m$text\x1b[0m" } }
+
+priv fn list_row(name: str, about: str, width: u64, colors: Colors) -> str {
+    let gap = std.text.repeat(" ", width.saturating_sub(name.len()) + 2)
+    "${"  ${Tone.Accent.paint(name, colors)}$gap$about".trim_end()}\n"
+}
+
+/// A command's first namespace, such as `cache` for `cache:clear`, or nothing.
+priv fn namespace_of(name: str) -> str {
+    let at = std.text.find(name, ":") ?? return ""
+    name[..at].clone()
+}

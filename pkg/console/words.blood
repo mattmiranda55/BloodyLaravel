@@ -1,0 +1,46 @@
+/// Splitting a command line into words.
+namespace laravel.console
+
+/// Splits a command line as a shell does, with quotes and backslashes, but expands nothing.
+///
+/// Fails when a quote or an escape is left open.
+pub fn split_words(text: str) -> Vec<str> fails { laravel.Error } {
+    let words: Vec<str> = []
+    let word: Option<str> = .None
+    // The open quote, and whether the last character was a backslash.
+    let quote: u32 = 0
+    let escaped = false
+    for c in text.chars() {
+        let char: u32 = c
+        if escaped {
+            escaped = false
+            let current = word ?? ""
+            // Between double quotes a backslash only escapes these.
+            if quote == '"' && char != '"' && char != '\\' && char != '$' && char != '`' { current.push("\\") }
+            std.text.push_char(mut current, std.text.Char(c))
+            word = .Some(current)
+        } else if char == '\\' && quote != '\'' {
+            escaped = true
+            word = .Some(word ?? "")
+        } else if quote != 0 {
+            if char == quote { quote = 0 } else {
+                let current = word ?? ""
+                std.text.push_char(mut current, std.text.Char(c))
+                word = .Some(current)
+            }
+        } else if char == '\'' || char == '"' {
+            quote = char
+            word = .Some(word ?? "")
+        } else if char == ' ' || char == '\t' || char == '\n' {
+            if word is .Some(done) { words.push(done.clone()) }
+            word = .None
+        } else {
+            let current = word ?? ""
+            std.text.push_char(mut current, std.text.Char(c))
+            word = .Some(current)
+        }
+    }
+    if quote != 0 || escaped { fail laravel.Error.msg("`$text` has an unmatched quote or escape") }
+    if word is .Some(done) { words.push(done.clone()) }
+    words
+}

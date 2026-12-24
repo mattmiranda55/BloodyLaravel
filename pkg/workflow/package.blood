@@ -3,7 +3,7 @@ Package {
     name: "laravel.workflow"
     deps: [
         Dep { name: "laravel.core", caps: [.Clock, .Fs] }
-        Dep { name: "laravel.console", caps: [.Clock, .Fs] }
+        Dep { name: "laravel.console", caps: [.Clock, .Fs, .Net, .Random, .Stdio] }
         Dep { name: "laravel.database", caps: [.Clock, .Fs, .Net, .Random, .Stdio] }
         Dep { name: "laravel.queue", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }
         Dep { name: "sql", source: .Blood, caps: [.Clock] }

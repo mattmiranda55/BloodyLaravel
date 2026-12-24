@@ -3,7 +3,7 @@ Package {
     name: "laravel.foundation"
     deps: [
         Dep { name: "laravel.core", caps: [.Clock, .Fs] }
-        Dep { name: "laravel.console", caps: [.Clock, .Fs] }
+        Dep { name: "laravel.console", caps: [.Clock, .Fs, .Net, .Random, .Stdio] }
         Dep { name: "laravel.database", caps: [.Clock, .Fs, .Net, .Random, .Stdio] }
         Dep { name: "laravel.validation", caps: [.Clock, .Fs, .Net, .Random, .Stdio] }
         Dep { name: "laravel.cache", caps: [.Clock, .Fs, .Net, .Random, .Stdio] }
