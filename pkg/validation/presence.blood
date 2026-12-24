@@ -1,0 +1,91 @@
+/// Rules about whether a field is there, alone or because of what other fields hold.
+namespace laravel.validation
+
+/// The rules that take no other field.
+priv fn check_presence(kind: Kind, f: Field) -> Option<Message> {
+    let valid = match kind {
+        .Required => f.is_filled()
+        .Filled => !f.is_present() || f.is_filled()
+        .Present => f.is_present()
+        .Missing => !f.is_present()
+        .Accepted => f.is_present() && checked(f).value.to_bool() == .Some(true)
+        .Declined => f.is_present() && checked(f).value.to_bool() == .Some(false)
+        _ => !f.is_filled()
+    }
+    if valid { .None } else { .Some(Message.rule(kind.name())) }
+}
+
+/// The rules that depend on one other field's value: `required_if`, `missing_unless` and the like.
+priv fn check_condition(rule: Rule, f: Field) -> Option<Message> {
+    let name = rule.kind.name()
+    let other = f.scope.find(rule.other())
+    let expected = rule.args[1..rule.args.len()]
+    let actual = other.checked()
+    let matched = false
+    for value in expected { matched = matched || meets(actual, value) }
+    let is_unless = name.ends_with("_unless")
+    if rule.kind is .RequiredIf && !other.has_value() { return .None }
+    if matched == is_unless || check_presence(rule.kind.demands(), f) is .None { return .None }
+    let message = Message.rule(name).with("other", f.scope.label_of(other))
+    if !is_unless { return .Some(message.with("value", other.display())) }
+    let values = join_values(expected)
+    .Some(message.with(if rule.kind is .RequiredUnless | .ProhibitedUnless { "values" } else { "value" }, values))
+}
+
+/// The rules that depend on whether another field is accepted or declined.
+priv fn check_other_answer(rule: Rule, f: Field) -> Option<Message> {
+    let other = f.scope.find(rule.other())
+    let wanted = rule.kind is .RequiredIfAccepted | .ProhibitedIfAccepted
+    if !other.has_value() || other.checked().value.to_bool() != .Some(wanted) { return .None }
+    if check_presence(rule.kind.demands(), f) is .None { return .None }
+    .Some(Message.rule(rule.kind.name()).with("other", f.scope.label_of(other)))
+}
+
+/// The rules that depend on whether other fields are there or filled: `required_with` and the like.
+priv fn check_with_others(rule: Rule, f: Field) -> Option<Message> {
+    let names = rule.texts()
+    let filled: u64 = 0
+    let present: u64 = 0
+    let labels: Vec<str> = []
+    for name in names {
+        let other = f.scope.find(name)
+        if other.is_filled() { filled += 1 }
+        if other.is_present() { present += 1 }
+        labels.push(f.scope.label_of(other))
+    }
+    let applies = match rule.kind {
+        .RequiredWith => filled > 0
+        .RequiredWithAll => filled == names.len()
+        .RequiredWithout => filled < names.len()
+        .RequiredWithoutAll => filled == 0
+        .PresentWithAll | .MissingWithAll => present == names.len()
+        .Prohibits => f.is_filled() && filled > 0
+        _ => present > 0
+    }
+    if !applies { return .None }
+    if rule.kind is .Prohibits { return .Some(Message.rule("prohibits").with("other", std.text.join(labels, " / "))) }
+    if check_presence(rule.kind.demands(), f) is .None { return .None }
+    .Some(Message.rule(rule.kind.name()).with("values", std.text.join(labels, " / ")))
+}
+
+/// What a conditional rule asks of the field once its condition holds.
+pub fn Kind.demands(kind: Kind) -> Kind {
+    match kind {
+        .AcceptedIf => .Accepted
+        .DeclinedIf => .Declined
+        .PresentIf | .PresentUnless | .PresentWith | .PresentWithAll => .Present
+        .MissingIf | .MissingUnless | .MissingWith | .MissingWithAll => .Missing
+        .ProhibitedIf | .ProhibitedUnless | .ProhibitedIfAccepted | .ProhibitedIfDeclined => .Prohibited
+        _ => .Required
+    }
+}
+
+/// How messages list a rule's values.
+priv fn join_values(values: [Value]) -> str {
+    let out = ""
+    for value in values {
+        if !out.is_empty() { out.push(", ") }
+        out.push(value.display())
+    }
+    out
+}

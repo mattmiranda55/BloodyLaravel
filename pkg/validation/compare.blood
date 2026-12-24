@@ -1,0 +1,144 @@
+/// How rules read values and compare them with each other and with rule arguments.
+namespace laravel.validation
+
+/// `1`, `true`, `on` and `yes` are true; `0`, `false`, `off` and `no` are false; also as numbers.
+pub fn Value.to_bool(v: Value) -> Option<bool> {
+    match v {
+        .Bool(b) => .Some(b)
+        .Text(text) => bool_of(text)
+        .Number(text) => {
+            let n = text.parse_i64() ?? return .None
+            if n == 1 { .Some(true) } else if n == 0 { .Some(false) } else { .None }
+        }
+        _ => .None
+    }
+}
+
+priv fn bool_of(text: str) -> Option<bool> {
+    match text {
+        "1" | "true" | "on" | "yes" => .Some(true)
+        "0" | "false" | "off" | "no" => .Some(false)
+        _ => .None
+    }
+}
+
+/// Equal in type and value. A whole number and a decimal one differ, `1` and `1.0`, and objects may
+/// have their fields in any order.
+priv fn is_identical(a: Value, b: Value) -> bool {
+    match a {
+        .Number(x) => b is .Number(y) && is_whole(x) == is_whole(y) && is_same_number(x, y)
+        .List(xs) => {
+            let .List(ys) = b else { return false }
+            if xs.len() != ys.len() { return false }
+            for i in 0..xs.len() {
+                if !is_identical(xs[i], ys[i]) { return false }
+            }
+            true
+        }
+        .Object(x) => {
+            let .Object(y) = b else { return false }
+            if x.len() != y.len() { return false }
+            for entry in x.entries() {
+                let .Some(other) = y.get(entry.key) else { return false }
+                if !is_identical(entry.value, other) { return false }
+            }
+            true
+        }
+        _ => a == b
+    }
+}
+
+priv fn is_whole(number: str) -> bool { !number.contains(".") && !number.contains("e") && !number.contains("E") }
+
+priv fn is_same_number(a: str, b: str) -> bool {
+    if Decimal.parse(a) is .Some(x) && Decimal.parse(b) is .Some(y) { x == y } else { a == b }
+}
+
+/// Whether two fields hold the same value, for `same` and `different`.
+priv fn is_equal(a: Checked, b: Checked) -> bool {
+    if a.typed && b.typed && a.value is .Number(x) && b.value is .Number(y) { return is_same_number(x, y) }
+    is_identical(a.value, b.value)
+}
+
+/// A value with whether its field's type is known, and so whether numbers compare by value.
+@derive(Copy)
+pub struct Checked {
+    value: view Value
+    typed: bool
+}
+
+/// Whether a value meets a rule argument: `required_if: "count,2"`. A text argument matches exact text,
+/// and `true`, numbers and `null` match every way a form can send them.
+priv fn meets(actual: Checked, expected: Value) -> bool {
+    match expected {
+        .Null => actual.value is .Null
+        .Bool(b) => actual.value.to_bool() == .Some(b)
+        .Number(n) => {
+            if actual.value is .Bool(b) { return actual.typed && Value.Number(n.clone()).to_bool() == .Some(b) }
+            if Decimal.of(actual.value) is .Some(x) && Decimal.parse(n) is .Some(y) { x == y } else { false }
+        }
+        .Text(text) => match actual.value {
+            .Text(found) => found == text
+            _ => actual.typed && is_choice(actual, text)
+        }
+        _ => is_identical(actual.value, expected)
+    }
+}
+
+/// Whether a value is one of a rule's choices, which are texts.
+priv fn is_choice(actual: Checked, expected: str) -> bool {
+    match actual.value {
+        .Text(text) => text == expected
+        .Null => expected.is_empty()
+        .Bool(b) => if actual.typed { bool_of(expected) == .Some(b) } else { expected == (if b { "1" } else { "" }) }
+        .Number(n) => if actual.typed { is_same_number(n, expected) } else { number_text(n) == expected }
+        _ => false
+    }
+}
+
+/// Whether a list item is one of the values of `contains`.
+priv fn is_member(item: Checked, expected: Value) -> bool {
+    if item.typed && !(item.value is .Text(_)) { return meets(item, expected) }
+    is_identical(item.value, expected)
+}
+
+/// The text of a value for the rules that also take numbers. A decimal number is written as PHP does.
+priv fn number_or_text(v: Value) -> Option<str> {
+    match v {
+        .Text(text) => .Some(text.clone())
+        .Number(text) => .Some(if is_whole(text) { text.clone() } else { number_text(text) })
+        _ => .None
+    }
+}
+
+/// A key that is the same for identical values, to find duplicates in a sorted map.
+priv fn identity(v: Checked, mut out: str) {
+    match v.value {
+        .Null => out.push("n")
+        .Bool(b) => out.push(if b { "t" } else { "f" })
+        .Text(text) => out.push("s${text.len()}:$text")
+        .File(file) => out.push("u${file.name.len()}:${file.name}${file.contents.len()}:${std.enc.hex_str(std.crypto.sha256(file.contents))}")
+        .Number(text) => {
+            let kind = if v.typed || is_whole(text) { "i" } else { "d" }
+            if Decimal.parse(text) is .Some(d) { out.push("$kind${d.negative}${d.digits}e${d.magnitude};") }
+            else { out.push("x$text;") }
+        }
+        .List(items) => {
+            out.push("[")
+            for item in items { identity(Checked { value: item, typed: v.typed }, mut out) }
+            out.push("]")
+        }
+        .Object(object) => {
+            let order: Vec<u64> = []
+            for i in 0..object.len() { order.push(i) }
+            order.sort_by { (a: u64, b: u64) -> Ordering => object.entries()[a].key.cmp(object.entries()[b].key) }
+            out.push("{")
+            for i in order {
+                let entry = object.entries()[i]
+                out.push("${entry.key.len()}:${entry.key}")
+                identity(Checked { value: entry.value, typed: v.typed }, mut out)
+            }
+            out.push("}")
+        }
+    }
+}

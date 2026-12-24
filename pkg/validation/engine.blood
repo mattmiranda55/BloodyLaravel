@@ -1,0 +1,326 @@
+/// Runs the rules of every field over the input.
+namespace laravel.validation
+
+/// A validation under way.
+priv struct Run {
+    errors: Invalid
+    failures: Failures
+    /// The only fields to check, or none for all of them.
+    only: Vec<str>
+    /// Fields that a rule stopped, whose own fields get no type errors.
+    stopped: Vec<str>
+    /// Lists over their `max_items`, whose items aren't looked up in the database.
+    oversized: Vec<str>
+    patterns: Patterns
+}
+
+/// Which rules run on a field.
+@derive(Copy)
+priv enum Selection {
+    All
+    /// The field is missing or null, though its type needs a value.
+    Implicit
+    /// The value doesn't fit the field's type.
+    Formats
+}
+
+/// A field as the walk finds it.
+priv struct Target {
+    field: view FieldRules
+    path: view str
+    key: view str
+    raw: Option<view Value>
+    read: Option<view Value>
+}
+
+/// Checks an input. Returns it as its types read it, with what's wrong with it.
+priv fn run_rules(rules: Rules, input: Value, only: Vec<str>) -> (Value, Invalid) needs { Validator } fails { laravel.Error } {
+    if rules.mistake is .Some(why) { fail laravel.Error.msg(why) }
+    let failures = Failures.new()
+    let root = if input is .Object(_) { input.clone() } else { Value.object() }
+    let nothing = Object.new()
+    let read = read_object(root.as_object() ?? nothing, rules, "", mut failures)
+    let run = Run { errors: Invalid.new(), failures: move failures, only: only.clone(), stopped: [], oversized: [], patterns: Patterns { compiled: [] } }
+    run.check_object(rules, root, read, "", false, .Null)?
+    run.add_type_errors()
+    (move read, run.errors.clone())
+}
+
+priv fn Run.includes(run: Run, path: str) -> bool {
+    if run.only.is_empty() { return true }
+    for pattern in run.only {
+        if matches_path(pattern, path) { return true }
+    }
+    false
+}
+
+priv fn Run.has_failed(run: Run, path: str) -> bool { run.errors.has(path) || contains_text(run.oversized, path) }
+
+priv fn Run.check_object(
+    mut run: Run, rules: Rules, raw: Value, read: Value, path: str, parent_failed: bool, nothing: Value,
+) needs { Validator } fails { laravel.Error } {
+    let limits = run.oversized.len()
+    for field in rules.fields {
+        // A dotted limit can follow the list whose items it's about.
+        if !field.name.contains(".") && run.only.is_empty() { continue }
+        let scope = Scope { raw, read, rules, path, nothing, stars: "" }
+        let .Some(max) = field.item_limit() else { continue }
+        let found = scope.find(field.name)
+        if found.raw is .Some(list) && (list.item_count() ?? 0) > max { run.oversized.push(join_path(path, found.path)) }
+    }
+    for field in rules.fields {
+        if bag_is_full(run.errors) { break }
+        for name in names_in(raw, field) {
+            let stars = matched_stars(field.name, name)
+            let scope = Scope { raw, read, rules, path, nothing, stars }
+            let found = scope.find(name)
+            let full = join_path(path, found.path)
+            let failed = parent_failed || (name.contains(".") && run.has_failed_above(full))
+            let key = if name.contains(".") { last_segment(found.path) } else { found.path.clone() }
+            run.check(Target { field, path: full, key, raw: found.raw, read: found.read }, scope, failed)?
+        }
+    }
+    run.oversized.truncate(limits)
+}
+
+/// The names a definition stands for: itself, or one for each match of its wildcards.
+priv fn names_in(raw: Value, field: FieldRules) -> Vec<str> {
+    if has_wildcard(field.name) { raw.expand(field.name) } else { [field.name.clone()] }
+}
+
+/// The keys that the wildcards of `pattern` stand for in `name`, joined with dots.
+priv fn matched_stars(pattern: str, name: str) -> str from {} {
+    if !has_wildcard(pattern) { return "" }
+    let out = ""
+    let segments = std.text.split_views(name, ".")
+    let i: u64 = 0
+    for part in pattern.split_views(".") {
+        if part == "*" && i < segments.len() {
+            if !out.is_empty() { out.push(".") }
+            out.push(segments[i])
+        }
+        i += 1
+    }
+    out
+}
+
+priv fn last_segment(path: str) -> str from {} {
+    let dot = path.rfind(".") ?? return path.clone()
+    path[dot + 1..path.len()].clone()
+}
+
+priv fn FieldRules.item_limit(field: FieldRules) -> Option<u64> {
+    let limit: Option<u64> = .None
+    for rule in field.rules {
+        if rule.kind is .MaxItems { limit = .Some(std.num.min(limit ?? rule.count(0), rule.count(0))) }
+    }
+    limit
+}
+
+priv fn Run.has_failed_above(run: Run, path: str) -> bool {
+    let dot = path.rfind(".") ?? return false
+    let parent = path[0..dot].clone()
+    run.has_failed(parent) || run.has_failed_above(parent)
+}
+
+/// Checks a field, and then what's inside it.
+priv fn Run.check(mut run: Run, t: Target, scope: Scope, parent_failed: bool) needs { Validator } fails { laravel.Error } {
+    let field = t.field
+    let is_missing = t.raw is .None
+    if field.sometimes && is_missing { return }
+    if run.failures.at(t.path.to_owned()) is .Some(failure) {
+        let _ = run.apply(t, scope, if failure.is_absent { .Implicit } else { .Formats }, parent_failed)?
+        return
+    }
+    if !run.apply(t, scope, .All, parent_failed)? { return }
+    let .Some(raw) = t.raw else { return }
+    let .Some(read) = t.read else { return }
+    if raw.is_null() { return }
+    let failed = parent_failed || run.has_failed(t.path.to_owned())
+    match field.shape {
+        .Object(rules) => if raw is .Object(_) { run.check_object(rules, raw, read, t.path.to_owned(), failed, scope.nothing)? }
+        .List(item) | .Map(item) => {
+            let item = item.view()
+            for key in raw.keys() ?? [] {
+                if bag_is_full(run.errors) { return }
+                let path = join_path(t.path.to_owned(), key)
+                run.check(Target { field: item, path, key: "", raw: raw.child(key), read: read.child(key) }, scope, failed)?
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Runs the rules of one field. Returns false when one of them stopped the field.
+priv fn Run.apply(mut run: Run, t: Target, scope: Scope, selection: Selection, parent_failed: bool) -> bool needs { Validator } fails { laravel.Error } {
+    let field = t.field
+    let path = t.path.to_owned()
+    let selected = run.includes(path)
+    let bail = false
+    for rule in field.rules { bail = bail || rule.kind is .Bail }
+    let f = Field { path: t.path, key: t.key, raw: t.raw, read: t.read, shape: field.shape, shown: field.shown, scope, rules: field.rules }
+    for rule in field.rules {
+        let runs = match selection {
+            .All => true
+            .Implicit => rule.kind.is_implicit()
+            .Formats => is_format_or_type_rule(rule.kind)
+        }
+        if !runs || (!selected && !(rule.kind is .DistinctBy)) { continue }
+        if !rule.kind.is_implicit() && skips_ordinary_rules(f, field.nullable) { continue }
+        // A field gets one error rather than a query, and a list over its limit no query for each item.
+        if queries_database(rule.kind) && (parent_failed || run.errors.has(path)) { continue }
+        if !run.report(rule, f)? { continue }
+        if bail || (rule.kind.is_implicit() && !(rule.kind is .CustomImplicit)) {
+            run.stopped.push(path)
+            return false
+        }
+    }
+    true
+}
+
+/// Rules other than the implicit ones say nothing about a missing or blank field.
+priv fn skips_ordinary_rules(f: Field, nullable: bool) -> bool {
+    let .Some(raw) = f.raw else { return true }
+    raw.is_blank() || (raw.is_null() && nullable)
+}
+
+/// Runs one rule and adds what it says. Returns whether it failed.
+priv fn Run.report(mut run: Run, rule: Rule, f: Field) -> bool needs { Validator } fails { laravel.Error } {
+    if rule.kind is .DistinctBy {
+        if f.raw is .Some(raw) && raw.item_count() is .Some(_) { return run.report_duplicates(rule, f) }
+    }
+    let found = messages_of(rule, f, mut run.patterns)?
+    let failed = false
+    for message in found {
+        failed = true
+        add_once(mut run.errors, f.path.to_owned(), message.render(f.path.to_owned(), f.shown.clone(), rule.message))
+    }
+    failed
+}
+
+priv fn Run.report_duplicates(mut run: Run, rule: Rule, f: Field) -> bool {
+    let failed = false
+    for path in find_duplicates(f, rule.other(), run.failures) {
+        if bag_is_full(run.errors) { break }
+        if !run.includes(path) { continue }
+        failed = true
+        let shown = Presentation { label: f.scope.label_at(path) }
+        add_once(mut run.errors, path, Message.rule("distinct").render(path, shown, rule.message))
+    }
+    failed
+}
+
+/// The label that the rules give a full path below this object.
+pub fn Scope.label_at(s: Scope, path: str) -> Option<str> {
+    let start = if s.path.is_empty() { 0 } else { s.path.len() + 1 }
+    let other = s.find(path[std.num.min(start, path.len())..path.len()].clone())
+    other.label.clone()
+}
+
+/// Adds an error for each value that doesn't fit its type, unless a rule already said something.
+priv fn Run.add_type_errors(mut run: Run) {
+    for failure in run.failures.list {
+        if bag_is_full(run.errors) { return }
+        if !run.includes(failure.path) || run.errors.has(failure.path) || run.is_below_stopped(failure.path) { continue }
+        run.errors.add(failure.path, failure.message.render(failure.path, failure.shown, .None))
+    }
+}
+
+priv fn Run.is_below_stopped(run: Run, path: str) -> bool {
+    for parent in run.stopped {
+        if path.starts_with("$parent.") { return true }
+    }
+    false
+}
+
+/// What a rule says about a field: nothing, or usually one message.
+priv fn messages_of(rule: Rule, f: Field, mut patterns: Patterns) -> Vec<Message> needs { Validator } fails { laravel.Error } {
+    let said: Option<Message> = match rule.kind {
+        .Password => return password_messages(rule, f)
+        .Custom | .CustomImplicit => {
+            let args = rule.texts()
+            return Validator.check_custom(args[0], args[1..args.len()], f)?
+        }
+        .CurrentPassword => {
+            let right = if f.text() is .Some(password) { Validator.is_current_password(password.to_owned())? } else { false }
+            if right { .None } else { .Some(Message.rule("current_password")) }
+        }
+        .Exists | .Unique => check_row(rule, f)?
+        .AfterToday | .TodayOrAfter | .BeforeToday | .TodayOrBefore => check_against_today(rule, f, Validator.today())
+        .Timezone => {
+            let known = if checked(f).value.as_text() is .Some(name) { Validator.has_timezone(name.to_owned()) } else { false }
+            if known { .None } else { .Some(Message.rule("timezone")) }
+        }
+        .Regex | .NotRegex => check_pattern(rule, f, mut patterns)
+        _ => check_value(rule, f)
+    }
+    if said is .Some(message) { [message.clone()] } else { [] }
+}
+
+/// The rules that need only the input.
+priv fn check_value(rule: Rule, f: Field) -> Option<Message> {
+    match rule.kind {
+        .Required | .Filled | .Present | .Missing | .Accepted | .Declined | .Prohibited => check_presence(rule.kind, f)
+        .AcceptedIf | .DeclinedIf | .RequiredIf | .RequiredUnless | .PresentIf | .PresentUnless | .MissingIf
+            | .MissingUnless | .ProhibitedIf | .ProhibitedUnless => check_condition(rule, f)
+        .RequiredIfAccepted | .RequiredIfDeclined | .ProhibitedIfAccepted | .ProhibitedIfDeclined => check_other_answer(rule, f)
+        .RequiredWith | .RequiredWithAll | .RequiredWithout | .RequiredWithoutAll | .PresentWith | .PresentWithAll
+            | .MissingWith | .MissingWithAll | .Prohibits => check_with_others(rule, f)
+        .MinLength | .MaxLength => check_length(rule, f)
+        .String | .Alpha | .AlphaNum | .AlphaDash | .Ascii | .Lowercase | .Uppercase => check_characters(rule.kind, f)
+        .StartsWith | .EndsWith | .DoesntStartWith | .DoesntEndWith => check_affixes(rule, f)
+        .Digits | .DigitsBetween | .MinDigits | .MaxDigits => check_digits(rule, f)
+        .OneOf | .NotOneOf => check_choice(rule, f)
+        .Same | .Different | .Confirmed => check_same(rule, f)
+        .Email | .Url | .HexColor | .Ip | .Ipv4 | .Ipv6 | .MacAddress | .Uuid | .Ulid | .Base64 => check_format(rule, f)
+        .Json => check_json(f)
+        .MinValue | .MaxValue | .Between => check_limits(rule, f)
+        .Decimal => check_places(rule, f)
+        .MultipleOf => check_multiple(rule, f)
+        .Gt | .Gte | .Lt | .Lte => check_against_number(rule, f)
+        .Date | .Datetime | .DateFormat => check_date(rule, f)
+        .After | .AfterOrEqual | .Before | .BeforeOrEqual | .DateEquals => check_against_date(rule, f)
+        .MinItems | .MaxItems => check_count(rule, f)
+        .List => check_list(f)
+        .AllowedKeys | .RequiredKeys => check_keys(rule, f)
+        .Contains | .DoesntContain => check_contents(rule, f)
+        .Distinct => check_distinct(f)
+        .DistinctBy => .Some(Message.rule("array"))
+        .File | .Image | .Mimes | .Extensions | .MinKilobytes | .MaxKilobytes => check_file(rule, f)
+        // The rest never come here: `bail` only marks the field, and the others need a service.
+        .Bail | .Password | .Custom | .CustomImplicit | .CurrentPassword | .Exists | .Unique | .AfterToday | .TodayOrAfter
+            | .BeforeToday | .TodayOrBefore | .Timezone | .Regex | .NotRegex => .None
+    }
+}
+
+/// A password gets a message for each requirement it doesn't meet, or one in all with a message of its own.
+priv fn password_messages(rule: Rule, f: Field) -> Vec<Message> needs { Validator } {
+    let wanted = if rule.args.is_empty() { Validator.password_rule() } else { PasswordRule.from_options(rule.texts()) ?? PasswordRule {} }
+    let failures = wanted.failures(f)
+    if rule.message is .None || failures.len() < 2 { return failures }
+    let combined = failures[0].clone()
+    for i in 1..failures.len() { combined.replacements.append_cloned(failures[i].replacements) }
+    [combined]
+}
+
+/// Whether a path matches a pattern in which `*` stands for a whole segment, or a part of one.
+priv fn matches_path(pattern: str, path: str) -> bool {
+    let patterns = pattern.split_views(".")
+    let segments = path.split_views(".")
+    if patterns.len() != segments.len() { return false }
+    for i in 0..patterns.len() {
+        if !matches_segment(patterns[i].to_owned(), segments[i].to_owned()) { return false }
+    }
+    true
+}
+
+/// A `*` stands for one character or more.
+priv fn matches_segment(pattern: str, segment: str) -> bool {
+    let star = pattern.find("*") ?? return pattern == segment
+    if !segment.starts_with(pattern[0..star]) { return false }
+    let rest = pattern[star + 1..pattern.len()].clone()
+    for at in star + 1..=segment.len() {
+        if segment.is_char_boundary(at) && matches_segment(rest, segment[at..segment.len()].clone()) { return true }
+    }
+    false
+}

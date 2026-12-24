@@ -1,0 +1,84 @@
+/// Types that request input can become.
+namespace laravel.validation
+
+/// Who may send an input.
+@derive(Eq, Show)
+pub enum Gate {
+    /// The type doesn't say, so [[receive]] refuses it as a mistake in the program.
+    Unstated
+    Anyone
+    /// Any logged-in user.
+    Authenticated
+    /// Whoever [[CustomRules.allows]] gives this ability.
+    Ability(str)
+}
+
+/// A value that doesn't fit its type after all, from a type's own [[Input.from_input]].
+pub struct Misfit {
+    pub path: str = ""
+    pub message: Message
+}
+
+/// A type that validation can read from input. Derive it on a struct whose fields are inputs too:
+///
+/// ```blood
+/// @derive(laravel.validation.Input)
+/// @laravel.validation.Input(anyone)
+/// pub struct StorePost {
+///     @laravel.validation.Input(required, max_length: 255)
+///     title: str
+///     body: Option<str>
+/// }
+/// ```
+///
+/// On an enum without data, the input is the name of a variant.
+pub trait Input {
+    /// What the type accepts: its shape, and rules every field of this type gets.
+    fn definition() -> FieldRules
+    /// The value, from input that fits the definition.
+    fn from_input(v: Value) -> Self fails { Misfit }
+    /// The value of a field that wasn't sent.
+    fn from_nothing() -> Self fails { Misfit } { fail misfit("required") }
+    fn gate() -> Gate { .Unstated }
+    /// The form that errors belong to on a page with several.
+    fn form() -> str { "default" }
+    /// Checks of the whole value once every rule passed.
+    fn after(_x: Self, mut _errors: Invalid) {}
+}
+
+pub fn misfit(rule: str) -> Misfit { Misfit { message: Message.from_type(rule) } }
+
+/// A misfit of one field, by its name in the object around it.
+pub fn Misfit.inside(move m: Misfit, name: str) -> Misfit {
+    m.path = if m.path.is_empty() { name.clone() } else { "$name.${m.path}" }
+    m
+}
+
+priv fn required_field(move shape: Shape) -> FieldRules { FieldRules { shape: move shape, needs_value: true, ..FieldRules.new("") } }
+
+impl Input for Value {
+    fn definition() -> FieldRules { FieldRules { nullable: true, needs_value: true, ..FieldRules.new("") } }
+    fn from_input(v: Value) -> Value fails { Misfit } { v.clone() }
+}
+
+impl Input for str {
+    fn definition() -> FieldRules { required_field(.Text) }
+    fn from_input(v: Value) -> str fails { Misfit } { if v is .Text(text) { text.clone() } else { fail misfit("string") } }
+}
+
+impl Input for bool {
+    fn definition() -> FieldRules { required_field(.Bool) }
+    fn from_input(v: Value) -> bool fails { Misfit } { v.to_bool() ?? fail misfit("boolean") }
+}
+
+impl Input for laravel.hash.Password {
+    fn definition() -> FieldRules { required_field(.Password) }
+    fn from_input(v: Value) -> laravel.hash.Password fails { Misfit } {
+        if v is .Text(text) { laravel.hash.Password.new(text) } else { fail misfit("string") }
+    }
+}
+
+impl Input for File {
+    fn definition() -> FieldRules { required_field(.File) }
+    fn from_input(v: Value) -> File fails { Misfit } { if v is .File(file) { file.clone() } else { fail misfit("invalid") } }
+}

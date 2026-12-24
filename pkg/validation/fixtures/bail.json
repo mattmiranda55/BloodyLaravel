@@ -1,0 +1,83 @@
+[
+{"fields":[["value",[["bail",[]],["string",[]],["max_length",[2]],["confirmed",[]]]]],"nullable":[],"labels":{},"cases":[
+[{"value":false},{"value":["The value field must be a string."]}],
+[{"value":"long"},{"value":["The value field must not be greater than 2 characters."]}],
+[{"value":"ok","value_confirmation":"ok"},{}]
+]},
+{"fields":[["value",[["string",[]],["bail",[]],["max_length",[2]],["confirmed",[]]]]],"nullable":[],"labels":{},"cases":[
+[{"value":false},{"value":["The value field must be a string."]}],
+[{"value":"long"},{"value":["The value field must not be greater than 2 characters."]}],
+[{"value":"ok","value_confirmation":"ok"},{}]
+]},
+{"fields":[["value",[["string",[]],["max_length",[2]],["confirmed",[]],["bail",[]]]]],"nullable":[],"labels":{},"cases":[
+[{"value":false},{"value":["The value field must be a string."]}],
+[{"value":"long"},{"value":["The value field must not be greater than 2 characters."]}],
+[{"value":"ok","value_confirmation":"ok"},{}]
+]},
+{"fields":[["value",[["string",[]],["max_length",[2]],["confirmed",[]]]]],"nullable":[],"labels":{},"cases":[
+[{"value":false},{"value":["The value field must be a string.","The value field confirmation does not match."]}],
+[{"value":"long"},{"value":["The value field must not be greater than 2 characters.","The value field confirmation does not match."]}],
+[{"value":"ok","value_confirmation":"ok"},{}]
+]},
+{"fields":[["value",[["bail",[]],["string",[]],["max_length",[2]]]]],"nullable":[],"labels":{},"cases":[
+[{},{}]
+]},
+{"fields":[["value",[["required",[]],["string",[]],["max_length",[2]],["bail",[]]]]],"nullable":["value"],"labels":{},"cases":[
+[{"value":null},{"value":["The value field is required."]}]
+]},
+{"fields":[["value",[["string",[]],["max_length",[2]],["bail",[]]]]],"nullable":["value"],"labels":{},"cases":[
+[{"value":null},{}]
+]},
+{"fields":[["value",[["string",[]],["max_length",[2]],["confirmed",[]],["bail",[]]]],["other",[["required",[]]]]],"nullable":[],"labels":{},"cases":[
+[{"value":"long"},{"value":["The value field must not be greater than 2 characters."],"other":["The other field is required."]}]
+]},
+{"fields":[["tags",[]],["tags.*",[["required",[]],["string",[]],["max_length",[2]],["bail",[]]]]],"nullable":[],"labels":{},"cases":[
+[{"tags":{"7":false,"2":"long","9":"ok"}},{"tags.7":["The tags.7 field must be a string."],"tags.2":["The tags.2 field must not be greater than 2 characters."]}]
+]},
+{"fields":[["value",[["required",[]],["string",[]],["max_length",[2]]]]],"nullable":[],"labels":{},"cases":[
+[{},{"value":["The value field is required."]}],
+[{"value":null},{"value":["The value field is required."]}],
+[{"value":" \t\n\r\u0000\u000b"},{"value":["The value field is required."]}],
+[{"value":[]},{"value":["The value field is required."]}],
+[{"value":"0"},{}],
+[{"value":"ab"},{}],
+[{"value":"abc"},{"value":["The value field must not be greater than 2 characters."]}],
+[{"value":"\u00e9\u00e9"},{}],
+[{"value":"\u00e9\u00e9\u00e9"},{"value":["The value field must not be greater than 2 characters."]}],
+[{"value":"\ud83d\ude42\ud83d\ude42"},{}],
+[{"value":"e\u0301"},{}],
+[{"value":"\u00a0"},{}],
+[{"value":"\f"},{}]
+]},
+{"fields":[["value",[["required",[]]]]],"nullable":[],"labels":{},"cases":[
+[{"value":0},{}],
+[{"value":false},{}],
+[{"value":["text"]},{}],
+[{"value":{"key":"text"}},{}]
+]},
+{"fields":[["value",[["string",[]]]]],"nullable":[],"labels":{},"cases":[
+[{},{}],
+[{"value":""},{}],
+[{"value":"  "},{}],
+[{"value":null},{"value":["The value field must be a string."]}],
+[{"value":123},{"value":["The value field must be a string."]}],
+[{"value":true},{"value":["The value field must be a string."]}],
+[{"value":["x"]},{"value":["The value field must be a string."]}],
+[{"value":[]},{"value":["The value field must be a string."]}],
+[{"value":{"key":"text"}},{"value":["The value field must be a string."]}]
+]},
+{"fields":[["value",[["string",[]],["max_length",[2]]]]],"nullable":["value"],"labels":{},"cases":[
+[{"value":null},{}]
+]},
+{"fields":[["value",[["required",[]],["string",[]],["max_length",[2]]]]],"nullable":["value"],"labels":{},"cases":[
+[{"value":null},{"value":["The value field is required."]}]
+]},
+{"fields":[["value",[["max_length",[2]]]]],"nullable":[],"labels":{},"cases":[
+[{},{}],
+[{"value":"   "},{}]
+]},
+{"fields":[["value",[["string",[]],["max_length",[2]]]]],"nullable":[],"labels":{},"cases":[
+[{"value":"20"},{}],
+[{"value":"2.001"},{"value":["The value field must not be greater than 2 characters."]}]
+]}
+]

@@ -1,0 +1,211 @@
+/// Reads the input as the types of its fields, before any rule runs.
+namespace laravel.validation
+
+/// The fields whose value doesn't fit their type.
+pub struct Failures {
+    list: Vec<Failure> = []
+    index: std.BTreeMap<str, u64> = std.BTreeMap.new()
+}
+
+pub struct Failure {
+    path: str
+    message: Message
+    shown: Presentation
+    /// Whether the field was missing or null, not of the wrong type.
+    is_absent: bool
+}
+
+pub fn Failures.new() -> Failures { Failures { list: [], index: std.BTreeMap.new() } }
+
+pub fn Failures.is_empty(f: Failures) -> bool { f.list.is_empty() }
+
+pub fn Failures.at(f: Failures, path: str) -> Option<view Failure> {
+    let .Some(i) = f.index.get_cloned(path) else { return .None }
+    .Some(f.list[i])
+}
+
+/// Whether `path`, or an object around it up to `item`, didn't fit its type.
+pub fn Failures.has_within(f: Failures, item: str, path: str) -> bool {
+    if f.list.is_empty() { return false }
+    if f.index.contains(path) { return true }
+    let end = path.rfind(".") ?? return false
+    end >= item.len() && f.has_within(item, path[0..end].clone())
+}
+
+/// Reading stops at this many failures, more than a response ever shows.
+priv const MAX_FAILURES: u64 = 2 * MAX_FAILED_FIELDS
+
+pub fn Failures.add(mut f: Failures, path: str, field: FieldRules, move message: Message, is_absent: bool) {
+    if f.list.len() >= MAX_FAILURES { return }
+    f.index.insert(path.clone(), f.list.len())
+    f.list.push(Failure { path: path.clone(), message: move message, shown: field.shown.clone(), is_absent })
+}
+
+/// The field's value as its type holds it. A value of the wrong type stays as it was sent, and goes on the
+/// list of failures.
+priv fn read_field(raw: Option<view Value>, field: FieldRules, path: str, mut failures: Failures) -> Option<Value> from {} {
+    let .Some(value) = raw else {
+        if field.default_value is .Some(fallback) { return .Some(fallback.clone()) }
+        if field.needs_value && !field.sometimes { failures.add(path, field, Message.rule("required"), true) }
+        return .None
+    }
+    if value.is_null() {
+        if !field.nullable && !(field.shape is .Any) { failures.add(path, field, Message.rule("required"), true) }
+        return .Some(.Null)
+    }
+    match field.shape {
+        .Object(rules) => {
+            if value.as_object() is .Some(object) { return .Some(read_object(object, rules, path, mut failures)) }
+        }
+        .List(item) => {
+            if value.list_keys() is .Some(keys) { return .Some(read_items(value, keys, item.view(), path, mut failures)) }
+        }
+        .Map(item) => {
+            if value.as_object() is .Some(_) { return .Some(read_items(value, value.keys() ?? [], item.view(), path, mut failures)) }
+        }
+        _ => {
+            match read_scalar(value, field.shape) {
+                .Ok(read) => return .Some(transformed(move read, field.transform))
+                .Err(message) => failures.add(path, field, move message, false)
+            }
+            return .Some(value.to_owned())
+        }
+    }
+    failures.add(path, field, Message.from_type("array"), false)
+    .Some(value.to_owned())
+}
+
+/// Every field of the object: the ones with rules as their types, the others as they were sent.
+priv fn read_object(object: Object, rules: Rules, path: str, mut failures: Failures) -> Value from {} {
+    let known: std.BTreeMap<str, Value> = std.BTreeMap.new()
+    for field in rules.fields {
+        if field.name.contains(".") { continue }
+        let name = sent_name(object, field)
+        if read_field(object.get(name), field, join_path(path, name), mut failures) is .Some(value) {
+            known.insert(move name, value.clone())
+        }
+    }
+    let out = Object.new()
+    for entry in object.entries() {
+        out.set(entry.key, known.get_cloned(entry.key) ?? entry.value.clone())
+    }
+    for field in rules.fields {
+        let name = sent_name(object, field)
+        if object.contains(name) { continue }
+        if known.get_cloned(name) is .Some(value) { out.set(name, move value) }
+    }
+    .Object(move out)
+}
+
+priv fn sent_name(object: Object, field: FieldRules) -> str from {} {
+    if object.contains(field.name) { return field.name.clone() }
+    for alias in field.aliases {
+        if object.contains(alias) { return alias.clone() }
+    }
+    field.name.clone()
+}
+
+/// The items of a list or a map, in a container of the same kind and with the same keys.
+priv fn read_items(value: Value, keys: Vec<str>, item: FieldRules, path: str, mut failures: Failures) -> Value from {} {
+    if value.as_list() is .Some(items) {
+        let list: Vec<Value> = Vec.with_capacity(items.len())
+        for i in 0..items.len() {
+            list.push(read_field(.Some(items[i]), item, join_path(path, "$i"), mut failures) ?? .Null)
+        }
+        return .List(move list)
+    }
+    let out = Object.new()
+    for key in keys {
+        out.set(key, read_field(value.child(key), item, join_path(path, key), mut failures) ?? .Null)
+    }
+    .Object(move out)
+}
+
+priv fn read_scalar(value: Value, shape: Shape) -> Result<Value, Message> {
+    match shape {
+        .Text => if value is .Text(_) { .Ok(value.clone()) } else { .Err(Message.from_type("string")) }
+        .Password => {
+            let .Text(text) = value else { return .Err(Message.from_type("string")) }
+            let max = laravel.hash.MAX_PASSWORD_BYTES
+            if text.len() > max { .Err(Message.rule("max_bytes").with("max", "$max")) } else { .Ok(value.clone()) }
+        }
+        .Bool => if value.to_bool() is .Some(b) { .Ok(.Bool(b)) } else { .Err(Message.from_type("boolean")) }
+        .Integer { min, max } => read_integer(value, min, max)
+        .Float { single } => read_float(value, single)
+        .Choice(names) => {
+            let .Text(text) = value else { return .Err(Message.rule("invalid")) }
+            if contains_text(names, text) { .Ok(value.clone()) } else { .Err(Message.from_type("selected")) }
+        }
+        .Formatted(format) => {
+            if value is .Text(text) && fits_format(text, format) { .Ok(value.clone()) } else { .Err(Message.rule("invalid")) }
+        }
+        .File => if value is .File(_) { .Ok(value.clone()) } else { .Err(Message.rule("invalid")) }
+        _ => .Ok(value.clone())
+    }
+}
+
+/// A whole number, sent as one or as text. It may not have a point, even in `12.0`.
+priv fn read_integer(value: Value, min: str, max: str) -> Result<Value, Message> {
+    let refused: Result<Value, Message> = .Err(Message.from_type("integer"))
+    let source = match value {
+        .Number(text) => text.clone()
+        .Text(text) => text.trim()
+        _ => return refused
+    }
+    let digits = if source.starts_with("-") || source.starts_with("+") { source[1..source.len()].clone() } else { source.clone() }
+    if digits.is_empty() || !is_digits(digits) { return refused }
+    let .Some(number) = Decimal.parse(source) else { return refused }
+    if Decimal.parse(min) is .Some(low) && Decimal.parse(max) is .Some(high) {
+        if number.cmp(low) is .Less || number.cmp(high) is .Greater {
+            return .Err(Message.from_type("between").with("min", min).with("max", max))
+        }
+    }
+    .Ok(.Number(number.plain() ?? source))
+}
+
+/// The largest finite `f32`.
+priv const MAX_SINGLE: f64 = 340282346638528859811704183484516925440.0
+
+priv fn read_float(value: Value, single: bool) -> Result<Value, Message> {
+    let source = match value {
+        .Number(text) => text.clone()
+        .Text(text) => text.trim()
+        _ => return .Err(Message.from_type("numeric"))
+    }
+    if Decimal.parse(source) is .None { return .Err(Message.from_type("numeric")) }
+    let number = std.num.parse_f64(source) ?? return .Err(Message.from_type("numeric"))
+    if !std.f64.is_finite(number) { return .Err(Message.from_type("numeric")) }
+    if single && std.f64.abs(number) > MAX_SINGLE { return .Err(Message.from_type("finite")) }
+    let shown = if single { "${number.to_f32()}" } else { "$number" }
+    if Decimal.parse(shown) is .Some(exact) && exact.plain() is .Some(text) { .Ok(.Number(text)) } else { .Ok(.Number(shown)) }
+}
+
+priv fn fits_format(text: str, format: Format) -> bool {
+    match format {
+        .Date => (try laravel.time.Date.parse(text)) is .Ok(_)
+        .DateTime => (try laravel.time.DateTime.parse(text)) is .Ok(_)
+        .Time => (try laravel.time.Time.parse(text)) is .Ok(_)
+        .Timestamp => (try laravel.time.Timestamp.parse(text)) is .Ok(_)
+        .Uuid => (try std.Uuid.parse(text)) is .Ok(_)
+        .Ip => (try std.sys.IpAddr.parse_bytes(text)) is .Ok(_)
+    }
+}
+
+/// Changes the case of a text, or of every text in a list or an object.
+priv fn transformed(move value: Value, transform: Transform) -> Value from {} {
+    if transform is .None { return value }
+    match value {
+        .Text(text) => .Text(if transform is .Lowercase { text.lower() } else { text.upper() })
+        .List(items) => {
+            let out: Vec<Value> = Vec.with_capacity(items.len())
+            for item in items { out.push(transformed(item.clone(), transform)) }
+            .List(move out)
+        }
+        .Object(object) => {
+            let out = Object.new()
+            for entry in object.entries() { out.set(entry.key, transformed(entry.value.clone(), transform)) }
+            .Object(move out)
+        }
+        _ => value.clone()
+    }
+}

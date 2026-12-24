@@ -1,0 +1,207 @@
+/// The rules of an input: a field's rules, its type, and the fields inside it.
+namespace laravel.validation
+
+/// Fields with their rules, in the order they're checked. A handler adds rules for dotted paths, where
+/// `*` stands for each item of a list:
+///
+/// ```blood
+/// let rules = laravel.validation.Rules.new()
+///     .field("name", "required|max_length:255")
+///     .field("items.*.sku", "required|exists:products,sku")
+/// ```
+@derive(Eq, Default)
+pub struct Rules {
+    priv fields: Vec<FieldRules> = []
+    /// The first rule that can't be read. Validation fails with it, as a mistake in the program.
+    priv mistake: Option<str> = .None
+}
+
+/// One field of [[Rules]].
+@derive(Eq)
+pub struct FieldRules {
+    pub name: str
+    /// Other names the field may be sent under.
+    pub aliases: Vec<str>
+    pub rules: Vec<Rule>
+    /// Skips the rules for null, as Laravel's `nullable` does.
+    pub nullable: bool
+    /// Skips the rules of a field that wasn't sent.
+    pub sometimes: bool
+    /// Whether the field's type has no value for a missing field, so it's always required.
+    pub needs_value: bool
+    /// What a missing field gets.
+    pub default_value: Option<Value>
+    pub transform: Transform
+    pub shown: Presentation
+    pub shape: Shape
+}
+
+/// A field that takes any value.
+pub fn FieldRules.new(name: str) -> FieldRules {
+    FieldRules {
+        name: name.clone(), aliases: [], rules: [], nullable: false, sometimes: false, needs_value: false, default_value: .None
+        transform: .None, shown: Presentation { label: .None, invalid: .None }, shape: .Any
+    }
+}
+
+/// A change to a text before its rules run.
+@derive(Copy, Eq)
+pub enum Transform { None, Lowercase, Uppercase }
+
+/// The type a field is read as.
+@derive(Eq)
+pub enum Shape {
+    /// The value as it was sent.
+    Any
+    Text
+    /// Text of at most [[laravel.hash.MAX_PASSWORD_BYTES]] bytes, which is never shown again.
+    Password
+    Bool
+    /// A whole number between two limits, written as decimal text.
+    Integer { min: str, max: str }
+    /// A decimal number, in single precision for `f32`.
+    Float { single: bool }
+    /// One of an enum's names.
+    Choice(Vec<str>)
+    /// Text in the format of a type such as `Date`.
+    Formatted(Format)
+    File
+    Object(Rules)
+    /// A list, whose items all follow the same rules.
+    List(Box<FieldRules>)
+    /// An object with any keys, whose values all follow the same rules.
+    Map(Box<FieldRules>)
+}
+
+/// The formats of the types that are sent as text.
+@derive(Copy, Eq)
+pub enum Format { Date, DateTime, Time, Timestamp, Uuid, Ip }
+
+pub fn Rules.new() -> Rules { Rules { fields: [], mistake: .None } }
+
+impl Default for Shape { fn default() -> Shape { .Any } }
+
+impl Default for Transform { fn default() -> Transform { .None } }
+
+pub fn Rules.fields(r: Rules) -> [FieldRules] { r.fields.view_of() }
+
+/// Adds rules in pipe syntax: `required|max_length:255`. Validation fails with a server error when
+/// they have a mistake.
+pub fn Rules.field(move r: Rules, name: str, rules: str) -> Rules {
+    let parsed = try { Rule.parse_all(rules)? } catch {
+        BadRule { rule, reason } => {
+            if r.mistake is .None { r.mistake = .Some("the rule `$rule` of the field `$name`: $reason") }
+            return r
+        }
+    }
+    r.with(name, move parsed)
+}
+
+/// Adds rules built with [[Rule]]'s constructors.
+pub fn Rules.with(move r: Rules, name: str, move rules: Vec<Rule>) -> Rules {
+    let at = r.entry(name)
+    r.fields[at].rules.append_move(move rules)
+    r
+}
+
+/// Names a field in messages.
+pub fn Rules.label(move r: Rules, name: str, label: str) -> Rules {
+    let at = r.entry(name)
+    r.fields[at].shown.label = .Some(label.clone())
+    r
+}
+
+/// The message for a value that doesn't fit the field's type.
+pub fn Rules.invalid(move r: Rules, name: str, message: str) -> Rules {
+    let at = r.entry(name)
+    r.fields[at].shown.invalid = .Some(message.clone())
+    r
+}
+
+/// Lets a field be null.
+pub fn Rules.nullable(move r: Rules, name: str) -> Rules {
+    let at = r.entry(name)
+    r.fields[at].nullable = true
+    r
+}
+
+/// Checks a field only when it was sent.
+pub fn Rules.sometimes(move r: Rules, name: str) -> Rules {
+    let at = r.entry(name)
+    r.fields[at].sometimes = true
+    r
+}
+
+/// Accepts a field under another name too.
+pub fn Rules.alias(move r: Rules, name: str, alias: str) -> Rules {
+    let at = r.entry(name)
+    r.fields[at].aliases.push(alias.clone())
+    r
+}
+
+/// Checks the fields of an object.
+pub fn Rules.nested(move r: Rules, name: str, move rules: Rules) -> Rules {
+    let at = r.entry(name)
+    r.fields[at].shape = .Object(move rules)
+    r
+}
+
+/// Checks the fields of every object in a list.
+pub fn Rules.each(move r: Rules, name: str, move rules: Rules) -> Rules {
+    r.items(name, FieldRules { shape: .Object(move rules), ..FieldRules.new("") })
+}
+
+/// Checks every item of a list. The item's own label and message come from `item`.
+pub fn Rules.items(move r: Rules, name: str, move item: FieldRules) -> Rules {
+    let at = r.entry(name)
+    r.fields[at].shape = .List(Box.new(move item))
+    r
+}
+
+/// Checks every value of an object with keys of the client's choice.
+pub fn Rules.keyed(move r: Rules, name: str, move item: FieldRules) -> Rules {
+    let at = r.entry(name)
+    r.fields[at].shape = .Map(Box.new(move item))
+    r
+}
+
+/// Adds a complete field, or replaces the one with the same name.
+pub fn Rules.push(mut r: Rules, move field: FieldRules) {
+    let at = r.position(field.name) ?? {
+        r.fields.push(move field)
+        return
+    }
+    r.fields[at] = move field
+}
+
+/// Adds other rules after these. A field that both have gets the rules of both.
+pub fn Rules.merge(mut r: Rules, move more: Rules) {
+    for field in move more.fields {
+        let at = r.position(field.name) ?? {
+            r.fields.push(move field)
+            continue
+        }
+        r.fields[at].rules.append_move(move field.rules)
+        if field.shown.label is .Some(label) { r.fields[at].shown.label = .Some(label.clone()) }
+        if field.shown.invalid is .Some(text) { r.fields[at].shown.invalid = .Some(text.clone()) }
+    }
+}
+
+/// Where the field called `name` is, by its name or another name it accepts.
+pub fn Rules.position(r: Rules, name: str) -> Option<u64> {
+    for i in 0..r.fields.len() {
+        if r.fields[i].name == name { return .Some(i) }
+    }
+    for i in 0..r.fields.len() {
+        for alias in r.fields[i].aliases {
+            if alias == name { return .Some(i) }
+        }
+    }
+    .None
+}
+
+priv fn Rules.entry(mut r: Rules, name: str) -> u64 {
+    if r.position(name) is .Some(at) { return at }
+    r.fields.push(FieldRules.new(name))
+    r.fields.len() - 1
+}

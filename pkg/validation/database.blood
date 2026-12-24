@@ -1,0 +1,146 @@
+/// The `exists` and `unique` rules, which look for a row over [[sql.Db]].
+namespace laravel.validation
+
+/// The row that a rule looks for.
+pub struct Lookup {
+    pub table: str
+    pub column: str
+    pub value: laravel.db.Value
+    /// The row to skip: its ID, and the column that holds it.
+    pub ignore: Option<(str, str)> = .None
+    /// Columns and what they must hold: a value, `NULL`, `NOT_NULL`, or `!value`.
+    pub filters: Vec<(str, str)> = []
+}
+
+/// A value that a row of `table` has in `column`. [[Rule.filter]] narrows the rows.
+pub fn Rule.exists(table: str, column: str) -> Rule { Rule.new(.Exists, [Value.text(table), Value.text(column)]) }
+
+/// A value that no row of `table` has in `column`. [[Rule.ignore]] skips one row, and [[Rule.filter]]
+/// narrows the rest.
+pub fn Rule.unique(table: str, column: str) -> Rule { Rule.new(.Unique, [Value.text(table), Value.text(column)]) }
+
+/// Lets `unique` skip the row whose `column` holds `id`, such as the user who keeps their own address.
+pub fn Rule.ignore(move r: Rule, id: str, column: str = "id") -> Rule {
+    let filters = r.args[std.num.min(r.args.len(), 4)..r.args.len()].to_vec()
+    r.args.truncate(2)
+    r.args.push(Value.text(id))
+    r.args.push(Value.text(column))
+    r.args.append_move(move filters)
+    r
+}
+
+/// Looks only at rows whose `column` holds `value`. `NULL` and `NOT_NULL` stand for those, and
+/// `!value` for any other value.
+pub fn Rule.filter(move r: Rule, column: str, value: str) -> Rule {
+    if r.kind is .Unique && r.args.len() < 4 {
+        r.args.push(Value.text("NULL"))
+        r.args.push(Value.text("id"))
+    }
+    r.args.push(Value.text(column))
+    r.args.push(Value.text(value))
+    r
+}
+
+/// Reads `table,column,ignored_id,id_column,where_column,where_value`, as Laravel writes `unique`, or
+/// `table,column,where_column,where_value` for `exists`.
+priv fn check_row(rule: Rule, f: Field) -> Option<Message> needs { Validator } fails { laravel.Error } {
+    let args = rule.texts()
+    let is_unique = rule.kind is .Unique
+    let failed: Option<Message> = .Some(Message.rule(rule.kind.name()))
+    let column = if args.len() > 1 && args[1] != "NULL" && !args[1].is_empty() { args[1].clone() } else { f.key.to_owned() }
+    let lookup = Lookup { table: args[0].clone(), column: move column, value: .Null }
+    if is_unique && args.len() > 2 && args[2] != "NULL" {
+        if filled_in(args[2])? is .Some(id) {
+            lookup.ignore = .Some((id, if args.len() > 3 && args[3] != "NULL" { args[3].clone() } else { "id" }))
+        }
+    }
+    let at: u64 = if is_unique { 4 } else { 2 }
+    while at + 1 < args.len() {
+        // A row can't match a value that the request doesn't have.
+        let .Some(wanted) = filled_in(args[at + 1])? else { return if is_unique { .None } else { failed } }
+        lookup.filters.push((args[at].clone(), wanted))
+        at += 2
+    }
+    let .Some(value) = column_value(f) else { return if is_unique { .None } else { failed } }
+    lookup.value = move value
+    if Validator.has_row(lookup)? == is_unique { failed } else { .None }
+}
+
+/// A rule argument, with the request's value for one such as `{user}`.
+priv fn filled_in(arg: str) -> Option<str> needs { Validator } fails { laravel.Error } {
+    if arg.len() < 3 || !arg.starts_with("{") || !arg.ends_with("}") { return .Some(arg.clone()) }
+    Validator.context(arg[1..arg.len() - 1].clone())?
+}
+
+/// The field's value as a column holds it. `.None` for a list, an object or a file.
+priv fn column_value(f: Field) -> Option<laravel.db.Value> {
+    match checked(f).value {
+        .Bool(b) => .Some(.Boolean(b))
+        .Text(text) => {
+            if f.shape is .Formatted(.Uuid) && (try std.Uuid.parse(text)) is .Ok(uuid) { return .Some(.Uuid(uuid)) }
+            .Some(.Text(text.clone()))
+        }
+        .Number(text) => {
+            if is_whole(text) {
+                let n = text.parse_i64() ?? return .Some(.Unsigned(text.parse_u64() ?? return .None))
+                return .Some(.Integer(n))
+            }
+            .Some(.Double(std.num.parse_f64(text) ?? return .None))
+        }
+        _ => .None
+    }
+}
+
+/// Whether the database has the row.
+pub fn Lookup.run(lookup: Lookup) -> bool needs { sql.Db } fails { laravel.Error } {
+    let driver = laravel.db.driver()?
+    lookup.check_names()?
+    if !can_hold(driver, lookup.value) { return false }
+    let q = sql.begin(4, 128)
+    q.lit("select 1 as ${laravel.db.quote(driver, "found")} from ${laravel.db.TableName.parse(lookup.table).quoted(driver)} where ")
+    q.lit("${laravel.db.quote(driver, lookup.column)} = ")
+    q.push_val(lookup.value.to_val(driver)?)
+    if lookup.ignore is .Some((id, column)) && !(driver is .Postgres && id.contains("\0")) {
+        let kind = if driver.is_mysql_family() { "char" } else { "text" }
+        q.lit(" and (${laravel.db.quote(driver, column)} is null or cast(${laravel.db.quote(driver, column)} as $kind) <> ")
+        q.push_val(.Text(id.clone()))
+        q.lit(")")
+    }
+    for (column, wanted) in lookup.filters { push_filter(mut q, driver, column, wanted) }
+    q.lit(" limit 1")
+    let (text, params) = try { (move q).finish().build(sql.Db.dialect())? } catch { e => fail query_failed(e) }
+    let out = try { sql.Db.run(.Auto, .Query, text, params, 0)? } catch { e => fail query_failed(e) }
+    if out is .Rows { rows } { !rows.is_empty() } else { false }
+}
+
+priv fn push_filter(mut q: sql.QueryBuilder, driver: laravel.db.Driver, column: str, wanted: str) {
+    q.lit(" and ${laravel.db.quote(driver, column)} ")
+    if wanted == "NULL" { q.lit("is null") } else if wanted == "NOT_NULL" { q.lit("is not null") } else {
+        let is_other = wanted.starts_with("!")
+        q.lit(if is_other { "<> " } else { "= " })
+        q.push_val(.Text(if is_other { wanted[1..wanted.len()].clone() } else { wanted.clone() }))
+    }
+}
+
+priv fn query_failed(e: sql.Error) -> laravel.Error { laravel.Error.msg("a validation rule's query failed: $e") }
+
+/// Table and column names come from the program, and still only plain ones go into the query.
+pub fn Lookup.check_names(lookup: Lookup) fails { laravel.Error } {
+    let names: Vec<str> = [lookup.table.clone(), lookup.column.clone()]
+    if lookup.ignore is .Some((_, column)) { names.push(column.clone()) }
+    for (column, _) in lookup.filters { names.push(column.clone()) }
+    for name in names {
+        if !laravel.db.is_identifier_path(name) {
+            fail laravel.Error.msg("`$name` isn't a table or column name for a database validation rule")
+        }
+    }
+}
+
+/// Whether a column of this database could hold the value. One it can't is in no row.
+priv fn can_hold(driver: laravel.db.Driver, value: laravel.db.Value) -> bool {
+    match value {
+        .Unsigned(_) => driver.is_mysql_family()
+        .Text(text) => !(driver is .Postgres) || !text.contains("\0")
+        _ => true
+    }
+}

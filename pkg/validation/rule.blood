@@ -1,0 +1,234 @@
+/// One rule of a field, and how attributes and pipe strings such as `required|max_length:255` spell it.
+namespace laravel.validation
+
+/// A rule with its arguments and, when set, a message of its own.
+@derive(Eq)
+pub struct Rule {
+    pub kind: Kind
+    /// A field name is a text, a limit is a number, and a value to compare with is what it is.
+    pub args: Vec<Value> = []
+    /// Replaces the default message.
+    pub message: Option<str> = .None
+}
+
+/// Why a rule's text can't be read.
+@derive(Show)
+pub struct BadRule {
+    pub rule: str
+    pub reason: str
+}
+
+pub fn Rule.new(kind: Kind, move args: Vec<Value>) -> Rule { Rule { kind, args: move args } }
+
+/// The rule with a message of its own, which may use the rule's placeholders.
+pub fn Rule.message(move r: Rule, message: str) -> Rule {
+    r.message = .Some(message.clone())
+    r
+}
+
+/// Reads one rule: `Rule.parse("max_length", "255")`. Lists are separated by commas; a value with a
+/// comma goes in double quotes.
+///
+/// A rule about other values, such as `one_of` or `required_if`, reads `true`, `false`, `null` and
+/// numbers as such, and anything else as text. `"1"` in double quotes is always text.
+pub fn Rule.parse(name: str, text: str) -> Rule fails { BadRule } {
+    let .Some(kind) = Kind.from_name(name) else { fail bad(name, "no validation rule has this name") }
+    let args = match arguments_of(kind) {
+        .None => {
+            if !text.is_empty() { fail bad(name, "takes no arguments") }
+            []
+        }
+        .Count => counts(name, text, 1, 1)?
+        .Range => counts(name, text, 2, 2)?
+        .Places => counts(name, text, 1, 2)?
+        .Version => if text.is_empty() { [] } else { uuid_version(name, text)? }
+        .Number => numbers(name, text, 1)?
+        .Bounds => numbers(name, text, 2)?
+        .Field => {
+            let fields = list(name, text, 1)?
+            if fields.len() != 1 { fail bad(name, "takes one field") }
+            move fields
+        }
+        .Fields | .Texts | .Lookup | .Custom => list(name, text, 1)?
+        .Schemes => list(name, if text.is_empty() { "http,https" } else { text }, 1)?
+        .Password => if text.is_empty() { [] } else { list(name, text, 1)? }
+        .Condition => {
+            let parts = typed_list(name, text, 2)?
+            // The first part is the other field, even if it looks like a number.
+            parts[0] = .Text(split_list(text)[0].0.clone())
+            move parts
+        }
+        .Values => typed_list(name, text, 1)?
+        .Pattern => {
+            if text.is_empty() { fail bad(name, "takes a pattern") }
+            let pattern: Vec<Value> = [Value.text(text)]
+            pattern
+        }
+    }
+    let rule = Rule.new(kind, move args)
+    check_arguments(name, rule)?
+    rule
+}
+
+/// Reads rules in Laravel's pipe syntax: `required|max_length:255`. A rule's own message follows ` => `:
+/// `required => Please enter your :attribute.|email`.
+pub fn Rule.parse_all(text: str) -> Vec<Rule> fails { BadRule } {
+    let rules: Vec<Rule> = []
+    for part in text.split("|") {
+        let arrow = part.find(" => ") ?? part.len()
+        let head = part[0..arrow].trim()
+        let colon = head.find(":") ?? head.len()
+        let arguments = if colon < head.len() { head[colon + 1..head.len()].clone() } else { "" }
+        let rule = Rule.parse(head[0..colon].clone(), arguments)?
+        if arrow < part.len() { rule.message = .Some(part[arrow + 4..part.len()].trim()) }
+        rules.push(move rule)
+    }
+    rules
+}
+
+/// Reads messages for rules that are given elsewhere: `required => Tell us.|max_length => Too long.`
+pub fn parse_messages(text: str) -> Vec<(Kind, str)> fails { BadRule } {
+    let out: Vec<(Kind, str)> = []
+    for part in text.split("|") {
+        let arrow = part.find(" => ") ?? {
+            // A `|` inside a message.
+            let last = out.len()
+            if last == 0 { fail bad(part, "expected `rule => message`") }
+            out[last - 1].1.push("|")
+            out[last - 1].1.push(part)
+            continue
+        }
+        let name = part[0..arrow].trim()
+        let .Some(kind) = Kind.from_name(name) else { fail bad(name, "no validation rule has this name") }
+        out.push((kind, part[arrow + 4..part.len()].trim()))
+    }
+    out
+}
+
+priv fn bad(rule: str, reason: str) -> BadRule { BadRule { rule: rule.clone(), reason: reason.clone() } }
+
+priv fn check_arguments(name: str, rule: Rule) fails { BadRule } {
+    match rule.kind {
+        .DateFormat => {
+            for format in rule.texts() {
+                if !is_date_format(format) { fail bad(name, "`$format` is not a date format") }
+            }
+        }
+        .Regex | .NotRegex => {
+            for pattern in rule.texts() {
+                let _ = compile(pattern) ?? fail bad(name, "`$pattern` is not a regular expression")
+            }
+        }
+        .Password => { let _ = PasswordRule.from_options(rule.texts()) ?? fail bad(name, PASSWORD_USAGE) }
+        .DigitsBetween | .Decimal => {
+            if rule.count(1) < rule.count(0) { fail bad(name, "its limits are in the wrong order") }
+        }
+        _ => {}
+    }
+}
+
+/// The argument at `at` as a count. A missing second limit is the first.
+pub fn Rule.count(r: Rule, at: u64) -> u64 {
+    let last = r.args.len()
+    if last == 0 { return 0 }
+    match r.args[if at < last { at } else { last - 1 }] {
+        .Number(text) => text.parse_u64() ?? 0
+        _ => 0
+    }
+}
+
+/// The arguments that are text.
+pub fn Rule.texts(r: Rule) -> Vec<str> {
+    let out: Vec<str> = []
+    for arg in r.args {
+        if arg is .Text(text) { out.push(text.clone()) }
+    }
+    out
+}
+
+/// The other field a rule names.
+pub fn Rule.other(r: Rule) -> str from {} {
+    if r.args.is_empty() { return "" }
+    if r.args[0] is .Text(name) { name.clone() } else { "" }
+}
+
+priv fn counts(name: str, text: str, min: u64, max: u64) -> Vec<Value> fails { BadRule } {
+    let parts = split_list(text)
+    if parts.len() < min || parts.len() > max {
+        fail bad(name, if max == 1 { "takes a whole number" } else { "takes two whole numbers" })
+    }
+    let out: Vec<Value> = []
+    for (part, _) in parts {
+        let n = part.parse_u64() ?? fail bad(name, "`$part` is not a whole number")
+        out.push(.Number("$n"))
+    }
+    out
+}
+
+priv fn uuid_version(name: str, text: str) -> Vec<Value> fails { BadRule } {
+    let out = counts(name, text, 1, 1)?
+    if (text.trim().parse_u64() ?? 9) > 8 { fail bad(name, "expected a UUID version from 0 to 8") }
+    out
+}
+
+priv fn numbers(name: str, text: str, count: u64) -> Vec<Value> fails { BadRule } {
+    let parts = split_list(text)
+    if parts.len() != count { fail bad(name, if count == 1 { "takes a number" } else { "takes two numbers" }) }
+    let out: Vec<Value> = []
+    for (part, _) in parts {
+        let _ = Decimal.parse(part) ?? fail bad(name, "`$part` is not a number")
+        out.push(.Number(part.clone()))
+    }
+    out
+}
+
+priv fn list(name: str, text: str, min: u64) -> Vec<Value> fails { BadRule } {
+    let out: Vec<Value> = []
+    for (part, _) in split_list(text) { out.push(Value.text(part)) }
+    if text.trim().is_empty() || out.len() < min { fail bad(name, "takes arguments") }
+    out
+}
+
+priv fn typed_list(name: str, text: str, min: u64) -> Vec<Value> fails { BadRule } {
+    let out: Vec<Value> = []
+    for (part, quoted) in split_list(text) { out.push(if quoted { Value.text(part) } else { typed_value(part) }) }
+    if text.trim().is_empty() || out.len() < min {
+        fail bad(name, if min == 2 { "takes a field and a value" } else { "takes values" })
+    }
+    out
+}
+
+priv fn typed_value(text: str) -> Value {
+    match text {
+        "true" => .Bool(true)
+        "false" => .Bool(false)
+        "null" => .Null
+        _ => if is_json_number(text) { .Number(text.clone()) } else { Value.text(text) }
+    }
+}
+
+/// `7`, `-1.5` or `1e3`, but not `007` or `+1`, which are more likely codes.
+priv fn is_json_number(text: str) -> bool { (Value.from_json(text) ?? .Null) is .Number(_) && text.trim() == text }
+
+/// The parts of a comma-separated list without the space around them, and whether each was quoted.
+priv fn split_list(text: str) -> Vec<(str, bool)> {
+    let out: Vec<(str, bool)> = []
+    let part = ""
+    let quoted = false
+    let inside = false
+    for c in text.chars() {
+        if c == '"' {
+            inside = !inside
+            quoted = true
+        } else if c == ',' && !inside {
+            out.push(if quoted { (part.clone(), true) } else { (part.trim(), false) })
+            part = ""
+            quoted = false
+        } else if quoted && !inside {
+            // Space after a closing quote.
+        } else if !quoted || inside { part.push_scalar(c) }
+        if c == '"' && inside { part = "" }
+    }
+    out.push(if quoted { (move part, true) } else { (part.trim(), false) })
+    out
+}

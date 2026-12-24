@@ -1,0 +1,250 @@
+/// Rules about dates and times.
+namespace laravel.validation
+
+/// A moment on one of several scales. Only values on the same scale can be compared.
+@derive(Copy)
+pub enum Moment {
+    Day(laravel.time.Date)
+    /// Seconds since 1970 and nanoseconds.
+    Instant(i64, u64)
+    Civil(laravel.time.DateTime)
+    Clock(laravel.time.Time)
+    Unordered
+}
+
+/// A real date written as `YYYY-MM-DD`.
+priv fn parse_day(text: str) -> Option<laravel.time.Date> {
+    if text.len() != 10 || !has_date_shape(text) || text.starts_with("0000") { return .None }
+    let date = laravel.time.Date.parse(text) ?? return .None
+    .Some(date)
+}
+
+/// `1234-12-12` at the start of a text.
+priv fn has_date_shape(text: str) -> bool {
+    for i in 0..10 {
+        let b = text.byte(i)
+        if i == 4 || i == 7 {
+            if b != '-' { return false }
+        } else if !std.text.is_ascii_digit(b) { return false }
+    }
+    true
+}
+
+/// A timestamp with seconds and a UTC offset: `2024-02-29T09:30:00Z` or `2024-02-29T09:30:00.5+02:00`.
+priv fn parse_instant(text: str) -> Option<Moment> {
+    if text.len() < 20 || !std.text.is_ascii(text) || !has_date_shape(text) { return .None }
+    if text.byte(10) != 'T' && text.byte(10) != 't' { return .None }
+    let day = laravel.time.Date.parse(text[0..10]) ?? return .None
+    if text.byte(13) != ':' || text.byte(16) != ':' { return .None }
+    let hour = two_digits(text, 11, 24)?
+    let minute = two_digits(text, 14, 60)?
+    let second = two_digits(text, 17, 60)?
+    let at: u64 = 19
+    let nanos: u64 = 0
+    if text.byte(at) == '.' {
+        let start = at + 1
+        at = start
+        while at < text.len() && std.text.is_ascii_digit(text.byte(at)) { at += 1 }
+        if at == start || at - start > 9 { return .None }
+        nanos = text[start..at].parse_u64() ?? 0
+        for _ in at - start..9 { nanos *= 10 }
+    }
+    let offset = parse_utc_offset(text, at)?
+    let seconds = day.epoch_days() * 86_400 + hour * 3_600 + minute * 60 + second - offset
+    .Some(.Instant(seconds, nanos))
+}
+
+/// `Z`, `+02:00` or `-0500` at the end of a text, in seconds.
+priv fn parse_utc_offset(text: str, at: u64) -> Option<i64> {
+    let left = text.len() - at
+    if left == 1 && (text.byte(at) == 'Z' || text.byte(at) == 'z') { return .Some(0) }
+    if left != 6 || text.byte(at + 3) != ':' { return .None }
+    let sign: i64 = match text.byte(at) {
+        '+' => 1
+        '-' => -1
+        _ => return .None
+    }
+    .Some(sign * (two_digits(text, at + 1, 24)? * 3_600 + two_digits(text, at + 4, 60)? * 60))
+}
+
+/// The two digits at `at`, below `limit`.
+priv fn two_digits(text: str, at: u64, limit: i64) -> Option<i64> {
+    if !is_digits(text[at..at + 2]) { return .None }
+    let n = text[at..at + 2].parse_i64() ?? return .None
+    if n < limit { .Some(n) } else { .None }
+}
+
+/// What a strftime format holds, which decides the scale of its values.
+@derive(Copy)
+priv struct FormatParts { date: bool = false, hour: bool = false, offset: bool = false, valid: bool = true }
+
+priv fn parts_of(format: str) -> FormatParts {
+    let parts = FormatParts {}
+    let i: u64 = 0
+    while i < format.len() {
+        let b = format.byte(i)
+        i += 1
+        if b != '%' { continue }
+        while i < format.len() && "-_0^#:.123456789".contains(std.text.from_scalar(format.byte(i).to_u32())) { i += 1 }
+        if i >= format.len() { return FormatParts { valid: false } }
+        match format.byte(i) {
+            'Y' | 'y' | 'm' | 'B' | 'b' | 'h' | 'd' | 'e' | 'j' | 'A' | 'a' | 'F' | 'D' => parts.date = true
+            'H' | 'k' | 'I' | 'l' | 'T' | 'R' => parts.hour = true
+            'z' => parts.offset = true
+            's' => {
+                parts.date = true
+                parts.hour = true
+                parts.offset = true
+            }
+            'M' | 'S' | 'f' | 'N' | 'p' | 'P' | '%' => {}
+            _ => return FormatParts { valid: false }
+        }
+        i += 1
+    }
+    parts
+}
+
+/// Whether a `date_format` rule can use the format: it needs a date, or at least an hour.
+priv fn is_date_format(format: str) -> bool {
+    let parts = parts_of(format)
+    parts.valid && (parts.date || parts.hour)
+}
+
+/// Reads a text that is exactly what the format prints, so `5/3/2026` isn't a `%m/%d/%Y`.
+priv fn parse_format(format: str, text: str) -> Option<Moment> {
+    let parts = parts_of(format)
+    if !parts.valid { return .None }
+    if parts.date && parts.offset { return parse_zoned(format, text) }
+    if parts.date && !parts.hour {
+        let date = laravel.time.Date.strptime(format, text) ?? return .None
+        return if prints_as(date.at(laravel.time.MIDNIGHT), format, text) { .Some(.Day(date)) } else { .None }
+    }
+    if parts.date {
+        let civil = laravel.time.DateTime.strptime(format, text) ?? return .None
+        if !prints_as(civil, format, text) { return .None }
+        // A format can write the UTC offset as a literal `Z`.
+        return .Some(parse_instant(text) ?? .Civil(civil))
+    }
+    if !parts.hour { return .None }
+    let time = laravel.time.Time.strptime(format, text) ?? return .None
+    let day = laravel.time.Date.new(1970, 1, 1) ?? return .None
+    // Times at different offsets have no order.
+    if parts.offset { return .Some(.Unordered) }
+    if prints_as(day.at(time), format, text) { .Some(.Clock(time)) } else { .None }
+}
+
+/// Reads a format with a UTC offset. The offset's own text takes its place in the format, so the rest
+/// can be compared as a civil time.
+priv fn parse_zoned(format: str, text: str) -> Option<Moment> {
+    let instant = laravel.time.Timestamp.strptime(format, text) ?? return .None
+    let civil = laravel.time.DateTime.strptime(format, text) ?? {
+        // Only `%s` gives an instant without a date.
+        let same = (instant.format(format) ?? "") == text
+        return if same { .Some(.Instant(instant.seconds(), 0)) } else { .None }
+    }
+    let offset = civil.in_utc().seconds() - instant.seconds()
+    let sign = if offset < 0 { "-" } else { "+" }
+    let minutes = std.i64.abs(offset) / 60
+    let hh = two_places(minutes / 60)
+    let mm = two_places(minutes % 60)
+    let plain = format.replace("%:z", "$sign$hh:$mm").replace("%z", "$sign$hh$mm")
+    if !prints_as(civil, plain, text) { return .None }
+    .Some(.Instant(instant.seconds(), civil.time().nanosecond().to_u64()))
+}
+
+priv fn two_places(n: i64) -> str { if n < 10 { "0$n" } else { "$n" } }
+
+/// Whether the format prints the value as this text, with as many digits of a second as the text has.
+priv fn prints_as(value: laravel.time.DateTime, format: str, text: str) -> bool {
+    if (value.format(format) ?? "") == text { return true }
+    for digits in 1..=9 {
+        let fixed = fixed_fraction(format, digits) ?? return false
+        if (value.format(fixed) ?? "") == text { return true }
+    }
+    false
+}
+
+/// The format with `%f` and `%.f` set to a number of digits. `.None` when it has neither.
+priv fn fixed_fraction(format: str, digits: u64) -> Option<str> {
+    let fixed = format.replace("%%", "%%\u{0}").replace("%.f", "%.${digits}f").replace("%f", "%${digits}f")
+    let out = fixed.replace("%%\u{0}", "%%")
+    if out == format { .None } else { .Some(out) }
+}
+
+/// Reads a field's text by its formats, or else as a date or a timestamp.
+priv fn moment_of(value: Option<view Value>, formats: [str]) -> Option<Moment> {
+    let .Some(present) = value else { return .None }
+    let .Some(text) = present.as_text() else { return .None }
+    for format in formats {
+        if parse_format(format, text) is .Some(moment) { return .Some(moment) }
+    }
+    if parse_day(text) is .Some(date) { return .Some(.Day(date)) }
+    parse_instant(text)
+}
+
+pub fn Moment.cmp(a: Moment, b: Moment) -> Option<Ordering> {
+    match a {
+        .Day(x) => if b is .Day(y) { .Some(x.cmp(y)) } else { .None }
+        .Instant(s, n) => {
+            let .Instant(t, m) = b else { return .None }
+            .Some(if s == t { n.cmp(m) } else { s.cmp(t) })
+        }
+        .Civil(x) => if b is .Civil(y) { .Some(x.cmp(y)) } else { .None }
+        .Clock(x) => if b is .Clock(y) { .Some(x.cmp(y)) } else { .None }
+        .Unordered => .None
+    }
+}
+
+/// `date`, `datetime` and `date_format`.
+priv fn check_date(rule: Rule, f: Field) -> Option<Message> {
+    if f.raw is .Some(raw) && raw.as_text() is .Some(text) {
+        let valid = match rule.kind {
+            .Date => parse_day(text) is .Some(_)
+            .Datetime => parse_instant(text) is .Some(_)
+            _ => {
+                let found = false
+                for format in rule.texts() { found = found || parse_format(format, text) is .Some(_) }
+                found
+            }
+        }
+        if valid { return .None }
+    }
+    let message = Message.rule(rule.kind.name())
+    .Some(if rule.kind is .DateFormat { message.with("format", std.text.join(rule.texts(), ", ")) } else { move message })
+}
+
+/// `after`, `before` and the others that compare with another field.
+priv fn check_against_date(rule: Rule, f: Field) -> Option<Message> {
+    let formats = formats_in(f.rules)
+    let .Some(moment) = moment_of(f.raw, formats) else { return .Some(Message.from_type("date")) }
+    let other = f.scope.find(rule.other())
+    let declared = f.scope.formats_of(rule.other())
+    let order: Option<Ordering> = match moment_of(other.raw, if declared.is_empty() { formats } else { declared }) {
+        .Some(reference) => moment.cmp(reference)
+        .None => Option.None
+    }
+    if order is .Some(found) && has_order(rule.kind, found) { return .None }
+    let label = f.scope.label_of(other)
+    .Some(Message.rule(rule.kind.name()).with("date", label).with("other", label))
+}
+
+priv fn has_order(kind: Kind, order: Ordering) -> bool {
+    match kind {
+        .After | .AfterToday => order is .Greater
+        .AfterOrEqual | .TodayOrAfter => !(order is .Less)
+        .Before | .BeforeToday => order is .Less
+        .BeforeOrEqual | .TodayOrBefore => !(order is .Greater)
+        _ => order is .Equal
+    }
+}
+
+/// `after_today` and its relatives. A timestamp counts as its day in UTC.
+priv fn check_against_today(rule: Rule, f: Field, today: laravel.time.Date) -> Option<Message> {
+    let days = match moment_of(f.raw, formats_in(f.rules)) {
+        .Some(.Day(date)) => date.epoch_days()
+        .Some(.Instant(seconds, _)) => std.i64.div_floor(seconds, 86_400)
+        .Some(.Civil(civil)) => civil.date().epoch_days()
+        _ => return .Some(Message.from_type("date"))
+    }
+    if has_order(rule.kind, days.cmp(today.epoch_days())) { .None } else { .Some(Message.rule(rule.kind.name())) }
+}

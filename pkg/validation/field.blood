@@ -1,0 +1,250 @@
+/// The field a rule checks, and the way from it to the other fields of its object.
+namespace laravel.validation
+
+/// The field that a rule checks.
+pub struct Field {
+    /// Where the field is in the input, such as `items.0.sku`.
+    pub path: view str
+    /// The name it was sent under in its object. Empty for a list item.
+    priv key: view str
+    priv raw: Option<view Value>
+    /// The value as the field's type reads it.
+    priv read: Option<view Value>
+    priv shape: view Shape
+    priv shown: view Presentation
+    priv scope: Scope
+    /// The rules of the field itself, where date rules find its format.
+    priv rules: [Rule]
+}
+
+/// The object that holds a field, whose other fields a rule can name.
+@derive(Copy)
+pub struct Scope {
+    raw: view Value
+    read: view Value
+    rules: view Rules
+    path: view str
+    /// A null, for fields that aren't there.
+    nothing: view Value
+    /// What each `*` of the field's own name stands for, joined with dots.
+    stars: view str
+}
+
+/// Another field that a rule names.
+pub struct Other {
+    path: str
+    raw: Option<view Value>
+    read: Option<view Value>
+    typed: bool
+    label: Option<str>
+    nothing: view Value
+}
+
+/// The field's value, or `.None` when it wasn't sent. A field of a known type holds that type's value:
+/// a `u32` sent as the text `12` is the number 12.
+pub fn Field.value(f: Field) -> Option<view Value> { if f.raw is .Some(_) { f.read } else { .None } }
+
+/// The value exactly as it was sent.
+pub fn Field.submitted(f: Field) -> Option<view Value> { f.raw }
+
+/// The text of the field, if it's text.
+pub fn Field.text(f: Field) -> Option<view str> {
+    if f.raw is .None { return .None }
+    let .Some(value) = f.read else { return .None }
+    value.as_text()
+}
+
+/// The name of the field in messages.
+pub fn Field.label(f: Field) -> str from {} { label_text(f.path.to_owned(), f.shown.label.clone()) }
+
+/// Another field of the same object, or a dotted path from it. `.None` when it wasn't sent.
+pub fn Field.get(f: Field, other: str) -> Option<Value> {
+    let found = f.scope.find(other)
+    if found.raw is .None { return .None }
+    if found.read is .Some(value) { .Some(value.to_owned()) } else { .None }
+}
+
+/// The name of another field in messages.
+pub fn Field.label_of(f: Field, other: str) -> str from {} {
+    f.scope.label_of(f.scope.find(other))
+}
+
+pub fn Field.is_typed(f: Field) -> bool { !(f.shape is .Any) }
+
+pub fn Field.is_present(f: Field) -> bool { f.raw is .Some(_) }
+
+pub fn Field.is_filled(f: Field) -> bool { if f.raw is .Some(raw) { raw.is_filled() } else { false } }
+
+/// What the rules compare: the value, or null when the field is missing.
+priv fn checked(f: Field) -> Checked from { f } {
+    Checked { value: if f.read is .Some(value) { value } else { f.scope.nothing }, typed: f.is_typed() }
+}
+
+pub fn Other.is_present(o: Other) -> bool { o.raw is .Some(_) }
+
+pub fn Other.is_filled(o: Other) -> bool { if o.raw is .Some(raw) { raw.is_filled() } else { false } }
+
+/// Whether the field was sent, or has a default that isn't null.
+pub fn Other.has_value(o: Other) -> bool {
+    if o.raw is .Some(_) { return true }
+    if o.read is .Some(value) { !value.is_null() } else { false }
+}
+
+pub fn Other.checked(o: Other) -> Checked from { o } {
+    Checked { value: if o.read is .Some(value) { value } else { o.nothing }, typed: o.typed }
+}
+
+/// How a message shows the other field's value.
+pub fn Other.display(o: Other) -> str {
+    if o.raw is .Some(raw) { return raw.display() }
+    if o.read is .Some(value) { value.display() } else { "empty" }
+}
+
+pub fn Scope.label_of(s: Scope, other: Other) -> str from {} {
+    label_text(join_path(s.path, other.path), other.label)
+}
+
+/// Finds a field by its name in the rules. It may have been sent under another name, and the first item
+/// of a sparse list, as forms send them, is item 0 whatever its index.
+pub fn Scope.find(s: Scope, name: str) -> Other from { s } {
+    let path = fill_stars(name, s.stars)
+    let found = Other { path: path.clone(), raw: .Some(s.raw), read: .Some(s.read), typed: false, label: .None, nothing: s.nothing }
+    let shape: Option<view Shape> = .None
+    let rules: Option<view Rules> = .Some(s.rules)
+    let at: u64 = 0
+    while at <= path.len() {
+        let end = path.find_from(".", at) ?? path.len()
+        let segment = path[at..end].clone()
+        at = end + 1
+        found.label = .None
+        found.typed = false
+        let definition: Option<view FieldRules> = .None
+        if rules is .Some(known) {
+            if known.position(segment) is .Some(i) { definition = .Some(known.fields[i]) }
+            rules = .None
+        } else if shape is .Some(container) {
+            if container.item() is .Some(boxed) { definition = .Some(boxed.view()) }
+            if container is .List(_) { segment = submitted_index(found.raw, segment) }
+        }
+        shape = .None
+        if definition is .Some(field) {
+            if !field.name.is_empty() { segment = submitted_name(found.raw, field) }
+            found.label = field.shown.label.clone()
+            found.typed = !(field.shape is .Any)
+            shape = .Some(field.shape)
+            rules = field.shape.object()
+        }
+        found.raw = child_of(found.raw, segment)
+        found.read = child_of(found.read, segment)
+    }
+    if name.contains(".") && s.rules.position(name) is .Some(i) {
+        let field = s.rules.fields[i]
+        if field.shown.label is .Some(label) { found.label = .Some(label.clone()) }
+        found.typed = found.typed || !(field.shape is .Any)
+    }
+    found
+}
+
+/// The date formats of another field, from its `date_format` rule.
+pub fn Scope.formats_of(s: Scope, name: str) -> Vec<str> {
+    if s.rules.position(name) is .Some(i) {
+        let own = formats_in(s.rules.fields[i].rules)
+        if !own.is_empty() { return own }
+    }
+    formats_at(s.rules, name)
+}
+
+priv fn formats_at(rules: Rules, name: str) -> Vec<str> {
+    let end = name.find(".") ?? name.len()
+    let i = rules.position(name[0..end].clone()) ?? return []
+    if end == name.len() { return formats_in(rules.fields[i].rules) }
+    formats_below(rules.fields[i].shape, name[end + 1..name.len()].clone())
+}
+
+priv fn formats_below(shape: Shape, name: str) -> Vec<str> {
+    match shape {
+        .Object(rules) => formats_at(rules, name)
+        .List(item) | .Map(item) => {
+            let end = name.find(".") ?? return formats_in(item.view().rules)
+            formats_below(item.view().shape, name[end + 1..name.len()].clone())
+        }
+        _ => []
+    }
+}
+
+priv fn formats_in(rules: [Rule]) -> Vec<str> {
+    for rule in rules {
+        if rule.kind is .DateFormat { return rule.texts() }
+    }
+    []
+}
+
+/// The rules of the fields in an object.
+pub fn Shape.object(s: Shape) -> Option<view Rules> {
+    if s is .Object(rules) { .Some(rules) } else { .None }
+}
+
+/// The rules of the items in a list or a map.
+pub fn Shape.item(s: Shape) -> Option<view Box<FieldRules>> {
+    if s is .List(item) { return .Some(item) }
+    if s is .Map(item) { return .Some(item) }
+    .None
+}
+
+priv fn child_of(v: Option<view Value>, key: str) -> Option<view Value> {
+    let .Some(value) = v else { return .None }
+    value.child(key)
+}
+
+/// The name a field was sent under: its own, or the first of its other names. Its own when it's missing.
+priv fn submitted_name(object: Option<view Value>, field: FieldRules) -> str from {} {
+    let .Some(value) = object else { return field.name.clone() }
+    if value.child(field.name) is .Some(_) { return field.name.clone() }
+    for alias in field.aliases {
+        if value.child(alias) is .Some(_) { return alias.clone() }
+    }
+    field.name.clone()
+}
+
+/// The key of the item at a position, in a list that may have been sent as `{"7": .., "2": ..}`.
+priv fn submitted_index(list: Option<view Value>, position: str) -> str from {} {
+    let .Some(value) = list else { return position.clone() }
+    let .Some(object) = value.as_object() else { return position.clone() }
+    let index = parse_index(position) ?? return position.clone()
+    let keys = value.list_keys() ?? return position.clone()
+    let sorted = keys.clone()
+    sorted.sort_by { (a: str, b: str) -> Ordering => (parse_index(a) ?? 0).cmp(parse_index(b) ?? 0) }
+    if index < sorted.len() && object.contains(sorted[index]) { sorted[index].clone() } else { position.clone() }
+}
+
+/// The keys of a list, in the order they were sent. An object with only indexes as keys is a list too;
+/// that's how a form sends one. `.None` for any other value.
+pub fn Value.list_keys(v: Value) -> Option<Vec<str>> {
+    let keys: Vec<str> = []
+    if v.as_list() is .Some(items) {
+        for i in 0..items.len() { keys.push("$i") }
+        return .Some(keys)
+    }
+    let .Some(object) = v.as_object() else { return .None }
+    for entry in object.entries() {
+        let _ = parse_index(entry.key) ?? return .None
+        keys.push(entry.key.clone())
+    }
+    .Some(keys)
+}
+
+/// Puts the parts that each `*` matched into another name: `items.*.qty` for `items.2.sku` is `items.2.qty`.
+priv fn fill_stars(name: str, stars: str) -> str from {} {
+    if stars.is_empty() || !name.contains("*") { return name.clone() }
+    let out = ""
+    let used: u64 = 0
+    for segment in name.split_views(".") {
+        if !out.is_empty() { out.push(".") }
+        if segment == "*" && used <= stars.len() {
+            let end = stars.find_from(".", used) ?? stars.len()
+            out.push(stars[used..end])
+            used = end + 1
+        } else { out.push(segment) }
+    }
+    out
+}

@@ -1,0 +1,157 @@
+[
+{"fields":[["value",[["min_items",[1]]]]],"nullable":[],"labels":{},"cases":[
+[{"value":[]},{"value":["The value field must have at least 1 items."]}],
+[{"value":["a"]},{}],
+[{"value":["a","b"]},{}]
+]},
+{"fields":[["value",[["max_items",[2]]]]],"nullable":[],"labels":{},"cases":[
+[{"value":["a","b"]},{}],
+[{"value":["a","b","c"]},{"value":["The value field must not have more than 2 items."]}],
+[{"value":{"7":"a","42":"b"}},{}],
+[{"value":[]},{}],
+[{"value":{"one":"a","two":"b","three":"c"}},{"value":["The value field must not have more than 2 items."]}]
+]},
+{"fields":[["value",[["required_if",["delivery","ship"]],["string",[]]]]],"nullable":["value"],"labels":{},"cases":[
+[{"delivery":"ship"},{"value":["The value field is required when delivery is ship."]}],
+[{"delivery":"pickup"},{}],
+[{},{}],
+[{"delivery":"ship","value":null},{"value":["The value field is required when delivery is ship."]}],
+[{"delivery":"ship","value":[]},{"value":["The value field is required when delivery is ship."]}],
+[{"delivery":"ship","value":"ok"},{}]
+]},
+{"fields":[["value",[["required_if",["count",2]],["string",[]]]]],"nullable":["value"],"labels":{},"cases":[
+[{"count":"02"},{"value":["The value field is required when count is 02."]}],
+[{"count":3},{}]
+]},
+{"fields":[["value",[["required_if",["enabled",true]],["string",[]]]]],"nullable":["value"],"labels":{},"cases":[
+[{"enabled":true},{"value":["The value field is required when enabled is true."]}],
+[{"enabled":false},{}]
+]},
+{"fields":[["value",[["required_if",["delivery",null]],["string",[]]]]],"nullable":["value"],"labels":{},"cases":[
+[{"delivery":null},{"value":["The value field is required when delivery is empty."]}],
+[{},{}]
+]},
+{"fields":[["value",[["prohibited_if",["delivery",null]],["string",[]]]]],"nullable":["value"],"labels":{},"cases":[
+[{"value":"bad"},{"value":["The value field is prohibited when delivery is empty."]}],
+[{"delivery":null,"value":"bad"},{"value":["The value field is prohibited when delivery is empty."]}]
+]},
+{"fields":[["value",[["required_with",["phone","contact_name"]],["string",[]]]]],"nullable":["value"],"labels":{},"cases":[
+[{"phone":false},{"value":["The value field is required when phone / contact name is present."]}],
+[{"phone":0},{"value":["The value field is required when phone / contact name is present."]}],
+[{"phone":"  "},{}],
+[{"phone":[]},{}],
+[{},{}],
+[{"contact_name":"Taylor"},{"value":["The value field is required when phone / contact name is present."]}],
+[{"phone":null,"contact_name":null},{}],
+[{"phone":"123","value":""},{"value":["The value field is required when phone / contact name is present."]}],
+[{"phone":"123","value":"ok"},{}]
+]},
+{"fields":[["value",[["prohibited_if",["delivery","pickup"]],["string",[]]]]],"nullable":["value"],"labels":{},"cases":[
+[{"delivery":"pickup","value":"bad"},{"value":["The value field is prohibited when delivery is pickup."]}],
+[{"delivery":"pickup","value":null},{}],
+[{"delivery":"ship","value":"ok"},{}],
+[{"value":"ok"},{}]
+]},
+{"fields":[["value",[["confirmed",[]]]]],"nullable":[],"labels":{},"cases":[
+[{"value":"secret"},{"value":["The value field confirmation does not match."]}],
+[{"value":"secret","value_confirmation":"secret"},{}],
+[{"value":"secret","value_confirmation":"different"},{"value":["The value field confirmation does not match."]}],
+[{"value":1,"value_confirmation":"1"},{"value":["The value field confirmation does not match."]}],
+[{"value":null},{}],
+[{},{}],
+[{"value":"","value_confirmation":"different"},{}],
+[{"value":"1e2","value_confirmation":"100"},{"value":["The value field confirmation does not match."]}],
+[{"value":null,"value_confirmation":"text"},{"value":["The value field confirmation does not match."]}],
+[{"value":["a"],"value_confirmation":["a"]},{}]
+]},
+{"fields":[["value",[["required_if",["count",0]],["string",[]]]]],"nullable":["value"],"labels":{},"cases":[
+[{"count":0},{"value":["The value field is required when count is 0."]}],
+[{"count":"0"},{"value":["The value field is required when count is 0."]}]
+]},
+{"fields":[["value",[["required_if",["enabled",false]],["string",[]]]]],"nullable":["value"],"labels":{},"cases":[
+[{"enabled":false},{"value":["The value field is required when enabled is false."]}],
+[{"enabled":null},{}]
+]},
+{"fields":[["value",[["required_with",["phone"]],["string",[]]]]],"nullable":[],"labels":{},"cases":[
+[{"phone":""},{}],
+[{"phone":"","value":null},{"value":["The value field must be a string."]}],
+[{"phone":"123","value":null},{"value":["The value field is required when phone is present."]}]
+]},
+{"fields":[["value",[["prohibited_if",["delivery","pickup"]]]]],"nullable":[],"labels":{},"cases":[
+[{"delivery":"pickup"},{}],
+[{"delivery":"pickup","value":""},{}],
+[{"delivery":"pickup","value":" "},{}],
+[{"delivery":"pickup","value":[]},{}],
+[{"delivery":"pickup","value":false},{"value":["The value field is prohibited when delivery is pickup."]}],
+[{"delivery":"pickup","value":0},{"value":["The value field is prohibited when delivery is pickup."]}],
+[{"delivery":"pickup","value":["a"]},{"value":["The value field is prohibited when delivery is pickup."]}]
+]},
+{"fields":[["value",[["distinct",[]]]]],"nullable":[],"labels":{},"cases":[
+[{"value":["a","b"]},{}],
+[{"value":["a","a"]},{"value":["The value field has a duplicate value."]}],
+[{"value":[1,"1"]},{}],
+[{"value":["a","A"]},{}],
+[{"value":["0100","100"]},{}],
+[{"value":[]},{}]
+]},
+{"fields":[["value",[["required",[]],["string",[]],["max_length",[2]]]]],"nullable":["value"],"labels":{"value":"email address"},"cases":[
+[{},{"value":["The email address field is required."]}]
+]},
+{"fields":[["value",[["required",[],"Please enter your :attribute."],["string",[]],["max_length",[2]]]]],"nullable":["value"],"labels":{"value":"email address"},"cases":[
+[{},{"value":["Please enter your email address."]}]
+]},
+{"fields":[["value",[["required",[],"Required."],["string",[]],["max_length",[2]]]]],"nullable":["value"],"labels":{},"cases":[
+[{"value":null},{"value":["Required."]}]
+]},
+{"fields":[["value",[["required",[]],["string",[]],["max_length",[2]]]]],"nullable":["value"],"labels":{"value":"display name"},"cases":[
+[{"value":"long"},{"value":["The display name field must not be greater than 2 characters."]}]
+]},
+{"fields":[["value",[["required",[]],["string",[]],["max_length",[2],":attribute allows :max characters."]]]],"nullable":["value"],"labels":{"value":"display name"},"cases":[
+[{"value":"long"},{"value":["display name allows 2 characters."]}]
+]},
+{"fields":[["value",[["required",[]],["string",[]],["max_length",[2],"Limit: :max."]]]],"nullable":["value"],"labels":{},"cases":[
+[{"value":"\ud83d\ude42\ud83d\ude42\ud83d\ude42"},{"value":["Limit: 2."]}]
+]},
+{"fields":[["value",[["required",[],":attribute / :Attribute / :ATTRIBUTE."],["string",[]],["max_length",[2]]]]],"nullable":["value"],"labels":{"value":"email address"},"cases":[
+[{},{"value":["email address / Email address / EMAIL ADDRESS."]}]
+]},
+{"fields":[["value",[["required",[],":unknown :attribute."],["string",[]],["max_length",[2]]]]],"nullable":["value"],"labels":{"value":"email address"},"cases":[
+[{},{"value":[":unknown email address."]}]
+]},
+{"fields":[["value",[["string",[],"Send :attribute as text."]]]],"nullable":["value"],"labels":{"value":"title"},"cases":[
+[{"value":false},{"value":["Send title as text."]}]
+]},
+{"fields":[["value",[["required_if",["other","ship"]]]]],"nullable":["value"],"labels":{"value":"address","other":"delivery method"},"cases":[
+[{"other":"ship"},{"value":["The address field is required when delivery method is ship."]}]
+]},
+{"fields":[["value",[["required_if",["other","ship"],"Enter :attribute for :other=:value."]]]],"nullable":["value"],"labels":{"value":"address","other":"delivery method"},"cases":[
+[{"other":"ship"},{"value":["Enter address for delivery method=ship."]}]
+]},
+{"fields":[["value",[["required_with",["other","second"]]]]],"nullable":["value"],"labels":{"value":"contact","other":"phone","second":"email address"},"cases":[
+[{"other":"yes"},{"value":["The contact field is required when phone / email address is present."]}]
+]},
+{"fields":[["value",[["required_with",["other","second"],":attribute needs :values."]]]],"nullable":["value"],"labels":{"value":"contact","other":"phone","second":"email address"},"cases":[
+[{"other":"yes"},{"value":["contact needs phone / email address."]}]
+]},
+{"fields":[["tags",[["min_items",[2],":attribute needs :min entries."]]]],"nullable":["tags"],"labels":{"tags":"tag list"},"cases":[
+[{"tags":["one"]},{"tags":["tag list needs 2 entries."]}]
+]},
+{"fields":[["value",[["prohibited_if",["other","ship"],":attribute is unavailable for :other=:value."]]]],"nullable":["value"],"labels":{"value":"address","other":"delivery method"},"cases":[
+[{"value":"present","other":"ship"},{"value":["address is unavailable for delivery method=ship."]}]
+]},
+{"fields":[["value",[["confirmed",[],"Confirm your :attribute."]]]],"nullable":["value"],"labels":{"value":"password"},"cases":[
+[{"value":"secret","value_confirmation":"other"},{"value":["Confirm your password."]}]
+]},
+{"fields":[["tags",[["max_items",[1],"Choose at most :max :attribute."]]],["tags.*",[["required",[],":Attribute #:position cannot be blank."],["string",[]],["max_length",[2],"Entry :index allows :max characters."]]]],"nullable":["tags","tags.*"],"labels":{"tags":"tags","tags.*":"tag"},"cases":[
+[{"tags":["","long"]},{"tags":["Choose at most 1 tags."],"tags.0":["Tag #1 cannot be blank."],"tags.1":["Entry 1 allows 2 characters."]}]
+]},
+{"fields":[["tags",[["max_items",[1]]]],["tags.*",[["required",[],"Tag #:position cannot be blank."],["string",[]],["max_length",[2],"Tag :index is too long."]]]],"nullable":["tags","tags.*"],"labels":{"tags":"tags"},"cases":[
+[{"tags":{"7":"","2":"long"}},{"tags":["The tags field must not have more than 1 items."],"tags.7":["Tag #8 cannot be blank."],"tags.2":["Tag 2 is too long."]}]
+]},
+{"fields":[["tags",[["max_items",[1],"Too many."]]],["tags.*",[["required",[]],["string",[]],["max_length",[2]]]]],"nullable":["tags","tags.*"],"labels":{},"cases":[
+[{"tags":null},{}]
+]},
+{"fields":[["tags",[["max_items",[1]]]],["tags.*",[["required",[],"Tag #:position is required."],["string",[]],["max_length",[2]]]]],"nullable":["tags","tags.*"],"labels":{},"cases":[
+[{"tags":[null]},{"tags.0":["Tag #1 is required."]}]
+]}
+]

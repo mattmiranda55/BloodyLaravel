@@ -1,0 +1,140 @@
+/// Whether a text is JSON, for the `json` rule. [[std.json]] stops at 128 levels, and PHP at 512.
+namespace laravel.validation
+
+/// PHP's limit on the depth of arrays and objects, which `json_decode` stays below.
+priv const MAX_JSON_DEPTH: u64 = 512
+
+@derive(Copy)
+priv struct JsonText {
+    text: view str
+    at: u64
+}
+
+/// JSON nested at most 511 deep, without half a surrogate pair.
+priv fn is_json(text: str) -> bool {
+    let c = JsonText { text, at: 0 }
+    // For each open container, whether it's an object.
+    let open: Vec<bool> = []
+    loop {
+        c.skip_space()
+        let b = c.peek()
+        if b == '[' || b == '{' {
+            c.at += 1
+            if open.len() + 1 >= MAX_JSON_DEPTH { return false }
+            c.skip_space()
+            if c.peek() != (if b == '{' { '}' } else { ']' }) {
+                open.push(b == '{')
+                if b == '{' && !c.read_key() { return false }
+                continue
+            }
+            c.at += 1
+        } else if !c.read_scalar() { return false }
+        // A value is complete: close its containers up to the next comma.
+        loop {
+            c.skip_space()
+            if open.is_empty() { return c.at == text.len() }
+            let in_object = open[open.len() - 1]
+            let next = c.peek()
+            c.at += 1
+            if next == ',' {
+                if in_object && !c.read_key() { return false }
+                break
+            }
+            if next != (if in_object { '}' } else { ']' }) { return false }
+            open.truncate(open.len() - 1)
+        }
+    }
+}
+
+/// The next byte, or 0 at the end, which JSON never has outside a string.
+priv fn JsonText.peek(c: JsonText) -> u8 { if c.at < c.text.len() { c.text.byte(c.at) } else { 0 } }
+
+priv fn JsonText.skip_space(mut c: JsonText) {
+    while c.peek() == ' ' || c.peek() == '\t' || c.peek() == '\n' || c.peek() == '\r' { c.at += 1 }
+}
+
+/// A string and the colon after it.
+priv fn JsonText.read_key(mut c: JsonText) -> bool {
+    c.skip_space()
+    if !c.read_string() { return false }
+    c.skip_space()
+    let found = c.peek() == ':'
+    c.at += 1
+    found
+}
+
+priv fn JsonText.read_scalar(mut c: JsonText) -> bool {
+    match c.peek() {
+        '"' => c.read_string()
+        't' => c.read_word("true")
+        'f' => c.read_word("false")
+        'n' => c.read_word("null")
+        _ => c.read_number()
+    }
+}
+
+priv fn JsonText.read_word(mut c: JsonText, word: str) -> bool {
+    let found = c.text[c.at..c.text.len()].starts_with(word)
+    c.at += word.len()
+    found
+}
+
+priv fn JsonText.read_digits(mut c: JsonText) -> bool {
+    let start = c.at
+    while std.text.is_ascii_digit(c.peek()) { c.at += 1 }
+    c.at > start
+}
+
+priv fn JsonText.read_number(mut c: JsonText) -> bool {
+    if c.peek() == '-' { c.at += 1 }
+    let is_zero = c.peek() == '0'
+    let start = c.at
+    if !c.read_digits() || (is_zero && c.at > start + 1) { return false }
+    if c.peek() == '.' {
+        c.at += 1
+        if !c.read_digits() { return false }
+    }
+    if c.peek() == 'e' || c.peek() == 'E' {
+        c.at += 1
+        if c.peek() == '+' || c.peek() == '-' { c.at += 1 }
+        return c.read_digits()
+    }
+    true
+}
+
+priv fn JsonText.read_string(mut c: JsonText) -> bool {
+    if c.peek() != '"' { return false }
+    c.at += 1
+    while c.at < c.text.len() {
+        let b = c.text.byte(c.at)
+        c.at += 1
+        if b == '"' { return true }
+        if b < 0x20 { return false }
+        if b == '\\' && !c.read_escape() { return false }
+    }
+    false
+}
+
+priv fn JsonText.read_escape(mut c: JsonText) -> bool {
+    let b = c.peek()
+    c.at += 1
+    if b != 'u' { return b == '"' || b == '\\' || b == '/' || b == 'b' || b == 'f' || b == 'n' || b == 'r' || b == 't' }
+    let high = c.read_hex() ?? return false
+    if high < 0xd800 || high > 0xdfff { return true }
+    if high > 0xdbff || !c.read_word("\\u") { return false }
+    let low = c.read_hex() ?? return false
+    low >= 0xdc00 && low <= 0xdfff
+}
+
+/// Four hexadecimal digits.
+priv fn JsonText.read_hex(mut c: JsonText) -> Option<u64> {
+    let n: u64 = 0
+    for _ in 0..4 {
+        let b = c.peek()
+        if !std.text.is_ascii_hexdigit(b) { return .None }
+        c.at += 1
+        let digit = if b <= '9' { b - '0' } else if b <= 'F' { b - 'A' + 10 } else { b - 'a' + 10 }
+        n = n * 16 + digit.to_u64()
+    }
+    .Some(n)
+}

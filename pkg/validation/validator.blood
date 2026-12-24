@@ -1,0 +1,94 @@
+/// What rules need from outside the input: the database, today's date, and the application's own rules.
+namespace laravel.validation
+
+/// The surroundings of a validation. Provide [[Validator.Live]] in an application, and
+/// [[Validator.WithoutDatabase]] where no rule looks for a row.
+pub service Validator {
+    /// Whether a table has a row that the lookup describes.
+    fn has_row(lookup: Lookup) -> bool fails { laravel.Error }
+    /// Today's date in UTC.
+    fn today() -> laravel.time.Date
+    /// Whether the system's time zone database knows the name.
+    fn has_timezone(name: str) -> bool
+    /// What a custom rule of the application says about a field.
+    fn check_custom(name: str, args: [str], field: Field) -> Vec<Message> fails { laravel.Error }
+    /// Whether an ability of the application lets the client send this input.
+    fn allows(ability: str, input: Value) -> bool fails { laravel.Error }
+    fn is_logged_in() -> bool fails { laravel.Error }
+    /// Whether this is the logged-in user's password.
+    fn is_current_password(password: str) -> bool fails { laravel.Error }
+    /// What the `password` rule asks for when it has no options.
+    fn password_rule() -> PasswordRule
+    /// A value of the request that a rule names as `{name}`.
+    fn context(name: str) -> Option<str> fails { laravel.Error }
+}
+
+/// The application's own part of validation. Write a layer with the operations it uses; the others keep
+/// their defaults:
+///
+/// ```blood
+/// pub layer AppRules: laravel.validation.CustomRules {
+///     fn check(name: str, args: [str], field: laravel.validation.Field) -> Vec<laravel.validation.Message> {
+///         match name {
+///             "even" => check_even(field)
+///             _ => laravel.validation.unknown_rule(name)
+///         }
+///     }
+/// }
+/// ```
+pub service CustomRules {
+    /// The messages of the rule `custom: "name,arg"` for a field; none when the field passes.
+    fn check(name: str, _args: [str], _field: Field) -> Vec<Message> fails { laravel.Error } { fail unknown_rule(name) }
+    /// Whether the client may send an input marked `authorize: "ability"`.
+    fn allows(ability: str, _input: Value) -> bool fails { laravel.Error } {
+        fail laravel.Error.msg("no `CustomRules` layer decides the ability `$ability`")
+    }
+    /// Whether the request has a user, for an input marked `authenticated`.
+    fn is_logged_in() -> bool fails { laravel.Error } { false }
+    fn is_current_password(_password: str) -> bool fails { laravel.Error } {
+        fail laravel.Error.msg("the `current_password` rule needs a `CustomRules` layer that knows the user")
+    }
+    /// The application's password requirements.
+    fn password_rule() -> PasswordRule { PasswordRule {} }
+    /// A value of the request, such as the logged-in user's ID for `unique: "users,email,{user}"`.
+    /// `.None` when there isn't one, and the rule then skips no row.
+    fn context(_name: str) -> Option<str> fails { laravel.Error } { .None }
+}
+
+/// No rules of its own.
+pub layer CustomRules.None: CustomRules {}
+
+/// The failure of a rule name that the application doesn't know.
+pub fn unknown_rule(name: str) -> laravel.Error { laravel.Error.msg("there's no custom rule named `$name`") }
+
+/// Validation in an application.
+pub layer Validator.Live: Validator needs { sql.Db, std.sys.Clock, std.sys.Fs, CustomRules } {
+    fn has_row(lookup: Lookup) -> bool fails { laravel.Error } { lookup.run()? }
+    fn today() -> laravel.time.Date { laravel.time.today() }
+    fn has_timezone(name: str) -> bool { is_known_timezone(name) }
+    fn check_custom(name: str, args: [str], field: Field) -> Vec<Message> fails { laravel.Error } { CustomRules.check(name, args, field)? }
+    fn allows(ability: str, input: Value) -> bool fails { laravel.Error } { CustomRules.allows(ability, input)? }
+    fn is_logged_in() -> bool fails { laravel.Error } { CustomRules.is_logged_in()? }
+    fn is_current_password(password: str) -> bool fails { laravel.Error } { CustomRules.is_current_password(password)? }
+    fn password_rule() -> PasswordRule { CustomRules.password_rule() }
+    fn context(name: str) -> Option<str> fails { laravel.Error } { CustomRules.context(name)? }
+}
+
+/// Validation without a database: the `exists` and `unique` rules fail with a server error.
+pub layer Validator.WithoutDatabase: Validator needs { std.sys.Clock, std.sys.Fs, CustomRules } {
+    fn has_row(lookup: Lookup) -> bool fails { laravel.Error } {
+        fail laravel.Error.msg("a rule looks in the table `${lookup.table}`, but validation has no database here")
+    }
+    fn today() -> laravel.time.Date { laravel.time.today() }
+    fn has_timezone(name: str) -> bool { is_known_timezone(name) }
+    fn check_custom(name: str, args: [str], field: Field) -> Vec<Message> fails { laravel.Error } { CustomRules.check(name, args, field)? }
+    fn allows(ability: str, input: Value) -> bool fails { laravel.Error } { CustomRules.allows(ability, input)? }
+    fn is_logged_in() -> bool fails { laravel.Error } { CustomRules.is_logged_in()? }
+    fn is_current_password(password: str) -> bool fails { laravel.Error } { CustomRules.is_current_password(password)? }
+    fn password_rule() -> PasswordRule { CustomRules.password_rule() }
+    fn context(name: str) -> Option<str> fails { laravel.Error } { CustomRules.context(name)? }
+}
+
+priv fn is_known_timezone(name: str) -> bool needs { std.sys.Fs } {
+    (try laravel.time.Zone.named(name)) is .Ok(_)
+}

@@ -1,0 +1,349 @@
+/// `Rule.max_length(255)` and the like: a constructor for every built-in rule, for the ones a handler
+/// adds with [[Rules.field]].
+namespace laravel.validation
+
+/// Stops at the field's first failure.
+pub fn Rule.bail() -> Rule { Rule.new(.Bail, []) }
+
+/// Present and not empty. `0` and `false` pass.
+pub fn Rule.required() -> Rule { Rule.new(.Required, []) }
+
+/// Not empty, if it's present.
+pub fn Rule.filled() -> Rule { Rule.new(.Filled, []) }
+
+/// Present, even if empty.
+pub fn Rule.present() -> Rule { Rule.new(.Present, []) }
+
+/// Absent. Even null fails.
+pub fn Rule.missing() -> Rule { Rule.new(.Missing, []) }
+
+/// `yes`, `on`, `1` or `true`, for a checkbox that must be ticked.
+pub fn Rule.accepted() -> Rule { Rule.new(.Accepted, []) }
+
+/// `no`, `off`, `0` or `false`.
+pub fn Rule.declined() -> Rule { Rule.new(.Declined, []) }
+
+/// Accepted when another field has one of the values.
+pub fn Rule.accepted_if(other: str, values: Vec<Value>) -> Rule { Rule.new(.AcceptedIf, condition(other, values)) }
+
+/// Declined when another field has one of the values.
+pub fn Rule.declined_if(other: str, values: Vec<Value>) -> Rule { Rule.new(.DeclinedIf, condition(other, values)) }
+
+/// Required when another field has one of the values.
+pub fn Rule.required_if(other: str, values: Vec<Value>) -> Rule { Rule.new(.RequiredIf, condition(other, values)) }
+
+/// Required unless another field has one of the values.
+pub fn Rule.required_unless(other: str, values: Vec<Value>) -> Rule { Rule.new(.RequiredUnless, condition(other, values)) }
+
+/// Required when another field is accepted.
+pub fn Rule.required_if_accepted(other: str) -> Rule { Rule.new(.RequiredIfAccepted, [Value.text(other)]) }
+
+/// Required when another field is declined.
+pub fn Rule.required_if_declined(other: str) -> Rule { Rule.new(.RequiredIfDeclined, [Value.text(other)]) }
+
+/// Required when any of the fields isn't empty.
+pub fn Rule.required_with(others: [str]) -> Rule { Rule.new(.RequiredWith, texts(others)) }
+
+/// Required when none of the fields is empty.
+pub fn Rule.required_with_all(others: [str]) -> Rule { Rule.new(.RequiredWithAll, texts(others)) }
+
+/// Required when any of the fields is empty.
+pub fn Rule.required_without(others: [str]) -> Rule { Rule.new(.RequiredWithout, texts(others)) }
+
+/// Required when all of the fields are empty.
+pub fn Rule.required_without_all(others: [str]) -> Rule { Rule.new(.RequiredWithoutAll, texts(others)) }
+
+/// Present when another field has one of the values.
+pub fn Rule.present_if(other: str, values: Vec<Value>) -> Rule { Rule.new(.PresentIf, condition(other, values)) }
+
+/// Present unless another field has one of the values.
+pub fn Rule.present_unless(other: str, values: Vec<Value>) -> Rule { Rule.new(.PresentUnless, condition(other, values)) }
+
+/// Present when any of the fields is present.
+pub fn Rule.present_with(others: [str]) -> Rule { Rule.new(.PresentWith, texts(others)) }
+
+/// Present when all of the fields are present.
+pub fn Rule.present_with_all(others: [str]) -> Rule { Rule.new(.PresentWithAll, texts(others)) }
+
+/// Absent when another field has one of the values.
+pub fn Rule.missing_if(other: str, values: Vec<Value>) -> Rule { Rule.new(.MissingIf, condition(other, values)) }
+
+/// Absent unless another field has one of the values.
+pub fn Rule.missing_unless(other: str, values: Vec<Value>) -> Rule { Rule.new(.MissingUnless, condition(other, values)) }
+
+/// Absent when any of the fields is present.
+pub fn Rule.missing_with(others: [str]) -> Rule { Rule.new(.MissingWith, texts(others)) }
+
+/// Absent when all of the fields are present.
+pub fn Rule.missing_with_all(others: [str]) -> Rule { Rule.new(.MissingWithAll, texts(others)) }
+
+/// Absent or empty.
+pub fn Rule.prohibited() -> Rule { Rule.new(.Prohibited, []) }
+
+/// Empty when another field has one of the values.
+pub fn Rule.prohibited_if(other: str, values: Vec<Value>) -> Rule { Rule.new(.ProhibitedIf, condition(other, values)) }
+
+/// Empty unless another field has one of the values.
+pub fn Rule.prohibited_unless(other: str, values: Vec<Value>) -> Rule { Rule.new(.ProhibitedUnless, condition(other, values)) }
+
+/// Empty when another field is accepted.
+pub fn Rule.prohibited_if_accepted(other: str) -> Rule { Rule.new(.ProhibitedIfAccepted, [Value.text(other)]) }
+
+/// Empty when another field is declined.
+pub fn Rule.prohibited_if_declined(other: str) -> Rule { Rule.new(.ProhibitedIfDeclined, [Value.text(other)]) }
+
+/// The other fields must be empty when this one isn't.
+pub fn Rule.prohibits(others: [str]) -> Rule { Rule.new(.Prohibits, texts(others)) }
+
+/// Text. A `str` field has this check already.
+pub fn Rule.string() -> Rule { Rule.new(.String, []) }
+
+/// Text of at least this many characters.
+pub fn Rule.min_length(count: u64) -> Rule { Rule.new(.MinLength, [whole(count)]) }
+
+/// Text of at most this many characters.
+pub fn Rule.max_length(count: u64) -> Rule { Rule.new(.MaxLength, [whole(count)]) }
+
+/// Letters only, from any language.
+pub fn Rule.alpha() -> Rule { Rule.new(.Alpha, []) }
+
+/// Letters from any language, and numbers.
+pub fn Rule.alpha_num() -> Rule { Rule.new(.AlphaNum, []) }
+
+/// Letters from any language, numbers, dashes and underscores.
+pub fn Rule.alpha_dash() -> Rule { Rule.new(.AlphaDash, []) }
+
+/// ASCII characters only.
+pub fn Rule.ascii() -> Rule { Rule.new(.Ascii, []) }
+
+/// Already lowercase.
+pub fn Rule.lowercase() -> Rule { Rule.new(.Lowercase, []) }
+
+/// Already uppercase.
+pub fn Rule.uppercase() -> Rule { Rule.new(.Uppercase, []) }
+
+/// Starts with one of the prefixes.
+pub fn Rule.starts_with(prefixes: [str]) -> Rule { Rule.new(.StartsWith, texts(prefixes)) }
+
+/// Ends with one of the suffixes.
+pub fn Rule.ends_with(suffixes: [str]) -> Rule { Rule.new(.EndsWith, texts(suffixes)) }
+
+/// Starts with none of the prefixes.
+pub fn Rule.doesnt_start_with(prefixes: [str]) -> Rule { Rule.new(.DoesntStartWith, texts(prefixes)) }
+
+/// Ends with none of the suffixes.
+pub fn Rule.doesnt_end_with(suffixes: [str]) -> Rule { Rule.new(.DoesntEndWith, texts(suffixes)) }
+
+/// Exactly this many digits.
+pub fn Rule.digits(count: u64) -> Rule { Rule.new(.Digits, [whole(count)]) }
+
+/// Between this many digits.
+pub fn Rule.digits_between(min: u64, max: u64) -> Rule { Rule.new(.DigitsBetween, [whole(min), whole(max)]) }
+
+/// At least this many digits.
+pub fn Rule.min_digits(count: u64) -> Rule { Rule.new(.MinDigits, [whole(count)]) }
+
+/// At most this many digits.
+pub fn Rule.max_digits(count: u64) -> Rule { Rule.new(.MaxDigits, [whole(count)]) }
+
+/// One of the choices.
+pub fn Rule.one_of(values: Vec<Value>) -> Rule { Rule.new(.OneOf, values.clone()) }
+
+/// None of the choices.
+pub fn Rule.not_one_of(values: Vec<Value>) -> Rule { Rule.new(.NotOneOf, values.clone()) }
+
+/// The same as another field.
+pub fn Rule.same(other: str) -> Rule { Rule.new(.Same, [Value.text(other)]) }
+
+/// Different from another field.
+pub fn Rule.different(other: str) -> Rule { Rule.new(.Different, [Value.text(other)]) }
+
+/// The same as the `<name>_confirmation` field.
+pub fn Rule.confirmed() -> Rule { Rule.new(.Confirmed, []) }
+
+/// An email address.
+pub fn Rule.email() -> Rule { Rule.new(.Email, []) }
+
+/// A URL with one of the schemes, `http` or `https` when none is given.
+pub fn Rule.url(schemes: [str]) -> Rule { Rule.new(.Url, texts(schemes)) }
+
+/// A color like `#1e90ff`.
+pub fn Rule.hex_color() -> Rule { Rule.new(.HexColor, []) }
+
+/// An IPv4 or IPv6 address.
+pub fn Rule.ip() -> Rule { Rule.new(.Ip, []) }
+
+/// An IPv4 address.
+pub fn Rule.ipv4() -> Rule { Rule.new(.Ipv4, []) }
+
+/// An IPv6 address.
+pub fn Rule.ipv6() -> Rule { Rule.new(.Ipv6, []) }
+
+/// A MAC address.
+pub fn Rule.mac_address() -> Rule { Rule.new(.MacAddress, []) }
+
+/// JSON text.
+pub fn Rule.json() -> Rule { Rule.new(.Json, []) }
+
+/// A UUID in its hyphenated form, of one version when it is given.
+pub fn Rule.uuid(version: Option<u64>) -> Rule {
+    Rule.new(.Uuid, if version is .Some(n) { [whole(n)] } else { [] })
+}
+
+/// A ULID.
+pub fn Rule.ulid() -> Rule { Rule.new(.Ulid, []) }
+
+/// Padded Base64 text.
+pub fn Rule.base64() -> Rule { Rule.new(.Base64, []) }
+
+/// Text that matches the pattern anywhere; anchor it with `\A` and `\z`.
+pub fn Rule.regex(pattern: str) -> Rule { Rule.new(.Regex, [Value.text(pattern)]) }
+
+/// Text that doesn't match the pattern.
+pub fn Rule.not_regex(pattern: str) -> Rule { Rule.new(.NotRegex, [Value.text(pattern)]) }
+
+/// A number of at least this.
+pub fn Rule.min_value<N: Show>(limit: N) -> Rule { Rule.new(.MinValue, [.Number("$limit")]) }
+
+/// A number of at most this.
+pub fn Rule.max_value<N: Show>(limit: N) -> Rule { Rule.new(.MaxValue, [.Number("$limit")]) }
+
+/// A number between two limits, inclusive.
+pub fn Rule.between<N: Show>(min: N, max: N) -> Rule { Rule.new(.Between, [.Number("$min"), .Number("$max")]) }
+
+/// A number written with this many decimal places.
+pub fn Rule.decimal(min: u64, max: u64) -> Rule { Rule.new(.Decimal, [whole(min), whole(max)]) }
+
+/// A multiple of this number.
+pub fn Rule.multiple_of<N: Show>(limit: N) -> Rule { Rule.new(.MultipleOf, [.Number("$limit")]) }
+
+/// Greater than another field.
+pub fn Rule.gt(other: str) -> Rule { Rule.new(.Gt, [Value.text(other)]) }
+
+/// Greater than or equal to another field.
+pub fn Rule.gte(other: str) -> Rule { Rule.new(.Gte, [Value.text(other)]) }
+
+/// Less than another field.
+pub fn Rule.lt(other: str) -> Rule { Rule.new(.Lt, [Value.text(other)]) }
+
+/// Less than or equal to another field.
+pub fn Rule.lte(other: str) -> Rule { Rule.new(.Lte, [Value.text(other)]) }
+
+/// A real calendar date, such as `2024-02-29`.
+pub fn Rule.date() -> Rule { Rule.new(.Date, []) }
+
+/// A timestamp with a UTC offset, such as `2024-02-29T09:30:00Z`.
+pub fn Rule.datetime() -> Rule { Rule.new(.Datetime, []) }
+
+/// Text in one of the strftime formats.
+pub fn Rule.date_format(formats: [str]) -> Rule { Rule.new(.DateFormat, texts(formats)) }
+
+/// A time zone name, such as `America/Chicago`.
+pub fn Rule.timezone() -> Rule { Rule.new(.Timezone, []) }
+
+/// After another field's date or time.
+pub fn Rule.after(other: str) -> Rule { Rule.new(.After, [Value.text(other)]) }
+
+/// On or after another field's date or time.
+pub fn Rule.after_or_equal(other: str) -> Rule { Rule.new(.AfterOrEqual, [Value.text(other)]) }
+
+/// Before another field's date or time.
+pub fn Rule.before(other: str) -> Rule { Rule.new(.Before, [Value.text(other)]) }
+
+/// On or before another field's date or time.
+pub fn Rule.before_or_equal(other: str) -> Rule { Rule.new(.BeforeOrEqual, [Value.text(other)]) }
+
+/// The same as another field's date or time.
+pub fn Rule.date_equals(other: str) -> Rule { Rule.new(.DateEquals, [Value.text(other)]) }
+
+/// A date after today, in UTC.
+pub fn Rule.after_today() -> Rule { Rule.new(.AfterToday, []) }
+
+/// Today or a later date.
+pub fn Rule.today_or_after() -> Rule { Rule.new(.TodayOrAfter, []) }
+
+/// A date before today.
+pub fn Rule.before_today() -> Rule { Rule.new(.BeforeToday, []) }
+
+/// Today or an earlier date.
+pub fn Rule.today_or_before() -> Rule { Rule.new(.TodayOrBefore, []) }
+
+/// A list with at least this many items.
+pub fn Rule.min_items(count: u64) -> Rule { Rule.new(.MinItems, [whole(count)]) }
+
+/// A list with at most this many items.
+pub fn Rule.max_items(count: u64) -> Rule { Rule.new(.MaxItems, [whole(count)]) }
+
+/// A list, or an object with the keys `0`, `1`, `2` and so on in order.
+pub fn Rule.list() -> Rule { Rule.new(.List, []) }
+
+/// An object with no other keys.
+pub fn Rule.allowed_keys(keys: [str]) -> Rule { Rule.new(.AllowedKeys, texts(keys)) }
+
+/// An object with all of these keys.
+pub fn Rule.required_keys(keys: [str]) -> Rule { Rule.new(.RequiredKeys, texts(keys)) }
+
+/// A list with every one of the values.
+pub fn Rule.contains(values: Vec<Value>) -> Rule { Rule.new(.Contains, values.clone()) }
+
+/// A list with none of the values.
+pub fn Rule.doesnt_contain(values: Vec<Value>) -> Rule { Rule.new(.DoesntContain, values.clone()) }
+
+/// A list without duplicates.
+pub fn Rule.distinct() -> Rule { Rule.new(.Distinct, []) }
+
+/// A list without two items that have the same value in one field.
+pub fn Rule.distinct_by(other: str) -> Rule { Rule.new(.DistinctBy, [Value.text(other)]) }
+
+/// The logged-in user's password.
+pub fn Rule.current_password() -> Rule { Rule.new(.CurrentPassword, []) }
+
+/// An uploaded file.
+pub fn Rule.file() -> Rule { Rule.new(.File, []) }
+
+/// A JPEG, PNG, GIF, BMP or WebP image, by its contents.
+pub fn Rule.image() -> Rule { Rule.new(.Image, []) }
+
+/// A file of one of the types, by its contents: `pdf` or `video/*`.
+pub fn Rule.mimes(types: [str]) -> Rule { Rule.new(.Mimes, texts(types)) }
+
+/// A file whose name has one of the extensions.
+pub fn Rule.extensions(extensions: [str]) -> Rule { Rule.new(.Extensions, texts(extensions)) }
+
+/// A file of at least this many kilobytes.
+pub fn Rule.min_kilobytes(count: u64) -> Rule { Rule.new(.MinKilobytes, [whole(count)]) }
+
+/// A file of at most this many kilobytes.
+pub fn Rule.max_kilobytes(count: u64) -> Rule { Rule.new(.MaxKilobytes, [whole(count)]) }
+
+priv fn whole(n: u64) -> Value { .Number("$n") }
+
+priv fn texts(items: [str]) -> Vec<Value> {
+    let out: Vec<Value> = Vec.with_capacity(items.len())
+    for item in items { out.push(Value.text(item)) }
+    out
+}
+
+priv fn condition(other: str, values: Vec<Value>) -> Vec<Value> {
+    let out: Vec<Value> = [Value.text(other)]
+    out.append_cloned(values)
+    out
+}
+
+/// A rule of the application, by its name in its [[CustomRules]] layer.
+pub fn Rule.custom(name: str, args: [str]) -> Rule {
+    let all = texts([name.clone()])
+    all.append_move(texts(args))
+    Rule.new(.Custom, move all)
+}
+
+/// A strong password by these requirements, not the application's.
+pub fn Rule.password(wanted: PasswordRule) -> Rule {
+    let options: Vec<str> = ["min:${wanted.min}"]
+    if wanted.max is .Some(max) { options.push("max:$max") }
+    if wanted.letters { options.push("letters") }
+    if wanted.mixed_case { options.push("mixed_case") }
+    if wanted.numbers { options.push("numbers") }
+    if wanted.symbols { options.push("symbols") }
+    Rule.new(.Password, texts(options))
+}

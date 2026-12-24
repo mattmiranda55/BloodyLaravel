@@ -1,0 +1,116 @@
+/// Rules for text in a well-known format: UUIDs, IP addresses, colors, JSON, Base64 and patterns.
+namespace laravel.validation
+
+priv fn check_format(rule: Rule, f: Field) -> Option<Message> {
+    let valid = if checked(f).value.as_text() is .Some(text) { has_format(rule, text) } else { false }
+    if valid { .None } else { .Some(Message.rule(rule.kind.name())) }
+}
+
+priv fn has_format(rule: Rule, text: str) -> bool {
+    match rule.kind {
+        .Email => is_email(text)
+        .Url => is_url(text, rule.texts())
+        .HexColor => is_hex_color(text)
+        .Ip => (try std.sys.IpAddr.parse_bytes(text)) is .Ok(_)
+        .Ipv4 => (try std.sys.Ipv4Addr.parse(text)) is .Ok(_)
+        .Ipv6 => (try std.sys.Ipv6Addr.parse(text)) is .Ok(_)
+        .MacAddress => is_mac_address(text)
+        .Uuid => is_uuid(text, if rule.args.is_empty() { .None } else { .Some(rule.count(0)) })
+        .Ulid => is_ulid(text)
+        _ => is_base64(text)
+    }
+}
+
+priv fn is_hex_color(text: str) -> bool {
+    // PHP's `$` also matches before a line break at the end.
+    let end = if text.ends_with("\n") { text.len() - 1 } else { text.len() }
+    if end == 0 || text.byte(0) != '#' { return false }
+    let digits = end - 1
+    (digits == 3 || digits == 4 || digits == 6 || digits == 8) && is_hex(text[1..end])
+}
+
+priv fn is_hex(text: str) -> bool {
+    for i in 0..text.len() {
+        if !std.text.is_ascii_hexdigit(text.byte(i)) { return false }
+    }
+    true
+}
+
+/// `01:23:45:67:89:ab`, `01-23-45-67-89-ab` or `0123.4567.89ab`.
+priv fn is_mac_address(text: str) -> bool {
+    let width: u64 = if text.len() == 14 { 5 } else { 3 }
+    if text.len() != 17 && text.len() != 14 { return false }
+    let separator = text.byte(width - 1)
+    if width == 5 && separator != '.' { return false }
+    if width == 3 && separator != ':' && separator != '-' { return false }
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        if i % width == width - 1 {
+            if b != separator { return false }
+        } else if !std.text.is_ascii_hexdigit(b) { return false }
+    }
+    true
+}
+
+/// A UUID with hyphens. Version 0 is the nil UUID; the others also need the standard variant.
+priv fn is_uuid(text: str, version: Option<u64>) -> bool {
+    let uuid = std.Uuid.parse(text) ?? return false
+    let .Some(wanted) = version else { return true }
+    if wanted == 0 { return uuid == std.Uuid.nil() }
+    let variant = text.byte(19)
+    uuid.version().to_u64() == wanted && "89abAB".contains(std.text.from_scalar(variant.to_u32()))
+}
+
+/// 26 characters of Crockford's Base32, which hold 128 bits.
+priv fn is_ulid(text: str) -> bool {
+    if text.len() != 26 || text.byte(0) > '7' { return false }
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        let upper = if b >= 'a' && b <= 'z' { b - 32 } else { b }
+        if !std.text.is_ascii_alnum(b) || upper == 'I' || upper == 'L' || upper == 'O' || upper == 'U' { return false }
+    }
+    true
+}
+
+priv fn is_base64(text: str) -> bool {
+    if text.is_empty() { return false }
+    let bytes = std.enc.base64_decode_vec(text, .Standard) ?? return false
+    std.enc.base64_str(bytes, .Standard) == text
+}
+
+/// `json` also takes a scalar, by the text that PHP gives it.
+priv fn check_json(f: Field) -> Option<Message> {
+    let value = checked(f).value
+    let source: Option<str> = match value {
+        .Bool(b) => .Some(if b { "1" } else { "" })
+        .Null => .Some("")
+        _ => number_or_text(value)
+    }
+    let valid = if source is .Some(text) { is_json(text) } else { false }
+    if valid { .None } else { .Some(Message.rule("json")) }
+}
+
+/// `regex` and `not_regex`, which also take numbers.
+priv fn check_pattern(rule: Rule, f: Field, mut patterns: Patterns) -> Option<Message> {
+    let wanted = rule.kind is .Regex
+    if number_or_text(checked(f).value) is .Some(text) {
+        for pattern in rule.texts() {
+            if patterns.is_match(pattern, text) == .Some(wanted) { return .None }
+        }
+    }
+    .Some(Message.rule(rule.kind.name()))
+}
+
+/// The patterns of one validation, each compiled once however many items it checks.
+pub struct Patterns { compiled: Vec<(str, regex.Matcher)> = [] }
+
+/// `.None` when the pattern can't be read, which fails either rule.
+pub fn Patterns.is_match(mut p: Patterns, pattern: str, text: str) -> Option<bool> {
+    for (known, matcher) in p.compiled {
+        if known == pattern { return .Some(regex.is_match(matcher, text)) }
+    }
+    let matcher = compile(pattern) ?? return .None
+    let found = regex.is_match(matcher, text)
+    p.compiled.push((pattern.clone(), move matcher))
+    .Some(found)
+}

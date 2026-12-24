@@ -1,0 +1,141 @@
+/// Input types of the language and the framework.
+namespace laravel.validation
+
+/// The text of a number or a text.
+priv fn Value.whole_text(v: Value) -> str {
+    match v {
+        .Number(text) | .Text(text) => text.clone()
+        _ => ""
+    }
+}
+
+impl Input for u8 {
+    fn definition() -> FieldRules { required_field(.Integer { min: "0", max: "255" }) }
+    fn from_input(v: Value) -> u8 fails { Misfit } { (v.whole_text().parse_u64() ?? fail misfit("integer")).to_u8() }
+}
+
+impl Input for u16 {
+    fn definition() -> FieldRules { required_field(.Integer { min: "0", max: "65535" }) }
+    fn from_input(v: Value) -> u16 fails { Misfit } { (v.whole_text().parse_u64() ?? fail misfit("integer")).to_u16() }
+}
+
+impl Input for u32 {
+    fn definition() -> FieldRules { required_field(.Integer { min: "0", max: "4294967295" }) }
+    fn from_input(v: Value) -> u32 fails { Misfit } { (v.whole_text().parse_u64() ?? fail misfit("integer")).to_u32() }
+}
+
+impl Input for u64 {
+    fn definition() -> FieldRules { required_field(.Integer { min: "0", max: "18446744073709551615" }) }
+    fn from_input(v: Value) -> u64 fails { Misfit } { (v.whole_text().parse_u64() ?? fail misfit("integer")) }
+}
+
+impl Input for i8 {
+    fn definition() -> FieldRules { required_field(.Integer { min: "-128", max: "127" }) }
+    fn from_input(v: Value) -> i8 fails { Misfit } { (v.whole_text().parse_i64() ?? fail misfit("integer")).to_i8() }
+}
+
+impl Input for i16 {
+    fn definition() -> FieldRules { required_field(.Integer { min: "-32768", max: "32767" }) }
+    fn from_input(v: Value) -> i16 fails { Misfit } { (v.whole_text().parse_i64() ?? fail misfit("integer")).to_i16() }
+}
+
+impl Input for i32 {
+    fn definition() -> FieldRules { required_field(.Integer { min: "-2147483648", max: "2147483647" }) }
+    fn from_input(v: Value) -> i32 fails { Misfit } { (v.whole_text().parse_i64() ?? fail misfit("integer")).to_i32() }
+}
+
+impl Input for i64 {
+    fn definition() -> FieldRules { required_field(.Integer { min: "-9223372036854775808", max: "9223372036854775807" }) }
+    fn from_input(v: Value) -> i64 fails { Misfit } { (v.whole_text().parse_i64() ?? fail misfit("integer")) }
+}
+
+impl Input for f64 {
+    fn definition() -> FieldRules { required_field(.Float { single: false }) }
+    fn from_input(v: Value) -> f64 fails { Misfit } { (std.num.parse_f64(v.whole_text()) ?? fail misfit("numeric")) }
+}
+
+impl Input for f32 {
+    fn definition() -> FieldRules { required_field(.Float { single: true }) }
+    fn from_input(v: Value) -> f32 fails { Misfit } { (std.num.parse_f64(v.whole_text()) ?? fail misfit("numeric")).to_f32() }
+}
+
+impl Input for laravel.time.Date {
+    fn definition() -> FieldRules { required_field(.Formatted(.Date)) }
+    fn from_input(v: Value) -> laravel.time.Date fails { Misfit } { laravel.time.Date.parse(v.whole_text()) ?? fail misfit("invalid") }
+}
+
+impl Input for laravel.time.DateTime {
+    fn definition() -> FieldRules { required_field(.Formatted(.DateTime)) }
+    fn from_input(v: Value) -> laravel.time.DateTime fails { Misfit } { laravel.time.DateTime.parse(v.whole_text()) ?? fail misfit("invalid") }
+}
+
+impl Input for laravel.time.Time {
+    fn definition() -> FieldRules { required_field(.Formatted(.Time)) }
+    fn from_input(v: Value) -> laravel.time.Time fails { Misfit } { laravel.time.Time.parse(v.whole_text()) ?? fail misfit("invalid") }
+}
+
+impl Input for laravel.time.Timestamp {
+    fn definition() -> FieldRules { required_field(.Formatted(.Timestamp)) }
+    fn from_input(v: Value) -> laravel.time.Timestamp fails { Misfit } { laravel.time.Timestamp.parse(v.whole_text()) ?? fail misfit("invalid") }
+}
+
+impl Input for std.Uuid {
+    fn definition() -> FieldRules { required_field(.Formatted(.Uuid)) }
+    fn from_input(v: Value) -> std.Uuid fails { Misfit } { std.Uuid.parse(v.whole_text()) ?? fail misfit("invalid") }
+}
+
+impl Input for std.sys.IpAddr {
+    fn definition() -> FieldRules { required_field(.Formatted(.Ip)) }
+    fn from_input(v: Value) -> std.sys.IpAddr fails { Misfit } { std.sys.IpAddr.parse_bytes(v.whole_text()) ?? fail misfit("invalid") }
+}
+
+impl<T: Input> Input for Option<T> {
+    fn definition() -> FieldRules {
+        let field = T.definition()
+        field.nullable = true
+        field.needs_value = false
+        field
+    }
+    fn from_input(v: Value) -> Option<T> fails { Misfit } { if v.is_null() { .None } else { .Some(T.from_input(v)?) } }
+    fn from_nothing() -> Option<T> fails { Misfit } { .None }
+}
+
+impl<T: Input> Input for Sometimes<T> {
+    fn definition() -> FieldRules {
+        let field = T.definition()
+        field.sometimes = true
+        field.needs_value = false
+        field
+    }
+    fn from_input(v: Value) -> Sometimes<T> fails { Misfit } { .Present(T.from_input(v)?) }
+    fn from_nothing() -> Sometimes<T> fails { Misfit } { .Missing }
+}
+
+impl<T: Input> Input for Vec<T> {
+    fn definition() -> FieldRules { required_field(.List(Box.new(T.definition()))) }
+    fn from_input(v: Value) -> Vec<T> fails { Misfit } {
+        let keys = v.list_keys() ?? fail misfit("array")
+        // A form's indexes give the order of the items, whatever order it sent them in.
+        if v is .Object(_) { keys.sort_by { (a: str, b: str) -> Ordering => (parse_index(a) ?? 0).cmp(parse_index(b) ?? 0) } }
+        let out: Vec<T> = []
+        for key in keys { out.push(read_child<T>(v, key)?) }
+        out
+    }
+}
+
+/// An object with keys of the client's choice.
+impl<T: Input> Input for std.BTreeMap<str, T> {
+    fn definition() -> FieldRules { required_field(.Map(Box.new(T.definition()))) }
+    fn from_input(v: Value) -> std.BTreeMap<str, T> fails { Misfit } {
+        let out: std.BTreeMap<str, T> = std.BTreeMap.new()
+        for key in v.keys() ?? fail misfit("array") { out.insert(key.clone(), read_child<T>(v, key)?) }
+        out
+    }
+}
+
+/// The value of one field of an object, for [[Input.from_input]]. A derived type calls it for each field.
+pub fn read_child<T: Input>(v: Value, key: str) -> T fails { Misfit } {
+    try {
+        if v.child(key) is .Some(child) { T.from_input(child)? } else { T.from_nothing()? }
+    } catch { Misfit { path, message } => fail Misfit { path, message }.inside(key) }
+}

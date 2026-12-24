@@ -1,0 +1,161 @@
+/// Rules about text: its length, its characters, and what it starts or ends with.
+namespace laravel.validation
+
+/// The rules that measure text.
+priv fn check_length(rule: Rule, f: Field) -> Option<Message> {
+    let .Some(text) = checked(f).value.as_text() else { return .Some(Message.from_type("string")) }
+    let length = std.text.char_count(text)
+    let limit = rule.count(0)
+    if rule.kind is .MinLength {
+        if length >= limit { return .None }
+        return .Some(Message.rule("min_length").with("min", "$limit"))
+    }
+    if length <= limit { return .None }
+    .Some(Message.rule("max_length").with("max", "$limit"))
+}
+
+/// The rules about the characters of a text.
+priv fn check_characters(kind: Kind, f: Field) -> Option<Message> {
+    let value = checked(f).value
+    let found: Option<str> = match kind {
+        .AlphaNum | .AlphaDash => number_or_text(value)
+        _ => if value.as_text() is .Some(text) { .Some(text.to_owned()) } else { .None }
+    }
+    let valid = if found is .Some(text) { has_characters(kind, text) } else { false }
+    if valid { .None } else { .Some(Message.rule(kind.name())) }
+}
+
+priv fn has_characters(kind: Kind, text: str) -> bool {
+    match kind {
+        .String => true
+        .Ascii => std.text.is_ascii(text)
+        .Lowercase => text.lower() == text
+        .Uppercase => text.upper() == text
+        .Alpha => is_made_of(text, LETTERS, "")
+        .AlphaNum => is_made_of(text, LETTERS_AND_NUMBERS, "")
+        _ => is_made_of(text, LETTERS_AND_NUMBERS, "_-")
+    }
+}
+
+priv const LETTERS: str = r"\A[\p{L}\p{M}]+\z"
+priv const LETTERS_AND_NUMBERS: str = r"\A[\p{L}\p{M}\p{N}]+\z"
+
+/// Whether a text isn't empty and every character is in the pattern's class or in `extra`. Most texts
+/// are ASCII, which doesn't need the pattern.
+priv fn is_made_of(text: str, pattern: str, extra: str) -> bool {
+    let rest = ""
+    for c in text.chars() {
+        if c >= 128 {
+            rest.push_scalar(c)
+            continue
+        }
+        let letter = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+        let digit = c >= '0' && c <= '9' && pattern == LETTERS_AND_NUMBERS
+        if !letter && !digit && !extra.contains(std.text.from_scalar(c)) { return false }
+    }
+    if text.is_empty() { return false }
+    rest.is_empty() || matches_pattern(rest, pattern)
+}
+
+/// Whether a text matches a pattern of the framework's own.
+priv fn matches_pattern(text: str, pattern: str) -> bool {
+    let matcher = compile(pattern) ?? return false
+    regex.is_match(matcher, text)
+}
+
+priv fn compile(pattern: str) -> regex.Matcher fails { regex.Refused } {
+    regex.Matcher.compile(pattern, regex.CompileOptions {})?
+}
+
+/// `starts_with` and its relatives. An empty prefix or suffix matches nothing.
+priv fn check_affixes(rule: Rule, f: Field) -> Option<Message> {
+    let affixes = rule.texts()
+    let found = number_or_text(checked(f).value)
+    if found is .Some(text) {
+        let matched = false
+        for affix in affixes {
+            if affix.is_empty() { continue }
+            let hit = match rule.kind {
+                .StartsWith | .DoesntStartWith => text.starts_with(affix)
+                _ => text.ends_with(affix)
+            }
+            matched = matched || hit
+        }
+        if matched == (rule.kind is .StartsWith | .EndsWith) { return .None }
+    }
+    .Some(Message.rule(rule.kind.name()).with("values", std.text.join(affixes, ", ")))
+}
+
+/// The rules that count digits.
+priv fn check_digits(rule: Rule, f: Field) -> Option<Message> {
+    let min = rule.count(0)
+    let max = rule.count(1)
+    if number_or_text(checked(f).value) is .Some(text) && is_digits(text) {
+        let count = text.len()
+        let valid = match rule.kind {
+            .Digits => count == min
+            .MinDigits => count >= min
+            .MaxDigits => count <= max
+            _ => count >= min && count <= max
+        }
+        if valid { return .None }
+    }
+    let message = Message.rule(rule.kind.name())
+    .Some(match rule.kind {
+        .Digits => message.with("digits", "$min")
+        .MinDigits => message.with("min", "$min")
+        .MaxDigits => message.with("max", "$max")
+        _ => message.with("min", "$min").with("max", "$max")
+    })
+}
+
+/// `one_of` and `not_one_of`.
+priv fn check_choice(rule: Rule, f: Field) -> Option<Message> {
+    let actual = checked(f)
+    let found = false
+    for choice in rule.args { found = found || meets_choice(actual, choice) }
+    if found == (rule.kind is .OneOf) { return .None }
+    .Some(Message.rule(rule.kind.name()).with("values", join_values(rule.args)))
+}
+
+priv fn meets_choice(actual: Checked, choice: Value) -> bool {
+    match choice {
+        .Text(text) => is_choice(actual, text)
+        .Number(number) => is_choice(actual, number)
+        .Bool(b) => actual.value.to_bool() == .Some(b)
+        _ => is_identical(actual.value, choice)
+    }
+}
+
+/// `same`, `different` and `confirmed`.
+priv fn check_same(rule: Rule, f: Field) -> Option<Message> {
+    if rule.kind is .Confirmed { return check_confirmation(f) }
+    let other = f.scope.find(rule.other())
+    if rule.kind is .Different && !other.is_present() { return .None }
+    let equal = is_equal(checked(f), other.checked())
+    if equal == (rule.kind is .Same) { return .None }
+    .Some(Message.rule(rule.kind.name()).with("other", f.scope.label_of(other)))
+}
+
+/// Compares the field with `<name>_confirmation`, which goes through the field's own type and changes.
+priv fn check_confirmation(f: Field) -> Option<Message> {
+    let failed: Option<Message> = .Some(Message.rule("confirmed"))
+    if !f.is_present() || f.key.is_empty() { return failed }
+    let .Some(sent) = f.scope.raw.child("${f.key}_confirmation") else {
+        return if checked(f).value.is_null() { .None } else { failed }
+    }
+    let matches = if f.scope.confirmation_shape(f.key) is .Some(field) {
+        let failures = Failures.new()
+        let read = read_field(.Some(sent), field, "", mut failures)
+        failures.is_empty() && read is .Some(value) && is_equal(checked(f), Checked { value, typed: f.is_typed() })
+    } else { is_identical(checked(f).value, sent) }
+    if matches { .None } else { failed }
+}
+
+/// The definition whose type a confirmation is read as.
+pub fn Scope.confirmation_shape(s: Scope, key: str) -> Option<view FieldRules> {
+    let i = s.rules.position(key) ?? return .None
+    let field = s.rules.fields[i]
+    if field.shape is .Any && field.transform is .None { return .None }
+    .Some(s.rules.fields[i])
+}

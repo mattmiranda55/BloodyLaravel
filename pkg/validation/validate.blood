@@ -1,0 +1,80 @@
+/// Turning input into a value of a type, or into the errors to show.
+namespace laravel.validation
+
+/// Reads an input as a `T` and checks the rules of its fields. This is what the HTTP kernel calls with
+/// a request's body, query and route input.
+///
+/// `Invalid` holds a message for every field with an error. A `laravel.Error` means the rules couldn't
+/// run, because the database failed or a rule has a mistake.
+pub fn validate<T: Input>(input: Value) -> T needs { Validator } fails { Invalid, laravel.Error } {
+    validate_with<T>(input, Rules.new())?
+}
+
+/// Like [[validate]], with more rules from the handler, such as one that depends on the route.
+pub fn validate_with<T: Input>(input: Value, more: Rules) -> T needs { Validator } fails { Invalid, laravel.Error } {
+    let form = T.form()
+    let rules = rules_of<T>()?
+    rules.merge(more.clone())
+    let (read, found) = run_rules(rules, input, [])?
+    if !found.is_empty() { fail (move found).for_form(form) }
+    let value = try { T.from_input(read)? } catch {
+        Misfit { path, message } => {
+            let field = if path.is_empty() { "input" } else { path.clone() }
+            fail Invalid.of(field, message.render(field, Presentation {}, .None)).for_form(form)
+        }
+    }
+    let errors = Invalid.new().for_form(form)
+    T.after(value, mut errors)
+    if !errors.is_empty() { fail errors }
+    value
+}
+
+/// Checks that the client may send a `T`, and then reads one. A guest gets a 401 error, and a user who
+/// isn't allowed to a 403.
+pub fn receive<T: Input>(input: Value) -> T needs { Validator } fails { Invalid, laravel.Error } {
+    authorize<T>(input)?
+    validate<T>(input)?
+}
+
+/// Checks that the client may send a `T`, before anything looks at the input.
+pub fn authorize<T: Input>(input: Value) needs { Validator } fails { laravel.Error } {
+    let allowed = match T.gate() {
+        .Anyone => true
+        .Authenticated => if Validator.is_logged_in()? { true } else { fail laravel.abort_with(401, "Unauthenticated.") }
+        .Ability(name) => Validator.allows(name, input)?
+        .Unstated => fail laravel.Error.msg("an input type doesn't say who may send it: add `anyone`, `authenticated` or `authorize`")
+    }
+    if !allowed { fail laravel.abort_with(403, "This action is unauthorized.") }
+}
+
+/// Checks only the fields that a form names while the user fills it in, as Laravel Precognition does.
+/// `only` is the `Precognition-Validate-Only` header: paths separated by commas, in which `*` stands
+/// for any item.
+pub fn precheck<T: Input>(input: Value, only: str) needs { Validator } fails { Invalid, laravel.Error } {
+    let paths: Vec<str> = []
+    for path in only.split(",") {
+        if !path.trim().is_empty() { paths.push(path.trim()) }
+    }
+    let (_, found) = run_rules(rules_of<T>()?, input, paths)?
+    if !found.is_empty() { fail (move found).for_form(T.form()) }
+}
+
+/// Checks an input that has no type, and returns the fields that have rules.
+pub fn Rules.validate(r: Rules, input: Value) -> Value needs { Validator } fails { Invalid, laravel.Error } {
+    let (read, found) = run_rules(r, input, [])?
+    if !found.is_empty() { fail found }
+    let out = Value.object()
+    for field in r.fields {
+        for path in read.expand(field.name) {
+            if read.at(path) is .Some(value) { out.set(path, value.to_owned()) }
+        }
+    }
+    out
+}
+
+/// The rules of a struct's fields.
+pub fn rules_of<T: Input>() -> Rules fails { laravel.Error } {
+    if T.definition().shape is .Object(rules) { rules.clone() } else {
+        fail laravel.Error.msg("only a struct can be the whole input")
+    }
+}

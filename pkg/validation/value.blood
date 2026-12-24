@@ -84,6 +84,9 @@ pub fn Object.entries(o: Object) -> [Entry] { o.entries.view_of() }
 
 pub fn Object.contains(o: Object, key: str) -> bool { o.index.contains(key) }
 
+/// The value of the field at a position, which is below [[Object.len]].
+pub fn Object.value_at(o: Object, i: u64) -> view Value from { o } { o.entries[i].value }
+
 pub fn Object.get(o: Object, key: str) -> Option<view Value> {
     let .Some(at) = o.index.get_cloned(key) else { return .None }
     let .Some(entry) = o.entries.get_view(at) else { return .None }

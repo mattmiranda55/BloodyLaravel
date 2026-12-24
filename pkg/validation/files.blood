@@ -1,0 +1,70 @@
+/// Rules about uploaded files, each of which applies to every file of a list too.
+namespace laravel.validation
+
+/// The type of a file by its contents, such as `image/png`, whatever the client claims. `.None` for
+/// plain text and unknown formats.
+pub fn File.detected_type(f: File) -> Option<str> {
+    let found = std.mime.sniff(f.contents)
+    if found == "text/plain" || found == "application/octet-stream" { .None } else { .Some(found) }
+}
+
+priv fn check_file(rule: Rule, f: Field) -> Option<Message> {
+    if every_file(rule, f) { return .None }
+    let message = Message.rule(rule.kind.name())
+    let limit = rule.count(0)
+    .Some(match rule.kind {
+        .Mimes | .Extensions => message.with("values", std.text.join(rule.texts(), ", "))
+        .MinKilobytes => message.with("min", "$limit")
+        .MaxKilobytes => message.with("max", "$limit")
+        _ => move message
+    })
+}
+
+priv fn every_file(rule: Rule, f: Field) -> bool {
+    let value = checked(f).value
+    if value.as_file() is .Some(file) { return is_valid_file(rule, file) }
+    let .Some(count) = value.item_count() else { return false }
+    for i in 0..count {
+        let .Some(file) = item_at(value, i).as_file() else { return false }
+        if !is_valid_file(rule, file) { return false }
+    }
+    count > 0
+}
+
+priv fn is_valid_file(rule: Rule, file: File) -> bool {
+    match rule.kind {
+        .Image => if file.detected_type() is .Some(found) { IMAGE_TYPES.contains("|$found|") } else { false }
+        .Mimes => {
+            let .Some(detected) = file.detected_type() else { return false }
+            for wanted in rule.texts() {
+                if is_type(detected, wanted) { return true }
+            }
+            false
+        }
+        .Extensions => {
+            let extension = file.client_extension()
+            for wanted in rule.texts() {
+                if !extension.is_empty() && std.text.eq_ignore_ascii_case(extension, wanted) { return true }
+            }
+            false
+        }
+        .MinKilobytes => file.size() / 1024 >= rule.count(0)
+        .MaxKilobytes => {
+            let whole = file.size() / 1024
+            whole < rule.count(0) || (whole == rule.count(0) && file.size() % 1024 == 0)
+        }
+        _ => true
+    }
+}
+
+priv const IMAGE_TYPES: str = "|image/jpeg|image/png|image/gif|image/bmp|image/webp|"
+
+/// `wanted` is a type, a family such as `video/*`, or an extension such as `pdf`.
+priv fn is_type(detected: str, wanted: str) -> bool {
+    if wanted.ends_with("/*") {
+        let family = wanted[0..wanted.len() - 1].clone()
+        return detected.len() >= family.len() && std.text.eq_ignore_ascii_case(detected[0..family.len()], family)
+    }
+    if wanted.contains("/") { return std.text.eq_ignore_ascii_case(detected, wanted) }
+    if std.mime.from_extension(wanted) is .Some(named) { named == detected } else { false }
+}

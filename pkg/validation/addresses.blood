@@ -1,0 +1,121 @@
+/// Email addresses and URLs.
+namespace laravel.validation
+
+/// Whether a text is an email address, such as `ada@example.com`. International domains are allowed.
+pub fn is_email(text: str) -> bool {
+    if has_control(text) { return false }
+    let at = text.rfind("@") ?? return false
+    let local: view str = text[0..at]
+    if local.len() > 64 || !is_local_part(local.to_owned()) { return false }
+    let strict = std.url.IdnaOptions { verify_dns_length: true, use_std3_ascii_rules: true, check_hyphens: true }
+    let domain = std.url.domain_to_ascii_with(text[at + 1..text.len()].clone(), strict) ?? return false
+    !domain.ends_with(".") && local.len() + 1 + domain.len() <= 254
+}
+
+/// The part before the `@`: words joined by dots, or a text in quotes.
+priv fn is_local_part(text: str) -> bool {
+    if text.len() >= 2 && text.starts_with("\"") && text.ends_with("\"") { return is_quoted_text(text) }
+    let after_dot = true
+    for c in text.chars() {
+        if c == '.' {
+            if after_dot { return false }
+            after_dot = true
+            continue
+        }
+        after_dot = false
+        if c >= 128 {
+            if std.text.is_whitespace(std.text.Char(c)) { return false }
+            continue
+        }
+        let letter = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
+        if !letter && !"!#$$%&'*+-/=?^_`{|}~".contains(std.text.from_scalar(c)) { return false }
+    }
+    !after_dot
+}
+
+/// Quotes inside need a backslash, and so does a backslash.
+priv fn is_quoted_text(text: str) -> bool {
+    let i: u64 = 1
+    let end = text.len() - 1
+    if i == end { return false }
+    while i < end {
+        let b = text.byte(i)
+        if b == '"' { return false }
+        if b == '\\' {
+            i += 1
+            if i >= end { return false }
+        }
+        i += 1
+    }
+    true
+}
+
+/// Control characters of ASCII and Latin-1.
+priv fn has_control(text: str) -> bool {
+    for c in text.chars() {
+        if c < 32 || (c >= 127 && c < 160) { return true }
+    }
+    false
+}
+
+/// Whether a text is a URL with a host and one of the schemes, in any case.
+pub fn is_url(text: str, schemes: [str]) -> bool {
+    if has_control(text) { return false }
+    for c in text.chars() {
+        if c == '\\' || std.text.is_whitespace(std.text.Char(c)) { return false }
+    }
+    let colon = text.find("://") ?? return false
+    if !is_allowed_scheme(text[0..colon], schemes) { return false }
+    let start = colon + 3
+    let end = start
+    while end < text.len() && !is_authority_end(text.byte(end)) { end += 1 }
+    let fragment = text.find_from("#", end) ?? text.len()
+    let query = text[0..fragment].find_from("?", end) ?? fragment
+    if start == end || !is_plain_authority(text[start..end]) { return false }
+    if !has_url_characters(text[end..query], "") || !has_url_characters(text[query..fragment], "[]") { return false }
+    if fragment < text.len() && !has_url_characters(text[fragment + 1..text.len()], "") { return false }
+    // Square brackets may stand unescaped in a query, as PHP's own `http_build_query` output shows.
+    let brackets = text[query..fragment].clone().replace("[", "%5B").replace("]", "%5D")
+    let escaped = "${text[0..query]}$brackets${text[fragment..text.len()]}"
+    let url = std.url.parse(escaped) ?? return false
+    let host: view str = url.host
+    if host.is_empty() { return false }
+    let labels = if host.ends_with(".") { host[0..host.len() - 1] } else { host[0..host.len()] }
+    !labels.is_empty() && !labels.starts_with(".") && !labels.ends_with(".") && !labels.contains("..")
+}
+
+priv fn is_allowed_scheme(scheme: str, schemes: [str]) -> bool {
+    for allowed in schemes {
+        if std.text.eq_ignore_ascii_case(scheme, allowed) { return true }
+    }
+    false
+}
+
+priv fn is_authority_end(b: u8) -> bool { b == '/' || b == '?' || b == '#' }
+
+/// At most one `@`, after a user name and password in URL characters.
+priv fn is_plain_authority(text: str) -> bool {
+    let at = text.find("@") ?? return true
+    !text[at + 1..text.len()].contains("@") && has_url_characters(text[0..at], "")
+}
+
+/// The characters that may stand in a URL as they are, `%` escapes, and `extra`.
+priv fn has_url_characters(text: str, extra: str) -> bool {
+    let i: u64 = 0
+    for c in text.chars() {
+        let here = i
+        i += std.text.from_scalar(c).len()
+        if c == '%' {
+            if here + 2 >= text.len() || !is_hex(text[here + 1..here + 3]) { return false }
+            continue
+        }
+        if c >= 128 {
+            if (c >= 0xfdd0 && c <= 0xfdef) || c % 0x10000 >= 0xfffe { return false }
+            continue
+        }
+        let letter = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
+        let s = std.text.from_scalar(c)
+        if !letter && !"!$$&'()*+,-./:;=?@_~".contains(s) && !extra.contains(s) { return false }
+    }
+    true
+}

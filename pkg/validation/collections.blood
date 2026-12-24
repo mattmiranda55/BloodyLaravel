@@ -1,0 +1,178 @@
+/// Rules about lists and objects.
+namespace laravel.validation
+
+/// The most bytes of unexpected keys that one message lists.
+priv const MAX_UNEXPECTED_BYTES: u64 = 4 * 1024
+
+/// How many items a list or an object holds.
+pub fn Value.item_count(v: Value) -> Option<u64> {
+    match v {
+        .List(items) => .Some(items.len())
+        .Object(object) => .Some(object.len())
+        _ => .None
+    }
+}
+
+priv fn check_count(rule: Rule, f: Field) -> Option<Message> {
+    let counted: Option<u64> = if f.raw is .Some(raw) { raw.item_count() } else { .None }
+    let .Some(count) = counted else { return .Some(Message.from_type("array")) }
+    let limit = rule.count(0)
+    if rule.kind is .MinItems {
+        return if count >= limit { .None } else { .Some(Message.rule("min_items").with("min", "$limit")) }
+    }
+    if count <= limit { .None } else { .Some(Message.rule("max_items").with("max", "$limit")) }
+}
+
+/// `list`: a JSON list, or an object with the keys `0`, `1`, `2` and so on in this order.
+priv fn check_list(f: Field) -> Option<Message> {
+    let failed: Option<Message> = .Some(Message.rule("list"))
+    let .Some(raw) = f.raw else { return failed }
+    if raw is .List(_) { return .None }
+    let .Some(object) = raw.as_object() else { return failed }
+    let next: u64 = 0
+    for entry in object.entries() {
+        if entry.key != "$next" { return failed }
+        next += 1
+    }
+    .None
+}
+
+/// The keys of an object, or the indexes of a list.
+pub fn Value.keys(v: Value) -> Option<Vec<str>> {
+    if v.as_object() is .Some(object) {
+        let keys: Vec<str> = []
+        for entry in object.entries() { keys.push(entry.key.clone()) }
+        return .Some(keys)
+    }
+    v.list_keys()
+}
+
+/// `allowed_keys` and `required_keys`.
+priv fn check_keys(rule: Rule, f: Field) -> Option<Message> {
+    let named = rule.texts()
+    let message = Message.rule(rule.kind.name()).with("values", std.text.join(named, ", "))
+    let submitted: Option<Vec<str>> = if f.raw is .Some(raw) { raw.keys() } else { .None }
+    let is_allowed = rule.kind is .AllowedKeys
+    let .Some(keys) = submitted else {
+        return .Some(if is_allowed { message.with("unexpected", "") } else { move message })
+    }
+    if !is_allowed {
+        for name in named {
+            if !contains_text(keys, name) { return .Some(move message) }
+        }
+        return .None
+    }
+    let unexpected = ""
+    let found = false
+    for key in keys {
+        if contains_text(named, key) { continue }
+        if !push_key(mut unexpected, key, !found) {
+            found = true
+            break
+        }
+        found = true
+    }
+    if found { .Some(message.with("unexpected", unexpected)) } else { .None }
+}
+
+/// Adds a key to the list in a message, or returns false when the list is long enough.
+priv fn push_key(mut list: str, key: str, first: bool) -> bool {
+    if first {
+        let end = std.num.min(key.len(), MAX_UNEXPECTED_BYTES)
+        while !key.is_char_boundary(end) { end -= 1 }
+        list.push(key[0..end])
+        return end == key.len()
+    }
+    if list.len() + 2 + key.len() > MAX_UNEXPECTED_BYTES { return false }
+    list.push(", ")
+    list.push(key)
+    true
+}
+
+priv fn contains_text(texts: [str], wanted: str) -> bool {
+    for text in texts {
+        if text == wanted { return true }
+    }
+    false
+}
+
+/// The value at a position of a list or an object. `i` is below [[Value.item_count]].
+priv fn item_at(v: Value, i: u64) -> view Value from { v } {
+    if v.as_list() is .Some(items) { return items[i] }
+    if v.as_object() is .Some(object) { return object.value_at(i) }
+    v
+}
+
+/// `contains` and `doesnt_contain`.
+priv fn check_contents(rule: Rule, f: Field) -> Option<Message> {
+    let wants_all = rule.kind is .Contains
+    if checked(f).value.item_count() is .Some(count) {
+        let hits: u64 = 0
+        for expected in rule.args {
+            let held = false
+            for i in 0..count { held = held || is_member(Checked { value: item_at(checked(f).value, i), typed: f.is_typed() }, expected) }
+            if held { hits += 1 }
+        }
+        if (wants_all && hits == rule.args.len()) || (!wants_all && hits == 0) { return .None }
+    }
+    if wants_all { .Some(Message.rule("contains")) } else {
+        .Some(Message.rule("doesnt_contain").with("values", join_values(rule.args)))
+    }
+}
+
+/// `distinct`: no two items of the list are the same.
+priv fn check_distinct(f: Field) -> Option<Message> {
+    let .Some(count) = checked(f).value.item_count() else { return .Some(Message.rule("array")) }
+    let seen: std.BTreeMap<str, bool> = std.BTreeMap.new()
+    for i in 0..count {
+        let key = ""
+        identity(Checked { value: item_at(checked(f).value, i), typed: f.is_typed() }, mut key)
+        if seen.contains(key) { return .Some(Message.rule("distinct")) }
+        seen.insert(move key, true)
+    }
+    .None
+}
+
+/// `distinct_by`: the items that share a value of one of their fields, each by the path of that field.
+/// `failed` says which paths have an error already, since their value isn't one to compare.
+priv fn find_duplicates(f: Field, name: str, failures: Failures) -> Vec<str> {
+    let paths: Vec<(str, str)> = []
+    let counts: std.BTreeMap<str, u64> = std.BTreeMap.new()
+    let .Some(raw) = f.raw else { return [] }
+    let item_shape: Option<view FieldRules> = f.scope.item_of(f.key)
+    for key in raw.keys() ?? [] {
+        let item = join_path(f.path, key)
+        let path = join_path(item, name)
+        let read = child_of(f.read, key)
+        let raw_item = child_of(f.raw, key)
+        let typed = false
+        let submitted = name.clone()
+        if item_shape is .Some(shape) && shape.shape is .Object(rules) && raw_item is .Some(object) && read is .Some(values) {
+            let scope = Scope { raw: object, read: values, rules, path: item, nothing: f.scope.nothing, stars: "" }
+            let found = scope.find(name)
+            submitted = found.path.clone()
+            typed = found.typed
+        }
+        if failures.has_within(item, path) { continue }
+        let .Some(owner) = read else { continue }
+        let .Some(value) = owner.at(submitted) else { continue }
+        if value.is_null() || value.is_blank() { continue }
+        let same = ""
+        identity(Checked { value, typed }, mut same)
+        counts.insert(same.clone(), (counts.get_cloned(same) ?? 0) + 1)
+        paths.push((join_path(item, submitted), move same))
+    }
+    let out: Vec<str> = []
+    for (path, same) in paths {
+        if out.len() >= MAX_FAILED_FIELDS { break }
+        if (counts.get_cloned(same) ?? 0) > 1 { out.push(path.clone()) }
+    }
+    out
+}
+
+/// The rules of the items in the list that `key` names.
+pub fn Scope.item_of(s: Scope, key: str) -> Option<view FieldRules> {
+    let i = s.rules.position(key) ?? return .None
+    let .Some(boxed) = s.rules.fields[i].shape.item() else { return .None }
+    .Some(boxed.view())
+}

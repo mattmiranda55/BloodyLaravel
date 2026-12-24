@@ -1,0 +1,74 @@
+/// Rules about numbers, which compare exactly what was sent, however many digits it has.
+namespace laravel.validation
+
+/// `min_value`, `max_value` and `between`.
+priv fn check_limits(rule: Rule, f: Field) -> Option<Message> {
+    let .Some(number) = Decimal.of(checked(f).value) else { return .Some(Message.from_type("numeric")) }
+    let limits = rule.args
+    let lowest = limits[0]
+    let highest = limits[limits.len() - 1]
+    let is_low = !(rule.kind is .MaxValue) && !(order_of(number, lowest) is .Some(.Equal) | .Some(.Greater))
+    let is_high = !(rule.kind is .MinValue) && !(order_of(number, highest) is .Some(.Equal) | .Some(.Less))
+    if !is_low && !is_high { return .None }
+    let message = Message.rule(rule.kind.name())
+    .Some(match rule.kind {
+        .MinValue => message.with("min", number_limit(lowest))
+        .MaxValue => message.with("max", number_limit(highest))
+        _ => message.with("min", number_limit(lowest)).with("max", number_limit(highest))
+    })
+}
+
+priv fn order_of(number: Decimal, limit: Value) -> Option<Ordering> {
+    let .Some(bound) = Decimal.of(limit) else { return .None }
+    .Some(number.cmp(bound))
+}
+
+/// A limit as it was written in the rule.
+priv fn number_limit(limit: Value) -> str { if limit is .Number(text) { text.clone() } else { limit.display() } }
+
+/// `decimal:2` or `decimal:2,4`, on the text that was sent, so `12.00` keeps its zeros.
+priv fn check_places(rule: Rule, f: Field) -> Option<Message> {
+    let min = rule.count(0)
+    let max = rule.count(1)
+    if f.raw is .Some(raw) && raw.scalar_text() is .Some(text) && !(raw is .Bool(_)) {
+        if decimal_places(text) is .Some(places) && places >= min && places <= max { return .None }
+    }
+    .Some(Message.rule("decimal").with("decimal", if rule.args.len() == 1 { "$min" } else { "$min-$max" }))
+}
+
+priv fn decimal_places(text: str) -> Option<u64> {
+    if Decimal.parse(text) is .None { return .None }
+    let start: u64 = if text.starts_with("-") || text.starts_with("+") { 1 } else { 0 }
+    let point = text.find(".") ?? text.len()
+    if !is_digits(text[start..point]) { return .None }
+    if point == text.len() { return .Some(0) }
+    if is_digits(text[point + 1..text.len()]) { .Some(text.len() - point - 1) } else { .None }
+}
+
+priv fn check_multiple(rule: Rule, f: Field) -> Option<Message> {
+    if Decimal.of(checked(f).value) is .Some(number) && Decimal.of(rule.args[0]) is .Some(divisor) {
+        if number.is_multiple_of(divisor) { return .None }
+    }
+    .Some(Message.rule("multiple_of").with("value", number_limit(rule.args[0])))
+}
+
+/// `gt`, `gte`, `lt` and `lte`, against another field.
+priv fn check_against_number(rule: Rule, f: Field) -> Option<Message> {
+    let .Some(number) = Decimal.of(checked(f).value) else { return .Some(Message.from_type("numeric")) }
+    let other = f.scope.find(rule.other())
+    let reference: Option<Decimal> = if other.is_present() { Decimal.of(other.checked().value) } else { .None }
+    let label = f.scope.label_of(other)
+    let shown = label.clone()
+    if reference is .Some(limit) {
+        let order = number.cmp(limit)
+        let valid = match rule.kind {
+            .Gt => order is .Greater
+            .Gte => !(order is .Less)
+            .Lt => order is .Less
+            _ => !(order is .Greater)
+        }
+        if valid { return .None }
+        if other.raw is .Some(raw) { shown = if raw.as_text() is .Some(text) { text.trim() } else { raw.display() } }
+    }
+    .Some(Message.rule(rule.kind.name()).with("value", shown).with("other", label))
+}

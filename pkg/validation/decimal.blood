@@ -1,0 +1,148 @@
+/// Exact decimal numbers, for rules that compare what was sent without rounding it.
+namespace laravel.validation
+
+/// A number of any size. The digits have no zeros at either end, and the point is `magnitude` digits
+/// from their start: `12.5` is `125` with magnitude 2.
+@derive(Eq)
+pub struct Decimal {
+    negative: bool
+    digits: str
+    magnitude: i64
+}
+
+/// Larger exponents aren't numbers anyone means, and arithmetic on them could overflow.
+priv const MAX_EXPONENT: i64 = 1_000_000_000_000
+
+/// Reads `12`, `-0.5`, `.5` or `1e3`, with space around it.
+pub fn Decimal.parse(source: str) -> Option<Decimal> {
+    let text = source.trim()
+    let at: u64 = 0
+    let negative = text.starts_with("-")
+    if negative || text.starts_with("+") { at = 1 }
+    let e = text.find("e") ?? (text.find("E") ?? text.len())
+    if e < at { return .None }
+    let exponent: i64 = if e < text.len() { parse_exponent(text[e + 1..text.len()])? } else { 0 }
+    let point = text[at..e].find(".") ?? (e - at)
+    let whole = text[at..at + point].clone()
+    let fraction = if at + point < e { text[at + point + 1..e].clone() } else { "" }
+    if (whole.is_empty() && fraction.is_empty()) || !is_digits(whole) || !is_digits(fraction) { return .None }
+    let all = "$whole$fraction"
+    let start: u64 = 0
+    while start < all.len() && all.byte(start) == '0' { start += 1 }
+    let end = all.len()
+    while end > start && all.byte(end - 1) == '0' { end -= 1 }
+    if start == end { return .Some(Decimal { negative: false, digits: "", magnitude: 0 }) }
+    .Some(Decimal {
+        negative
+        digits: all[start..end].clone()
+        magnitude: exponent + whole.len().to_i64() - start.to_i64()
+    })
+}
+
+priv fn parse_exponent(text: str) -> Option<i64> {
+    let signed = text.starts_with("+") || text.starts_with("-")
+    let digits = if signed { text[1..text.len()].clone() } else { text.clone() }
+    if digits.is_empty() || !is_digits(digits) { return .None }
+    let n = digits.parse_i64() ?? return .None
+    if n > MAX_EXPONENT { return .None }
+    .Some(if text.starts_with("-") { -n } else { n })
+}
+
+priv fn is_digits(text: str) -> bool {
+    for i in 0..text.len() {
+        if !std.text.is_ascii_digit(text.byte(i)) { return false }
+    }
+    true
+}
+
+/// The number a value holds, as a number or as text.
+pub fn Decimal.of(v: Value) -> Option<Decimal> {
+    match v {
+        .Number(text) | .Text(text) => Decimal.parse(text)
+        _ => .None
+    }
+}
+
+pub fn Decimal.cmp(a: Decimal, b: Decimal) -> Ordering {
+    if a.negative != b.negative { return if a.negative { .Less } else { .Greater } }
+    let absolute = compare_absolute(a, b)
+    if a.negative { reversed(absolute) } else { absolute }
+}
+
+priv fn compare_absolute(a: Decimal, b: Decimal) -> Ordering {
+    if a.digits.is_empty() || b.digits.is_empty() { return a.digits.len().cmp(b.digits.len()) }
+    if a.magnitude != b.magnitude { return a.magnitude.cmp(b.magnitude) }
+    // The digits have no zeros at the end, so their order as text is their order as numbers.
+    a.digits.cmp(b.digits)
+}
+
+priv fn reversed(order: Ordering) -> Ordering {
+    match order {
+        .Less => .Greater
+        .Equal => .Equal
+        .Greater => .Less
+    }
+}
+
+/// The number without an exponent: `1e3` is `1000`. `.None` when that would be very long.
+pub fn Decimal.plain(d: Decimal) -> Option<str> {
+    if d.digits.is_empty() { return .Some("0") }
+    if std.i64.abs(d.magnitude) > 1024 || d.digits.len() > 1024 { return .None }
+    let out = if d.negative { "-" } else { "" }
+    if d.magnitude <= 0 {
+        out.push("0.")
+        for _ in 0..(-d.magnitude).to_u64() { out.push("0") }
+        out.push(d.digits)
+        return .Some(out)
+    }
+    let whole = d.magnitude.to_u64()
+    if whole >= d.digits.len() {
+        out.push(d.digits)
+        for _ in d.digits.len()..whole { out.push("0") }
+    } else {
+        out.push(d.digits[0..whole])
+        out.push(".")
+        out.push(d.digits[whole..d.digits.len()])
+    }
+    .Some(out)
+}
+
+/// Whether the number is a whole number of `divisor`s. Nothing is a multiple of zero.
+pub fn Decimal.is_multiple_of(d: Decimal, divisor: Decimal) -> bool {
+    if divisor.digits.is_empty() { return false }
+    if d.digits.is_empty() { return true }
+    let exponent = (d.magnitude - d.digits.len().to_i64()) - (divisor.magnitude - divisor.digits.len().to_i64())
+    if exponent < 0 { return false }
+    let modulus = std.bigint.BigInt.parse(divisor.digits) ?? return false
+    let factor = power_of_ten(exponent.to_u64(), modulus)
+    remainder(remainder_of(d.digits, modulus).mul(factor), modulus).is_zero()
+}
+
+/// `digits` modulo `modulus`, a chunk at a time, so a very long number takes only linear time.
+priv fn remainder_of(digits: str, modulus: std.bigint.BigInt) -> std.bigint.BigInt {
+    let out = std.bigint.BigInt.zero()
+    let at: u64 = 0
+    while at < digits.len() {
+        let end = std.num.min(at + 18, digits.len())
+        let scale: u64 = 1
+        for _ in at..end { scale *= 10 }
+        let chunk = std.bigint.BigInt.from_u64(digits[at..end].parse_u64() ?? 0)
+        out = remainder(out.mul(std.bigint.BigInt.from_u64(scale)).add(chunk), modulus)
+        at = end
+    }
+    out
+}
+
+priv fn power_of_ten(exponent: u64, modulus: std.bigint.BigInt) -> std.bigint.BigInt {
+    let out = remainder(std.bigint.BigInt.one(), modulus)
+    let base = remainder(std.bigint.BigInt.from_u64(10), modulus)
+    let left = exponent
+    while left > 0 {
+        if left % 2 == 1 { out = remainder(out.mul(base), modulus) }
+        base = remainder(base.mul(base), modulus)
+        left /= 2
+    }
+    out
+}
+
+priv fn remainder(a: std.bigint.BigInt, b: std.bigint.BigInt) -> std.bigint.BigInt { a.rem(b) ?? std.bigint.BigInt.zero() }

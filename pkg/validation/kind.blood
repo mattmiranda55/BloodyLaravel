@@ -1,0 +1,287 @@
+/// The rules by name, and what arguments each one takes.
+namespace laravel.validation
+
+/// Every built-in rule. Its name in attributes and messages is the variant in snake case.
+@derive(Copy, Eq, Show, std.Name, std.FromName)
+pub enum Kind {
+    /// Stops at the field's first failure.
+    Bail
+    /// Present and not empty. `0` and `false` pass.
+    Required
+    /// Not empty, if it's present.
+    Filled
+    /// Present, even if empty.
+    Present
+    /// Absent. Even null fails.
+    Missing
+    /// `yes`, `on`, `1` or `true`, for a checkbox that must be ticked.
+    Accepted
+    /// `no`, `off`, `0` or `false`.
+    Declined
+    /// Accepted when another field has one of the values.
+    AcceptedIf
+    /// Declined when another field has one of the values.
+    DeclinedIf
+    /// Required when another field has one of the values.
+    RequiredIf
+    /// Required unless another field has one of the values.
+    RequiredUnless
+    /// Required when another field is accepted.
+    RequiredIfAccepted
+    /// Required when another field is declined.
+    RequiredIfDeclined
+    /// Required when any of the fields isn't empty.
+    RequiredWith
+    /// Required when none of the fields is empty.
+    RequiredWithAll
+    /// Required when any of the fields is empty.
+    RequiredWithout
+    /// Required when all of the fields are empty.
+    RequiredWithoutAll
+    /// Present when another field has one of the values.
+    PresentIf
+    /// Present unless another field has one of the values.
+    PresentUnless
+    /// Present when any of the fields is present.
+    PresentWith
+    /// Present when all of the fields are present.
+    PresentWithAll
+    /// Absent when another field has one of the values.
+    MissingIf
+    /// Absent unless another field has one of the values.
+    MissingUnless
+    /// Absent when any of the fields is present.
+    MissingWith
+    /// Absent when all of the fields are present.
+    MissingWithAll
+    /// Absent or empty.
+    Prohibited
+    /// Empty when another field has one of the values.
+    ProhibitedIf
+    /// Empty unless another field has one of the values.
+    ProhibitedUnless
+    /// Empty when another field is accepted.
+    ProhibitedIfAccepted
+    /// Empty when another field is declined.
+    ProhibitedIfDeclined
+    /// The other fields must be empty when this one isn't.
+    Prohibits
+    /// Text. A `str` field has this check already.
+    String
+    /// Text of at least this many characters.
+    MinLength
+    /// Text of at most this many characters.
+    MaxLength
+    /// Letters only, from any language.
+    Alpha
+    /// Letters from any language, and numbers.
+    AlphaNum
+    /// Letters from any language, numbers, dashes and underscores.
+    AlphaDash
+    /// ASCII characters only.
+    Ascii
+    /// Already lowercase.
+    Lowercase
+    /// Already uppercase.
+    Uppercase
+    /// Starts with one of the prefixes.
+    StartsWith
+    /// Ends with one of the suffixes.
+    EndsWith
+    /// Starts with none of the prefixes.
+    DoesntStartWith
+    /// Ends with none of the suffixes.
+    DoesntEndWith
+    /// Exactly this many digits.
+    Digits
+    /// Between this many digits.
+    DigitsBetween
+    /// At least this many digits.
+    MinDigits
+    /// At most this many digits.
+    MaxDigits
+    /// One of the choices.
+    OneOf
+    /// None of the choices.
+    NotOneOf
+    /// The same as another field.
+    Same
+    /// Different from another field.
+    Different
+    /// The same as the `<name>_confirmation` field.
+    Confirmed
+    /// An email address.
+    Email
+    /// A URL with one of the schemes, `http` or `https` when none is given.
+    Url
+    /// A color like `#1e90ff`.
+    HexColor
+    /// An IPv4 or IPv6 address.
+    Ip
+    /// An IPv4 address.
+    Ipv4
+    /// An IPv6 address.
+    Ipv6
+    /// A MAC address.
+    MacAddress
+    /// JSON text.
+    Json
+    /// A UUID in its hyphenated form, of one version when it is given.
+    Uuid
+    /// A ULID.
+    Ulid
+    /// Padded Base64 text.
+    Base64
+    /// Text that matches the pattern anywhere; anchor it with `\A` and `\z`.
+    Regex
+    /// Text that doesn't match the pattern.
+    NotRegex
+    /// A number of at least this.
+    MinValue
+    /// A number of at most this.
+    MaxValue
+    /// A number between two limits, inclusive.
+    Between
+    /// A number written with this many decimal places.
+    Decimal
+    /// A multiple of this number.
+    MultipleOf
+    /// Greater than another field.
+    Gt
+    /// Greater than or equal to another field.
+    Gte
+    /// Less than another field.
+    Lt
+    /// Less than or equal to another field.
+    Lte
+    /// A real calendar date, such as `2024-02-29`.
+    Date
+    /// A timestamp with a UTC offset, such as `2024-02-29T09:30:00Z`.
+    Datetime
+    /// Text in one of the strftime formats.
+    DateFormat
+    /// A time zone name, such as `America/Chicago`.
+    Timezone
+    /// After another field's date or time.
+    After
+    /// On or after another field's date or time.
+    AfterOrEqual
+    /// Before another field's date or time.
+    Before
+    /// On or before another field's date or time.
+    BeforeOrEqual
+    /// The same as another field's date or time.
+    DateEquals
+    /// A date after today, in UTC.
+    AfterToday
+    /// Today or a later date.
+    TodayOrAfter
+    /// A date before today.
+    BeforeToday
+    /// Today or an earlier date.
+    TodayOrBefore
+    /// A list with at least this many items.
+    MinItems
+    /// A list with at most this many items.
+    MaxItems
+    /// A list, or an object with the keys `0`, `1`, `2` and so on in order.
+    List
+    /// An object with no other keys.
+    AllowedKeys
+    /// An object with all of these keys.
+    RequiredKeys
+    /// A list with every one of the values.
+    Contains
+    /// A list with none of the values.
+    DoesntContain
+    /// A list without duplicates.
+    Distinct
+    /// A list without two items that have the same value in one field.
+    DistinctBy
+    /// A strong password, by the application's requirements unless options are given.
+    Password
+    /// The logged-in user's password.
+    CurrentPassword
+    /// An uploaded file.
+    File
+    /// A JPEG, PNG, GIF, BMP or WebP image, by its contents.
+    Image
+    /// A file of one of the types, by its contents: `pdf` or `video/*`.
+    Mimes
+    /// A file whose name has one of the extensions.
+    Extensions
+    /// A file of at least this many kilobytes.
+    MinKilobytes
+    /// A file of at most this many kilobytes.
+    MaxKilobytes
+    /// A value that a row of a table has.
+    Exists
+    /// A value that no row of a table has.
+    Unique
+    /// A rule of the application, by its name in its [[CustomRules]] layer.
+    Custom
+    /// The same, and it also runs on a missing or blank field.
+    CustomImplicit
+}
+
+/// What a rule takes after its name.
+@derive(Copy, Eq)
+priv enum Arguments {
+    None, Count, Range, Number, Bounds, Places, Field, Fields, Condition, Texts, Values, Schemes, Version, Pattern,
+    Password, Lookup, Custom,
+}
+
+priv fn arguments_of(kind: Kind) -> Arguments {
+    match kind {
+        .Bail | .Required | .Filled | .Present | .Missing | .Accepted | .Declined | .Prohibited | .String | .Alpha
+            | .AlphaNum | .AlphaDash | .Ascii | .Lowercase | .Uppercase | .Confirmed | .Email | .HexColor | .Ip
+            | .Ipv4 | .Ipv6 | .MacAddress | .Json | .Ulid | .Base64 | .Date | .Datetime | .Timezone | .AfterToday
+            | .TodayOrAfter | .BeforeToday | .TodayOrBefore | .List | .Distinct | .CurrentPassword | .File | .Image => .None
+        .AcceptedIf | .DeclinedIf | .RequiredIf | .RequiredUnless | .PresentIf | .PresentUnless | .MissingIf
+            | .MissingUnless | .ProhibitedIf | .ProhibitedUnless => .Condition
+        .RequiredIfAccepted | .RequiredIfDeclined | .ProhibitedIfAccepted | .ProhibitedIfDeclined | .Same
+            | .Different | .Gt | .Gte | .Lt | .Lte | .After | .AfterOrEqual | .Before | .BeforeOrEqual
+            | .DateEquals | .DistinctBy => .Field
+        .RequiredWith | .RequiredWithAll | .RequiredWithout | .RequiredWithoutAll | .PresentWith | .PresentWithAll
+            | .MissingWith | .MissingWithAll | .Prohibits => .Fields
+        .MinLength | .MaxLength | .Digits | .MinDigits | .MaxDigits | .MinItems | .MaxItems | .MinKilobytes
+            | .MaxKilobytes => .Count
+        .StartsWith | .EndsWith | .DoesntStartWith | .DoesntEndWith | .DateFormat | .AllowedKeys | .RequiredKeys
+            | .Mimes | .Extensions => .Texts
+        .DigitsBetween => .Range
+        .OneOf | .NotOneOf | .Contains | .DoesntContain => .Values
+        .Url => .Schemes
+        .Uuid => .Version
+        .Regex | .NotRegex => .Pattern
+        .MinValue | .MaxValue | .MultipleOf => .Number
+        .Between => .Bounds
+        .Decimal => .Places
+        .Password => .Password
+        .Exists | .Unique => .Lookup
+        .Custom | .CustomImplicit => .Custom
+    }
+}
+
+/// Whether the rule runs on a missing or blank field. When such a rule fails, the field's later rules
+/// don't run.
+pub fn Kind.is_implicit(kind: Kind) -> bool {
+    match kind {
+        .Required | .Filled | .Present | .Missing | .Accepted | .Declined | .AcceptedIf | .DeclinedIf | .RequiredIf
+            | .RequiredUnless | .RequiredIfAccepted | .RequiredIfDeclined | .RequiredWith | .RequiredWithAll
+            | .RequiredWithout | .RequiredWithoutAll | .PresentIf | .PresentUnless | .PresentWith | .PresentWithAll
+            | .MissingIf | .MissingUnless | .MissingWith | .MissingWithAll | .CustomImplicit => true
+        _ => false
+    }
+}
+
+/// Whether the rule still runs on a value that doesn't fit the field's type, because it says more than
+/// the type's own message.
+priv fn is_format_or_type_rule(kind: Kind) -> bool {
+    match kind {
+        .String | .Uuid | .Ulid | .Ip | .Ipv4 | .Ipv6 | .Date | .Datetime | .List | .File | .Image | .Mimes
+            | .Extensions => true
+        _ => false
+    }
+}
+
+priv fn queries_database(kind: Kind) -> bool { kind is .Exists | .Unique }

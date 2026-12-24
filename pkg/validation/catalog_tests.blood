@@ -1,0 +1,105 @@
+/// Runs the cases in `fixtures/`, which pair inputs with Laravel's own errors for them. Every rule that
+/// needs only the input is in there.
+namespace laravel.validation
+
+priv fn part(v: Value, path: str) -> Value fails { NotFound } {
+    if v.at(path) is .Some(found) { found.to_owned() } else { fail NotFound {} }
+}
+
+priv fn parts(v: Value, path: str) -> Vec<Value> fails { NotFound } {
+    let list = part(v, path)?
+    let out: Vec<Value> = []
+    let items = list.as_list() ?? fail NotFound {}
+    for item in items { out.push(item.clone()) }
+    out
+}
+
+/// Reads a rule written as `[name, arguments, message]`.
+priv fn fixture_rule(v: Value) -> Rule fails { NotFound } {
+    let kind = Kind.from_name(part(v, "0")?.display()) ?? fail NotFound {}
+    let rule = Rule.new(kind, parts(v, "1")?)
+    if v.at("2") is .Some(message) { rule.message = .Some(message.display()) }
+    rule
+}
+
+priv fn fixture_rules(group: Value) -> Rules fails { NotFound } {
+    let rules = Rules.new()
+    for field in parts(group, "fields")? {
+        let list: Vec<Rule> = []
+        for rule in parts(field, "1")? { list.push(fixture_rule(rule)?) }
+        rules = rules.with(part(field, "0")?.display(), move list)
+    }
+    for name in parts(group, "nullable")? { rules = rules.nullable(name.display()) }
+    let labels = part(group, "labels")?
+    for name in labels.child_keys() {
+        rules = rules.label(name, (labels.child(name) ?? fail NotFound {}).display())
+    }
+    rules
+}
+
+/// Whether the bag holds exactly these messages, in any order of the fields.
+priv fn is_bag(errors: Invalid, expected: Value) -> bool {
+    let wanted = expected.as_object() ?? return false
+    if wanted.len() != errors.errors().len() { return false }
+    for entry in wanted.entries() {
+        let messages: Vec<str> = []
+        for message in entry.value.as_list() ?? return false { messages.push(message.display()) }
+        if errors.get(entry.key) != messages { return false }
+    }
+    true
+}
+
+/// How many cases a file has, once each gave the errors it says.
+priv fn run_fixtures(name: str) -> u64 needs { std.sys.Fs, std.sys.Stdio, Validator } fails { NotFound, laravel.Error, std.json.Bad, std.sys.IoError, std.Malformed } {
+    let groups = Value.from_json(std.sys.Fs.read_text("pkg/validation/fixtures/$name.json")?)?
+    let passed: u64 = 0
+    let list = groups.as_list() ?? fail NotFound {}
+    for group in list {
+        let rules = fixture_rules(group)?
+        for case in parts(group, "cases")? {
+            let input = part(case, "0")?
+            let expected = part(case, "1")?
+            let (_, errors) = run_rules(rules, input, [])?
+            if is_bag(errors, expected) { passed += 1 } else {
+                std.sys.Stdio.eprintln("${part(group, "fields")?} $input: ${errors.to_json()}, not $expected")
+            }
+        }
+    }
+    passed
+}
+
+test "email addresses and URLs" {
+    provide { std.sys.Host, CustomRules.None, Validator.WithoutDatabase } { assert run_fixtures("addresses")? == 138 }
+}
+
+test "`bail`, `nullable` and the order of rules" {
+    provide { std.sys.Host, CustomRules.None, Validator.WithoutDatabase } { assert run_fixtures("bail")? == 49 }
+}
+
+test "presence, text and format rules" {
+    provide { std.sys.Host, CustomRules.None, Validator.WithoutDatabase } { assert run_fixtures("catalog")? == 2146 }
+}
+
+test "lists, keys and members" {
+    provide { std.sys.Host, CustomRules.None, Validator.WithoutDatabase } { assert run_fixtures("collections")? == 705 }
+}
+
+test "numbers compared with another field" {
+    provide { std.sys.Host, CustomRules.None, Validator.WithoutDatabase } { assert run_fixtures("comparisons")? == 300 }
+}
+
+test "conditions, confirmation and custom messages" {
+    provide { std.sys.Host, CustomRules.None, Validator.WithoutDatabase } { assert run_fixtures("composition")? == 85 }
+}
+
+test "dates and datetimes" {
+    provide { std.sys.Host, CustomRules.None, Validator.WithoutDatabase } { assert run_fixtures("dates")? == 398 }
+}
+
+test "limits, decimal places and multiples" {
+    provide { std.sys.Host, CustomRules.None, Validator.WithoutDatabase } { assert run_fixtures("numbers")? == 484 }
+}
+
+test "UUID versions and regular expressions" {
+    provide { std.sys.Host, CustomRules.None, Validator.WithoutDatabase } { assert run_fixtures("patterns")? == 142 }
+}
