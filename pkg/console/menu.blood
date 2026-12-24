@@ -1,0 +1,267 @@
+/// Menus: picking one option, any number of them, or a search result.
+///
+/// Defaults, validators and scripted answers use an option's value, not its label.
+namespace laravel.console
+
+/// An option of a menu.
+@derive(Eq)
+pub struct Choice<T> {
+    pub value: T
+    pub label: str
+    /// Shown next to the label while the option is highlighted.
+    pub hint: str = ""
+}
+
+/// An option that returns `value` and shows `label`.
+pub fn option<T>(move value: T, label: str) -> Choice<T> { Choice<T> { value, label: label.clone() } }
+
+/// Shows a hint next to the option's label.
+pub fn Choice.hint<T>(move choice: Choice<T>, hint: str) -> Choice<T> {
+    choice.hint = hint.clone()
+    choice
+}
+
+/// Options whose labels are their values.
+priv fn plain_options(values: [str]) -> Vec<Choice<str>> {
+    let choices: Vec<Choice<str>> = []
+    for value in values { choices.push(option(value.clone(), value)) }
+    choices
+}
+
+/// A menu that returns one option's value, from [[choice]].
+pub struct Pick<T> {
+    question: str
+    choices: Vec<Choice<T>>
+    default: Option<T> = .None
+    searchable: bool = false
+    required: bool = false
+}
+
+/// Asks for one of these options: `laravel.console.choice("Which queue?", ["default", "high"]).answer()?`.
+pub fn choice(question: str, values: [str]) -> Pick<str> { choice_of(question, plain_options(values)) }
+
+/// Asks for one of these options, whose labels differ from their values.
+pub fn choice_of<T>(question: str, move choices: Vec<Choice<T>>) -> Pick<T> { Pick<T> { question: question.clone(), choices } }
+
+/// Highlights the option with this value first, and returns it when nobody can answer.
+pub fn Pick.default<T>(move menu: Pick<T>, move value: T) -> Pick<T> {
+    menu.default = .Some(value)
+    menu
+}
+
+/// Filters the options by what's typed.
+pub fn Pick.searchable<T>(move menu: Pick<T>) -> Pick<T> {
+    menu.searchable = true
+    menu
+}
+
+/// Refuses an option whose value prints as blank.
+pub fn Pick.required<T>(move menu: Pick<T>) -> Pick<T> {
+    menu.required = true
+    menu
+}
+
+/// Asks, and returns the picked value.
+pub fn Pick.answer<T: Eq + Show + Clone>(menu: Pick<T>) -> T needs { Console } fails { laravel.Error } { menu.validate { _ => .None }? }
+
+/// Asks until `check` accepts the value by returning `None` instead of why it's wrong.
+pub fn Pick.validate<T: Eq + Show + Clone>(menu: Pick<T>, check: |T| -> Option<str>) -> T needs { Console } fails { laravel.Error } {
+    Console.asked(menu.question)
+    try { answer_choice(menu, check)? } catch { e => fail failed(e) }
+}
+
+priv fn answer_choice<T: Eq + Show + Clone>(menu: Pick<T>, check: |T| -> Option<str>) -> T needs { Console } fails { laravel.Error } {
+    let question = menu.question
+    check_options(question, menu.choices)?
+    let picked: Option<u64> = .None
+    if menu.default is .Some(value) { picked = .Some(find_option(question, menu.choices, "$value")?) }
+    if !Console.options().no_interaction {
+        match Console.scripted(question, .Choice)? {
+            .Some(.Choice { value }) => { picked = .Some(find_option(question, menu.choices, value)?) }
+            .Some(_) => ()
+            .None => if Console.interactive() {
+                let index = pick_one(question, menu_items(menu.choices), picked ?? 0, menu.searchable, { index =>
+                    choice_refusal(menu.required, menu.choices[index].value, check)
+                })?
+                return menu.choices[index].value.clone()
+            }
+        }
+    }
+    let value = menu.choices[picked ?? fail non_interactive(question)].value.clone()
+    if choice_refusal(menu.required, value, check) is .Some(reason) { fail invalid_answer(question, reason) }
+    value
+}
+
+priv fn choice_refusal<T: Show>(required: bool, value: T, check: |T| -> Option<str>) -> Option<str> {
+    if required && "$value".trim().is_empty() { .Some("input required") } else { check(value) }
+}
+
+/// A menu that returns any number of options, from [[multiselect]].
+pub struct PickMany<T> {
+    question: str
+    choices: Vec<Choice<T>>
+    default: Option<Vec<T>> = .None
+    searchable: bool = false
+    required: bool = false
+}
+
+/// Asks for any number of these options. The answer has them in menu order.
+pub fn multiselect(question: str, values: [str]) -> PickMany<str> { multiselect_of(question, plain_options(values)) }
+
+/// Asks for any number of these options, whose labels differ from their values.
+pub fn multiselect_of<T>(question: str, move choices: Vec<Choice<T>>) -> PickMany<T> {
+    PickMany<T> { question: question.clone(), choices }
+}
+
+/// Selects the options with these values first, and returns them when nobody can answer.
+pub fn PickMany.default<T>(move menu: PickMany<T>, move values: Vec<T>) -> PickMany<T> {
+    menu.default = .Some(values)
+    menu
+}
+
+/// Filters the options by what's typed.
+pub fn PickMany.searchable<T>(move menu: PickMany<T>) -> PickMany<T> {
+    menu.searchable = true
+    menu
+}
+
+/// Requires at least one option.
+pub fn PickMany.required<T>(move menu: PickMany<T>) -> PickMany<T> {
+    menu.required = true
+    menu
+}
+
+/// Asks, and returns the picked values.
+pub fn PickMany.answer<T: Eq + Show + Clone>(menu: PickMany<T>) -> Vec<T> needs { Console } fails { laravel.Error } {
+    menu.validate { _ => .None }?
+}
+
+/// Asks until `check` accepts the values by returning `None` instead of why they're wrong.
+pub fn PickMany.validate<T: Eq + Show + Clone>(menu: PickMany<T>, check: |[T]| -> Option<str>) -> Vec<T> needs { Console } fails { laravel.Error } {
+    Console.asked(menu.question)
+    try { answer_multiselect(menu, check)? } catch { e => fail failed(e) }
+}
+
+priv fn answer_multiselect<T: Eq + Show + Clone>(menu: PickMany<T>, check: |[T]| -> Option<str>) -> Vec<T> needs { Console } fails { laravel.Error } {
+    let question = menu.question
+    check_options(question, menu.choices)?
+    let picked: Option<Set<u64>> = .None
+    if menu.default is .Some(values) {
+        let names: Vec<str> = []
+        for value in values { names.push("$value") }
+        picked = .Some(find_options(question, menu.choices, names)?)
+    }
+    if !Console.options().no_interaction {
+        match Console.scripted(question, .Multiselect)? {
+            .Some(.Multiple { values }) => { picked = .Some(find_options(question, menu.choices, values)?) }
+            .Some(_) => ()
+            .None => if Console.interactive() {
+                let start = picked ?? Set.new()
+                let indexes = pick_many(question, menu_items(menu.choices), start, menu.searchable, { indexes =>
+                    many_refusal(menu.required, values_at(menu.choices, indexes), check)
+                })?
+                return values_at(menu.choices, indexes)
+            }
+        }
+    }
+    let chosen = picked ?? fail non_interactive(question)
+    let indexes: Vec<u64> = []
+    for index in 0..menu.choices.len() { if chosen.contains(index) { indexes.push(index) } }
+    let values = values_at(menu.choices, indexes)
+    if many_refusal(menu.required, values, check) is .Some(reason) { fail invalid_answer(question, reason) }
+    values
+}
+
+priv fn many_refusal<T: Clone>(required: bool, values: [T], check: |[T]| -> Option<str>) -> Option<str> {
+    if required && values.is_empty() { .Some("input required") } else { check(values) }
+}
+
+priv fn values_at<T: Clone>(choices: [Choice<T>], indexes: [u64]) -> Vec<T> {
+    let values: Vec<T> = []
+    for index in indexes { values.push(choices[index].value.clone()) }
+    values
+}
+
+/// A menu whose options come from a search that runs as someone types, from [[search]].
+pub struct Search {
+    question: str
+    placeholder: str = ""
+}
+
+/// Asks for one of the results of a search: `laravel.console.search("Which user?").pick { query => .. }?`.
+///
+/// It has no default, so accept the value as an argument too, and ask only when that is missing.
+pub fn search(question: str) -> Search { Search { question: question.clone() } }
+
+/// Shows a hint in the search input while it's empty.
+pub fn Search.placeholder(move prompt: Search, text: str) -> Search {
+    prompt.placeholder = text.clone()
+    prompt
+}
+
+/// Asks, and returns the picked value. `find` gets what was typed so far, at first nothing, as in
+/// `.pick { query => try find_users(query) }`.
+pub fn Search.pick<T: Eq + Show + Clone>(prompt: Search, find: |str| -> Result<Vec<Choice<T>>, laravel.Error>) -> T needs { Console } fails { laravel.Error } {
+    prompt.pick_valid(find, { _ => .None })?
+}
+
+/// Asks until `check` accepts the value by returning `None` instead of why it's wrong.
+pub fn Search.pick_valid<T: Eq + Show + Clone>(prompt: Search, find: |str| -> Result<Vec<Choice<T>>, laravel.Error>, check: |T| -> Option<str>) -> T needs { Console } fails { laravel.Error } {
+    Console.asked(prompt.question)
+    try { answer_search(prompt, find, check)? } catch { e => fail failed(e) }
+}
+
+priv fn answer_search<T: Eq + Show + Clone>(prompt: Search, find: |str| -> Result<Vec<Choice<T>>, laravel.Error>, check: |T| -> Option<str>) -> T needs { Console } fails { laravel.Error } {
+    let question = prompt.question
+    if Console.options().no_interaction { fail non_interactive(question) }
+    if Console.scripted(question, .Search)? is .Some(.Search { query, value }) {
+        let results = find_results(question, query, find)?
+        for result in results {
+            if "${result.value}" != value { continue }
+            if check(result.value) is .Some(reason) { fail invalid_answer(question, reason) }
+            return result.value.clone()
+        }
+        fail invalid_choice(question, "${quoted(value)} isn't an option in the results for ${quoted(query)}")
+    }
+    if !Console.interactive() { fail non_interactive(question) }
+    pick_found(prompt, find, check)?
+}
+
+priv fn find_results<T>(question: str, query: str, find: |str| -> Result<Vec<Choice<T>>, laravel.Error>) -> Result<Vec<Choice<T>>, laravel.Error> {
+    match find(query) {
+        .Ok(found) => .Ok(found)
+        .Err(e) => .Err(e.context("couldn't search the options for `$question`").with_kind("PromptSearch"))
+    }
+}
+
+priv fn menu_items<T>(choices: [Choice<T>]) -> Vec<Item> {
+    let items: Vec<Item> = []
+    for choice in choices { items.push(Item { label: choice.label.clone(), hint: choice.hint.clone() }) }
+    items
+}
+
+/// Checks that there are options, and that their values differ.
+priv fn check_options<T: Eq>(question: str, choices: [Choice<T>]) fails { laravel.Error } {
+    if choices.is_empty() { fail invalid_choice(question, "provide at least one option") }
+    for index in 0..choices.len() {
+        for other in 0..index {
+            if choices[other].value == choices[index].value { fail invalid_choice(question, "provide unique option values") }
+        }
+    }
+}
+
+/// The position of the option whose value prints as `value`.
+priv fn find_option<T: Show>(question: str, choices: [Choice<T>], value: str) -> u64 fails { laravel.Error } {
+    for index in 0..choices.len() { if "${choices[index].value}" == value { return index } }
+    fail invalid_choice(question, "${quoted(value)} isn't an option")
+}
+
+priv fn find_options<T: Show>(question: str, choices: [Choice<T>], values: [str]) -> Set<u64> fails { laravel.Error } {
+    let found: Set<u64> = Set.new()
+    for value in values {
+        if !found.insert(find_option(question, choices, value)?) {
+            fail invalid_choice(question, "${quoted(value)} was selected more than once")
+        }
+    }
+    found
+}

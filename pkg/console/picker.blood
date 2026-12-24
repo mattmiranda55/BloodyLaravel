@@ -1,0 +1,225 @@
+/// Picking options from a list on a terminal, by their position.
+namespace laravel.console
+
+/// An option as a menu shows it.
+@derive(Eq, Show)
+priv struct Item { label: str, hint: str }
+
+/// The options that match the filter, and which of them is highlighted and on screen.
+priv struct Browser {
+    /// Positions in the menu.
+    matches: Vec<u64> = []
+    /// A position in `matches`.
+    active: u64 = 0
+    /// The first match on screen.
+    top: u64 = 0
+}
+
+/// Shows the items whose labels contain the filter, and highlights the first one.
+priv fn browse(mut browser: Browser, items: [Item], filter: str) {
+    let wanted = std.text.lower(filter)
+    browser.matches = []
+    for index in 0..items.len() {
+        if std.text.lower(items[index].label).contains(wanted) { browser.matches.push(index) }
+    }
+    highlight(mut browser, 0, 1)
+}
+
+/// Highlights a match, and scrolls it into view.
+priv fn highlight(mut browser: Browser, index: u64, height: u64) {
+    browser.active = std.num.min(index, browser.matches.len().saturating_sub(1))
+    browser.top = std.num.max(std.num.min(browser.top, browser.active), (browser.active + 1).saturating_sub(height))
+}
+
+/// The menu position of the highlighted option.
+priv fn current_item(browser: Browser) -> Option<u64> {
+    if browser.active < browser.matches.len() { .Some(browser.matches[browser.active]) } else { .None }
+}
+
+/// Moves the highlight for an arrow key, and says whether the key was one.
+priv fn move_highlight(mut browser: Browser, key: Key, height: u64) -> bool {
+    match key {
+        .Up => highlight(mut browser, browser.active.saturating_sub(1), height)
+        .Down | .Tab => highlight(mut browser, browser.active + 1, height)
+        _ => return false
+    }
+    true
+}
+
+/// The options on screen, with `marker` drawing what goes before each label.
+priv fn option_rows(pen: Pen, browser: Browser, items: [Item], marker: |u64, bool| -> str) -> str {
+    let out = ""
+    let end = std.num.min(browser.top + pen.height, browser.matches.len())
+    for at in browser.top..end {
+        let index = browser.matches[at]
+        let active = at == browser.active
+        let item = items[index]
+        let label = if active { item.label.clone() } else { dim(pen, item.label) }
+        let hint = if active && !item.hint.is_empty() { dim(pen, " (${item.hint})") } else { "" }
+        out.push("  ${marker(index, active)} $label$hint\n")
+    }
+    out
+}
+
+/// Arrows for the options above and below the screen, or that nothing matched.
+priv fn scroll_hint(pen: Pen, browser: Browser) -> str {
+    if browser.matches.is_empty() { return "No results." }
+    let above = browser.top > 0
+    let below = browser.top + pen.height < browser.matches.len()
+    if !above && !below { return "" }
+    "${if above { "↑" } else { " " }}${if below { "↓" } else { " " }}"
+}
+
+/// Asks for one option, and returns its position.
+priv fn pick_one(question: str, items: [Item], start: u64, searchable: bool, check: |u64| -> Option<str>) -> u64 needs { Console } fails { laravel.Error } {
+    open_keys()?
+    let picked = try pick_one_loop(question, items, start, searchable, check)
+    close_keys(picked.is_ok())
+    picked?
+}
+
+priv fn pick_one_loop(question: str, items: [Item], start: u64, searchable: bool, check: |u64| -> Option<str>) -> u64 needs { Console } fails { laravel.Error } {
+    let pen = new_pen()
+    let browser = Browser {}
+    browse(mut browser, items, "")
+    highlight(mut browser, start, pen.height)
+    let filter = Editor {}
+    let stage = Stage.Active
+    let last = ""
+    loop {
+        let frame = header(pen, stage, question)
+        if is_finished(stage) {
+            if current_item(browser) is .Some(index) { frame.push(settled(pen, stage, items[index].label)) }
+        } else {
+            if searchable { frame.push(editing(pen, filter, "Type to filter")) }
+            frame.push(option_rows(pen, browser, items, { _, active => option_marker(pen, active, active, "●", "○") }))
+        }
+        frame.push(footer(pen, stage, scroll_hint(pen, browser)))
+        draw(pen, mut last, frame)
+        if stage is .Submitted { return current_item(browser) ?? fail cancelled() }
+        if stage is .Cancelled { fail cancelled() }
+        stage = .Active
+        let key = Console.read_key()?
+        if move_highlight(mut browser, key, pen.height) { continue }
+        match key {
+            .Interrupt | .Escape => { stage = .Cancelled }
+            .Enter => if current_item(browser) is .Some(index) {
+                stage = match check(index) {
+                    .Some(reason) => Stage.Refused { reason }
+                    .None => Stage.Submitted
+                }
+            } else {
+                stage = Stage.Refused { reason: "No results." }
+            }
+            _ => if searchable && edit(mut filter, key) { browse(mut browser, items, filter.text) }
+        }
+    }
+}
+
+/// Asks for any number of options, and returns their positions in menu order.
+priv fn pick_many(question: str, items: [Item], move chosen: Set<u64>, searchable: bool, check: |[u64]| -> Option<str>) -> Vec<u64> needs { Console } fails { laravel.Error } {
+    open_keys()?
+    let picked = try pick_many_loop(question, items, move chosen, searchable, check)
+    close_keys(picked.is_ok())
+    picked?
+}
+
+priv fn pick_many_loop(question: str, items: [Item], move chosen: Set<u64>, searchable: bool, check: |[u64]| -> Option<str>) -> Vec<u64> needs { Console } fails { laravel.Error } {
+    let pen = new_pen()
+    let browser = Browser {}
+    browse(mut browser, items, "")
+    let filter = Editor {}
+    let stage = Stage.Active
+    let last = ""
+    loop {
+        let frame = header(pen, stage, question)
+        let picked: Vec<u64> = []
+        for index in 0..items.len() { if chosen.contains(index) { picked.push(index) } }
+        if is_finished(stage) {
+            for index in picked { frame.push(settled(pen, stage, items[index].label)) }
+        } else {
+            if searchable { frame.push(editing(pen, filter, "Type to filter")) }
+            frame.push(option_rows(pen, browser, items, { index, active => option_marker(pen, chosen.contains(index), active, "◼", "◻") }))
+        }
+        let scroll = scroll_hint(pen, browser)
+        frame.push(footer(pen, stage, if scroll.is_empty() { "Space to select" } else { scroll }))
+        draw(pen, mut last, frame)
+        if stage is .Submitted { return picked }
+        if stage is .Cancelled { fail cancelled() }
+        stage = .Active
+        let key = Console.read_key()?
+        if move_highlight(mut browser, key, pen.height) { continue }
+        match key {
+            .Interrupt | .Escape => { stage = .Cancelled }
+            .Enter => {
+                stage = match check(picked) {
+                    .Some(reason) => Stage.Refused { reason }
+                    .None => Stage.Submitted
+                }
+            }
+            _ => if key == (Key.Text { value: " " }) {
+                if current_item(browser) is .Some(index) && !chosen.remove(index) { let _ = chosen.insert(index) }
+            } else if searchable && edit(mut filter, key) {
+                browse(mut browser, items, filter.text)
+            }
+        }
+    }
+}
+
+/// Asks for one of the options that `find` returns for the typed text, and returns its value.
+priv fn pick_found<T: Clone>(prompt: Search, find: |str| -> Result<Vec<Choice<T>>, laravel.Error>, check: |T| -> Option<str>) -> T needs { Console } fails { laravel.Error } {
+    open_keys()?
+    let picked = try pick_found_loop(prompt, find, check)
+    close_keys(picked.is_ok())
+    picked?
+}
+
+priv fn pick_found_loop<T: Clone>(prompt: Search, find: |str| -> Result<Vec<Choice<T>>, laravel.Error>, check: |T| -> Option<str>) -> T needs { Console } fails { laravel.Error } {
+    let pen = new_pen()
+    let question = prompt.question
+    let results = find_results(question, "", find)?
+    let items = menu_items(results)
+    let browser = Browser {}
+    browse(mut browser, items, "")
+    let query = Editor {}
+    let stage = Stage.Active
+    let last = ""
+    loop {
+        let frame = header(pen, stage, question)
+        if is_finished(stage) {
+            if current_item(browser) is .Some(index) { frame.push(settled(pen, stage, items[index].label)) }
+        } else {
+            frame.push(editing(pen, query, prompt.placeholder))
+            frame.push(option_rows(pen, browser, items, { _, active => option_marker(pen, active, active, "●", "○") }))
+        }
+        frame.push(footer(pen, stage, scroll_hint(pen, browser)))
+        draw(pen, mut last, frame)
+        if stage is .Submitted { return results[current_item(browser) ?? fail cancelled()].value.clone() }
+        if stage is .Cancelled { fail cancelled() }
+        stage = .Active
+        let key = Console.read_key()?
+        if move_highlight(mut browser, key, pen.height) { continue }
+        match key {
+            .Interrupt | .Escape => { stage = .Cancelled }
+            .Enter => if current_item(browser) is .Some(index) {
+                stage = match check(results[index].value) {
+                    .Some(reason) => Stage.Refused { reason }
+                    .None => Stage.Submitted
+                }
+            } else {
+                stage = Stage.Refused { reason: "No results." }
+            }
+            _ => if edit(mut query, key) {
+                results = find_results(question, query.text, find)?
+                items = menu_items(results)
+                browse(mut browser, items, "")
+            }
+        }
+    }
+}
+
+/// The symbol before an option: `on` when it's chosen, and colored when it's highlighted too.
+priv fn option_marker(pen: Pen, chosen: bool, active: bool, on: str, off: str) -> str {
+    let tone: Tone = if chosen || active { .Accent } else { .Muted }
+    tone.paint(if chosen { on } else { off }, pen.colors)
+}

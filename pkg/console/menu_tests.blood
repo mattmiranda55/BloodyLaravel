@@ -1,0 +1,177 @@
+/// Menus and searches.
+namespace laravel.console
+
+@derive(Eq, Show, Copy)
+priv enum Target { Production, Staging, Missing }
+
+@derive(Eq, Show, Copy)
+priv enum Feature { Mail, Queues, Missing }
+
+priv fn targets() -> Vec<Choice<Target>> {
+    [option(Target.Production, "Production").hint("Live traffic"), option(Target.Staging, "Staging").hint("Test traffic")]
+}
+
+priv fn features() -> Vec<Choice<Feature>> {
+    [option(Feature.Mail, "Feature").hint("Email"), option(Feature.Queues, "Feature").hint("Background work")]
+}
+
+priv fn refuse_production(target: Target) -> Option<str> {
+    if target is .Production { .Some("Use staging for this operation.") } else { .None }
+}
+
+priv fn message<T>(result: Result<T, laravel.Error>) -> str {
+    match result {
+        .Ok(_) => "ok"
+        .Err(e) => e.describe()
+    }
+}
+
+test "defaults and scripted answers give the same typed values in menu order" {
+    let script: Vec<Expected> = [
+        expect_choice("Target?", Target.Staging),
+        expect_multiselect("Features?", [Feature.Queues, Feature.Mail]),
+        expect_choice("Record?", 20u64),
+    ]
+    let scripts: Vec<Vec<Expected>> = [[], script]
+    for answers in scripts {
+        provide { Console.Fake(answers) } {
+            let target = choice_of("Target?", targets()).searchable().default(Target.Staging)
+            assert target.validate { value => refuse_production(value) }? == Target.Staging
+            let picked = multiselect_of("Features?", features()).required().default([Feature.Queues, Feature.Mail])
+            assert picked.answer()? == [Feature.Mail, Feature.Queues]
+            let records: Vec<Choice<u64>> = [option(10, "Taylor"), option(20, "Jess")]
+            assert choice_of("Record?", records).default(20).answer()? == 20
+            assert Transcript.questions() == ["Target?", "Features?", "Record?"]
+            assert Transcript.unmet() == []
+        }
+    }
+}
+
+test "menus of text need no labels" {
+    provide { Console.Fake([]) } {
+        assert choice("Queue?", ["default", "high"]).default("high").answer()? == "high"
+        assert multiselect("Roles?", ["admin", "editor", "viewer"]).default(["viewer", "admin"]).answer()? == ["admin", "viewer"]
+        assert multiselect("Roles?", ["admin"]).default([]).answer()? == []
+    }
+}
+
+test "invalid menus and defaults fail without waiting" {
+    provide { Console.Fake([]) } {
+        assert message(try choice("Queue?", []).answer()) == "invalid choice for `Queue?`: provide at least one option"
+        assert message(try choice("Queue?", ["a", "a"]).answer()) == "invalid choice for `Queue?`: provide unique option values"
+        let missing = try choice("Queue?", ["default", "high"]).default("missing").answer()
+        assert message(missing) == "invalid choice for `Queue?`: \"missing\" isn't an option"
+        let label = try choice_of("Target?", targets()).default(Target.Missing).answer()
+        assert message(label).ends_with("isn't an option")
+        assert message(try choice("Queue?", ["high"]).answer()).contains("supply a default")
+        let refused = try choice_of("Target?", targets()).default(Target.Production).validate { value => refuse_production(value) }
+        assert message(refused) == "invalid answer for `Target?`: Use staging for this operation."
+        assert message(try choice("Tag?", ["   ", "rust"]).default("   ").required().answer()) == "invalid answer for `Tag?`: input required"
+        let twice = try multiselect("Values?", ["one", "two"]).default(["one", "one"]).answer()
+        assert message(twice) == "invalid choice for `Values?`: \"one\" was selected more than once"
+        assert message(try multiselect("Values?", ["one"]).default([]).required().answer()) == "invalid answer for `Values?`: input required"
+        assert message(try multiselect("Values?", ["one"]).answer()).contains("supply a default")
+    }
+}
+
+test "a scripted value outside the menu fails the test even when the command handles it" {
+    let script: Vec<Expected> = [expect_choice("Queue?", "missing"), expect_multiselect("Values?", ["one", "one"])]
+    provide { Console.Fake(script) } {
+        let first = message(try choice("Queue?", ["high"]).default("high").answer())
+        let second = message(try multiselect("Values?", ["one", "two"]).answer())
+        assert Transcript.unmet() == [first.clone(), second.clone()]
+        assert first == "invalid choice for `Queue?`: \"missing\" isn't an option"
+        assert second == "invalid choice for `Values?`: \"one\" was selected more than once"
+    }
+}
+
+/// Users whose names start with the query.
+priv fn find_users(query: str) -> Result<Vec<Choice<u64>>, laravel.Error> {
+    if query == "fail" { return .Err(laravel.Error.msg("the users table is missing")) }
+    let found: Vec<Choice<u64>> = []
+    let users: Vec<(u64, str)> = [(1, "Taylor"), (2, "Jess"), (3, "James")]
+    for (id, name) in users {
+        if std.text.lower(name).starts_with(query) { found.push(option(id, name)) }
+    }
+    .Ok(found)
+}
+
+priv fn protect(id: u64) -> Option<str> { if id == 2 { .Some("That user is protected.") } else { .None } }
+
+priv fn find_scripted(query: str, id: u64) -> (str, Vec<str>) {
+    provide { Console.Fake([expect_search("User?", query, id)]) } {
+        let picked = try search("User?").pick_valid({ typed => find_users(typed) }, { found => protect(found) })
+        (match picked {
+            .Ok(found) => "Picked $found."
+            .Err(e) => e.describe()
+        }, Transcript.unmet())
+    }
+}
+
+test "a scripted search picks a value from the results of its query" {
+    assert find_scripted("j", 3) == ("Picked 3.", [])
+    let outside = "invalid choice for `User?`: \"1\" isn't an option in the results for \"j\""
+    assert find_scripted("j", 1) == (outside.clone(), [outside])
+    let refused = "invalid answer for `User?`: That user is protected."
+    assert find_scripted("j", 2) == (refused.clone(), [refused])
+    // The search's own failure isn't the script's fault.
+    assert find_scripted("fail", 1) == ("couldn't search the options for `User?`: the users table is missing", [])
+    provide { Console.Fake([]) } {
+        assert message(try search("User?").pick { query => find_users(query) }).contains("supply a default")
+    }
+}
+
+test "arrows and filters pick an option on a terminal" {
+    provide { std.sys.Stdio.Capture, std.sys.Env.Test, Tty40, Console.Terminal } {
+        type_keys("\x1b[B\r")
+        assert choice("Queue?", ["default", "high", "low"]).answer()? == "high"
+        assert shown().contains("› Queue?\r\n  ○ default\r\n  ● high\r\n  ○ low\r\n")
+        assert shown().ends_with("› Queue?\r\n  high\r\n\x1b[?25h")
+        type_keys("hi\r")
+        assert choice("Queue?", ["default", "high", "low"]).searchable().answer()? == "high"
+        type_keys("\r")
+        assert choice("Queue?", ["default", "high", "low"]).default("low").answer()? == "low"
+        type_keys("\r\x1b[B\r")
+        assert choice_of("Target?", targets()).validate { value => refuse_production(value) }? == Target.Staging
+        assert shown().contains("  ▲ Use staging for this operation.\r\n")
+        assert shown().contains("  ● Staging (Test traffic)\r\n")
+    }
+}
+
+test "space toggles options on a terminal" {
+    provide { std.sys.Stdio.Capture, std.sys.Env.Test, Tty40, Console.Terminal } {
+        type_keys("\x1b[B \x1b[A \x1b[A\r")
+        assert multiselect("Roles?", ["admin", "editor", "viewer"]).default(["editor", "viewer"]).answer()? == ["admin", "viewer"]
+        type_keys("\r \r")
+        assert multiselect("Roles?", ["admin", "editor"]).required().answer()? == ["admin"]
+        assert shown().contains("  ▲ input required\r\n")
+    }
+}
+
+test "a search runs for every change on a terminal" {
+    provide { std.sys.Stdio.Capture, std.sys.Env.Test, Tty40, Console.Terminal } {
+        type_keys("j\r\x1b[B\r")
+        let id = search("User?").placeholder("Search by name").pick_valid({ query => find_users(query) }, { found => protect(found) })?
+        assert id == 3
+        assert shown().contains("  Search by name\r\n  ● Taylor\r\n  ○ Jess\r\n  ○ James\r\n")
+        assert shown().contains("  ▲ That user is protected.\r\n")
+        type_keys("jz\r\x03")
+        match try search("User?").pick({ query => find_users(query) }) {
+            .Ok(_) => assert false
+            .Err(e) => assert is_cancelled(e)
+        }
+        assert shown().contains("  ▲ No results.\r\n")
+    }
+}
+
+test "a long menu scrolls to the highlighted option" {
+    provide { std.sys.Stdio.Capture, std.sys.Env.Test, Tty40, Console.Terminal } {
+        let names: Vec<str> = []
+        for index in 0..30 { names.push("option $index") }
+        type_keys("\r")
+        assert choice("Which?", names).default("option 25").answer()? == "option 25"
+        // The terminal has 24 rows, and 4 of them are kept for the question and the footer.
+        assert shown().contains("› Which?\r\n  ○ option 6\r\n")
+        assert shown().contains("  ● option 25\r\n  ↑↓\r\n")
+    }
+}
