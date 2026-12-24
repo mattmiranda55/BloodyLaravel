@@ -1,0 +1,76 @@
+namespace laravel.time
+
+test "format uses strftime, and UTC for timestamps" {
+    let moment = at("2026-10-05T19:30:00Z")
+    assert moment.format("%B %-d, %Y %H:%M %Z")? == "October 5, 2026 19:30 UTC"
+    assert chicago("2026-10-05T19:30:00Z")?.format("%-I:%M %p")? == "2:30 PM"
+    assert Date.new(2026, 10, 5)?.format("%A")? == "Monday"
+    assert moment.format("%A, %-I:%M %p")? == "Monday, 7:30 PM"
+}
+
+test "every directive prints what strftime does" {
+    let moment = chicago("2024-01-05T14:07:09.012Z")?
+    let expected: Vec<(str, str)> = [
+        ("%Y %C %y", "2024 20 24")
+        ("%m %b %h %q", "01 Jan Jan 1")
+        ("%d|%e|%-d|%_d|%j", "05| 5|5| 5|005")
+        ("%a %u %w", "Fri 5 5")
+        ("%G-W%V-%u %U %W", "2024-W01-5 00 01")
+        ("%k|%l|%I|%H", " 8| 8|08|08")
+        ("%M %S %f %.f %3f %.3f %6f %N", "07 09 012 .012 012 .012 012000 012000000")
+        ("%P %p %#p", "am AM am")
+        ("%z %:z %Q %Z", "-0600 -06:00 America/Chicago CST")
+        ("%s", "1704463629")
+        ("%F %T %R %D", "2024-01-05 08:07:09 08:07 01/05/24")
+        ("%c / %x / %X / %r", "2024 M01 5, Fri 08:07:09 / 2024 M01 5 / 08:07:09 / 8:07:09 AM")
+        ("%^b %^A %#a %05d 100%% é%n%t", "JAN FRIDAY FRI 00005 100% é\n\t")
+    ]
+    for (format, text) in expected { assert moment.format(format)? == text }
+    assert at("2024-01-05T00:00:00Z").format("[%.f][%f]")? == "[][0]"
+    assert Date.new(2027, 1, 3)?.format("%G %g %V")? == "2026 26 53"
+}
+
+test "a format that asks for too much names what's missing" {
+    let date = Date.new(2026, 10, 5)?
+    let messages: Vec<(str, str)> = [
+        ("%H", "the date can't be formatted with `%H`: `%H` needs a time of day")
+        ("%F %Z", "the date can't be formatted with `%F %Z`: `%Z` needs a timezone")
+        ("%é", "the date can't be formatted with `%é`: there's no `%é`")
+        ("%", "the date can't be formatted with `%`: it ends after `%`")
+    ]
+    for (format, message) in messages {
+        assert (try { date.format(format)? } catch { e => e.message }) == message
+    }
+}
+
+test "strptime reads what format writes" {
+    let moment = at("2026-10-05T19:30:09.5Z")
+    for format in ["%Y-%m-%dT%H:%M:%S%.f%z", "%A %B %e %Y %I:%M:%S.%f %p %:z", "%a, %d %b %Y %T%.f %z"] {
+        assert Timestamp.strptime(format, moment.format(format)?)? == moment
+    }
+    assert Date.strptime("%d/%m/%Y", "5/10/2026")? == Date.new(2026, 10, 5)?
+    assert Date.strptime("%D", "10/05/26")? == Date.new(2026, 10, 5)?
+    assert Date.strptime("%Y-%j", "2024-366")? == Date.new(2024, 12, 31)?
+    assert Time.strptime("%I:%M %p", "12:05 am")? == Time.new(0, 5, 0)?
+    assert DateTime.strptime("%d.%m.%y %H", "05.10.70 7")? == DateTime.parse("1970-10-05T07:00")?
+    assert Timestamp.strptime("%s", "-60")? == Timestamp.from_seconds(-60)
+}
+
+test "strptime refuses text that doesn't fit" {
+    let refused: Vec<(str, str)> = [
+        ("%d/%m/%Y", "31/02/2026")
+        ("%d/%m/%Y", "05/10/2026 ")
+        ("%Y-%m", "2026-10")
+        ("%a %F", "Tue 2026-10-05")
+        ("%Y-%j", "2023-366")
+        ("%Y-%j", "2023-0")
+        ("%K", "K")
+        ("%Y", "")
+    ]
+    for (format, text) in refused {
+        let message = try { "${Date.strptime(format, text)?}" } catch { e => e.message }
+        assert message == "`$text` doesn't match the format `$format`"
+    }
+    assert (try Timestamp.strptime("%F %T", "2026-10-05 10:00:00")).is_err()
+    assert (try Time.strptime("%I:%M", "10:00")).is_err()
+}

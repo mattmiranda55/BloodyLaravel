@@ -1,0 +1,248 @@
+/// Formats dates with strftime's `%` directives, as Jiff does.
+///
+/// | Directives | They print |
+/// |---|---|
+/// | `%Y` `%C` `%y` `%G` `%g` | the year, its century, its last two digits, and the same for the ISO week |
+/// | `%m` `%B` `%b` `%q` | the month as a number, a name and a short name, and the quarter |
+/// | `%d` `%e` `%j` | the day of the month, padded with a zero or a space, and of the year |
+/// | `%A` `%a` `%u` `%w` | the weekday as a name, a short name, 1 to 7 from Monday, and 0 to 6 from Sunday |
+/// | `%V` `%U` `%W` | the week in ISO's numbering, from the first Sunday, and from the first Monday |
+/// | `%H` `%k` `%I` `%l` `%M` `%S` | the hour of 24 and of 12, padded with a zero or a space, the minute and the second |
+/// | `%f` `%.f` `%3f` `%.3f` `%N` | the second's fraction, with a dot, and cut to a number of digits |
+/// | `%p` `%P` | `AM` or `PM`, and `am` or `pm` |
+/// | `%Z` `%z` `%:z` `%Q` `%s` | the timezone's abbreviation, `-0500`, `-05:00`, its IANA name, and Unix time |
+/// | `%F` `%D` `%T` `%R` `%r` `%c` `%x` `%X` | `%Y-%m-%d`, `%m/%d/%y`, `%H:%M:%S`, `%H:%M`, and others in Jiff's forms |
+///
+/// `-` after the `%` drops the padding, `_` pads with spaces, `0` with zeros, `^` prints capitals and `#`
+/// swaps them. A number after that sets the width.
+namespace laravel.time
+
+/// What a value has to print. A date has no time of day, and a civil value has no timezone.
+priv struct Parts {
+    date: std.time.Date
+    time: Option<std.time.TimeOfDay> = .None
+    zone: Option<ZoneParts> = .None
+}
+
+priv struct ZoneParts { offset: i32, abbreviation: str, name: str, seconds: i64 }
+
+/// Formats the instant in UTC. A 500 failure names a directive that doesn't exist.
+pub fn Timestamp.format(t: Timestamp, format: str) -> str fails { laravel.Error } {
+    t.in_zone(Zone.utc()).format(format)?
+}
+
+/// Formats the moment in its timezone: `format("%B %-d, %Y")` returns `October 5, 2026`.
+pub fn Zoned.format(z: Zoned, format: str) -> str fails { laravel.Error } {
+    let civil = z.datetime().civil
+    let info = z.zone.rules.offset_at(z.timestamp.seconds())
+    let zone = ZoneParts {
+        offset: info.offset_secs
+        abbreviation: info.abbrev.clone()
+        name: z.zone.name.clone()
+        seconds: z.timestamp.seconds()
+    }
+    formatted(Parts { date: civil.date, time: .Some(civil.time), zone: .Some(zone) }, format)?
+}
+
+/// Formats the date. A 500 failure names a directive that needs a time of day or a timezone.
+pub fn Date.format(d: Date, format: str) -> str fails { laravel.Error } { formatted(Parts { date: d.civil }, format)? }
+
+/// Formats the date and time. A 500 failure names a directive that needs a timezone.
+pub fn DateTime.format(d: DateTime, format: str) -> str fails { laravel.Error } {
+    formatted(Parts { date: d.civil.date, time: .Some(d.civil.time) }, format)?
+}
+
+priv fn formatted(parts: Parts, format: str) -> str fails { laravel.Error } {
+    let out = ""
+    push_format(mut out, parts, format) catch {
+        problem => fail laravel.Error.msg("the date can't be formatted with `$format`: ${problem.why}")
+    }
+    out
+}
+
+/// Why a format doesn't work.
+@derive(Eq, Show)
+priv struct BadFormat { why: str }
+
+/// The flags and width between `%` and a directive's letter.
+@derive(Copy)
+priv struct Style {
+    pad: Option<u8> = .None
+    upper: bool = false
+    swap: bool = false
+    width: Option<u64> = .None
+    colon: bool = false
+    dot: bool = false
+}
+
+priv fn push_format(mut out: str, parts: Parts, format: str) fails { BadFormat } {
+    let at: u64 = 0
+    while at < format.len() {
+        let next = format.find_from("%", at) ?? format.len()
+        out.push(format[at..next])
+        if next == format.len() { return }
+        at = next + 1
+        let style = read_style(format, mut at)
+        if at >= format.len() { fail BadFormat { why: "it ends after `%`" } }
+        let end = at + 1
+        while !format.is_char_boundary(end) { end += 1 }
+        let text = directive(parts, style, format.byte(at), format[at..end])?
+        out.push(if style.upper { ascii_upper(text) } else if style.swap { ascii_swap(text) } else { text })
+        at = end
+    }
+}
+
+priv fn read_style(format: str, mut at: u64) -> Style {
+    let style = Style {}
+    while at < format.len() {
+        match format.byte(at) {
+            '-' => style.pad = .Some(0)
+            '_' => style.pad = .Some(' ')
+            '0' => style.pad = .Some('0')
+            '^' => style.upper = true
+            '#' => style.swap = true
+            _ => break
+        }
+        at += 1
+    }
+    if take(format, mut at, ':') { style.colon = true }
+    if take(format, mut at, '.') { style.dot = true }
+    if read_number(format, mut at, 1, 2) is .Some(width) { style.width = .Some(width.to_u64()) }
+    style
+}
+
+/// The text of one directive. `name` is its letter, for messages.
+priv fn directive(parts: Parts, style: Style, code: u8, name: str) -> str fails { BadFormat } {
+    if style.dot && code != 'f' { fail unknown(name) }
+    if style.colon && code != 'z' { fail unknown(name) }
+    let date = parts.date
+    let day = std.time.weekday(date)
+    match code {
+        '%' => "%"
+        'n' => "\n"
+        't' => "\t"
+        'Y' => number(style, date.year.to_i64(), 4, '0')
+        'C' => number(style, std.i64.div_floor(date.year.to_i64(), 100), 2, '0')
+        'y' => number(style, std.i64.rem_floor(date.year.to_i64(), 100), 2, '0')
+        'm' => number(style, date.month.to_i64(), 2, '0')
+        'd' => number(style, date.day.to_i64(), 2, '0')
+        'e' => number(style, date.day.to_i64(), 2, ' ')
+        'j' => number(style, Date { civil: date }.day_of_year(), 3, '0')
+        'q' => number(style, (date.month.to_i64() + 2) / 3, 1, '0')
+        'B' => std.time.month_long(date.month)
+        'b' | 'h' => std.time.month_short(date.month)
+        'A' => std.time.weekday_long(day)
+        'a' => std.time.weekday_short(day)
+        'u' => number(style, days_after_monday(date) + 1, 1, '0')
+        'w' => number(style, (days_after_monday(date) + 1) % 7, 1, '0')
+        'G' => number(style, iso_week(date).0, 4, '0')
+        'g' => number(style, std.i64.rem_floor(iso_week(date).0, 100), 2, '0')
+        'V' => number(style, iso_week(date).1, 2, '0')
+        'U' => number(style, week_from(date, (days_after_monday(date) + 1) % 7), 2, '0')
+        'W' => number(style, week_from(date, days_after_monday(date)), 2, '0')
+        'F' => nested(parts, "%Y-%m-%d")?
+        'D' => nested(parts, "%m/%d/%y")?
+        'x' => nested(parts, "%Y M%m %-d")?
+        'T' | 'X' => nested(parts, "%H:%M:%S")?
+        'R' => nested(parts, "%H:%M")?
+        'r' => nested(parts, "%-I:%M:%S %p")?
+        'c' => nested(parts, "%Y M%m %-d, %a %H:%M:%S")?
+        'H' | 'k' | 'I' | 'l' | 'M' | 'S' | 'f' | 'N' | 'p' | 'P' => time_directive(parts, style, code, name)?
+        'Z' | 'z' | 'Q' | 's' => zone_directive(parts, style, code, name)?
+        _ => fail unknown(name)
+    }
+}
+
+priv fn unknown(name: str) -> BadFormat { BadFormat { why: "there's no `%$name`" } }
+
+priv fn nested(parts: Parts, format: str) -> str fails { BadFormat } {
+    let out = ""
+    push_format(mut out, parts, format)?
+    out
+}
+
+priv fn time_directive(parts: Parts, style: Style, code: u8, name: str) -> str fails { BadFormat } {
+    let .Some(time) = parts.time else { fail BadFormat { why: "`%$name` needs a time of day" } }
+    let hour = time.hour.to_i64()
+    let short_hour = (hour + 11) % 12 + 1
+    match code {
+        'H' => number(style, hour, 2, '0')
+        'k' => number(style, hour, 2, ' ')
+        'I' => number(style, short_hour, 2, '0')
+        'l' => number(style, short_hour, 2, ' ')
+        'M' => number(style, time.minute.to_i64(), 2, '0')
+        'S' => number(style, time.second.to_i64(), 2, '0')
+        'p' => if hour < 12 { "AM" } else { "PM" }
+        'P' => if hour < 12 { "am" } else { "pm" }
+        'N' => fraction(time.nano, Style { width: .Some(style.width ?? 9) })
+        _ => fraction(time.nano, style)
+    }
+}
+
+/// The digits of a second's fraction: as many as the width, or as many as it needs.
+priv fn fraction(nano: u32, style: Style) -> str {
+    let digits = padded(nano.to_u64(), 9)
+    let used = std.text.rskip_bytes(digits, 9, { b => b == '0' })
+    let length = match style.width {
+        .Some(width) => std.num.min(width, 9)
+        .None => if style.dot { used } else { std.num.max(used, 1) }
+    }
+    if length == 0 { return "" }
+    let dot = if style.dot { "." } else { "" }
+    "$dot${digits[0..length]}"
+}
+
+priv fn zone_directive(parts: Parts, style: Style, code: u8, name: str) -> str fails { BadFormat } {
+    match parts.zone {
+        .Some(zone) => match code {
+            'Z' => zone.abbreviation.clone()
+            'z' => offset_text(zone.offset, style.colon)
+            'Q' => zone.name.clone()
+            _ => "${zone.seconds}"
+        }
+        .None => fail BadFormat { why: "`%$name` needs a timezone" }
+    }
+}
+
+/// `value` at a directive's width, padded with `fill` unless the flags choose otherwise.
+priv fn number(style: Style, value: i64, width: u64, fill: u8) -> str {
+    let digits = "${value.unsigned_abs()}"
+    let pad = style.pad ?? fill
+    let sign = if value < 0 { "-" } else { "" }
+    let want = style.width ?? width
+    if pad == 0 || digits.len() >= want { return "$sign$digits" }
+    let padding = std.text.repeat(if pad == ' ' { " " } else { "0" }, want - digits.len())
+    "$sign$padding$digits"
+}
+
+/// Days since the week's Monday, from 0 to 6.
+priv fn days_after_monday(date: std.time.Date) -> i64 {
+    std.i64.rem_floor(std.time.days_from_civil(date) + 3, 7)
+}
+
+/// The week of the year that starts on the first Sunday or Monday, when `into_week` is the days
+/// since the last one.
+priv fn week_from(date: std.time.Date, into_week: i64) -> i64 {
+    (Date { civil: date }.day_of_year() + 6 - into_week) / 7
+}
+
+/// The year and week of ISO 8601, whose weeks belong to the year that has their Thursday.
+priv fn iso_week(date: std.time.Date) -> (i64, i64) {
+    let thursday = std.time.add_days(date, 3 - days_after_monday(date))
+    (thursday.year.to_i64(), (Date { civil: thursday }.day_of_year() - 1) / 7 + 1)
+}
+
+priv fn ascii_upper(text: str) -> str {
+    let out = ""
+    for c in text.chars() { std.text.push_scalar(mut out, if c >= 'a' && c <= 'z' { c - 32 } else { c }) }
+    out
+}
+
+/// Capitals for a name, and small letters for text that's all capitals, such as `PM`.
+priv fn ascii_swap(text: str) -> str {
+    let upper = ascii_upper(text)
+    if upper != text { return upper }
+    let out = ""
+    for c in text.chars() { std.text.push_scalar(mut out, if c >= 'A' && c <= 'Z' { c + 32 } else { c }) }
+    out
+}

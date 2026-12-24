@@ -1,0 +1,207 @@
+/// Parses dates written in a format of `%` directives, the opposite of `format`.
+///
+/// It reads `%Y`, `%y`, `%m`, `%B`, `%b`, `%h`, `%d`, `%e`, `%j`, `%A`, `%a`, `%H`, `%k`, `%I`, `%l`, `%M`, `%S`,
+/// `%f`, `%.f`, `%N`, `%p`, `%P`, `%z`, `%:z`, `%s`, `%F`, `%D`, `%T`, `%R` and `%%`. A space in the format matches any
+/// run of spaces, and numbers may leave out their leading zeros.
+namespace laravel.time
+
+/// What a text says, a field at a time.
+@derive(Copy)
+priv struct Fields {
+    year: Option<i64> = .None
+    month: Option<i64> = .None
+    day: Option<i64> = .None
+    day_of_year: Option<i64> = .None
+    weekday: Option<u64> = .None
+    hour: Option<i64> = .None
+    short_hour: Option<i64> = .None
+    afternoon: Option<bool> = .None
+    minute: i64 = 0
+    second: i64 = 0
+    nano: i64 = 0
+    offset: Option<i64> = .None
+    unix: Option<i64> = .None
+}
+
+/// The date that `text` writes in `format`: `Date.strptime("%d/%m/%Y", "05/10/2026")`.
+pub fn Date.strptime(format: str, text: str) -> Date fails { laravel.Error } {
+    match read_date_fields(format, text) {
+        .Some(civil) => Date { civil }
+        .None => fail unparsed(format, text)
+    }
+}
+
+/// The time of day that `text` writes in `format`.
+pub fn Time.strptime(format: str, text: str) -> Time fails { laravel.Error } {
+    match read_time_fields(format, text) {
+        .Some(civil) => Time { civil }
+        .None => fail unparsed(format, text)
+    }
+}
+
+/// The date and time that `text` writes in `format`. Without an hour in the format, it's midnight.
+pub fn DateTime.strptime(format: str, text: str) -> DateTime fails { laravel.Error } {
+    match read_civil_fields(format, text) {
+        .Some(civil) => DateTime { civil }
+        .None => fail unparsed(format, text)
+    }
+}
+
+/// The instant that `text` writes in `format`, which needs `%z` or `%s`.
+pub fn Timestamp.strptime(format: str, text: str) -> Timestamp fails { laravel.Error } {
+    match read_instant_fields(format, text) {
+        .Some(time) => time
+        .None => fail unparsed(format, text)
+    }
+}
+
+priv fn unparsed(format: str, text: str) -> laravel.Error {
+    laravel.Error.new(422, "`$text` doesn't match the format `$format`")
+}
+
+priv fn read_date_fields(format: str, text: str) -> Option<std.time.Date> { read_fields(format, text)?.date() }
+
+priv fn read_time_fields(format: str, text: str) -> Option<std.time.TimeOfDay> {
+    let fields = read_fields(format, text)?
+    if fields.hour is .None && fields.short_hour is .None { return .None }
+    fields.time()
+}
+
+priv fn read_civil_fields(format: str, text: str) -> Option<std.time.DateTime> {
+    let fields = read_fields(format, text)?
+    .Some(std.time.DateTime { date: fields.date()?, time: fields.time()? })
+}
+
+priv fn read_instant_fields(format: str, text: str) -> Option<Timestamp> {
+    let fields = read_fields(format, text)?
+    if fields.unix is .Some(seconds) { return .Some(Timestamp.from_seconds(seconds)) }
+    let civil = std.time.DateTime { date: fields.date()?, time: fields.time()? }
+    .Some(Timestamp.from_utc(civil).shift(-fields.offset? * SECOND))
+}
+
+priv fn Fields.date(f: Fields) -> Option<std.time.Date> {
+    let year = f.year?
+    let date = match f.day_of_year {
+        .Some(day) => {
+            let found = std.time.add_days_checked(date_of(year, 1, 1)?, day - 1)?
+            if day < 1 || found.year.to_i64() != year { return .None }
+            found
+        }
+        .None => date_of(year, f.month?, f.day?)?
+    }
+    if f.weekday is .Some(named) && days_after_monday(date).to_u64() != named { return .None }
+    .Some(date)
+}
+
+priv fn Fields.time(f: Fields) -> Option<std.time.TimeOfDay> {
+    let hour = match f.hour {
+        .Some(hour) => hour
+        .None => match f.short_hour {
+            .Some(short) => {
+                if short < 1 || short > 12 { return .None }
+                short % 12 + (if f.afternoon? { 12 } else { 0 })
+            }
+            .None => 0
+        }
+    }
+    time_of(hour, f.minute, f.second, f.nano)
+}
+
+priv fn read_fields(format: str, text: str) -> Option<Fields> {
+    let fields = Fields {}
+    let at: u64 = 0
+    match_format(format, text, mut at, mut fields)?
+    if at == text.len() { .Some(fields) } else { .None }
+}
+
+/// Moves `at` past what `format` describes. The fields it finds go into `fields`.
+priv fn match_format(format: str, text: str, mut at: u64, mut fields: Fields) -> Option<()> {
+    let i: u64 = 0
+    while i < format.len() {
+        let c = format.byte(i)
+        i += 1
+        if c == ' ' {
+            while take(text, mut at, ' ') {}
+            continue
+        }
+        if c != '%' {
+            if !take(text, mut at, c) { return .None }
+            continue
+        }
+        let style = read_style(format, mut i)
+        if i >= format.len() { return .None }
+        read_directive(format.byte(i), style, text, mut at, mut fields)?
+        i += 1
+    }
+    .Some(())
+}
+
+priv fn read_directive(code: u8, style: Style, text: str, mut at: u64, mut fields: Fields) -> Option<()> {
+    match code {
+        'Y' => {
+            let sign: i64 = if take(text, mut at, '-') { -1 } else { 1 }
+            fields.year = .Some(sign * read_number(text, mut at, 1, 4)?)
+        }
+        'y' => {
+            let year = read_number(text, mut at, 1, 2)?
+            fields.year = .Some(year + (if year < 69 { 2000 } else { 1900 }))
+        }
+        'm' => fields.month = .Some(read_number(text, mut at, 1, 2)?)
+        'd' | 'e' => {
+            while take(text, mut at, ' ') {}
+            fields.day = .Some(read_number(text, mut at, 1, 2)?)
+        }
+        'j' => fields.day_of_year = .Some(read_number(text, mut at, 1, 3)?)
+        'B' | 'b' | 'h' => fields.month = .Some(read_name(text, mut at, MONTHS, MONTH_NAMES, code == 'B')?.to_i64() + 1)
+        'A' | 'a' => fields.weekday = .Some(read_name(text, mut at, WEEKDAYS, WEEKDAY_NAMES, code == 'A')?)
+        'H' | 'k' => {
+            while take(text, mut at, ' ') {}
+            fields.hour = .Some(read_number(text, mut at, 1, 2)?)
+        }
+        'I' | 'l' => {
+            while take(text, mut at, ' ') {}
+            fields.short_hour = .Some(read_number(text, mut at, 1, 2)?)
+        }
+        'M' => fields.minute = read_number(text, mut at, 1, 2)?
+        'S' => fields.second = read_number(text, mut at, 1, 2)?
+        'f' | 'N' => if !style.dot || take(text, mut at, '.') { fields.nano = read_fraction(text, mut at)? }
+        'p' | 'P' => {
+            let afternoon = take(text, mut at, 'P') || take(text, mut at, 'p')
+            if !afternoon && !take(text, mut at, 'A') && !take(text, mut at, 'a') { return .None }
+            if !take(text, mut at, 'M') && !take(text, mut at, 'm') { return .None }
+            fields.afternoon = .Some(afternoon)
+        }
+        'z' => fields.offset = .Some(read_offset(text, mut at)?)
+        's' => {
+            let sign: i64 = if take(text, mut at, '-') { -1 } else { 1 }
+            fields.unix = .Some(sign * read_number(text, mut at, 1, 12)?)
+        }
+        'F' => match_format("%Y-%m-%d", text, mut at, mut fields)?
+        'D' => match_format("%m/%d/%y", text, mut at, mut fields)?
+        'T' => match_format("%H:%M:%S", text, mut at, mut fields)?
+        'R' => match_format("%H:%M", text, mut at, mut fields)?
+        '%' => if !take(text, mut at, '%') { return .None }
+        _ => return .None
+    }
+    .Some(())
+}
+
+priv const WEEKDAYS: [str; 7] = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"]
+priv const WEEKDAY_NAMES: [str; 7] = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"]
+priv const MONTH_NAMES: [str; 12] = [
+    "January", "February", "March", "April", "May", "June",
+    "July", "August", "September", "October", "November", "December",
+]
+
+/// The position of the name at `at`, in any case. `whole` asks for the long names.
+priv fn read_name(text: str, mut at: u64, short: [str], long: [str], whole: bool) -> Option<u64> {
+    let names = if whole { long } else { short }
+    for i in 0..names.len() {
+        let end = at + names[i].len()
+        if end <= text.len() && text.is_char_boundary(end) && std.text.eq_fold(text[at..end], names[i]) {
+            at = end
+            return .Some(i)
+        }
+    }
+    .None
+}
