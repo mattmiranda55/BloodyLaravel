@@ -1,0 +1,175 @@
+/// Everyday date checks, differences and relative times.
+///
+/// Comparisons with the present read [[laravel.now]], so a test can choose the time. Calendar
+/// checks use a [[Zoned]]'s own timezone, and UTC for a [[Timestamp]] and a [[Date]].
+namespace laravel.time
+
+/// Today's date in UTC, on the application's clock.
+pub fn today() -> Date needs { std.sys.Clock } { laravel.now().date() }
+
+/// Whether the instant is before now.
+pub fn Timestamp.is_past(t: Timestamp) -> bool needs { std.sys.Clock } { t < laravel.now() }
+/// Whether the instant is after now.
+pub fn Timestamp.is_future(t: Timestamp) -> bool needs { std.sys.Clock } { t > laravel.now() }
+/// Whether the instant falls on today's date.
+pub fn Timestamp.is_today(t: Timestamp) -> bool needs { std.sys.Clock } { t.date().is_today() }
+/// Whether the instant falls on tomorrow's date.
+pub fn Timestamp.is_tomorrow(t: Timestamp) -> bool needs { std.sys.Clock } { t.date().is_tomorrow() }
+/// Whether the instant falls on yesterday's date.
+pub fn Timestamp.is_yesterday(t: Timestamp) -> bool needs { std.sys.Clock } { t.date().is_yesterday() }
+/// Whether the instant falls on a Saturday or a Sunday.
+pub fn Timestamp.is_weekend(t: Timestamp) -> bool { t.date().is_weekend() }
+/// Whether the instant falls on a day from Monday to Friday.
+pub fn Timestamp.is_weekday(t: Timestamp) -> bool { !t.is_weekend() }
+/// Whether both instants fall on the same date.
+pub fn Timestamp.is_same_day(t: Timestamp, other: Timestamp) -> bool { t.date() == other.date() }
+/// Whether the instant is between `start` and `end`, including both.
+pub fn Timestamp.is_between(t: Timestamp, start: Timestamp, end: Timestamp) -> bool { start <= t && t <= end }
+
+/// Whether the moment is before now.
+pub fn Zoned.is_past(z: Zoned) -> bool needs { std.sys.Clock } { z.timestamp.is_past() }
+/// Whether the moment is after now.
+pub fn Zoned.is_future(z: Zoned) -> bool needs { std.sys.Clock } { z.timestamp.is_future() }
+/// Whether the moment falls on today's date in its timezone.
+pub fn Zoned.is_today(z: Zoned) -> bool needs { std.sys.Clock } { z.days_from_today() == 0 }
+/// Whether the moment falls on tomorrow's date in its timezone.
+pub fn Zoned.is_tomorrow(z: Zoned) -> bool needs { std.sys.Clock } { z.days_from_today() == 1 }
+/// Whether the moment falls on yesterday's date in its timezone.
+pub fn Zoned.is_yesterday(z: Zoned) -> bool needs { std.sys.Clock } { z.days_from_today() == -1 }
+/// Whether the moment falls on a Saturday or a Sunday.
+pub fn Zoned.is_weekend(z: Zoned) -> bool { z.date().is_weekend() }
+/// Whether the moment falls on a day from Monday to Friday.
+pub fn Zoned.is_weekday(z: Zoned) -> bool { !z.is_weekend() }
+/// Whether both moments fall on the same date in this one's timezone.
+pub fn Zoned.is_same_day(z: Zoned, other: Zoned) -> bool { z.date() == other.with_zone(z.zone.clone()).date() }
+/// Whether the moment is between `start` and `end`, including both.
+pub fn Zoned.is_between(z: Zoned, start: Zoned, end: Zoned) -> bool {
+    z.timestamp.is_between(start.timestamp, end.timestamp)
+}
+
+priv fn Zoned.days_from_today(z: Zoned) -> i64 needs { std.sys.Clock } {
+    local_now(z).date().diff_in_days(z.date())
+}
+
+/// Whether the date is over.
+pub fn Date.is_past(d: Date) -> bool needs { std.sys.Clock } { d < today() }
+/// Whether the date hasn't started.
+pub fn Date.is_future(d: Date) -> bool needs { std.sys.Clock } { d > today() }
+/// Whether the date is today's.
+pub fn Date.is_today(d: Date) -> bool needs { std.sys.Clock } { d == today() }
+/// Whether the date is tomorrow's.
+pub fn Date.is_tomorrow(d: Date) -> bool needs { std.sys.Clock } { today().diff_in_days(d) == 1 }
+/// Whether the date is yesterday's.
+pub fn Date.is_yesterday(d: Date) -> bool needs { std.sys.Clock } { today().diff_in_days(d) == -1 }
+/// Whether the date is a Saturday or a Sunday.
+pub fn Date.is_weekend(d: Date) -> bool { d.weekday() is .Sat | .Sun }
+/// Whether the date is from Monday to Friday.
+pub fn Date.is_weekday(d: Date) -> bool { !d.is_weekend() }
+/// Whether the date is between `start` and `end`, including both.
+pub fn Date.is_between(d: Date, start: Date, end: Date) -> bool { start <= d && d <= end }
+
+/// The date a span later, held in the years -9999 to 9999. Exact time counts in whole days.
+pub fn Date.plus(d: Date, span: Span) -> Date {
+    match date_plus(d.civil, span.days(span.micros / DAY)) {
+        .Some(civil) => Date { civil }
+        .None => if span.calendar_months < 0 || span.calendar_days < 0 || span.micros < 0 { MIN.date() } else { MAX.date() }
+    }
+}
+
+/// The date a span earlier, held in the years -9999 to 9999.
+pub fn Date.minus(d: Date, span: Span) -> Date { d.plus(span.negate()) }
+
+/// Days from this date to `other`, negative when `other` is earlier.
+pub fn Date.diff_in_days(d: Date, other: Date) -> i64 { other.epoch_days() - d.epoch_days() }
+
+/// Whole days from this instant to `other`, negative when `other` is earlier.
+pub fn Timestamp.diff_in_days(t: Timestamp, other: Timestamp) -> i64 { t.micros_until(other) / DAY }
+/// Whole hours from this instant to `other`, negative when `other` is earlier.
+pub fn Timestamp.diff_in_hours(t: Timestamp, other: Timestamp) -> i64 { t.diff_in_seconds(other) / 3600 }
+/// Whole minutes from this instant to `other`, negative when `other` is earlier.
+pub fn Timestamp.diff_in_minutes(t: Timestamp, other: Timestamp) -> i64 { t.diff_in_seconds(other) / 60 }
+/// Whole seconds from this instant to `other`, negative when `other` is earlier.
+pub fn Timestamp.diff_in_seconds(t: Timestamp, other: Timestamp) -> i64 { t.micros_until(other) / SECOND }
+
+/// Whole days from this moment to `other`, negative when `other` is earlier. Days follow this
+/// timezone's calendar, so a 23-hour day still counts as one.
+pub fn Zoned.diff_in_days(z: Zoned, other: Zoned) -> i64 {
+    let count = z.date().diff_in_days(other.with_zone(z.zone.clone()).date())
+    let reached = z.plus(days(count)).timestamp
+    if count > 0 && reached > other.timestamp { return count - 1 }
+    if count < 0 && reached < other.timestamp { return count + 1 }
+    count
+}
+/// Whole hours from this moment to `other`, negative when `other` is earlier.
+pub fn Zoned.diff_in_hours(z: Zoned, other: Zoned) -> i64 { z.timestamp.diff_in_hours(other.timestamp) }
+/// Whole minutes from this moment to `other`, negative when `other` is earlier.
+pub fn Zoned.diff_in_minutes(z: Zoned, other: Zoned) -> i64 { z.timestamp.diff_in_minutes(other.timestamp) }
+/// Whole seconds from this moment to `other`, negative when `other` is earlier.
+pub fn Zoned.diff_in_seconds(z: Zoned, other: Zoned) -> i64 { z.timestamp.diff_in_seconds(other.timestamp) }
+
+/// How long ago the instant was, or how long until it comes: `3 minutes ago`, `in 2 hours` or
+/// `just now`.
+pub fn Timestamp.for_humans(t: Timestamp) -> str needs { std.sys.Clock } { t.in_zone(Zone.utc()).for_humans() }
+
+/// [[Timestamp.for_humans]] with a short unit, such as `4m ago` or `in 2h`.
+pub fn Timestamp.compact_for_humans(t: Timestamp) -> str needs { std.sys.Clock } {
+    t.in_zone(Zone.utc()).compact_for_humans()
+}
+
+/// How long ago the moment was, or how long until it comes: `3 minutes ago`, `in 2 hours` or
+/// `just now`.
+pub fn Zoned.for_humans(z: Zoned) -> str needs { std.sys.Clock } { relative(z, local_now(z), .Long) }
+
+/// [[Zoned.for_humans]] with a short unit, such as `4m ago` or `in 2h`.
+pub fn Zoned.compact_for_humans(z: Zoned) -> str needs { std.sys.Clock } { relative(z, local_now(z), .Short) }
+
+/// How far the date is from today: `today`, `2 days ago` or `in 1 week`.
+pub fn Date.for_humans(d: Date) -> str needs { std.sys.Clock } { relative_date(d, .Long) }
+
+/// [[Date.for_humans]] with a short unit, such as `1mo ago`. Today is still `today`.
+pub fn Date.compact_for_humans(d: Date) -> str needs { std.sys.Clock } { relative_date(d, .Short) }
+
+@derive(Copy)
+priv enum Units { Long, Short }
+
+priv fn local_now(z: Zoned) -> Zoned needs { std.sys.Clock } { laravel.now().in_zone(z.zone.clone()) }
+
+priv fn relative_date(date: Date, units: Units) -> str needs { std.sys.Clock } {
+    let now = today()
+    if date == now { return "today" }
+    relative(midnight(date), midnight(now), units)
+}
+
+priv fn midnight(date: Date) -> Zoned { date.at(MIDNIGHT).in_utc().in_zone(Zone.utc()) }
+
+/// The largest whole unit between two moments, in words.
+priv fn relative(then: Zoned, now: Zoned, units: Units) -> str {
+    let future = then.timestamp > now.timestamp
+    let (count, long, short) = if future { largest_unit(now, then) } else { largest_unit(then, now) }
+    if count == 0 { return "just now" }
+    let amount = match units {
+        .Short => "$count$short"
+        .Long => if count == 1 { "1 $long" } else { "$count ${long}s" }
+    }
+    if future { "in $amount" } else { "$amount ago" }
+}
+
+priv fn largest_unit(from: Zoned, to: Zoned) -> (i64, str, str) {
+    let months = whole_months(from.datetime(), to.datetime())
+    if months >= 12 { return (months / 12, "year", "y") }
+    if months > 0 { return (months, "month", "mo") }
+    let days = from.diff_in_days(to)
+    if days >= 7 { return (days / 7, "week", "w") }
+    if days > 0 { return (days, "day", "d") }
+    let seconds = from.diff_in_seconds(to)
+    if seconds >= 3600 { return (seconds / 3600, "hour", "h") }
+    if seconds >= 60 { return (seconds / 60, "minute", "m") }
+    (seconds, "second", "s")
+}
+
+/// Calendar months from one date and time to a later one.
+priv fn whole_months(from: DateTime, to: DateTime) -> i64 {
+    let (a, b) = (from.date(), to.date())
+    let months = (b.year() - a.year()) * 12 + b.month() - a.month()
+    if (b.day(), to.time()) < (a.day(), from.time()) { months - 1 } else { months }
+}

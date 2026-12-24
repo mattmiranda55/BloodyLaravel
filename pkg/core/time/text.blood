@@ -123,6 +123,7 @@ priv fn read_date(text: str, mut at: u64) -> Option<std.time.Date> {
 
 /// The date, when the calendar has it.
 priv fn date_of(year: i64, month: i64, day: i64) -> Option<std.time.Date> {
+    if month > 12 || day > 31 || std.num.min(month, day) < 1 || year < -9999 || year > 9999 { return .None }
     let m = std.time.Month.check(month.to_u8())?
     let d = std.time.Day.check(day.to_u8())?
     (try std.time.date(year.to_i32(), m, d)).ok()

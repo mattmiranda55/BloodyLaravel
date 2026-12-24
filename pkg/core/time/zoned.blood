@@ -1,0 +1,185 @@
+/// An instant paired with a timezone, for calendar work and formatting in a user's local time.
+namespace laravel.time
+
+/// A timezone with its IANA name.
+pub struct Zone {
+    pub name: str
+    priv rules: time.TimeZone
+}
+
+/// UTC.
+pub fn Zone.utc() -> Zone { Zone { name: "UTC", rules: time.TimeZone.utc() } }
+
+/// The timezone with a fixed number of seconds east of UTC, named like `-05:00`.
+pub fn Zone.fixed(seconds: i32) -> Zone {
+    let name = offset_text(seconds, true)
+    Zone { rules: time.TimeZone.fixed(seconds, name), name }
+}
+
+/// The timezone with an IANA name, such as `America/Chicago`, from the system's time zone database.
+///
+/// `UTC` never reads a file, so it works on a server without one.
+pub fn Zone.named(name: str) -> Zone needs { std.sys.Fs } fails { laravel.Error } {
+    if name == "UTC" { return Zone.utc() }
+    if !time.is_valid_zone_name(name) { fail unknown_zone(name) }
+    // Many databases link one name to another, which `time.load_system` refuses to follow.
+    let bytes = std.sys.Fs.read(std.path.join(time.DEFAULT_ZONEINFO_DIR, name)) catch {
+        std.sys.IoError { .. } => fail unknown_zone(name)
+    }
+    Zone.from_tzif(name, bytes)?
+}
+
+/// The timezone `name` whose rules are in `bytes`, the contents of a TZif file.
+pub fn Zone.from_tzif(name: str, bytes: [u8]) -> Zone fails { laravel.Error } {
+    let rules = time.TimeZone.parse(bytes) catch { time.TzError { .. } => fail unknown_zone(name) }
+    Zone { name: name.clone(), rules }
+}
+
+priv fn unknown_zone(name: str) -> laravel.Error {
+    laravel.Error.new(422, "failed to find time zone `$name` in the time zone database")
+}
+
+/// The instant when clocks in the timezone show `when`.
+///
+/// When clocks skip that time, it's as much later as they skip. When they show it twice, it's the
+/// first of the two.
+pub fn Zone.instant(z: Zone, when: DateTime) -> Timestamp {
+    let local = when.in_utc()
+    let offset = match z.rules.resolve_local(local.seconds()) {
+        .Unique(info) => info.offset_secs
+        .Ambiguous { earlier, .. } => earlier.offset_secs
+        .Gap { before, .. } => before.offset_secs
+    }
+    local.shift(-offset.to_i64() * SECOND)
+}
+
+/// A moment paired with a timezone. It prints as `2026-10-05T14:30:00-05:00[America/Chicago]`.
+///
+/// Its checks and calendar arithmetic follow the timezone, so a day added across a daylight saving
+/// change keeps the time of day.
+pub struct Zoned {
+    pub timestamp: Timestamp
+    pub zone: Zone
+}
+
+/// The instant in `zone`.
+pub fn Timestamp.in_zone(t: Timestamp, move zone: Zone) -> Zoned { Zoned { timestamp: t, zone } }
+
+/// The instant in the timezone with an IANA name, such as `America/Chicago`.
+pub fn Timestamp.in_tz(t: Timestamp, name: str) -> Zoned needs { std.sys.Fs } fails { laravel.Error } {
+    t.in_zone(Zone.named(name)?)
+}
+
+/// This date and time on clocks in the timezone with an IANA name. See [[Zone.instant]].
+pub fn DateTime.in_tz(d: DateTime, name: str) -> Zoned needs { std.sys.Fs } fails { laravel.Error } {
+    let zone = Zone.named(name)?
+    Zoned { timestamp: zone.instant(d), zone }
+}
+
+/// The same moment in another timezone.
+pub fn Zoned.with_zone(z: Zoned, move zone: Zone) -> Zoned { Zoned { timestamp: z.timestamp, zone } }
+
+/// Seconds east of UTC at the moment.
+pub fn Zoned.offset(z: Zoned) -> i32 { z.zone.rules.offset_at(z.timestamp.seconds()).offset_secs }
+
+/// The date and time that clocks in the timezone show.
+pub fn Zoned.datetime(z: Zoned) -> DateTime {
+    DateTime { civil: z.timestamp.shift(z.offset().to_i64() * SECOND).utc() }
+}
+
+/// The date in the timezone.
+pub fn Zoned.date(z: Zoned) -> Date { z.datetime().date() }
+
+/// The time of day in the timezone.
+pub fn Zoned.time(z: Zoned) -> Time { z.datetime().time() }
+
+/// The moment a span later. Months and days follow the timezone's calendar.
+pub fn Zoned.plus(z: Zoned, span: Span) -> Zoned {
+    let start = z.timestamp
+    if span.calendar_months != 0 || span.calendar_days != 0 {
+        let here = z.datetime()
+        start = match date_plus(here.date().civil, span) {
+            .Some(civil) => z.zone.instant(Date { civil }.at(here.time()))
+            .None => z.timestamp.plus(span)
+        }
+    }
+    Zoned { timestamp: start.shift(span.micros), zone: z.zone.clone() }
+}
+
+/// The moment a span earlier.
+pub fn Zoned.minus(z: Zoned, span: Span) -> Zoned { z.plus(span.negate()) }
+
+/// Midnight on the moment's date, or the day's first moment when clocks skip midnight.
+pub fn Zoned.start_of_day(z: Zoned) -> Zoned { z.on(z.date().at(MIDNIGHT)) }
+
+/// The last microsecond of the moment's date.
+pub fn Zoned.end_of_day(z: Zoned) -> Zoned {
+    Zoned { timestamp: z.start_of_day().plus(days(1)).timestamp.shift(-1), zone: z.zone.clone() }
+}
+
+/// The same time of day on the first day of the month.
+pub fn Zoned.first_of_month(z: Zoned) -> Zoned { z.on(z.date().first_of_month().at(z.time())) }
+
+/// The same time of day on the last day of the month.
+pub fn Zoned.last_of_month(z: Zoned) -> Zoned { z.on(z.date().last_of_month().at(z.time())) }
+
+/// The moment when clocks in this timezone show `when`.
+priv fn Zoned.on(z: Zoned, when: DateTime) -> Zoned { Zoned { timestamp: z.zone.instant(when), zone: z.zone.clone() } }
+
+/// Midnight UTC on the instant's date.
+pub fn Timestamp.start_of_day(t: Timestamp) -> Timestamp { Timestamp { micros: std.i64.div_floor(t.micros, DAY) * DAY } }
+
+/// The last microsecond of the instant's date in UTC.
+pub fn Timestamp.end_of_day(t: Timestamp) -> Timestamp { t.start_of_day().shift(DAY - 1) }
+
+/// The same time of day on the first day of the month, in UTC.
+pub fn Timestamp.first_of_month(t: Timestamp) -> Timestamp { t.datetime().first_of_month().in_utc() }
+
+/// The same time of day on the last day of the month, in UTC.
+pub fn Timestamp.last_of_month(t: Timestamp) -> Timestamp { t.datetime().last_of_month().in_utc() }
+
+priv fn DateTime.first_of_month(d: DateTime) -> DateTime { d.date().first_of_month().at(d.time()) }
+priv fn DateTime.last_of_month(d: DateTime) -> DateTime { d.date().last_of_month().at(d.time()) }
+
+/// The nearest multiple of an exact span such as `minutes(5)`, counting from midnight UTC. A time
+/// halfway rounds up.
+pub fn Timestamp.round(t: Timestamp, every: Span) -> Timestamp {
+    if every.micros <= 0 { return t }
+    let day = t.start_of_day()
+    let into = day.micros_until(t)
+    let step = std.num.min(every.micros, DAY)
+    day.shift((into + step / 2) / step * step)
+}
+
+/// The date and time of day in UTC.
+pub fn Timestamp.datetime(t: Timestamp) -> DateTime { DateTime { civil: t.utc() } }
+
+/// The date in UTC.
+pub fn Timestamp.date(t: Timestamp) -> Date { t.datetime().date() }
+
+/// The time of day in UTC.
+pub fn Timestamp.time(t: Timestamp) -> Time { t.datetime().time() }
+
+/// `-05:00` or `-0500`, with seconds when the offset has them.
+priv fn offset_text(seconds: i32, colon: bool) -> str {
+    let size = seconds.to_i64().unsigned_abs()
+    let gap = if colon { ":" } else { "" }
+    let out = if seconds < 0 { "-" } else { "+" }
+    out.push(padded(size / 3600, 2))
+    out.push(gap)
+    out.push(padded(size / 60 % 60, 2))
+    if size % 60 != 0 {
+        out.push(gap)
+        out.push(padded(size % 60, 2))
+    }
+    out
+}
+
+impl Show for Zoned {
+    fn show(z: Zoned, mut out: str) { out.push("${z.datetime()}${offset_text(z.offset(), true)}[${z.zone.name}]") }
+}
+
+/// Two values are equal when they're the same instant, whatever their timezones.
+impl Eq for Zoned {
+    fn eq(a: Zoned, b: Zoned) -> bool { a.timestamp == b.timestamp }
+}

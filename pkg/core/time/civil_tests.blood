@@ -1,0 +1,53 @@
+namespace laravel.time
+
+test "a date needs a day the calendar has" {
+    assert "${Date.new(2026, 10, 5)?}" == "2026-10-05"
+    assert "${Date.new(2024, 2, 29)?.at(Time.new(14, 30, 0)?)}" == "2024-02-29T14:30:00"
+    let absent: Vec<(i64, i64, i64)> = [(2026, 2, 29), (2026, 13, 1), (2026, 0, 1), (2026, 1, 257), (10000, 1, 1)]
+    for (y, m, d) in absent { assert (try Date.new(y, m, d)).is_err() }
+    assert (try Time.new(24, 0, 0)).is_err()
+    assert (try Time.new(-1, 0, 0)).is_err()
+}
+
+test "dates and times parse whole texts only" {
+    assert Date.parse("2026-10-05")? == Date.new(2026, 10, 5)?
+    assert Time.parse("14:30")? == Time.new(14, 30, 0)?
+    assert "${Time.parse("14:30:00.250")?}" == "14:30:00.25"
+    assert DateTime.parse("2026-10-05 14:30")?.in_utc() == Timestamp.parse("2026-10-05T14:30:00Z")?
+    for text in ["2026-10-05T00:00", "2026/10/05", "", "2026-10"] {
+        let message = try { "${Date.parse(text)?}" } catch { e => e.message }
+        assert message == "invalid date: $text"
+    }
+}
+
+test "a date knows its week, year and month" {
+    let date = Date.new(2024, 2, 10)?
+    assert date.weekday() is .Sat
+    assert date.day_of_year() == 41
+    assert date.first_of_month() == Date.new(2024, 2, 1)?
+    assert date.last_of_month() == Date.new(2024, 2, 29)?
+}
+
+@derive(Copy, std.Json, Eq, Show)
+priv struct Meeting { on: Date, from: Time, ends: DateTime }
+
+test "civil values are JSON strings" {
+    let meeting = Meeting { on: Date.new(2026, 10, 5)?, from: Time.new(9, 0, 0)?, ends: DateTime.parse("2026-10-05T10:00")? }
+    let json = std.json.encode(meeting)
+    assert json == r#"{"on":"2026-10-05","from":"09:00:00","ends":"2026-10-05T10:00:00"}"#
+    assert std.json.decode<Meeting>(json)? == meeting
+    assert (try std.json.decode<Date>(r#""tomorrow""#)).is_err()
+}
+
+test "civil values fill SQL columns" {
+    let ends = DateTime.parse("1999-12-31T23:17:41.5")?
+    assert ends.to_sql() == "1999-12-31 23:17:41.500"
+    assert ends.to_sql(0) == "1999-12-31 23:17:41"
+    assert sql.FromVal.from_val<DateTime>(sql.ToVal.to_val(ends)?)? == ends
+    assert sql.FromVal.from_val<Date>(.Text("2024-02-29"))? == Date.new(2024, 2, 29)?
+    let days: Vec<u8> = b"\x00\x00\x00\x1F"
+    assert sql.FromVal.from_val<Date>(.Ext { dialect: .Postgres, tag: 1082, binary: true, bytes: days })? == Date.new(2000, 2, 1)?
+    let noon: Vec<u8> = b"\x00\x00\x00\x0A\x0E\xEB\xB0\x00"
+    assert sql.FromVal.from_val<Time>(.Ext { dialect: .Postgres, tag: 1083, binary: true, bytes: noon })? == Time.new(12, 0, 0)?
+    assert (try sql.FromVal.from_val<Date>(.Int(5))).is_err()
+}

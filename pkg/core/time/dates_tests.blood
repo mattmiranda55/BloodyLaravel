@@ -1,0 +1,155 @@
+namespace laravel.time
+
+/// A TZif file with only a rule, as RFC 8536 lays it out: an empty version 1 part, one time type
+/// and the rule after it.
+pub fn tzif(rule: str) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    for _ in 0..2 {
+        out.push_str("TZif2")
+        for _ in 0..15 { out.push_byte(0) }
+        for count in [0u32, 0, 0, 0, 1, 1] { out.push_u32_be(count) }
+        for _ in 0..7 { out.push_byte(0) }
+    }
+    out.push_str("\n$rule\n")
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn chicago(text: str) -> Zoned fails { laravel.Error } {
+    at(text).in_zone(Zone.from_tzif("America/Chicago", tzif("CST6CDT,M3.2.0,M11.1.0"))?)
+}
+
+test "calendar checks use a zoned value's timezone and UTC for timestamps" {
+    provide { std.sys.Clock.Fixed, Travel.Clock } {
+        travel_to(at("2026-10-05T03:00:00Z"))
+        let evening = at("2026-10-04T23:00:00Z")
+        assert evening.is_yesterday() && !evening.is_today()
+        assert chicago("2026-10-04T23:00:00Z")?.is_today()
+
+        assert at("2026-10-06T00:00:00Z").is_tomorrow()
+        assert chicago("2026-10-06T04:59:59Z")?.is_tomorrow()
+        assert !chicago("2026-10-06T05:00:00Z")?.is_tomorrow()
+
+        assert at("2026-10-05T02:59:59Z").is_past() && !at("2026-10-05T02:59:59Z").is_future()
+        assert at("2026-10-05T03:00:01Z").is_future()
+        assert !at("2026-10-05T03:00:00Z").is_past() && !at("2026-10-05T03:00:00Z").is_future()
+
+        assert chicago("2026-10-05T03:00:00Z")?.is_weekend()
+        assert at("2026-10-05T03:00:00Z").is_weekday()
+
+        assert today() == Date.new(2026, 10, 5)?
+        assert today().is_today() && !today().is_past() && !today().is_future()
+        assert Date.new(2026, 10, 4)?.is_past() && Date.new(2026, 10, 4)?.is_yesterday()
+        assert Date.new(2026, 10, 6)?.is_future() && Date.new(2026, 10, 6)?.is_tomorrow()
+    }
+}
+
+test "same days and ranges compare the moment" {
+    let late = chicago("2026-10-05T04:00:00Z")?
+    assert late.is_same_day(chicago("2026-10-04T06:00:00Z")?)
+    assert !at("2026-10-05T04:00:00Z").is_same_day(at("2026-10-04T06:00:00Z"))
+    let (start, end) = (at("2026-10-01T00:00:00Z"), at("2026-10-31T00:00:00Z"))
+    assert start.is_between(start, end) && end.is_between(start, end)
+    assert !at("2026-10-31T00:00:01Z").is_between(start, end)
+    assert Date.new(2026, 10, 31)?.is_between(Date.new(2026, 10, 1)?, Date.new(2026, 10, 31)?)
+}
+
+test "a day across a daylight saving change keeps the time of day" {
+    let noon = chicago("2026-10-31T17:00:00Z")?
+    assert "$noon" == "2026-10-31T12:00:00-05:00[America/Chicago]"
+    let next = noon.plus(days(1))
+    assert "$next" == "2026-11-01T12:00:00-06:00[America/Chicago]"
+    assert noon.diff_in_days(next) == 1
+    assert next.diff_in_days(noon) == -1
+    assert noon.diff_in_hours(next) == 25
+    assert next.minus(days(1)) == noon
+    assert Date.new(2026, 1, 31)?.plus(months(1)) == Date.new(2026, 2, 28)?
+}
+
+test "local times that clocks skip or repeat resolve like Jiff" {
+    let zone = chicago("2026-01-01T00:00:00Z")?.zone
+    assert zone.instant(DateTime.parse("2026-03-08T02:30:00")?) == at("2026-03-08T08:30:00Z")
+    assert zone.instant(DateTime.parse("2026-11-01T01:30:00")?) == at("2026-11-01T06:30:00Z")
+}
+
+test "differences are whole units and negative backwards" {
+    let start = at("2026-10-05T12:00:00Z")
+    let later = at("2026-10-07T11:59:30Z")
+    assert start.diff_in_days(later) == 1
+    assert start.diff_in_hours(later) == 47
+    assert start.diff_in_minutes(later) == 47 * 60 + 59
+    assert later.diff_in_seconds(start) == -(48 * 3600 - 30)
+    assert later.diff_in_days(start) == -1
+    assert chicago("2026-10-05T12:00:00Z")?.diff_in_minutes(later.in_zone(Zone.fixed(32400))) == 47 * 60 + 59
+    assert Date.new(2026, 10, 7)?.diff_in_days(Date.new(2026, 10, 5)?) == -2
+}
+
+test "days and months start and end in the timezone" {
+    let moment = chicago("2026-10-05T03:00:00Z")?
+    assert moment.start_of_day().timestamp == at("2026-10-04T05:00:00Z")
+    assert moment.end_of_day().timestamp == at("2026-10-05T04:59:59.999999Z")
+    assert moment.first_of_month().timestamp == at("2026-10-02T03:00:00Z")
+    assert chicago("2026-11-01T12:00:00Z")?.end_of_day().timestamp == at("2026-11-02T05:59:59.999999Z")
+    assert at("2024-02-10T08:00:00Z").last_of_month() == at("2024-02-29T08:00:00Z")
+    assert at("2024-02-10T08:07:30Z").round(minutes(15)) == at("2024-02-10T08:15:00Z")
+    assert at("2024-02-10T23:59:30Z").round(minutes(1)) == at("2024-02-11T00:00:00Z")
+}
+
+test "relative times use the largest whole unit" {
+    provide { std.sys.Clock.Fixed, Travel.Clock } {
+        travel_to(at("2026-10-05T12:00:00Z"))
+        let expected: Vec<(str, str, str)> = [
+            ("2026-10-05T12:00:00Z", "just now", "just now")
+            ("2026-10-05T11:59:59Z", "1 second ago", "1s ago")
+            ("2026-10-05T11:55:30Z", "4 minutes ago", "4m ago")
+            ("2026-10-05T10:00:00Z", "2 hours ago", "2h ago")
+            ("2026-10-04T12:00:00Z", "1 day ago", "1d ago")
+            ("2026-09-21T12:00:00Z", "2 weeks ago", "2w ago")
+            ("2026-08-05T12:00:00Z", "2 months ago", "2mo ago")
+            ("2024-10-05T12:00:00Z", "2 years ago", "2y ago")
+            ("2026-10-05T14:45:00Z", "in 2 hours", "in 2h")
+            ("2026-10-12T12:00:00Z", "in 1 week", "in 1w")
+            ("2026-10-05T12:00:00.5Z", "just now", "just now")
+        ]
+        for (time, long, short) in expected {
+            assert at(time).for_humans() == long
+            assert at(time).compact_for_humans() == short
+        }
+        assert today().for_humans() == "today" && today().compact_for_humans() == "today"
+        assert today().minus(days(1)).for_humans() == "1 day ago"
+        assert today().plus(days(15)).for_humans() == "in 2 weeks"
+        assert today().minus(months(1)).compact_for_humans() == "1mo ago"
+    }
+}
+
+test "zones load by name and fail by name" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/usr/share/zoneinfo/America")?
+        std.sys.Fs.write("/usr/share/zoneinfo/America/Chicago", tzif("CST6CDT,M3.2.0,M11.1.0"))?
+        assert "${at("2026-10-05T19:30:00Z").in_tz("America/Chicago")?}" == "2026-10-05T14:30:00-05:00[America/Chicago]"
+        assert DateTime.parse("2026-10-05T14:30")?.in_tz("America/Chicago")?.timestamp == at("2026-10-05T19:30:00Z")
+        assert at("2026-10-05T19:30:00Z").in_tz("UTC")?.offset() == 0
+        for name in ["Mars/Base", "../../etc/passwd", ""] {
+            let message = try { Zone.named(name)?.name } catch { e => e.message }
+            assert message == "failed to find time zone `$name` in the time zone database"
+        }
+    }
+}
+
+test "frozen time stands still until it travels back" {
+    provide { std.sys.Clock.Test, Travel.Clock } {
+        std.sys.Clock.Test.advance(std.time.millis(1900))
+        std.sys.Clock.Test.set_step(std.time.seconds(1))
+        freeze_second()
+        assert laravel.now() == Timestamp.from_seconds(1)
+        assert laravel.now() == Timestamp.from_seconds(1)
+        travel_back()
+        assert laravel.now() > Timestamp.from_seconds(1)
+        travel_to(at("2026-01-31T23:00:00Z"))
+        travel(months(1))
+        assert today() == Date.new(2026, 2, 28)?
+        travel(hours(1))
+        assert today() == Date.new(2026, 3, 1)?
+        travel_to(UNIX_EPOCH)
+        assert laravel.now() == UNIX_EPOCH
+    }
+}

@@ -1,0 +1,55 @@
+/// A clock that a test can stop and move.
+///
+/// ```
+/// provide { std.sys.Clock.Test, Travel.Clock } {
+///     laravel.time.travel(laravel.time.days(31))
+///     assert trial_ends_at.is_past()
+/// }
+/// ```
+namespace laravel.time
+
+/// Moves the application's clock. Call [[travel]], [[travel_to]], [[freeze_time]],
+/// [[freeze_second]] and [[travel_back]] rather than its operations.
+pub shareable service Travel {
+    /// The time the clock is stopped at.
+    fn stopped_at() -> Option<Timestamp>
+    /// Stops the clock at `time`, or lets it run again.
+    fn stop_at(time: Option<Timestamp>)
+}
+
+/// Wraps the clock below it. It answers with that clock's time until a test moves or stops it.
+pub layer Travel.Clock: std.sys.Clock, Travel needs { std.sys.Clock } {
+    let stopped: Shared<Mutex<Option<Timestamp>>> = Shared.new_mutex<Option<Timestamp>>(.None)
+
+    fn stopped_at() -> Option<Timestamp> { read_stop(stopped) }
+    fn stop_at(time: Option<Timestamp>) { stopped.with_mutex { mut held => held = time } }
+    fn now() -> u64 { std.sys.Clock.now() }
+    fn wall() -> std.time.Timestamp {
+        match read_stop(stopped) {
+            .Some(time) => time.to_std()
+            .None => std.sys.Clock.wall()
+        }
+    }
+    fn zone_offset(t: std.time.Timestamp) -> i64 fails { std.sys.IoError } { std.sys.Clock.zone_offset(t)? }
+    fn sleep(d: std.time.Duration) { std.sys.Clock.sleep(d) }
+}
+
+priv fn read_stop(stopped: Shared<Mutex<Option<Timestamp>>>) -> Option<Timestamp> {
+    stopped.with_mutex { mut held => held }
+}
+
+/// Moves the time forward by `amount`, and stops it there. Months and days follow the calendar in
+/// UTC.
+pub fn travel(amount: Span) needs { Travel, std.sys.Clock } { travel_to(laravel.now().plus(amount)) }
+
+/// Moves the time to `time`, and stops it there.
+pub fn travel_to(time: Timestamp) needs { Travel } { Travel.stop_at(.Some(time)) }
+
+/// Stops the time where it is.
+pub fn freeze_time() needs { Travel, std.sys.Clock } { travel_to(laravel.now()) }
+
+/// Stops the time at the start of the current second.
+pub fn freeze_second() needs { Travel, std.sys.Clock } { travel_to(laravel.now().truncate(0)) }
+
+/// Lets the time run again from the present.
+pub fn travel_back() needs { Travel } { Travel.stop_at(.None) }

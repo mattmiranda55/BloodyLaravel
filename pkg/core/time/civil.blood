@@ -1,0 +1,238 @@
+/// Calendar values without a timezone: a date, a time of day, and both together.
+///
+/// They print, encode as JSON and fill SQL columns as ISO 8601 text.
+namespace laravel.time
+
+/// A calendar date, such as a birthday. It prints as `2026-10-05`.
+@derive(Copy, Eq, Ord, Hash)
+pub struct Date { priv civil: std.time.Date }
+
+/// A time of day. It prints as `14:30:00`.
+@derive(Copy, Eq, Ord, Hash)
+pub struct Time { priv civil: std.time.TimeOfDay }
+
+/// A date and time of day without a timezone. It prints as `2026-10-05T14:30:00`.
+@derive(Copy, Eq, Ord, Hash)
+pub struct DateTime { priv civil: std.time.DateTime }
+
+/// The date, when the calendar has it: `Date.new(2026, 10, 5)`.
+pub fn Date.new(year: i64, month: i64, day: i64) -> Date fails { laravel.Error } {
+    match date_of(year, month, day) {
+        .Some(civil) => Date { civil }
+        .None => fail invalid("date", "$year-$month-$day")
+    }
+}
+
+/// The time of day, when a clock shows it: `Time.new(14, 30, 0)`.
+pub fn Time.new(hour: i64, minute: i64, second: i64) -> Time fails { laravel.Error } {
+    match time_of(hour, minute, second, 0) {
+        .Some(civil) => Time { civil }
+        .None => fail invalid("time", "$hour:$minute:$second")
+    }
+}
+
+/// Midnight.
+pub const MIDNIGHT: Time = Time { civil: std.time.TimeOfDay { hour: 0, minute: 0, second: 0, nano: 0 } }
+
+/// The date in text such as `2026-10-05`.
+pub fn Date.parse(text: str) -> Date fails { laravel.Error } {
+    let at: u64 = 0
+    match read_date(text, mut at) {
+        .Some(civil) if at == text.len() => Date { civil }
+        _ => fail invalid("date", text)
+    }
+}
+
+/// The time in text such as `14:30`, `14:30:00` or `14:30:00.5`.
+pub fn Time.parse(text: str) -> Time fails { laravel.Error } {
+    let at: u64 = 0
+    match read_time(text, mut at) {
+        .Some(civil) if at == text.len() => Time { civil }
+        _ => fail invalid("time", text)
+    }
+}
+
+/// The date and time in text such as `2026-10-05T14:30:00` or `2026-10-05 14:30`.
+pub fn DateTime.parse(text: str) -> DateTime fails { laravel.Error } {
+    match read_civil(text) {
+        .Some(civil) => DateTime { civil }
+        .None => fail invalid("datetime", text)
+    }
+}
+
+priv fn read_civil(text: str) -> Option<std.time.DateTime> {
+    let at: u64 = 0
+    let date = read_date(text, mut at)?
+    if !take(text, mut at, 'T') && !take(text, mut at, ' ') { return .None }
+    let time = read_time(text, mut at)?
+    if at == text.len() { .Some(std.time.DateTime { date, time }) } else { .None }
+}
+
+priv fn time_of(hour: i64, minute: i64, second: i64, nano: i64) -> Option<std.time.TimeOfDay> {
+    if std.num.min(std.num.min(hour, minute), std.num.min(second, nano)) < 0 { return .None }
+    if hour > 23 || minute > 59 || second > 59 || nano > 999999999 { return .None }
+    .Some(std.time.TimeOfDay {
+        hour: std.time.Hour(hour.to_u8())
+        minute: std.time.Minute(minute.to_u8())
+        second: std.time.Second(second.to_u8())
+        nano: std.time.Nano(nano.to_u32())
+    })
+}
+
+pub fn Date.year(d: Date) -> i64 { d.civil.year.to_i64() }
+/// The month, from 1 to 12.
+pub fn Date.month(d: Date) -> i64 { d.civil.month.to_i64() }
+/// The day of the month, from 1.
+pub fn Date.day(d: Date) -> i64 { d.civil.day.to_i64() }
+pub fn Date.weekday(d: Date) -> std.time.Weekday { std.time.weekday(d.civil) }
+
+/// The day of the year, from 1.
+pub fn Date.day_of_year(d: Date) -> i64 { d.epoch_days() - Date { civil: january_first(d.civil.year) }.epoch_days() + 1 }
+
+priv fn january_first(year: i32) -> std.time.Date {
+    std.time.Date { year, month: std.time.Month(1), day: std.time.Day(1) }
+}
+
+/// Days since 1970-01-01, negative before it.
+pub fn Date.epoch_days(d: Date) -> i64 { std.time.days_from_civil(d.civil) }
+
+/// The date and `time` together.
+pub fn Date.at(d: Date, time: Time) -> DateTime { DateTime { civil: std.time.DateTime { date: d.civil, time: time.civil } } }
+
+/// The first day of the date's month.
+pub fn Date.first_of_month(d: Date) -> Date { Date { civil: std.time.Date { day: std.time.Day(1), ..d.civil } } }
+
+/// The last day of the date's month.
+pub fn Date.last_of_month(d: Date) -> Date {
+    Date { civil: std.time.Date { day: std.time.Day(std.time.days_in_month(d.civil.year, d.civil.month)), ..d.civil } }
+}
+
+pub fn Time.hour(t: Time) -> i64 { t.civil.hour.to_i64() }
+pub fn Time.minute(t: Time) -> i64 { t.civil.minute.to_i64() }
+pub fn Time.second(t: Time) -> i64 { t.civil.second.to_i64() }
+pub fn Time.nanosecond(t: Time) -> i64 { t.civil.nano.to_i64() }
+
+pub fn DateTime.date(d: DateTime) -> Date { Date { civil: d.civil.date } }
+pub fn DateTime.time(d: DateTime) -> Time { Time { civil: d.civil.time } }
+
+/// The instant when a UTC clock shows this date and time.
+pub fn DateTime.in_utc(d: DateTime) -> Timestamp { Timestamp.from_utc(d.civil) }
+
+impl Show for Date { fn show(d: Date, mut out: str) { std.time.push_date(mut out, d.civil) } }
+impl Show for Time { fn show(t: Time, mut out: str) { out.push("${t.civil}") } }
+impl Show for DateTime { fn show(d: DateTime, mut out: str) { out.push("${d.civil}") } }
+
+/// A JSON string that isn't a `kind`.
+priv fn not_json(at: u64, kind: str) -> std.json.Bad {
+    std.json.Bad { at, field: .None, expected: kind.clone(), found: .Str }
+}
+
+/// A `kind` that the JSON doesn't have.
+priv fn missing(kind: str) -> std.json.Bad {
+    std.json.Bad { at: 0, field: .None, expected: kind.clone(), found: .Missing }
+}
+
+impl std.Json for Date {
+    fn to_json(d: Self, mut out: [u8], mut at: u64) { std.json.put_str(mut out, mut at, "$d") }
+    fn from_json(bytes: [u8], mut at: u64) -> Date fails { std.json.Bad } { std.Json.from_json_at<Date>(bytes, mut at, 0)? }
+    fn from_json_at(bytes: [u8], mut at: u64, _depth: u64) -> Date fails { std.json.Bad } {
+        let start = at
+        let text = std.json.get_str(bytes, mut at)?
+        Date.parse(text) catch { laravel.Error { .. } => fail not_json(start, "date") }
+    }
+    fn absent() -> Date fails { std.json.Bad } { fail missing("date") }
+}
+
+impl std.Json for Time {
+    fn to_json(t: Self, mut out: [u8], mut at: u64) { std.json.put_str(mut out, mut at, "$t") }
+    fn from_json(bytes: [u8], mut at: u64) -> Time fails { std.json.Bad } { std.Json.from_json_at<Time>(bytes, mut at, 0)? }
+    fn from_json_at(bytes: [u8], mut at: u64, _depth: u64) -> Time fails { std.json.Bad } {
+        let start = at
+        let text = std.json.get_str(bytes, mut at)?
+        Time.parse(text) catch { laravel.Error { .. } => fail not_json(start, "time") }
+    }
+    fn absent() -> Time fails { std.json.Bad } { fail missing("time") }
+}
+
+impl std.Json for DateTime {
+    fn to_json(d: Self, mut out: [u8], mut at: u64) { std.json.put_str(mut out, mut at, "$d") }
+    fn from_json(bytes: [u8], mut at: u64) -> DateTime fails { std.json.Bad } { std.Json.from_json_at<DateTime>(bytes, mut at, 0)? }
+    fn from_json_at(bytes: [u8], mut at: u64, _depth: u64) -> DateTime fails { std.json.Bad } {
+        let start = at
+        let text = std.json.get_str(bytes, mut at)?
+        DateTime.parse(text) catch { laravel.Error { .. } => fail not_json(start, "datetime") }
+    }
+    fn absent() -> DateTime fails { std.json.Bad } { fail missing("datetime") }
+}
+
+/// The text of a cell that holds one of PostgreSQL's types `tag`, or plain text.
+priv fn cell_text(v: sql.Val, tag: u32) -> str fails { sql.Error } {
+    match v {
+        .Text(text) => text.clone()
+        .Ext { tag: found, binary, bytes, .. } if found == tag && !binary => std.bytes.to_str(bytes) ?? ""
+        _ => fail sql.Error.Decode
+    }
+}
+
+/// The number in a cell that holds one of PostgreSQL's types `tag` in binary.
+priv fn cell_number(v: sql.Val, tag: u32) -> Option<i64> {
+    match v {
+        .Ext { tag: found, binary, bytes, .. } if found == tag && binary && (bytes.len() == 4 || bytes.len() == 8) => {
+            let raw: u64 = 0
+            for b in bytes { raw = raw << 8 | b.to_u64() }
+            .Some(if bytes.len() == 4 { raw.to_i32().to_i64() } else { raw.to_i64() })
+        }
+        _ => .None
+    }
+}
+
+impl sql.ToVal for Date { fn to_val(d: Date) -> sql.Val fails { sql.Error } { .Text("$d") } }
+impl sql.ToVal for Time { fn to_val(t: Time) -> sql.Val fails { sql.Error } { .Text(sql_time(t.civil, 6)) } }
+impl sql.ToVal for DateTime { fn to_val(d: DateTime) -> sql.Val fails { sql.Error } { .Text(d.to_sql()) } }
+
+/// `17:47:41.123456`, cut off after `precision` digits of the fraction.
+pub fn Time.to_sql(t: Time, precision: u8 = 6) -> str { sql_time(t.civil, precision) }
+
+/// `1999-12-31 23:17:41.5`, cut off after `precision` digits of the fraction.
+pub fn DateTime.to_sql(d: DateTime, precision: u8 = 6) -> str {
+    "${d.date()} ${sql_time(d.civil.time, precision)}"
+}
+
+priv fn sql_time(time: std.time.TimeOfDay, precision: u8) -> str {
+    let out = std.time.format_time(time)
+    let micros = Timestamp { micros: time.nano.to_i64() / 1000 }.truncate(precision).micros
+    push_fraction(mut out, micros.to_u32())
+    out
+}
+
+impl sql.FromVal for Date {
+    fn from_val(v: sql.Val) -> Date fails { sql.Error } {
+        if cell_number(v, 1082) is .Some(days) {
+            let civil = std.time.add_days_checked(january_first(2000), days)
+            return match civil { .Some(date) => Date { civil: date }, .None => fail sql.Error.Decode }
+        }
+        let text = cell_text(v, 1082)?
+        Date.parse(text) catch { laravel.Error { .. } => fail sql.Error.Decode }
+    }
+}
+
+impl sql.FromVal for Time {
+    fn from_val(v: sql.Val) -> Time fails { sql.Error } {
+        if cell_number(v, 1083) is .Some(micros) {
+            if micros < 0 || micros >= DAY { fail sql.Error.Decode }
+            return Time { civil: time_of_day(micros) }
+        }
+        let text = cell_text(v, 1083)?
+        Time.parse(text) catch { laravel.Error { .. } => fail sql.Error.Decode }
+    }
+}
+
+impl sql.FromVal for DateTime {
+    fn from_val(v: sql.Val) -> DateTime fails { sql.Error } {
+        if cell_number(v, PG_TIMESTAMP) is .Some(micros) {
+            return DateTime { civil: Timestamp { micros }.shift(PG_EPOCH).utc() }
+        }
+        let text = cell_text(v, PG_TIMESTAMP)?
+        DateTime.parse(text) catch { laravel.Error { .. } => fail sql.Error.Decode }
+    }
+}
