@@ -1,0 +1,303 @@
+/// The `database` driver.
+namespace laravel.cache
+
+/// Keeps values and locks in two tables of the SQLite or PostgreSQL database in scope.
+///
+/// The tables come from [[create_tables]]. The store uses the `sql.Db` it was provided with, so its
+/// writes stay when a transaction the application opens later rolls back. Provide the store inside
+/// `sql.InTx` to have them join it. `config.connection` and `config.lock_connection` don't choose
+/// the database: provide the store with the connection it should use.
+///
+/// At most once every `config.prune_every`, one write also deletes the expired rows.
+pub layer Store.Database(move config: laravel.config.Cache.DatabaseStore): Store needs { sql.Db, std.sys.Clock } fails { laravel.Error } {
+    let tables: Tables = database_tables(config)?
+    let prune_every: i64 = prune_interval(config)
+    let next_prune: Shared<Mutex<i64>> = Shared.new_mutex<i64>(0)
+
+    fn name() -> str { "database" }
+
+    fn get(key: str) -> Option<str> fails { StoreError } {
+        let row = try {
+            sql"SELECT value, expiration FROM ${tables.values} WHERE key = $key".query_opt<ValueRow>()?
+        } catch { e => fail database_failed(e) }
+        let .Some(found) = row else { return .None }
+        let now = laravel.now()
+        if found.expiration > now { return .Some(found.value) }
+        delete_expired(tables, key, now.to_sql())?
+        .None
+    }
+
+    fn put(key: str, value: str, ttl: std.time.Duration) fails { StoreError } {
+        prune_when_due(tables, prune_every, next_prune)?
+        write_value(tables, key, value, expiration(ttl))?
+    }
+
+    fn add(key: str, value: str, ttl: std.time.Duration) -> bool fails { StoreError } {
+        prune_when_due(tables, prune_every, next_prune)?
+        add_value(tables, key, value, ttl)?
+    }
+
+    fn increment(key: str, by: i64) -> Option<i64> fails { StoreError } {
+        loop {
+            let now = laravel.now().to_sql()
+            let current = try {
+                sql"SELECT value FROM ${tables.values} WHERE key = $key AND expiration > $now".scalar_opt<str>()?
+            } catch { e => fail database_failed(e) }
+            let .Some(text) = current else { return .None }
+            let value = add_to_integer(key, text, by)?
+            let changed = try {
+                sql"UPDATE ${tables.values} SET value = ${"$value"} WHERE key = $key AND value = $text".exec()?
+            } catch { e => fail database_failed(e) }
+            // Someone else changed the value first, so add to the new one...
+            if changed > 0 { return .Some(value) }
+        }
+    }
+
+    fn forget(key: str) -> bool fails { StoreError } {
+        let now = laravel.now().to_sql()
+        let removed = try {
+            sql"DELETE FROM ${tables.values} WHERE key = $key AND expiration > $now".exec()?
+        } catch { e => fail database_failed(e) }
+        if removed > 0 { return true }
+        delete_expired(tables, key, now)?
+        false
+    }
+
+    fn flush() fails { StoreError } {
+        let _ = try { sql"DELETE FROM ${tables.values}".exec()? } catch { e => fail database_failed(e) }
+    }
+
+    fn compare_and_swap(key: str, current: Option<str>, new: str, ttl: std.time.Duration) -> bool fails { StoreError } {
+        let .Some(value) = current else {
+            prune_when_due(tables, prune_every, next_prune)?
+            return add_value(tables, key, new, ttl)?
+        }
+        let expires = expiration(ttl)
+        let now = laravel.now().to_sql()
+        try {
+            sql"UPDATE ${tables.values} SET value = $new, expiration = $expires WHERE key = $key AND value = $value AND expiration > $now".exec()? > 0
+        } catch { e => fail database_failed(e) }
+    }
+
+    fn touch(key: str, ttl: std.time.Duration) -> bool fails { StoreError } {
+        let expires = expiration(ttl)
+        let now = laravel.now().to_sql()
+        try {
+            sql"UPDATE ${tables.values} SET expiration = $expires WHERE key = $key AND expiration > $now".exec()? > 0
+        } catch { e => fail database_failed(e) }
+    }
+
+    fn many(keys: [str]) -> Vec<Option<str>> fails { StoreError } {
+        let values: Vec<Option<str>> = []
+        if keys.len() == 0 { return values }
+        let now = laravel.now().to_sql()
+        let rows = try {
+            sql"SELECT key, value FROM ${tables.values} WHERE key IN ${sql.list(keys)} AND expiration > $now".query_as<PairRow>()?
+        } catch { e => fail database_failed(e) }
+        let found: std.BTreeMap<str, str> = std.BTreeMap.new()
+        for row in rows { found.insert(row.key.clone(), row.value.clone()) }
+        for key in keys { values.push(found.get_cloned(key)) }
+        values
+    }
+
+    fn put_many(values: [(str, str)], ttl: std.time.Duration) fails { StoreError } {
+        prune_when_due(tables, prune_every, next_prune)?
+        let expires = expiration(ttl)
+        // One statement can't change a row twice, so a repeated key keeps its last value...
+        let unique: std.BTreeMap<str, str> = std.BTreeMap.new()
+        for pair in values { unique.insert(pair.0.clone(), pair.1.clone()) }
+        let rows: Vec<sql.Query> = []
+        unique.for_each { key, value => rows.push(sql"($key, $value, $expires)") }
+        let batch: u64 = 500
+        let from: u64 = 0
+        while from < rows.len() {
+            let to = std.num.min<u64>(from + batch, rows.len())
+            let _ = try {
+                sql"INSERT INTO ${tables.values} (key, value, expiration) VALUES ${sql.join_queries(rows[from..to], ", ")} ON CONFLICT (key) DO UPDATE SET value = excluded.value, expiration = excluded.expiration".exec()?
+            } catch { e => fail database_failed(e) }
+            from = to
+        }
+    }
+
+    fn prune() -> bool fails { StoreError } {
+        prune_expired(tables)?
+        true
+    }
+
+    fn acquire_lock(name: str, owner: str, ttl: std.time.Duration) -> bool fails { StoreError } {
+        prune_when_due(tables, prune_every, next_prune)?
+        claim_lock(tables, name, owner, ttl)?
+    }
+
+    fn release_lock(name: str, owner: str) -> bool fails { StoreError } {
+        let now = laravel.now().to_sql()
+        try {
+            sql"DELETE FROM ${tables.locks} WHERE key = $name AND owner = $owner AND expiration > $now".exec()? > 0
+        } catch { e => fail database_failed(e) }
+    }
+
+    fn force_release_lock(name: str) fails { StoreError } {
+        let _ = try { sql"DELETE FROM ${tables.locks} WHERE key = $name".exec()? } catch { e => fail database_failed(e) }
+    }
+
+    fn refresh_lock(name: str, owner: str, ttl: std.time.Duration) -> bool fails { StoreError } {
+        let expires = expiration(ttl)
+        let now = laravel.now().to_sql()
+        try {
+            sql"UPDATE ${tables.locks} SET expiration = $expires WHERE key = $name AND owner = $owner AND expiration > $now".exec()? > 0
+        } catch { e => fail database_failed(e) }
+    }
+
+    fn lock_owner(name: str) -> Option<str> fails { StoreError } {
+        let now = laravel.now().to_sql()
+        try {
+            sql"SELECT owner FROM ${tables.locks} WHERE key = $name AND expiration > $now".scalar_opt<str>()?
+        } catch { e => fail database_failed(e) }
+    }
+}
+
+/// Creates the tables of [[Store.Database]], and their indexes on `expiration`. Call it from a
+/// migration.
+pub fn create_tables(config: laravel.config.Cache.DatabaseStore) needs { sql.Db } fails { laravel.Error } {
+    let tables = database_tables(config)?
+    let time = sql.unsafe_raw(match sql.Db.dialect() {
+        .Sqlite => "datetime"
+        _ => "timestamp(6) without time zone"
+    })
+    try {
+        let _ = sql"CREATE TABLE ${tables.values} (key varchar(255) NOT NULL PRIMARY KEY, value text NOT NULL, expiration $time NOT NULL)".exec()?
+        let _ = create_index(config.table).exec()?
+        let _ = sql"CREATE TABLE ${tables.locks} (key varchar(255) NOT NULL PRIMARY KEY, owner varchar(255) NOT NULL, expiration $time NOT NULL)".exec()?
+        let _ = create_index(config.lock_table).exec()?
+    } catch { e => fail database_error(e) }
+}
+
+/// Drops the tables that [[create_tables]] created, for a migration's rollback.
+pub fn drop_tables(config: laravel.config.Cache.DatabaseStore) needs { sql.Db } fails { laravel.Error } {
+    let tables = database_tables(config)?
+    try {
+        let _ = sql"DROP TABLE ${tables.values}".exec()?
+        let _ = sql"DROP TABLE ${tables.locks}".exec()?
+    } catch { e => fail database_error(e) }
+}
+
+/// Indexes `expiration`, as `cache_expiration_index` for the table `cache`. SQLite takes the schema
+/// on the index, and PostgreSQL on the table.
+priv fn create_index(path: str) -> sql.Query needs { sql.Db } {
+    let table = laravel.db.TableName.parse(path)
+    let index = "${path.replace(".", "_")}_expiration_index"
+    let statement = match sql.Db.dialect() {
+        .Sqlite => "CREATE INDEX ${table.in_schema(.Sqlite, index)} ON ${laravel.db.quote(.Sqlite, table.name)} (expiration)"
+        _ => "CREATE INDEX ${laravel.db.quote(.Postgres, index)} ON ${table.quoted(.Postgres)} (expiration)"
+    }
+    sql.unsafe_raw(statement)
+}
+
+@derive(sql.Row)
+priv struct ValueRow { value: str, expiration: laravel.time.Timestamp }
+
+@derive(sql.Row)
+priv struct PairRow { key: str, value: str }
+
+/// The quoted names of the tables, and the name that guards pruning them.
+priv struct Tables {
+    values: sql.Query
+    locks: sql.Query
+    prune_lock: str
+}
+
+priv fn database_tables(config: laravel.config.Cache.DatabaseStore) -> Tables needs { sql.Db } fails { laravel.Error } {
+    let driver = laravel.db.driver()?
+    if driver.is_mysql_family() { fail laravel.Error.msg("the database cache store supports SQLite and PostgreSQL") }
+    for table in [config.table.clone(), config.lock_table.clone()] {
+        if !laravel.db.is_identifier_path(table) {
+            fail laravel.Error.msg("the cache table `$table` must be letters, digits and underscores, optionally schema-qualified")
+        }
+    }
+    Tables {
+        values: sql.unsafe_raw(laravel.db.quote(driver, config.table))
+        locks: sql.unsafe_raw(laravel.db.quote(driver, config.lock_table))
+        prune_lock: "laravel:cache:prune:${config.table}"
+    }
+}
+
+/// How often to prune in seconds, or -1 for never.
+priv fn prune_interval(config: laravel.config.Cache.DatabaseStore) -> i64 {
+    match config.prune_every {
+        .Some(every) => std.num.min<u64>(every.as_seconds(), 1_000_000_000).to_i64()
+        .None => -1
+    }
+}
+
+priv fn database_error(e: sql.Error) -> laravel.Error { laravel.Error.from_show(e).context("the database cache store failed") }
+
+priv fn database_failed(e: sql.Error) -> StoreError { .Failed(database_error(e)) }
+
+/// The time `ttl` from now as the columns keep it, rounded up to a microsecond, so nothing expires
+/// early.
+priv fn expiration(ttl: std.time.Duration) -> str needs { std.sys.Clock } {
+    let micros = ttl.ns / 1_000 + if ttl.ns % 1_000 > 0 { 1 } else { 0 }
+    laravel.now().shift(micros).to_sql()
+}
+
+priv fn write_value(tables: Tables, key: str, value: str, expires: str) needs { sql.Db } fails { StoreError } {
+    let _ = try {
+        sql"INSERT INTO ${tables.values} (key, value, expiration) VALUES ($key, $value, $expires) ON CONFLICT (key) DO UPDATE SET value = excluded.value, expiration = excluded.expiration".exec()?
+    } catch { e => fail database_failed(e) }
+}
+
+/// Writes the value in one statement unless the key has one that hasn't expired.
+priv fn add_value(tables: Tables, key: str, value: str, ttl: std.time.Duration) -> bool needs { sql.Db, std.sys.Clock } fails { StoreError } {
+    let expires = expiration(ttl)
+    let now = laravel.now().to_sql()
+    try {
+        sql"INSERT INTO ${tables.values} AS held (key, value, expiration) VALUES ($key, $value, $expires) ON CONFLICT (key) DO UPDATE SET value = excluded.value, expiration = excluded.expiration WHERE held.expiration <= $now".exec()? > 0
+    } catch { e => fail database_failed(e) }
+}
+
+/// Takes the lock in one statement when it's free or has expired.
+priv fn claim_lock(tables: Tables, name: str, owner: str, ttl: std.time.Duration) -> bool needs { sql.Db, std.sys.Clock } fails { StoreError } {
+    let expires = expiration(ttl)
+    let now = laravel.now().to_sql()
+    try {
+        sql"INSERT INTO ${tables.locks} AS held (key, owner, expiration) VALUES ($name, $owner, $expires) ON CONFLICT (key) DO UPDATE SET owner = excluded.owner, expiration = excluded.expiration WHERE held.expiration <= $now".exec()? > 0
+    } catch { e => fail database_failed(e) }
+}
+
+priv fn delete_expired(tables: Tables, key: str, now: str) needs { sql.Db } fails { StoreError } {
+    let _ = try {
+        sql"DELETE FROM ${tables.values} WHERE key = $key AND expiration <= $now".exec()?
+    } catch { e => fail database_failed(e) }
+}
+
+/// Prunes when this process last looked an interval ago, and no other process pruned since.
+priv fn prune_when_due(tables: Tables, every: i64, next: Shared<Mutex<i64>>) needs { sql.Db, std.sys.Clock } fails { StoreError } {
+    if every < 0 { return }
+    let now = laravel.now().seconds()
+    let due = Shared.with_mutex(next) { mut at =>
+        if now < at { return false }
+        at = now + every
+        true
+    }
+    if !due { return }
+    // Nobody releases this lock, so it holds until the next time pruning is due...
+    if every == 0 || claim_lock(tables, tables.prune_lock, "prune", std.time.seconds(every))? { prune_expired(tables)? }
+}
+
+/// How many rows pruning deletes at a time, so it never locks a table for long.
+priv const PRUNE_BATCH: i64 = 1_000
+
+priv fn prune_expired(tables: Tables) needs { sql.Db, std.sys.Clock } fails { StoreError } {
+    prune_table(tables.values)?
+    prune_table(tables.locks)?
+}
+
+priv fn prune_table(table: sql.Query) needs { sql.Db, std.sys.Clock } fails { StoreError } {
+    loop {
+        let now = laravel.now().to_sql()
+        let removed = try {
+            sql"DELETE FROM $table WHERE key IN (SELECT key FROM $table WHERE expiration <= $now LIMIT $PRUNE_BATCH) AND expiration <= $now".exec()?
+        } catch { e => fail database_failed(e) }
+        if removed < PRUNE_BATCH { break }
+    }
+}

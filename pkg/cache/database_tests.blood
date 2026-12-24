@@ -1,0 +1,128 @@
+namespace laravel.cache
+
+/// The tables the tests use, without automatic pruning.
+priv fn plain_config() -> laravel.config.Cache.DatabaseStore { laravel.config.Cache.DatabaseStore { prune_every: Option.None } }
+
+priv fn rows(table: str) -> i64 needs { sql.Db } fails { sql.Error } { sql"SELECT count(*) FROM ${sql.ident(table)}".scalar<i64>()? }
+
+test "the database store keeps values for their lifetime" {
+    provide { std.sys.Clock.Test, sql.sqlite.Memory } {
+        create_tables(plain_config())?
+        provide { Store.Database(plain_config()) } { check_values()? }
+    }
+}
+
+test "the database store counts and gives values new lifetimes" {
+    provide { std.sys.Clock.Test, sql.sqlite.Memory } {
+        create_tables(plain_config())?
+        provide { Store.Database(plain_config()) } { check_counters_and_lifetimes()? }
+    }
+}
+
+test "the database store locks for one owner at a time" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory } {
+        create_tables(plain_config())?
+        provide { Store.Database(plain_config()) } { check_locks()? }
+    }
+}
+
+test "flexible works over the database" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory } {
+        create_tables(plain_config())?
+        provide { Store.Database(plain_config()) } { check_flexible()? }
+    }
+}
+
+test "rate limits count in the database" {
+    provide { std.sys.Clock.Test, sql.sqlite.Memory } {
+        create_tables(plain_config())?
+        provide { Store.Database(plain_config()) } {
+            let limit = laravel.rate_limit.per_minute(2)
+            for _ in 0..2 { assert laravel.rate_limit.attempt("imports", limit)?.is_ok() }
+            assert laravel.rate_limit.attempt("imports", limit)?.is_err()
+            travel(seconds(30))
+            assert laravel.rate_limit.attempt("imports", limit)?.is_ok()
+        }
+    }
+}
+
+test "rows hold prefixed keys, JSON values and expirations" {
+    provide { std.sys.Clock.Test, sql.sqlite.Memory } {
+        create_tables(plain_config())?
+        // 2026-10-12T12:00:00Z...
+        travel(seconds(1_791_806_400))
+        provide { Store.Database(plain_config()), Store.Prefixed("laravel_cache_") } {
+            put<Vec<str>>("user", ["Taylor"], MINUTE)?
+            put("hour", 1u64, HOUR)?
+            put("fraction", 1u64, std.time.Duration { ns: 1_500_000_001 })?
+        }
+        let text = ""
+        for row in sql"SELECT key, value || ' ' || expiration AS value FROM cache ORDER BY key".query_as<PairRow>()? {
+            text.push("${row.key} ${row.value}\n")
+        }
+        assert text == "laravel_cache_fraction 1 2026-10-12T12:00:01.500001+00:00
+laravel_cache_hour 1 2026-10-12T13:00:00+00:00
+laravel_cache_user [\"Taylor\"] 2026-10-12T12:01:00+00:00
+"
+    }
+}
+
+test "pruning removes expired rows in batches" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory } {
+        create_tables(plain_config())?
+        provide { Store.Database(plain_config()) } {
+            let values: Vec<(str, u64)> = []
+            for i in 0u64..2_500 { values.push(("key:$i", i)) }
+            put_many<u64>(values, seconds(1))?
+            assert lock("expiring", seconds(1))?.acquire()?
+            put("kept", true, MINUTE)?
+            assert rows("cache")? == 2_501
+            travel(seconds(1))
+            assert prune()?
+            assert rows("cache")? == 1
+            assert rows("cache_locks")? == 0
+            assert get<bool>("kept")? == .Some(true)
+        }
+    }
+}
+
+test "stores sharing the tables prune once per interval" {
+    let config = laravel.config.Cache.DatabaseStore {}
+    provide { std.sys.Clock.Test, sql.sqlite.Memory } {
+        create_tables(config)?
+        travel(seconds(1_000_000))
+        provide { Store.Database(config.clone()) } {
+            put("old", 1u64, seconds(1))?
+            travel(seconds(2))
+            put("new", 1u64, MINUTE)?
+            assert rows("cache")? == 2
+        }
+        // Another process finds the first one's claim on the interval...
+        provide { Store.Database(config.clone()) } {
+            put("another", 1u64, HOUR)?
+            assert rows("cache")? == 3
+            travel(HOUR)
+            put("later", 1u64, HOUR)?
+            assert rows("cache")? == 1
+        }
+    }
+}
+
+test "table names are checked and may name a schema" {
+    provide { std.sys.Clock.Test, sql.sqlite.Memory } {
+        let config = laravel.config.Cache.DatabaseStore { table: "main.app_cache", lock_table: "main.app_cache_locks" }
+        create_tables(config)?
+        provide { Store.Database(config.clone()) } {
+            put("key", 1u64, MINUTE)?
+            assert add("other", 1u64, MINUTE)?
+            assert get<u64>("key")? == .Some(1)
+        }
+        drop_tables(config)?
+        let invalid = laravel.config.Cache.DatabaseStore { table: "cache; DROP TABLE users" }
+        let message = error_of(try { create_tables(invalid)? })
+        assert message == "the cache table `cache; DROP TABLE users` must be letters, digits and underscores, optionally schema-qualified"
+        provide { Store.Database(plain_config()) } {
+            assert error_of(try { get<u64>("key")? }).starts_with("the database cache store failed: ")
+        }
+    }
+}
