@@ -1,2 +1,33 @@
-/// HTTP client with fakes, retries and pools.
+/// Outgoing HTTP requests with timeouts, retries and fakes.
+///
+/// Start a request with a verb, chain its options and send it. Provide [[Http.Live]] around the
+/// application, or [[Http.Fake]] around a test.
+///
+/// ```blood
+/// let user = client.get("https://api.github.com/users/taylorotwell").token(token).send()?.json<GitHubUser>()?
+/// ```
 namespace laravel.client
+
+/// Starts a `GET` request to `url`.
+pub fn get(url: str) -> PendingRequest { request(.Get, url) }
+/// Starts a `HEAD` request to `url`.
+pub fn head(url: str) -> PendingRequest { request(.Head, url) }
+/// Starts a `POST` request to `url`.
+pub fn post(url: str) -> PendingRequest { request(.Post, url) }
+/// Starts a `PUT` request to `url`.
+pub fn put(url: str) -> PendingRequest { request(.Put, url) }
+/// Starts a `PATCH` request to `url`.
+pub fn patch(url: str) -> PendingRequest { request(.Patch, url) }
+/// Starts a `DELETE` request to `url`.
+pub fn delete(url: str) -> PendingRequest { request(.Delete, url) }
+/// Starts a request with any method to `url`.
+pub fn request(method: http.Method, url: str) -> PendingRequest { PendingRequest { method, url: .Some(url.clone()) } }
+
+/// A template whose requests resolve relative URLs against `url`. Give it the options that an API's
+/// requests share, then call a verb on it for each one.
+///
+/// ```blood
+/// let github = client.base_url("https://api.github.com").token(token).accept_json().ensure_successful()
+/// let user = github.get("/user").send()?.json<User>()?
+/// ```
+pub fn base_url(url: str) -> PendingRequest { PendingRequest { base: .Some(url.clone()) } }

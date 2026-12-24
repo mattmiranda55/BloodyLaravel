@@ -1,0 +1,164 @@
+namespace laravel.client
+
+@derive(Eq, Show, std.Json)
+priv struct User { id: u64, name: str }
+
+@derive(Eq, Show, std.Json)
+priv struct Search { q: str, page: u32, sort: Option<str>, exact: bool }
+
+@derive(Eq, Show, std.Json)
+priv struct Nested { tags: Vec<str> }
+
+priv fn taylor() -> User { User { id: 42, name: "Taylor" } }
+
+/// What a failure says, or an empty string when nothing failed.
+priv fn failure_of<T>(outcome: Result<T, Error>) -> str {
+    match outcome {
+        .Ok(_) => ""
+        .Err(e) => e.message()
+    }
+}
+
+test "requests send their JSON bodies, query and headers, and read the response" {
+    provide { Http.Fake } {
+        fake("example.com/users", response().status(201).header("X-Id", "7").json(taylor()))
+        let answer = post("https://example.com/users").token("secret").headers([("x-tenant", "acme"), ("x-tenant", "beta")])
+            .accept_json().json(taylor()).send()?
+        assert (answer.status, answer.successful(), answer.failed()) == (201, true, false)
+        assert answer.header("x-id") == .Some("7")
+        assert answer.json<User>()? == taylor()
+
+        let _ = get("https://example.com/search?a=1#top").query([("name", "Taylor Otwell"), ("role", "a&b")]).send()?
+        let requests = sent()
+        assert requests[0].url == "https://example.com/users"
+        assert requests[0].json<User>()? == taylor()
+        assert requests[0].has_header("Authorization", "Bearer secret")
+        assert requests[0].header("content-type") == .Some("application/json")
+        assert requests[0].header("accept") == .Some("application/json")
+        assert requests[0].header("x-tenant") == .Some("beta")
+        assert requests[0].header("user-agent") == .Some("Laravel")
+        assert requests[1].url == "https://example.com/search?a=1&name=Taylor+Otwell&role=a%26b"
+        assert requests[1].body.is_empty()
+    }
+}
+
+test "requests send forms, raw bodies and basic credentials" {
+    provide { Http.Fake } {
+        let _ = post("https://example.com").basic_auth("taylor", "secret").form([("name", "Sara Lee"), ("role", "é")]).send()?
+        let _ = put("https://example.com/notes/1").body(std.bytes.of_str("Remember the milk."), "text/plain").send()?
+        let requests = sent()
+        assert requests[0].url == "https://example.com/"
+        assert requests[0].text() == "name=Sara+Lee&role=%C3%A9"
+        assert requests[0].field("name") == .Some("Sara Lee")
+        assert requests[0].header("content-type") == .Some("application/x-www-form-urlencoded")
+        assert requests[0].header("authorization") == .Some("Basic dGF5bG9yOnNlY3JldA==")
+        assert (requests[1].text(), requests[1].header("content-type")) == ("Remember the milk.", .Some("text/plain"))
+    }
+}
+
+test "queries and forms encode structs" {
+    let search = Search { q: "laravel", page: 2, sort: .None, exact: true }
+    let built = get("https://example.com/search").query_from(search)
+    assert built.resolved_url()? == "https://example.com/search?q=laravel&page=2&exact=true"
+    provide { Http.Fake } {
+        let _ = post("https://example.com").form_from(search).send()?
+        assert sent()[0].text() == "q=laravel&page=2&exact=true"
+        assert failure_of(get("https://example.com").query_from(Nested { tags: ["a"] }).try_send())
+            == "the query can't be encoded: `tags` holds a list or an object, which can't be encoded"
+        assert_sent_count(1)
+    }
+}
+
+test "attached files are sent as a multipart form with the form's fields" {
+    provide { Http.Fake } {
+        let _ = post("https://example.com/photos").attach("photo", std.bytes.of_str("PNG"), "a \"b\".png", "image/png")
+            .form([("caption", "At Laracon")]).send()?
+        let request = sent()[0].clone()
+        assert request.has_file("photo", "a \"b\".png")
+        assert request.field("caption") == .Some("At Laracon")
+        let boundary = boundary_of(request.fields, request.files)
+        assert request.header("content-type") == .Some("multipart/form-data; boundary=$boundary")
+        assert std.text.from_utf8_lossy(request.encoded_body())
+            == "--$boundary\r\ncontent-disposition: form-data; name=\"caption\"\r\n\r\nAt Laracon\r\n--$boundary\r\ncontent-disposition: form-data; name=\"photo\"; filename=\"a %22b%22.png\"\r\ncontent-type: image/png\r\n\r\nPNG\r\n--$boundary--\r\n"
+    }
+}
+
+test "templates share their options and resolve relative URLs" {
+    let github = base_url("https://api.github.com/v3/").token("secret").ensure_successful()
+    assert github.get("/user").resolved_url()? == "https://api.github.com/v3/user"
+    assert github.get("https://example.com/other").resolved_url()? == "https://example.com/other"
+    provide { Http.Fake } {
+        fake("*/missing", response().status(404).text("Not here"))
+        let _ = github.get("user").send()?
+        assert failure_of(github.delete("missing").try_send())
+            == "the HTTP request to https://api.github.com/v3/missing returned 404 Not Found: Not here"
+        assert_sent { request => request.method is .Delete && request.has_header("authorization", "Bearer secret") }
+    }
+}
+
+test "URL parameters fill placeholders with encoded segments" {
+    let repo = get("https://api.github.com/repos/{owner}/{repo}")
+    assert repo.clone().url_parameters([("owner", "a/b c"), ("repo", "x"), ("repo", "framework")]).resolved_url()?
+        == "https://api.github.com/repos/a%2Fb%20c/framework"
+    assert get("{+base}/users").url_parameters([("base", "https://example.com/v1")]).resolved_url()? == "https://example.com/v1/users"
+    assert failure_of(try { repo.clone().url_parameters([("owner", "laravel")]).resolved_url()? }).contains("a `{repo}` placeholder without a value")
+    for bad in ["", ".", ".."] {
+        assert failure_of(try { repo.clone().url_parameters([("owner", bad.clone()), ("repo", "x")]).resolved_url()? })
+            == "the URL parameter `owner` can't be `$bad`"
+    }
+}
+
+test "invalid requests fail when they're sent, without retries" {
+    provide { Http.Fake } {
+        assert failure_of(get("https://example.com").header("bad name", "x").try_send()) == "`bad name` isn't a valid header name"
+        assert failure_of(get("https://example.com").token("a\nb").try_send()) == "the `authorization` header's value isn't valid"
+        assert failure_of(get("/users").try_send()) == "the HTTP request's URL `/users` isn't absolute, and the request has no base URL"
+        assert failure_of(get("localhost:8000/up?token=x").try_send())
+            == "the HTTP request's URL `localhost:8000/up` must start with `http://` or `https://`"
+        assert failure_of(get("https://").retry(3, Backoff.fixed(std.time.seconds(1))).try_send()) == "the HTTP request's URL `https://` isn't valid"
+        assert failure_of(base_url("https://example.com").try_send()).contains("has no URL")
+        assert_nothing_sent()
+    }
+}
+
+test "error statuses are responses unless the request ensures success" {
+    provide { Http.Fake } {
+        fake("example.com/*", response().status(422).json(taylor()))
+        let answer = get("https://example.com/users").send()?
+        assert (answer.failed(), answer.client_error(), answer.server_error()) == (true, true, false)
+        let failed = get("https://example.com/users?key=secret").ensure_successful().try_send()
+        assert failed is .Err(e) && e.is_permanent() && !e.is_timeout()
+        assert failed is .Err(.Status(kept)) && kept.json<User>()? == taylor()
+        let raised = try { get("https://example.com/users?key=secret").ensure_successful().send()? }
+        assert raised is .Err(e) && e.status == 500
+            && e.message == "the HTTP request to https://example.com/users returned 422 Unprocessable Content: {\"id\":42,\"name\":\"Taylor\"}"
+    }
+}
+
+test "decoding the wrong type names the status and the body" {
+    provide { Http.Fake } {
+        fake("*", response().status(502).text("<html>Bad gateway</html>"))
+        let decoded = try { get("https://example.com/users?key=secret").send()?.json<User>()? }
+        assert decoded is .Err(e) && e.message.starts_with("the response from https://example.com/users (502 Bad Gateway) can't be decoded: ")
+            && e.message.ends_with("(its body starts: <html>Bad gateway</html>)")
+    }
+}
+
+test "redact_url keeps the path and credentials out of messages" {
+    assert display_url("https://user:pass@example.com/a@b?key=1", false) == "https://example.com/a@b"
+    assert display_url("https://user:pass@hooks.slack.com:8443/services/SECRET", true) == "https://hooks.slack.com:8443"
+    assert display_url("hooks.slack.com/services/SECRET", true) == "[redacted]"
+    provide { Http.Fake } {
+        fake("hooks.slack.com/*", response().status(404))
+        let failed = post("https://hooks.slack.com/services/SECRET").redact_url().ensure_successful().try_send()
+        assert failure_of(failed) == "the HTTP request to https://hooks.slack.com returned 404 Not Found"
+        assert !"$failed".contains("SECRET")
+    }
+}
+
+test "summaries cut long bodies between characters" {
+    assert summarize(std.bytes.of_str("  \n")) == .None
+    let long = ""
+    for _ in 0..121 { long.push("é") }
+    assert summarize(std.bytes.of_str(long)) == .Some("${long[0..240]} (truncated...)")
+}

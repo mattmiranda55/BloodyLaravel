@@ -1,0 +1,187 @@
+/// Preparing a request, sending it and trying again.
+namespace laravel.client
+
+/// A request as it's sent, which [[Http]] layers receive and [[Http.Fake]] records.
+@derive(Eq)
+pub struct Request {
+    pub method: http.Method
+    pub url: str
+    pub headers: http.ClientHeaders = http.ClientHeaders.new()
+    /// The body, which is empty for a multipart form. See [[Request.encoded_body]].
+    pub body: Vec<u8> = []
+    /// The fields of a form.
+    pub fields: Vec<(str, str)> = []
+    pub files: Vec<File> = []
+    /// Whether messages show only the URL's scheme and host.
+    pub hides_url: bool = false
+}
+
+/// A file of a multipart form.
+@derive(Eq, Show)
+pub struct File {
+    /// The form field's name.
+    pub name: str
+    pub file_name: str
+    pub content_type: str
+    pub content: Vec<u8>
+}
+
+pub fn Request.header(r: Request, name: str) -> Option<str> { r.headers.get(name) }
+/// Whether a header was sent with this value.
+pub fn Request.has_header(r: Request, name: str, value: str) -> bool {
+    for sent in r.headers.get_all(name) { if sent == value { return true } }
+    false
+}
+/// The body as text.
+pub fn Request.text(r: Request) -> str { std.text.from_utf8_lossy(r.body) }
+/// The body read from JSON.
+pub fn Request.json<T: std.Json>(r: Request) -> T fails { std.json.Bad } { std.json.decode_bytes<T>(r.body)? }
+/// The value of a form's field.
+pub fn Request.field(r: Request, name: str) -> Option<str> {
+    for pair in r.fields { if pair.0 == name { return .Some(pair.1.clone()) } }
+    .None
+}
+/// Whether a file was attached under the form field `name`.
+pub fn Request.has_file(r: Request, name: str, file_name: str) -> bool {
+    r.files.any { file => file.name == name && file.file_name == file_name }
+}
+
+/// The bytes to send, with a multipart form's fields and files encoded.
+pub fn Request.encoded_body(r: Request) -> Vec<u8> {
+    if r.files.len() == 0 { return r.body.clone() }
+    let boundary = boundary_of(r.fields, r.files)
+    let out: Vec<u8> = []
+    for pair in r.fields {
+        out.push_bytes(std.bytes.of_str("--$boundary\r\ncontent-disposition: form-data; name=\"${quoted(pair.0)}\"\r\n\r\n${pair.1}\r\n"))
+    }
+    for file in r.files {
+        let head = "--$boundary\r\ncontent-disposition: form-data; name=\"${quoted(file.name)}\"; filename=\"${quoted(file.file_name)}\"\r\ncontent-type: ${file.content_type}\r\n\r\n"
+        out.push_bytes(std.bytes.of_str(head))
+        out.push_bytes(file.content)
+        out.push_bytes(std.bytes.of_str("\r\n"))
+    }
+    out.push_bytes(std.bytes.of_str("--$boundary--\r\n"))
+    out
+}
+
+/// A name as browsers write it in a multipart form.
+priv fn quoted(name: str) -> str { name.replace("\"", "%22").replace("\r", "%0D").replace("\n", "%0A") }
+
+/// A line that no part holds, since it's the hash of all of them.
+priv fn boundary_of(fields: [(str, str)], files: [File]) -> str {
+    let all: Vec<u8> = []
+    for pair in fields { all.push_bytes(std.bytes.of_str("${pair.0}=${pair.1};")) }
+    for file in files {
+        all.push_bytes(std.bytes.of_str(file.name))
+        all.push_bytes(file.content)
+    }
+    std.enc.hex_str(std.crypto.sha256(all))
+}
+
+/// Sends the request and returns its response, whatever its status.
+///
+/// Fails when the request is invalid or gets no response, after any retries. After
+/// [[PendingRequest.ensure_successful]] or [[PendingRequest.retry]], it also fails for a status outside
+/// 2xx. Use [[PendingRequest.try_send]] to look at the failure.
+pub fn PendingRequest.send(r: PendingRequest) -> Response needs { Http } fails { laravel.Error } {
+    match move r.try_send() {
+        .Ok(response) => response
+        .Err(e) => fail e.into_error()
+    }
+}
+
+/// Sends the request as [[PendingRequest.send]] does, and returns its failure.
+///
+/// ```blood
+/// match client.get(url).ensure_successful().try_send() {
+///     .Ok(response) => show(response)
+///     .Err(.Status(response)) if response.status == 404 => missing()
+///     .Err(e) => fail e.into_error()
+/// }
+/// ```
+pub fn PendingRequest.try_send(r: PendingRequest) -> Result<Response, Error> needs { Http } { r.try_send_when { _, _ => true } }
+
+/// Sends the request, and retries only while `when` returns `true` for the attempt's failure and its
+/// number, starting at 1.
+pub fn PendingRequest.try_send_when(r: PendingRequest, when: (Error, u32) -> bool) -> Result<Response, Error> needs { Http } {
+    let options = Http.options()
+    let request = match move (try prepare(r, options)) {
+        .Ok(prepared) => prepared
+        .Err(e) => return .Err(e)
+    }
+    let timeout = r.timeout ?? options.timeout
+    let started = Http.now()
+    let attempt: u32 = 1
+    loop {
+        let left = time_left(r.total_timeout, Http.now() - started)
+        let limit = if left is .Some(rest) && (timeout.ns <= 0 || rest < timeout.ns) { std.time.Duration { ns: rest } } else { timeout }
+        let failure = match move (try Http.exchange(request, limit)) {
+            .Ok(response) => {
+                if !r.must_succeed || response.successful() { return .Ok(response) }
+                Error.Status(response)
+            }
+            .Err(e) => e
+        }
+        if attempt >= r.attempts || failure is .Invalid(_) || !when(failure, attempt) { return .Err(failure) }
+        let left = time_left(r.total_timeout, Http.now() - started)
+        let .Some(wait) = retry_wait(failure, delay_after(r.backoff, attempt), timeout, left) else { return .Err(failure) }
+        Http.wait(wait)
+        attempt += 1
+    }
+}
+
+/// The nanoseconds of `total` that aren't spent, at least 1 because 0 means no limit.
+priv fn time_left(total: Option<std.time.Duration>, spent: u64) -> Option<i64> {
+    let .Some(all) = total else { return .None }
+    let used = if spent > std.i64.MAX.to_u64() { std.i64.MAX } else { spent.to_i64() }
+    .Some(std.num.max<i64>(std.i64.saturating_sub(all.ns, used), 1))
+}
+
+/// How long to wait before the next attempt, or `None` when the server asks for too long or the total
+/// timeout would end first.
+priv fn retry_wait(failure: Error, backoff: std.time.Duration, timeout: std.time.Duration, left: Option<i64>) -> Option<std.time.Duration> {
+    let asked: Option<i64> = if failure is .Status(response) { retry_after(response) } else { .None }
+    let wait = std.num.max<i64>(asked ?? 0, backoff.ns)
+    let fits = match (left, asked) {
+        (.Some(rest), _) => wait < rest
+        (.None, .Some(ns)) => ns <= backoff.ns || (timeout.ns > 0 && ns <= timeout.ns)
+        (.None, .None) => true
+    }
+    if fits { .Some(std.time.Duration { ns: wait }) } else { .None }
+}
+
+/// The nanoseconds that a 429 or 503 response asks to wait.
+priv fn retry_after(response: Response) -> Option<i64> {
+    if response.status != 429 && response.status != 503 { return .None }
+    let .Some(raw) = response.header("retry-after") else { return .None }
+    let .Some(seconds) = http.parse_retry_after_secs(raw) else { return .None }
+    .Some(std.i64.saturating_mul(std.num.min<u64>(seconds, 9_000_000_000).to_i64(), 1_000_000_000))
+}
+
+/// Resolves the URL and encodes the body.
+priv fn prepare(r: PendingRequest, options: Options) -> Request fails { Error } {
+    if r.invalid is .Some(problem) { fail Error.Invalid(problem.clone()) }
+    let request = Request { method: r.method, url: r.resolved_url()?, headers: r.headers.clone(), files: r.files.clone(), hides_url: r.hides_url }
+    match r.payload {
+        .Empty => ()
+        .Bytes(content) => {
+            if r.files.len() > 0 { fail invalid("the HTTP request has both a raw body and attached files") }
+            request.body = content.clone()
+        }
+        .Form(fields) => {
+            request.fields = fields.clone()
+            if r.files.len() == 0 { request.body = std.bytes.of_str(form_encoded(fields)) }
+        }
+    }
+    let content_type: Option<str> = if r.files.len() > 0 {
+        .Some("multipart/form-data; boundary=${boundary_of(request.fields, request.files)}")
+    } else if r.payload is .Form(_) && !r.headers.contains("content-type") {
+        .Some("application/x-www-form-urlencoded")
+    } else {
+        .None
+    }
+    if content_type is .Some(value) { request.headers.set("content-type", value) ?? () }
+    if !request.headers.contains("user-agent") { request.headers.set("user-agent", options.user_agent) ?? () }
+    if !request.headers.contains("accept") { request.headers.set("accept", "*/*") ?? () }
+    request
+}

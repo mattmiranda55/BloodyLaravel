@@ -1,0 +1,222 @@
+/// Building a request.
+namespace laravel.client
+
+/// A request that's still being configured. Its options go in any order. An invalid option, such as
+/// a header name with a space, makes sending it fail with [[Error.Invalid]].
+pub struct PendingRequest {
+    priv method: http.Method = .Get
+    priv base: Option<str> = .None
+    priv url: Option<str> = .None
+    priv query: Vec<(str, str)> = []
+    priv parameters: Vec<(str, str)> = []
+    priv headers: http.ClientHeaders = http.ClientHeaders.new()
+    priv payload: Payload = .Empty
+    priv files: Vec<File> = []
+    priv timeout: Option<std.time.Duration> = .None
+    priv total_timeout: Option<std.time.Duration> = .None
+    priv attempts: u32 = 1
+    priv backoff: Backoff = Backoff.fixed(std.time.Duration { ns: 0 })
+    priv must_succeed: bool = false
+    priv hides_url: bool = false
+    priv invalid: Option<str> = .None
+}
+
+priv enum Payload {
+    Empty
+    Bytes(Vec<u8>)
+    Form(Vec<(str, str)>)
+}
+
+/// Starts a `GET` request to `url` with these options. A URL that doesn't start with `http://` or
+/// `https://` is relative to the [[base_url]].
+pub fn PendingRequest.get(r: PendingRequest, url: str) -> PendingRequest { r.request(.Get, url) }
+/// Starts a `HEAD` request to `url` with these options.
+pub fn PendingRequest.head(r: PendingRequest, url: str) -> PendingRequest { r.request(.Head, url) }
+/// Starts a `POST` request to `url` with these options.
+pub fn PendingRequest.post(r: PendingRequest, url: str) -> PendingRequest { r.request(.Post, url) }
+/// Starts a `PUT` request to `url` with these options.
+pub fn PendingRequest.put(r: PendingRequest, url: str) -> PendingRequest { r.request(.Put, url) }
+/// Starts a `PATCH` request to `url` with these options.
+pub fn PendingRequest.patch(r: PendingRequest, url: str) -> PendingRequest { r.request(.Patch, url) }
+/// Starts a `DELETE` request to `url` with these options.
+pub fn PendingRequest.delete(r: PendingRequest, url: str) -> PendingRequest { r.request(.Delete, url) }
+/// Starts a request with any method to `url` with these options.
+pub fn PendingRequest.request(r: PendingRequest, method: http.Method, url: str) -> PendingRequest {
+    let started = r.clone()
+    started.method = method
+    started.url = .Some(url.clone())
+    started
+}
+
+/// Adds a header, replacing any with the same name.
+pub fn PendingRequest.header(move r: PendingRequest, name: str, value: str) -> PendingRequest {
+    let problem = try { r.headers.set(name, value)? }
+    match problem {
+        .Ok(_) => ()
+        .Err(.BadValueByte { .. }) => invalidate(mut r, "the `$name` header's value isn't valid")
+        .Err(_) => invalidate(mut r, "`$name` isn't a valid header name")
+    }
+    r
+}
+
+/// Adds several headers, replacing any with the same names.
+pub fn PendingRequest.headers(move r: PendingRequest, headers: [(str, str)]) -> PendingRequest {
+    let next = move r
+    for pair in headers { next = next.header(pair.0, pair.1) }
+    next
+}
+
+/// Asks for a response of this content type.
+pub fn PendingRequest.accept(move r: PendingRequest, content_type: str) -> PendingRequest { r.header("accept", content_type) }
+/// Asks for a JSON response.
+pub fn PendingRequest.accept_json(move r: PendingRequest) -> PendingRequest { r.accept("application/json") }
+/// Authenticates with a bearer token.
+pub fn PendingRequest.token(move r: PendingRequest, token: str) -> PendingRequest { r.header("authorization", "Bearer $token") }
+/// Authenticates with HTTP basic authentication.
+pub fn PendingRequest.basic_auth(move r: PendingRequest, username: str, password: str) -> PendingRequest {
+    let encoded = std.enc.base64_str(std.bytes.of_str("$username:$password"), .Standard)
+    r.header("authorization", "Basic $encoded")
+}
+/// Sends this `User-Agent` instead of the client's.
+pub fn PendingRequest.user_agent(move r: PendingRequest, user_agent: str) -> PendingRequest { r.header("user-agent", user_agent) }
+
+/// Adds query parameters after any that the URL already has.
+pub fn PendingRequest.query(move r: PendingRequest, pairs: [(str, str)]) -> PendingRequest {
+    for pair in pairs { r.query.push((pair.0.clone(), pair.1.clone())) }
+    r
+}
+
+/// Adds a struct's or a map's fields as query parameters, without the ones that are `None`. A field
+/// that holds a list or an object fails the request.
+pub fn PendingRequest.query_from<T: std.Json>(move r: PendingRequest, fields: T) -> PendingRequest {
+    match text_pairs(std.json.encode<T>(fields)) {
+        .Ok(pairs) => return r.query(pairs)
+        .Err(problem) => invalidate(mut r, "the query can't be encoded: $problem")
+    }
+    r
+}
+
+/// Fills the URL's `{name}` placeholders. Each value becomes one path segment, so a value such as
+/// `../admin` can't change the path. A `{+name}` placeholder takes its value as it is.
+pub fn PendingRequest.url_parameters(move r: PendingRequest, pairs: [(str, str)]) -> PendingRequest {
+    for pair in pairs { r.parameters.push((pair.0.clone(), pair.1.clone())) }
+    r
+}
+
+/// Sends a JSON body.
+pub fn PendingRequest.json<T: std.Json>(move r: PendingRequest, value: T) -> PendingRequest {
+    r.body(std.bytes.of_str(std.json.encode<T>(value)), "application/json")
+}
+
+/// Sends a URL-encoded form, or the fields of a multipart form when the request has files.
+pub fn PendingRequest.form(move r: PendingRequest, fields: [(str, str)]) -> PendingRequest {
+    let pairs: Vec<(str, str)> = []
+    for pair in fields { pairs.push((pair.0.clone(), pair.1.clone())) }
+    r.payload = .Form(pairs)
+    r
+}
+
+/// Sends a struct's or a map's fields as a form, as [[PendingRequest.query_from]] encodes them.
+pub fn PendingRequest.form_from<T: std.Json>(move r: PendingRequest, fields: T) -> PendingRequest {
+    match text_pairs(std.json.encode<T>(fields)) {
+        .Ok(pairs) => return r.form(pairs)
+        .Err(problem) => invalidate(mut r, "the form body can't be encoded: $problem")
+    }
+    r
+}
+
+/// Sends a raw body of the given content type.
+pub fn PendingRequest.body(move r: PendingRequest, content: [u8], content_type: str) -> PendingRequest {
+    r.payload = .Bytes(content.to_vec())
+    r.header("content-type", content_type)
+}
+
+/// Attaches a file and sends the request as a multipart form.
+///
+/// ```blood
+/// client.post(url).attach("photo", png, "taylor.png", "image/png").form([("caption", "At Laracon")]).send()?
+/// ```
+pub fn PendingRequest.attach(move r: PendingRequest, name: str, content: [u8], file_name: str, content_type: str) -> PendingRequest {
+    if content_type.contains("\r") || content_type.contains("\n") { invalidate(mut r, "the content type of `$file_name` isn't valid") }
+    r.files.push(File {
+        name: name.clone(), file_name: file_name.clone(), content_type: content_type.clone(), content: content.to_vec(),
+    })
+    r
+}
+
+/// Waits this long for the whole response, instead of the client's 30 seconds. Zero means no limit.
+pub fn PendingRequest.timeout(move r: PendingRequest, timeout: std.time.Duration) -> PendingRequest {
+    r.timeout = .Some(timeout)
+    r
+}
+
+/// Waits at most this long for the request, its retries and the waits between them. Zero means no
+/// limit, as by default.
+pub fn PendingRequest.total_timeout(move r: PendingRequest, timeout: std.time.Duration) -> PendingRequest {
+    r.total_timeout = if timeout.ns > 0 { .Some(timeout) } else { .None }
+    r
+}
+
+/// Makes up to `times` attempts while the request fails to connect or gets a status outside 2xx,
+/// and fails when the last one does.
+///
+/// A `Retry-After` header of a 429 or 503 response, in seconds, makes the wait longer. When it asks
+/// for more than the request's timeout, or than its total timeout has left, the request fails
+/// without waiting. Every attempt sends the request again, so only retry one that's safe to repeat.
+pub fn PendingRequest.retry(move r: PendingRequest, times: u32, backoff: Backoff) -> PendingRequest {
+    r.attempts = std.num.max<u32>(times, 1)
+    r.backoff = backoff
+    r.ensure_successful()
+}
+
+/// Fails with [[Error.Status]] for a response outside 2xx.
+pub fn PendingRequest.ensure_successful(move r: PendingRequest) -> PendingRequest {
+    r.must_succeed = true
+    r
+}
+
+/// Keeps the URL's path and query out of logs and error messages, for a URL that holds a secret, such
+/// as a Slack webhook's.
+pub fn PendingRequest.redact_url(move r: PendingRequest) -> PendingRequest {
+    r.hides_url = true
+    r
+}
+
+/// How long a request waits between its attempts.
+@derive(Copy, Eq, Show)
+pub struct Backoff { priv base: std.time.Duration, priv exponential: bool = false }
+
+/// Waits the same time after every attempt.
+pub fn Backoff.fixed(wait: std.time.Duration) -> Backoff { Backoff { base: wait } }
+/// Waits `base` after the first attempt, then twice as long after each one.
+pub fn Backoff.exponential(base: std.time.Duration) -> Backoff { Backoff { base, exponential: true } }
+
+/// The wait after the attempt with this number, starting at 1.
+priv fn delay_after(b: Backoff, attempt: u32) -> std.time.Duration {
+    let ns = b.base.ns
+    if b.exponential { for _ in 1..attempt { ns = std.i64.saturating_mul(ns, 2) } }
+    std.time.Duration { ns }
+}
+
+/// Keeps the first thing that was wrong.
+priv fn invalidate(mut r: PendingRequest, problem: str) {
+    if r.invalid.is_none() { r.invalid = .Some(problem.clone()) }
+}
+
+/// The fields of an encoded JSON object as text, without the ones that are null.
+priv fn text_pairs(json: str) -> Result<Vec<(str, str)>, str> {
+    let decoded = try { std.json.decode<std.json.Value>(json)? }
+    let .Ok(.Object { keys, values }) = decoded else { return .Err("expected a struct or a map") }
+    let pairs: Vec<(str, str)> = []
+    for i in 0..keys.len() {
+        let key = keys.get(i)
+        match values.get(i) {
+            .Null => ()
+            .Str { value } => pairs.push((key.clone(), value.clone()))
+            .Bool { value } => pairs.push((key.clone(), "$value"))
+            .Number { .. } => pairs.push((key.clone(), std.json.encode<std.json.Value>(values.get(i))))
+            _ => return .Err("`$key` holds a list or an object, which can't be encoded")
+        }
+    }
+    .Ok(pairs)
+}

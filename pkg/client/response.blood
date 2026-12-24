@@ -1,0 +1,56 @@
+/// A response whose body has been read.
+namespace laravel.client
+
+/// The server's reply. Its `Show` leaves out its headers and most of its body.
+@derive(Eq)
+pub struct Response {
+    pub status: u16
+    pub headers: http.ClientHeaders = http.ClientHeaders.new()
+    pub body: Vec<u8> = []
+    /// The URL of the request.
+    pub url: str = ""
+    priv hides_url: bool = false
+}
+
+/// Whether the status is 2xx.
+pub fn Response.successful(r: Response) -> bool { r.status >= 200 && r.status < 300 }
+/// Whether the status is 3xx.
+pub fn Response.redirect(r: Response) -> bool { r.status >= 300 && r.status < 400 }
+/// Whether the status is 4xx or 5xx.
+pub fn Response.failed(r: Response) -> bool { r.client_error() || r.server_error() }
+/// Whether the status is 4xx.
+pub fn Response.client_error(r: Response) -> bool { r.status >= 400 && r.status < 500 }
+/// Whether the status is 5xx.
+pub fn Response.server_error(r: Response) -> bool { r.status >= 500 && r.status < 600 }
+/// A header's value, whatever the case of its name.
+pub fn Response.header(r: Response, name: str) -> Option<str> { r.headers.get(name) }
+/// The body as text, with any bytes that aren't UTF-8 replaced.
+pub fn Response.text(r: Response) -> str { std.text.from_utf8_lossy(r.body) }
+
+/// The body read from JSON, whatever the status.
+pub fn Response.json<T: std.Json>(r: Response) -> T fails { laravel.Error } {
+    try { std.json.decode_bytes<T>(r.body)? } catch {
+        bad => {
+            let body = match summarize(r.body) {
+                .Some(summary) => "its body starts: $summary"
+                .None => "its body is empty"
+            }
+            let message = "the response from ${shown_url(r)} (${status_text(r.status)}) can't be decoded: ${bad.format()} ($body)"
+            fail laravel.Error.msg(message).with_kind("HttpClientError")
+        }
+    }
+}
+
+/// The response, unless its status is outside 2xx.
+pub fn Response.ensure_successful(move r: Response) -> Response fails { Error } {
+    if !r.successful() { fail Error.Status(r) }
+    r
+}
+
+priv fn shown_url(r: Response) -> str { display_url(r.url, r.hides_url) }
+
+impl std.Show for Response {
+    fn show(x: Self, mut s: str) {
+        s.push("Response { status: ${x.status}, url: ${shown_url(x)}, body: ${summarize(x.body) ?? ""} }")
+    }
+}

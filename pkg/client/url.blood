@@ -1,0 +1,122 @@
+/// Resolving, encoding and redacting URLs.
+namespace laravel.client
+
+/// The request's URL with its base, placeholders and query parameters applied. Fails when it has no
+/// URL, or one that isn't an absolute `http` or `https` URL.
+pub fn PendingRequest.resolved_url(r: PendingRequest) -> str fails { Error } {
+    let .Some(url) = r.url else { fail invalid("the HTTP request has no URL: start it with a verb, such as `get(url)`") }
+    let joined = match r.base {
+        .Some(base) if !is_absolute(url) => {
+            let start: view str = base
+            while start.ends_with("/") { start = start[0..start.len() - 1] }
+            let end: view str = url
+            while end.starts_with("/") { end = end[1..end.len()] }
+            "$start/$end"
+        }
+        _ => url.clone()
+    }
+    let expanded = if r.parameters.len() == 0 { joined } else { expand(joined, r.parameters)? }
+    let shown = display_url(expanded, r.hides_url)
+    if !is_absolute(expanded) {
+        if r.base.is_none() && !expanded.contains(":") {
+            fail invalid("the HTTP request's URL `$shown` isn't absolute, and the request has no base URL")
+        }
+        fail invalid("the HTTP request's URL `$shown` must start with `http://` or `https://`")
+    }
+    let resolved = with_query(escape_unsafe(expanded), r.query)
+    let parsed = try { let _ = http.parse_url(resolved)? }
+    if parsed.is_err() { fail invalid("the HTTP request's URL `$shown` isn't valid") }
+    resolved
+}
+
+priv fn is_absolute(url: str) -> bool { url.starts_with("http://") || url.starts_with("https://") }
+
+/// Fills `{name}` and `{+name}` placeholders. The last parameter with a name wins.
+priv fn expand(url: str, parameters: [(str, str)]) -> str fails { Error } {
+    let out = ""
+    let at: u64 = 0
+    while at < url.len() {
+        let start = at
+        while start < url.len() && url.byte(start) != '{' { start += 1 }
+        let end = start
+        while end < url.len() && url.byte(end) != '}' { end += 1 }
+        if end >= url.len() { break }
+        out.push(url[at..start])
+        let placeholder = url[start + 1..end].clone()
+        let reserved = placeholder.starts_with("+")
+        let name = if reserved { placeholder[1..placeholder.len()].clone() } else { placeholder.clone() }
+        let found: Option<str> = .None
+        for pair in parameters { if pair.0 == name { found = .Some(pair.1.clone()) } }
+        let .Some(value) = found else {
+            fail invalid("the HTTP request's URL has a `{$placeholder}` placeholder without a value: give it one with `url_parameters`")
+        }
+        if reserved {
+            out.push(value)
+        } else {
+            // A server resolves `.` and `..`, even encoded, and an empty segment changes the path...
+            if value.is_empty() || value == "." || value == ".." { fail invalid("the URL parameter `$name` can't be `$value`") }
+            std.enc.push_percent(mut out, value, .Component)
+        }
+        at = end + 1
+    }
+    out.push(url[at..url.len()])
+    out
+}
+
+/// Encodes the characters a URL can't hold, drops its fragment and gives it a path.
+priv fn escape_unsafe(url: str) -> str {
+    let out = ""
+    let slashes: u64 = 0
+    for i in 0..url.len() {
+        let b = url.byte(i)
+        if b == '#' { break }
+        if b == '/' { slashes += 1 }
+        if b == '?' && slashes == 2 {
+            out.push("/")
+            slashes += 1
+        }
+        if b <= ' ' || b >= 127 || b == '"' || b == '<' || b == '>' || b == '\\' || b == '^' || b == '`' || b == '{' || b == '|' || b == '}' {
+            out.push("%")
+            out.push(std.text.upper(std.enc.hex_str([b])))
+        } else {
+            out.push(url[i..i + 1])
+        }
+    }
+    if slashes == 2 { out.push("/") }
+    out
+}
+
+priv fn with_query(url: str, pairs: [(str, str)]) -> str {
+    if pairs.len() == 0 { return url.clone() }
+    let separator = if !url.contains("?") { "?" } else if url.ends_with("?") || url.ends_with("&") { "" } else { "&" }
+    "$url$separator${form_encoded(pairs)}"
+}
+
+/// Pairs as `application/x-www-form-urlencoded`.
+priv fn form_encoded(pairs: [(str, str)]) -> str {
+    let out = ""
+    for pair in pairs {
+        if !out.is_empty() { out.push("&") }
+        std.enc.push_percent(mut out, pair.0, .Form)
+        out.push("=")
+        std.enc.push_percent(mut out, pair.1, .Form)
+    }
+    out
+}
+
+/// A URL for logs and messages: without its credentials, query and fragment, and only its scheme and
+/// host with `hides_path`.
+priv fn display_url(url: str, hides_path: bool) -> str {
+    let end: u64 = 0
+    while end < url.len() && url.byte(end) != '?' && url.byte(end) != '#' { end += 1 }
+    let parts = try { url[0..end].clone().split_once("://")? } catch {
+        std.NotFound { .. } => return if hides_path { "[redacted]" } else { url[0..end].clone() }
+    }
+    let rest = parts.after.clone()
+    let slash: u64 = 0
+    while slash < rest.len() && rest.byte(slash) != '/' { slash += 1 }
+    let host_at: u64 = 0
+    for i in 0..slash { if rest.byte(i) == '@' { host_at = i + 1 } }
+    let shown = if hides_path { slash } else { rest.len() }
+    "${parts.before}://${rest[host_at..shown]}"
+}

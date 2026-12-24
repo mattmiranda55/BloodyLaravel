@@ -1,0 +1,103 @@
+namespace laravel.client
+
+priv fn wait_ms(n: i64) -> Backoff { Backoff.fixed(std.time.millis(n)) }
+
+test "patterns match anywhere in the URL with wildcards" {
+    assert url_matches("github.com/*", "https://api.github.com/users/taylor")
+    assert url_matches("https://example.com/users/*/posts", "https://example.com/users/1/posts")
+    assert url_matches("*", "https://example.com/")
+    assert url_matches("https://example.com", "https://example.com/")
+    assert url_matches("example.com/users?page=*", "https://example.com/users?page=2")
+    assert !url_matches("github.com/*", "https://gitlab.com/users")
+    assert !url_matches("https://example.com/users", "https://example.com/users/1")
+    assert !url_matches("https://example.com/a*c", "https://example.com/abd")
+}
+
+test "fakes answer by the first pattern and record what was sent" {
+    provide { Http.Fake } {
+        fake("github.com/users/*", response().text("user"))
+        fake("github.com/*", response().text("other"))
+        fake("down.test/*", failed_connection())
+        assert get("https://api.github.com/users/taylor").send()?.text() == "user"
+        assert get("https://api.github.com/repos").send()?.text() == "other"
+        let unmatched = get("https://example.com/").send()?
+        assert (unmatched.status, unmatched.body.len()) == (200, 0)
+        assert failure_of(get("https://down.test/x").try_send()) == "the HTTP request to https://down.test/x failed: the connection failed (faked)"
+        assert_sent_count(4)
+        assert_sent { request => request.url == "https://api.github.com/repos" }
+        assert_not_sent { request => request.method is .Post }
+        assert recorded().len() == 3
+        assert recorded()[0].1.text() == "user"
+    }
+}
+
+test "sequences answer in order, and fail once they're empty" {
+    provide { Http.Fake } {
+        fake_sequence("example.com/a", [response().status(500), response().text("ok")])
+        fake_sequence("example.com/b", [response()], .Some(response().status(404)))
+        assert get("https://example.com/a").send()?.status == 500
+        assert get("https://example.com/a").send()?.text() == "ok"
+        assert failure_of(get("https://example.com/a").try_send()).contains("the fake response sequence for GET https://example.com/a has no responses left")
+        assert get("https://example.com/b").send()?.status == 200
+        assert get("https://example.com/b").send()?.status == 404
+        assert get("https://example.com/b").send()?.status == 404
+    }
+}
+
+test "prevented stray requests are refused without retries" {
+    provide { Http.Fake } {
+        prevent_stray_requests()
+        fake("example.com/*", response())
+        let _ = get("https://example.com/users").send()?
+        assert failure_of(get("https://stripe.com/v1").retry(3, wait_ms(1)).try_send()).starts_with("no fake matches the request GET https://stripe.com/v1, and stray")
+        assert_sent_count(2)
+    }
+}
+
+test "retries send the request again until it succeeds, waiting longer each time" {
+    provide { Http.Fake } {
+        fake_sequence("example.com/*", [response().status(500), failed_connection(), timed_out(), response().text("ok")])
+        assert get("https://example.com/a").retry(5, Backoff.exponential(std.time.millis(100))).send()?.text() == "ok"
+        assert_sent_count(4)
+        // 100ms, 200ms and 400ms...
+        assert Http.now() == 700_000_000
+    }
+}
+
+test "exhausted retries return the last failure, and the caller may choose which to retry" {
+    provide { Http.Fake } {
+        fake("example.com/*", response().status(503))
+        fake("slow.test/*", timed_out())
+        let failed = get("https://example.com/a").retry(3, wait_ms(10)).try_send()
+        assert failed is .Err(e) && e.response() is .Some(last) && last.status == 503
+        assert_sent_count(3)
+        let only_connections = get("https://example.com/a").retry(3, wait_ms(10)).try_send_when { e, _ => e is .Connection(_) }
+        assert only_connections.is_err()
+        assert_sent_count(4)
+        let slow = get("https://slow.test/a").retry(9, wait_ms(10)).try_send_when { _, attempt => attempt < 2 }
+        assert slow is .Err(e) && e.is_timeout()
+        assert_sent_count(6)
+    }
+}
+
+test "a Retry-After header lengthens the wait, unless it asks for too long" {
+    provide { Http.Fake } {
+        fake_sequence("example.com/a", [response().status(429).header("retry-after", "3"), response()])
+        let _ = get("https://example.com/a").retry(2, wait_ms(100)).send()?
+        assert Http.now() == 3_000_000_000
+        fake("example.com/b", response().status(429).header("retry-after", "86400"))
+        assert get("https://example.com/b").retry(2, wait_ms(100)).try_send().is_err()
+        assert_sent_count(3)
+        assert Http.now() == 3_000_000_000
+    }
+}
+
+test "a total timeout ends the retries" {
+    provide { Http.Fake } {
+        fake("example.com/*", response().status(500))
+        let request = get("https://example.com/a").retry(10, wait_ms(400)).total_timeout(std.time.seconds(1))
+        assert request.try_send().is_err()
+        assert_sent_count(3)
+        assert Http.now() == 800_000_000
+    }
+}

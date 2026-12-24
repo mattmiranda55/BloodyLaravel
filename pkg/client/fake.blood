@@ -1,0 +1,192 @@
+/// Faking responses in tests.
+namespace laravel.client
+
+/// What a test set up for [[Http.Fake]], and what was sent.
+pub shareable service Fakes {
+    /// Answers requests whose URL matches `pattern` with these responses in order, then with `last`.
+    fn answer(pattern: str, responses: [FakeResponse], last: Option<FakeResponse>)
+    /// Fails requests that no pattern matches.
+    fn refuse_strays()
+    /// Every attempt, with its response if it got one.
+    fn attempts() -> Vec<(Request, Option<Response>)>
+}
+
+/// Answers requests with fakes and records them. A request that no pattern matches gets an empty 200.
+/// Retries don't wait, though their waits count towards a total timeout.
+///
+/// ```blood
+/// provide { client.Http.Fake } {
+///     client.fake("api.github.com/*", client.response().json(user))
+///     sync_user()?
+///     client.assert_sent { request => request.has_header("authorization", "Bearer secret") }
+/// }
+/// ```
+pub layer Http.Fake: Http, Fakes {
+    let state: Shared<Mutex<FakeState>> = Shared.new_mutex(FakeState {})
+
+    fn exchange(request: Request, _timeout: std.time.Duration) -> Response fails { Error } {
+        let outcome = Shared.with_mutex(state) { mut fake =>
+            let answered = fake_answer(mut fake, request)
+            fake.sent.push((request.clone(), if answered is .Ok(response) { .Some(response.clone()) } else { .None }))
+            answered
+        }
+        match move outcome {
+            .Ok(response) => response
+            .Err(e) => fail e
+        }
+    }
+    fn options() -> Options { Options {} }
+    fn wait(time: std.time.Duration) {
+        Shared.with_mutex(state) { mut fake => fake.now = std.u64.saturating_add(fake.now, std.num.max<i64>(time.ns, 0).to_u64()) }
+    }
+    fn now() -> u64 { Shared.with_mutex(state) { mut fake => fake.now } }
+
+    fn answer(pattern: str, responses: [FakeResponse], last: Option<FakeResponse>) {
+        let route = FakeRoute { pattern: pattern.clone(), responses: responses.to_vec(), last: last.clone() }
+        Shared.with_mutex(state) { mut fake => fake.routes.push(move route) }
+    }
+    fn refuse_strays() { Shared.with_mutex(state) { mut fake => fake.refuses_strays = true } }
+    fn attempts() -> Vec<(Request, Option<Response>)> { Shared.with_mutex(state) { mut fake => fake.sent.clone() } }
+}
+
+priv struct FakeState {
+    routes: Vec<FakeRoute> = []
+    refuses_strays: bool = false
+    sent: Vec<(Request, Option<Response>)> = []
+    now: u64 = 0
+}
+
+priv struct FakeRoute { pattern: str, responses: Vec<FakeResponse>, last: Option<FakeResponse>, used: u64 = 0 }
+
+priv fn fake_answer(mut fake: FakeState, request: Request) -> Result<Response, Error> {
+    let line = "${http.method_name(request.method)} ${request.url}"
+    for i in 0..fake.routes.len() {
+        if !url_matches(fake.routes[i].pattern, request.url) { continue }
+        let used = fake.routes[i].used
+        fake.routes[i].used += 1
+        if used < fake.routes[i].responses.len() { return fake.routes[i].responses[used].reply_to(request) }
+        if fake.routes[i].last is .Some(last) { return last.reply_to(request) }
+        return .Err(invalid("the fake response sequence for $line has no responses left: add more, or one to give when it's empty"))
+    }
+    if fake.refuses_strays {
+        return .Err(invalid("no fake matches the request $line, and stray requests are prevented: fake it with `fake`"))
+    }
+    response().reply_to(request)
+}
+
+/// Whether a pattern matches the end of the URL, where `*` matches any text.
+priv fn url_matches(pattern: str, url: str) -> bool {
+    let anywhere = if pattern.starts_with("*") { pattern.clone() } else { "*$pattern" }
+    laravel.str.resembles(url, anywhere) || (url.ends_with("/") && laravel.str.resembles(url[0..url.len() - 1].clone(), anywhere))
+}
+
+/// A response for [[fake]].
+pub struct FakeResponse {
+    priv status: u16 = 200
+    priv headers: Vec<(str, str)> = []
+    priv body: Vec<u8> = []
+    priv failure: Option<ConnectionError> = .None
+}
+
+/// An empty 200, to build on.
+pub fn response() -> FakeResponse { FakeResponse {} }
+/// A failure to connect, as an unreachable host would give.
+pub fn failed_connection() -> FakeResponse {
+    FakeResponse { failure: .Some(ConnectionError { url: "", reason: "the connection failed (faked)" }) }
+}
+/// A request that runs out of time.
+pub fn timed_out() -> FakeResponse {
+    FakeResponse { failure: .Some(ConnectionError { url: "", reason: "operation timed out", timed_out: true }) }
+}
+
+pub fn FakeResponse.status(move f: FakeResponse, status: u16) -> FakeResponse {
+    f.status = status
+    f
+}
+pub fn FakeResponse.header(move f: FakeResponse, name: str, value: str) -> FakeResponse {
+    f.headers.push((name.clone(), value.clone()))
+    f
+}
+pub fn FakeResponse.json<T: std.Json>(move f: FakeResponse, value: T) -> FakeResponse {
+    f.header("content-type", "application/json").text(std.json.encode<T>(value))
+}
+pub fn FakeResponse.text(move f: FakeResponse, body: str) -> FakeResponse { f.body(std.bytes.of_str(body)) }
+pub fn FakeResponse.body(move f: FakeResponse, body: [u8]) -> FakeResponse {
+    f.body = body.to_vec()
+    f
+}
+
+priv fn FakeResponse.reply_to(f: FakeResponse, request: Request) -> Result<Response, Error> {
+    if f.failure is .Some(failure) {
+        return .Err(.Connection(ConnectionError {
+            url: display_url(request.url, request.hides_url), reason: failure.reason.clone(), timed_out: failure.timed_out,
+        }))
+    }
+    let reply = Response { status: f.status, body: f.body.clone(), url: request.url.clone(), hides_url: request.hides_url }
+    for pair in f.headers {
+        let set = try { reply.headers.set(pair.0, pair.1)? }
+        if set.is_err() { return .Err(invalid("the fake response's `${pair.0}` header isn't valid")) }
+    }
+    .Ok(reply)
+}
+
+/// Answers every request whose URL matches `pattern` with `response`. A pattern may leave out the
+/// start of the URL, and `*` matches any text. The first pattern that matches answers.
+pub fn fake(pattern: str, response: FakeResponse) needs { Fakes } { Fakes.answer(pattern, [], .Some(response.clone())) }
+
+/// Answers matching requests with these responses in order. A request after the last one fails, unless
+/// `when_empty` answers it.
+pub fn fake_sequence(pattern: str, responses: [FakeResponse], when_empty: Option<FakeResponse> = .None) needs { Fakes } {
+    Fakes.answer(pattern, responses, when_empty)
+}
+
+/// Fails every request that no pattern matches, instead of giving it an empty 200.
+pub fn prevent_stray_requests() needs { Fakes } { Fakes.refuse_strays() }
+
+/// The requests that were sent, in order, with each retry.
+pub fn sent() -> Vec<Request> needs { Fakes } {
+    let requests: Vec<Request> = []
+    for pair in Fakes.attempts() { requests.push(pair.0.clone()) }
+    requests
+}
+
+/// The requests that got a response, with their responses.
+pub fn recorded() -> Vec<(Request, Response)> needs { Fakes } {
+    let pairs: Vec<(Request, Response)> = []
+    for pair in Fakes.attempts() { if pair.1 is .Some(response) { pairs.push((pair.0.clone(), response.clone())) } }
+    pairs
+}
+
+/// Asserts that a request matching the predicate was sent.
+pub fn assert_sent(matching: (Request) -> bool) needs { Fakes, std.test.Asserts } {
+    let requests = sent()
+    std.test.assert_msg(requests.any { request => matching(request) }, "expected a request matching the predicate to be sent; sent: ${described(requests)}")
+}
+
+/// Asserts that no request matching the predicate was sent.
+pub fn assert_not_sent(matching: (Request) -> bool) needs { Fakes, std.test.Asserts } {
+    let requests = sent()
+    std.test.assert_msg(!(requests.any { request => matching(request) }), "expected no request matching the predicate to be sent; sent: ${described(requests)}")
+}
+
+/// Asserts how many requests were sent, counting each retry.
+pub fn assert_sent_count(expected: u64) needs { Fakes, std.test.Asserts } {
+    let requests = sent()
+    std.test.assert_msg(requests.len() == expected, "expected $expected request(s) to be sent, but ${requests.len()} were: ${described(requests)}")
+}
+
+/// Asserts that no request was sent.
+pub fn assert_nothing_sent() needs { Fakes, std.test.Asserts } {
+    let requests = sent()
+    std.test.assert_msg(requests.is_empty(), "expected no requests to be sent; sent: ${described(requests)}")
+}
+
+priv fn described(requests: [Request]) -> str {
+    if requests.len() == 0 { return "none" }
+    let out = ""
+    for request in requests {
+        if !out.is_empty() { out.push(", ") }
+        out.push("${http.method_name(request.method)} ${request.url}")
+    }
+    out
+}

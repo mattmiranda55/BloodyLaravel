@@ -1,0 +1,54 @@
+namespace laravel.client
+
+priv fn stub(url: str, move reply: http.StubReply) -> http.StubRoute { http.StubRoute.any(.Url { url: url.clone() }, move reply) }
+
+test "the live layer sends requests over the client, follows redirects and names failures" {
+    let moved = http.ClientHeaders.new()
+    moved.set("location", "https://example.com/new")?
+    let routes: Vec<http.StubRoute> = [
+        stub("https://example.com/users?page=2", .Ok { status: 201, body: std.bytes.of_str("{\"ok\":true}") })
+        stub("https://example.com/old", .Ok { status: 302, headers: moved })
+        stub("https://example.com/new", .Ok { status: 200, body: std.bytes.of_str("moved") })
+        stub("https://slow.test/", .Err { kind: .Timeout { phase: .Total } })
+        stub("https://down.test/a?key=secret", .Err { kind: .Connect { detail: "connection refused" } })
+        stub("https://big.test/", .Ok { status: 200, body: std.bytes.of_str("0123456789") })
+    ]
+    let options = Options { max_response_bytes: 11, user_agent: "App" }
+    provide { std.sys.Clock.Test, std.Log.Null, http.Client.Stub(http.ClientStubConfig { routes }), Http.Live(options) } {
+        let answer = post("https://example.com/users").query([("page", "2")]).json<Vec<u64>>([1, 2]).timeout(std.time.millis(1_500)).send()?
+        assert (answer.status, answer.text()) == (201, "{\"ok\":true}")
+        let sent = http.ClientStubCtrl.requests()
+        assert sent[0].method is .Post
+        assert sent[0].headers.get("content-type") == .Some("application/json")
+        assert sent[0].headers.get("user-agent") == .Some("App")
+        assert sent[0].body == .Bytes { data: std.bytes.of_str("[1,2]") }
+        assert (sent[0].timeout.total_ms, sent[0].timeout.connect_ms) == (1_500, 10_000)
+
+        assert get("https://example.com/old").send()?.text() == "moved"
+        let slow = get("https://slow.test").try_send()
+        assert slow is .Err(e) && e.is_timeout()
+        assert failure_of(slow) == "the HTTP request to https://slow.test/ failed: operation timed out"
+        let down = failure_of(get("https://down.test/a").query([("key", "secret")]).try_send())
+        assert down.starts_with("the HTTP request to https://down.test/a failed: ") && down.contains("connection refused")
+        assert get("https://big.test/").send()?.text() == "0123456789"
+    }
+}
+
+test "a response over the limit is an error" {
+    let routes: Vec<http.StubRoute> = [stub("https://big.test/", .Ok { status: 200, body: std.bytes.of_str("0123456789") })]
+    provide {
+        std.sys.Clock.Test, std.Log.Null, http.Client.Stub(http.ClientStubConfig { routes }), Http.Live(Options { max_response_bytes: 9 })
+    } {
+        assert failure_of(get("https://big.test/").try_send()).ends_with("the response is larger than 9 bytes")
+    }
+}
+
+test "retries wait on the clock" {
+    let routes: Vec<http.StubRoute> = [stub("https://down.test/", .Err { kind: .Connect { detail: "connection refused" } })]
+    provide { std.sys.Clock.Test, std.Log.Null, http.Client.Stub(http.ClientStubConfig { routes }), Http.Live(Options {}) } {
+        let before = std.sys.Clock.now()
+        assert get("https://down.test/").retry(3, Backoff.fixed(std.time.millis(250))).try_send().is_err()
+        assert http.ClientStubCtrl.request_count() == 3
+        assert std.sys.Clock.now() - before == 500_000_000
+    }
+}

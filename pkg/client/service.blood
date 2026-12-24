@@ -1,0 +1,99 @@
+/// The service that sends requests, and its layer over the network.
+namespace laravel.client
+
+/// Sends prepared requests. Code that makes requests needs only this service.
+pub shareable service Http {
+    /// Sends one attempt, waiting up to `timeout` for the whole response. Zero means no limit.
+    fn exchange(request: Request, timeout: std.time.Duration) -> Response fails { Error }
+    fn options() -> Options
+    /// Waits between two attempts.
+    fn wait(time: std.time.Duration)
+    /// The monotonic time in nanoseconds.
+    fn now() -> u64
+}
+
+/// What every request starts with.
+@derive(Eq, Show)
+pub struct Options {
+    /// How long to wait for a response. Zero means no limit.
+    pub timeout: std.time.Duration = std.time.Duration { ns: 30_000_000_000 }
+    pub connect_timeout: std.time.Duration = std.time.Duration { ns: 10_000_000_000 }
+    pub user_agent: str = "Laravel"
+    /// How many redirects to follow.
+    pub max_redirects: u32 = 10
+    /// The largest body to read.
+    pub max_response_bytes: u64 = 67_108_864
+}
+
+/// Sends requests over the `http.Client` around it, follows their redirects and logs each one.
+///
+/// `http.Client.Live` refuses `http://` URLs and private addresses. Provide `http.Client.Reactor` with
+/// both allowed to reach a local service.
+pub layer Http.Live(move config: Options): Http needs { http.Client, std.sys.Clock, std.Log } {
+    fn exchange(request: Request, timeout: std.time.Duration) -> Response fails { Error } {
+        let started = std.sys.Clock.now()
+        let outcome = try { transmit(request, config, timeout)? }
+        log_exchange(request, outcome, std.sys.Clock.now() - started)
+        match move outcome {
+            .Ok(response) => response
+            .Err(e) => fail e
+        }
+    }
+    fn options() -> Options { config.clone() }
+    fn wait(time: std.time.Duration) { std.sys.Clock.sleep(time) }
+    fn now() -> u64 { std.sys.Clock.now() }
+}
+
+priv fn transmit(request: Request, config: Options, timeout: std.time.Duration) -> Response needs { http.Client } fails { Error } {
+    let sent = http.ClientRequest {
+        method: request.method
+        url: request.url.clone()
+        headers: request.headers.clone()
+        body: if request.body.len() == 0 && request.files.len() == 0 { .Empty } else { .Bytes { data: request.encoded_body() } }
+        timeout: http.ClientTimeout {
+            connect_ms: whole_ms(config.connect_timeout), headers_ms: 0, total_ms: whole_ms(timeout), idle_ms: 0,
+        }
+        max_response_bytes: config.max_response_bytes
+    }
+    let reply = provide { http.Client.Redirects(http.RedirectConfig { max_redirects: config.max_redirects }) } {
+        try { http.Client.execute(sent)? } catch { e => fail failure(request, e) }
+    }
+    Response { status: reply.status, headers: reply.headers, body: reply.body, url: request.url.clone(), hides_url: request.hides_url }
+}
+
+/// Milliseconds of at least one, or 0 for no limit.
+priv fn whole_ms(time: std.time.Duration) -> u64 { if time.ns <= 0 { 0 } else { ((time.ns - 1) / 1_000_000 + 1).to_u64() } }
+
+/// The failure of a request that got no whole response.
+priv fn failure(request: Request, e: http.ClientError) -> Error {
+    let url = display_url(request.url, request.hides_url)
+    match e {
+        .Request { kind, .. } => match kind {
+            .Timeout { .. } => .Connection(ConnectionError { url, reason: "operation timed out", timed_out: true })
+            .InvalidUrl { .. } => .Invalid("the HTTP request's URL `$url` isn't valid")
+            .InvalidHeader { .. } => .Invalid("the HTTP request to $url has an invalid header")
+            .Insecure => .Connection(ConnectionError { url, reason: "the client only allows https" })
+            // Its target may hold secrets...
+            .Downgrade { .. } => .Connection(ConnectionError { url, reason: "an https response redirected to http" })
+            .BadRedirect { .. } => .Connection(ConnectionError { url, reason: "the response redirected to an invalid URL" })
+            other => .Connection(ConnectionError { url, reason: "$other" })
+        }
+        .Response { kind: .BodyTooLarge { max, .. }, .. } => {
+            .Connection(ConnectionError { url, reason: "the response is larger than $max bytes" })
+        }
+        .Response { .. } => .Connection(ConnectionError { url, reason: "the response is malformed" })
+    }
+}
+
+priv fn log_exchange(request: Request, outcome: Result<Response, Error>, took: u64) needs { std.Log } {
+    let line = "${http.method_name(request.method)} ${display_url(request.url, request.hides_url)}"
+    let ms = took.to_f64() / 1_000_000.0
+    match outcome {
+        .Ok(response) => std.Log.log(.Debug, "laravel::http::client", "$line ${response.status}", [
+            .Uint("status", response.status.to_u64()), .Float("duration_ms", ms),
+        ])
+        .Err(e) => std.Log.log(.Debug, "laravel::http::client", "$line failed", [
+            .Str("error", e.message()), .Float("duration_ms", ms),
+        ])
+    }
+}

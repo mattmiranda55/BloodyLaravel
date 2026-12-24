@@ -1,0 +1,83 @@
+/// Why a request failed.
+namespace laravel.client
+
+/// A request's failure. [[Error.into_error]] turns it into the error a handler returns.
+@derive(Eq, Show)
+pub enum Error {
+    /// The request got no response, because it couldn't connect or timed out.
+    Connection(ConnectionError)
+    /// The response's status is outside 2xx, for a request that must succeed.
+    Status(Response)
+    /// The request can't be sent as it's configured, or a fake refused it.
+    Invalid(str)
+}
+
+/// A failure to get a response.
+@derive(Eq, Show)
+pub struct ConnectionError {
+    /// The URL without its credentials and query.
+    pub url: str
+    pub reason: str
+    pub timed_out: bool = false
+}
+
+/// The response of a status error.
+pub fn Error.response(e: Error) -> Option<Response> {
+    match e {
+        .Status(response) => .Some(response.clone())
+        _ => .None
+    }
+}
+
+/// Whether the request ran out of time.
+pub fn Error.is_timeout(e: Error) -> bool { e is .Connection(error) && error.timed_out }
+
+/// Whether sending the same request again can't succeed, because the server refused it as it is.
+pub fn Error.is_permanent(e: Error) -> bool { e is .Status(response) && is_permanent_status(response.status) }
+
+/// Whether a status refuses the request itself: 4xx, apart from 408, 409 and 429.
+pub fn is_permanent_status(status: u16) -> bool {
+    status >= 400 && status < 500 && status != 408 && status != 409 && status != 429
+}
+
+/// The failure in words, without secrets from its URL.
+pub fn Error.message(e: Error) -> str {
+    match e {
+        .Connection(error) => "the HTTP request to ${error.url} failed: ${error.reason}"
+        .Status(response) => {
+            let message = "the HTTP request to ${shown_url(response)} returned ${status_text(response.status)}"
+            match summarize(response.body) {
+                .Some(summary) => "$message: $summary"
+                .None => message
+            }
+        }
+        .Invalid(problem) => problem.clone()
+    }
+}
+
+/// The application's error, which responds with 500. Its kind is `HttpClientError`.
+pub fn Error.into_error(e: Error) -> laravel.Error { laravel.Error.msg(e.message()).with_kind("HttpClientError") }
+
+priv fn invalid(problem: str) -> Error { .Invalid(problem.clone()) }
+
+priv fn status_text(status: u16) -> str {
+    let reason = http.reason(status)
+    if reason.is_empty() { "$status" } else { "$status $reason" }
+}
+
+/// How many characters of a body a message shows.
+priv const SUMMARY_LENGTH: u64 = 120
+
+/// The start of a body, or `None` when it's blank.
+priv fn summarize(body: [u8]) -> Option<str> {
+    let text = std.text.from_utf8_lossy(body).trim().clone()
+    if text.is_empty() { return .None }
+    let out = ""
+    let count: u64 = 0
+    for c in text.chars() {
+        if count == SUMMARY_LENGTH { return .Some("$out (truncated...)") }
+        std.text.push_scalar(mut out, c)
+        count += 1
+    }
+    .Some(out)
+}
