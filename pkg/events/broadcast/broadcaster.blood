@@ -1,0 +1,91 @@
+/// The connections that publish broadcasts.
+namespace laravel.broadcast
+
+/// Publishes broadcasts. Provide [[Broadcaster.Configured]], or one connection's own layer.
+pub service Broadcaster {
+    /// Refuses a connection that isn't set up. `.None` is the default one. Returns its name.
+    fn connection(name: Option<str>) -> str fails { laravel.Error }
+
+    /// Sends a message to its channels' subscribers. An error of the kind [[REFUSED]] can't be
+    /// fixed by trying again.
+    fn publish(connection: str, message: Message) fails { laravel.Error }
+
+    /// The credentials that sign subscriptions, for a connection that has subscribers.
+    fn credentials(connection: str) -> Option<laravel.config.Broadcasting.Reverb> { .None }
+
+    /// Where delivery jobs go when a broadcast doesn't say.
+    fn placement() -> Placement { Placement {} }
+
+    /// Keeps the broadcast in place of queueing or publishing it, as [[Broadcaster.Fake]] does.
+    fn keep(delivery: Delivery, connection: str) -> bool { false }
+}
+
+/// The queue of delivery jobs. `.None` is the default connection, and its default queue.
+@derive(Eq, Show)
+pub struct Placement {
+    pub connection: Option<str> = .None
+    pub queue: Option<str> = .None
+}
+
+/// The kind of the error for a broadcast that the server refuses.
+pub const REFUSED: str = "BroadcastRefused"
+
+/// Delivers nothing, and logs nothing.
+pub layer Broadcaster.Discard: Broadcaster {
+    fn connection(name: Option<str>) -> str { name.clone() ?? "discard" }
+    fn publish(connection: str, message: Message) {}
+}
+
+/// Logs each broadcast, and delivers nothing.
+pub layer Broadcaster.Log: Broadcaster needs { std.Log } {
+    fn connection(name: Option<str>) -> str { name.clone() ?? "log" }
+    fn publish(connection: str, message: Message) { log_message(message) }
+}
+
+/// Publishes through the connections of the `broadcasting` configuration.
+///
+/// ```
+/// provide { laravel.broadcast.Broadcaster.Configured(config.broadcasting) } { .. }
+/// ```
+pub layer Broadcaster.Configured(move config: laravel.config.Broadcasting): Broadcaster needs { std.Log, laravel.client.Http, std.sys.Clock } fails { laravel.Error } {
+    let usual: str = default_name(config)?
+
+    fn connection(name: Option<str>) -> str fails { laravel.Error } {
+        let .Some(chosen) = name else { return usual.clone() }
+        checked(config, chosen)?
+    }
+
+    fn publish(connection: str, message: Message) fails { laravel.Error } {
+        match (config.connection(connection) ?? fail undefined(connection)) {
+            .Reverb(settings) => publish_to_reverb(settings, message)?
+            .Log => log_message(message)
+            .Discard => {}
+        }
+    }
+
+    fn credentials(connection: str) -> Option<laravel.config.Broadcasting.Reverb> {
+        if config.connection(connection) is .Some(.Reverb(settings)) { .Some(settings.clone()) } else { .None }
+    }
+
+    fn placement() -> Placement { Placement { connection: config.queue_connection.clone(), queue: config.queue.clone() } }
+}
+
+priv fn undefined(name: str) -> laravel.Error { laravel.Error.msg("broadcast connection `$name` isn't configured") }
+
+priv fn default_name(config: laravel.config.Broadcasting) -> str fails { laravel.Error } { checked(config, config.default)? }
+
+/// The connection's name, if it can publish.
+priv fn checked(config: laravel.config.Broadcasting, name: str) -> str fails { laravel.Error } {
+    match (config.connection(name) ?? fail undefined(name)) {
+        .Reverb(settings) => check_reverb(settings)?
+        _ => {}
+    }
+    name.clone()
+}
+
+priv fn log_message(message: Message) needs { std.Log } {
+    let channels = std.text.join(message.channels, ", ")
+    let fields: Vec<std.log.Field> = [.Str("event", message.name), .Str("channels", channels), .Str("payload", message.data)]
+    if message.socket is .Some(socket) { fields.push(.Str("socket_id", socket)) }
+    std.Log.log(.Info, "laravel::broadcast", "Broadcasting event", fields)
+}

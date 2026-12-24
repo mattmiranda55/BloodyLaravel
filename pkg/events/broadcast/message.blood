@@ -1,0 +1,98 @@
+/// What's broadcast, and how it gets there.
+namespace laravel.broadcast
+
+/// What an event broadcasts, which [[laravel.event.Event.broadcast]] returns.
+///
+/// ```
+/// laravel.broadcast.Broadcast {
+///     name: "OrderUpdated"
+///     channels: [laravel.broadcast.Channel.private("orders.${order.id}")?]
+///     payload: laravel.broadcast.payload(order)?
+/// }
+/// ```
+@derive(Eq, Show)
+pub struct Broadcast {
+    /// What subscribers listen for: up to 200 bytes, and not starting with `pusher:`.
+    pub name: str
+    /// Without any channels, nothing is broadcast.
+    pub channels: Vec<Channel>
+    /// A JSON object that every subscriber receives.
+    pub payload: std.json.Value
+    /// Publish while the event is dispatched, instead of from the queue. The dispatch fails when
+    /// publishing does.
+    pub immediately: bool = false
+}
+
+/// A payload for [[Broadcast]].
+pub fn payload<T: std.Json>(value: T) -> std.json.Value fails { laravel.Error } {
+    std.json.Value.parse(std.json.encode(value)) catch { e => fail laravel.Error.msg("a broadcast payload couldn't be encoded: ${e.format()}") }
+}
+
+/// How one broadcast is sent.
+@derive(Eq, Show, std.Json)
+pub struct Options {
+    /// The broadcast connection to publish through, instead of the default one.
+    pub via: Option<str> = .None
+    /// The queue connection of the delivery job, instead of the configured one.
+    pub connection: Option<str> = .None
+    /// The queue of the delivery job, instead of the configured one.
+    pub queue: Option<str> = .None
+    /// The socket that doesn't get the broadcast, such as `123.456`. See [[Options.to_others]].
+    pub except_socket: Option<str> = .None
+}
+
+/// Leaves out the browser tab that sent the request, which its `X-Socket-ID` header names. Without
+/// the header, everyone gets the broadcast. A malformed one fails with status 400.
+///
+/// ```
+/// laravel.broadcast.event(OrderShipped { .. }, laravel.broadcast.Options.to_others(request)?)?
+/// ```
+pub fn Options.to_others(request: laravel.http.Request) -> Options fails { laravel.Error } {
+    let .Some(socket) = request.header("x-socket-id") else { return Options {} }
+    check_socket(socket)?
+    Options { except_socket: .Some(socket.to_owned()) }
+}
+
+/// A broadcast as it's published, and as the queue keeps it.
+@derive(Eq, Show, std.Json)
+pub struct Message {
+    pub name: str
+    /// The channels' names, with their prefixes.
+    pub channels: Vec<str>
+    /// The payload's JSON.
+    pub data: str
+    /// The socket that doesn't get the message.
+    pub socket: Option<str> = .None
+}
+
+/// Checks a broadcast's name and payload.
+pub fn Message.new(broadcast: Broadcast) -> Message fails { laravel.Error } {
+    let name = broadcast.name
+    if name.is_empty() || name.len() > 200 || name.starts_with("pusher:") || printable(name) != name {
+        fail laravel.Error.msg("the broadcast event name `${printable(name)}` must contain 1 to 200 bytes, no control characters, and can't start with `pusher:`")
+    }
+    let data = broadcast.payload.encode()
+    if !broadcast.payload.is_object() { fail laravel.Error.msg("a broadcast payload must be a JSON object, not `$data`") }
+    let channels: Vec<str> = []
+    for channel in broadcast.channels { channels.push(channel.wire_name()) }
+    Message { name: name.clone(), channels, data }
+}
+
+/// A message on its way, with its options.
+@derive(Eq, Show, std.Json)
+pub struct Delivery {
+    pub message: Message
+    pub options: Options = Options {}
+    pub immediately: bool = false
+    /// What `queue:work` calls the job, which is the event's name.
+    pub label: str
+}
+
+/// The delivery of a broadcast, or `.None` without channels.
+pub fn Delivery.new(broadcast: Broadcast, options: Options, label: str) -> Option<Delivery> fails { laravel.Error } {
+    if broadcast.channels.is_empty() { return .None }
+    let message = Message.new(broadcast)?
+    if options.except_socket is .Some(socket) { check_socket(socket)? }
+    message.socket = options.except_socket.clone()
+    .Some(Delivery { message, options: options.clone(), immediately: broadcast.immediately, label: label.clone() })
+}

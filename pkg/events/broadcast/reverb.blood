@@ -1,0 +1,86 @@
+/// Publishing through a Reverb server's HTTP API, which is Pusher's.
+namespace laravel.broadcast
+
+/// The body of a `POST /apps/{app_id}/events` request.
+@derive(std.Json)
+priv struct ReverbEvent {
+    name: str
+    channels: Vec<str>
+    data: str
+    @std.Json(omit_empty: true)
+    socket_id: Option<str> = .None
+}
+
+/// Refuses settings that a request can't be made with, without showing them.
+pub fn check_reverb(settings: laravel.config.Broadcasting.Reverb) fails { laravel.Error } {
+    let id = settings.app_id
+    let known = !id.is_empty()
+    for i in 0..id.len() {
+        let b = id.byte(i)
+        if !(b >= 'a' && b <= 'z') && !(b >= 'A' && b <= 'Z') && !(b >= '0' && b <= '9') && b != '_' && b != '-' { known = false }
+    }
+    if !known { fail laravel.Error.msg("Reverb requires an application ID containing only ASCII letters, digits, underscores, or hyphens") }
+    if settings.key.is_empty() || settings.secret.is_empty() { fail laravel.Error.msg("Reverb requires an application key and secret") }
+    let rest = if settings.endpoint.starts_with("https://") { settings.endpoint[8..].clone() }
+        else if settings.endpoint.starts_with("http://") { settings.endpoint[7..].clone() }
+        else { "" }
+    if rest.ends_with("/") { rest = rest[0..rest.len() - 1].clone() }
+    if !laravel.http.is_valid_host(rest) {
+        fail laravel.Error.msg("Reverb endpoint must be an HTTP or HTTPS origin without credentials, path, query, or fragment")
+    }
+    if settings.timeout.as_micros() == 0 { fail laravel.Error.msg("Reverb requires a finite, nonzero request timeout") }
+}
+
+/// Publishes a message, in one request for every 100 channels.
+priv fn publish_to_reverb(settings: laravel.config.Broadcasting.Reverb, message: Message) needs { laravel.client.Http, std.sys.Clock } fails { laravel.Error } {
+    let path = "/apps/${settings.app_id}/events"
+    let origin = settings.endpoint.clone()
+    if origin.ends_with("/") { origin = origin[0..origin.len() - 1].clone() }
+    let from: u64 = 0
+    while from < message.channels.len() {
+        let to = std.num.min(from + 100, message.channels.len())
+        let body = std.json.encode(ReverbEvent {
+            name: message.name.clone()
+            channels: message.channels.slice(from, to)
+            data: message.data.clone()
+            socket_id: message.socket.clone()
+        })
+        from = to
+        let sent = laravel.client.post("$origin$path")
+            .query(signed_query(settings, path, body, laravel.now().seconds()))
+            .body(std.bytes.of_str(body), "application/json")
+            .timeout(settings.timeout.to_std())
+            .try_send()
+        match sent {
+            .Err(e) => fail e.into_error().context("couldn't send the broadcast to Reverb")
+            .Ok(response) => if !response.successful() {
+                let refusal: laravel.client.Error = .Status(response.clone())
+                let error = refusal.into_error().context("Reverb refused the broadcast with HTTP ${response.status}")
+                fail if refusal.is_permanent() { error.with_kind(REFUSED) } else { error }
+            }
+        }
+    }
+}
+
+/// The query string that authenticates a `POST` of `body` to `path`.
+pub fn signed_query(settings: laravel.config.Broadcasting.Reverb, path: str, body: str, timestamp: i64) -> Vec<(str, str)> {
+    let digest = std.crypto.md5(std.bytes.of_str(body))
+    let pairs: Vec<(str, str)> = [
+        ("auth_key", settings.key.clone()),
+        ("auth_timestamp", "$timestamp"),
+        ("auth_version", "1.0"),
+        ("body_md5", std.enc.hex_str(digest)),
+    ]
+    let canonical = ""
+    for (key, value) in pairs {
+        if !canonical.is_empty() { canonical.push("&") }
+        canonical.push("$key=$value")
+    }
+    pairs.push(("auth_signature", signature(settings, "POST\n$path\n$canonical")))
+    pairs
+}
+
+/// The hexadecimal HMAC-SHA256 of `text` with the application's secret.
+priv fn signature(settings: laravel.config.Broadcasting.Reverb, text: str) -> str {
+    std.enc.hex_str(std.crypto.hmac_sha256(std.bytes.of_str(settings.secret), std.bytes.of_str(text)))
+}

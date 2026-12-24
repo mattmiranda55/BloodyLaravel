@@ -1,0 +1,27 @@
+namespace laravel.broadcast
+
+test "channels check their names with their prefixes" {
+    let channel = Channel.presence("rooms.2")?
+    assert channel.kind() == .Presence && channel.name() == "rooms.2" && channel.wire_name() == "presence-rooms.2"
+    for bad in ["", "has space", "bad/path", "bad\nname", "café"] { assert (try Channel.public(bad)) is .Err(_) }
+    assert (try Channel.private("a\nb")) is .Err(e)
+        && e.message == "the broadcast channel `private-a?b` must contain ASCII letters, digits, or _ - = @ , . ;, up to 200 bytes including its prefix"
+    let long = "x".repeat(192)
+    let _ = Channel.private(long)?
+    assert (try Channel.private("${long}x")) is .Err(_) && (try Channel.presence(long)) is .Err(_)
+}
+
+test "socket IDs are two numbers" {
+    check_socket("123.456")?
+    for bad in ["", ".", "1.", ".2", "1.2.3", "a.1", "1.2\r\nx: y", "123"] {
+        assert (try check_socket(bad)) is .Err(e) && e.status == 400
+    }
+}
+
+test "a message has a checked name and an object" {
+    let broadcast = Broadcast { name: "export.progress", channels: [Channel.private("exports.42")?], payload: payload(Map.new<str, i64>())? }
+    assert Message.new(broadcast)? == Message { name: "export.progress", channels: ["private-exports.42"], data: "{}" }
+    for name in ["", "pusher:ping", "a\nb"] { assert (try Message.new(Broadcast { name: name.clone(), ..broadcast.clone() })) is .Err(_) }
+    let refused = try Message.new(Broadcast { payload: payload(7i64)?, ..broadcast.clone() })
+    assert refused is .Err(e) && e.message == "a broadcast payload must be a JSON object, not `7`"
+}

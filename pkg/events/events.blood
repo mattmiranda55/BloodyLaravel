@@ -1,2 +1,0 @@
-/// Events, listeners and broadcasting.
-namespace laravel.events

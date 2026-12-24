@@ -1,0 +1,118 @@
+namespace laravel.broadcast
+
+priv fn reverb(app_id: str, key: str, secret: str) -> laravel.config.Broadcasting.Reverb {
+    laravel.config.Broadcasting.Reverb { app_id: app_id.clone(), key: key.clone(), secret: secret.clone() }
+}
+
+test "a request is signed as Pusher's documentation shows" {
+    let settings = reverb("3", "278d425bdf160c739803", "7ad3773142a6692b25b8")
+    let body = r#"{"name":"foo","channels":["project-3"],"data":"{\"some\":\"data\"}"}"#
+    assert std.json.encode(ReverbEvent { name: "foo", channels: ["project-3"], data: r#"{"some":"data"}"# }) == body
+    let query = signed_query(settings, "/apps/3/events", body, 1353088179)
+    assert query[3] == ("body_md5", "ec365a775a4cd0599faeb73354201b6f")
+    assert query[4] == ("auth_signature", "da454824c97ba181a32ccc17a72625ba02771f50b50e1e7430e47a1f3f457e6c")
+}
+
+/// Its MD5 and signature come from Python's `hashlib` and `hmac`.
+test "a message is published with its signature, its data as text and the socket to leave out" {
+    let config = std.Default.default<laravel.config.Broadcasting>()
+    config.add_connection("secondary", .Reverb(laravel.config.Broadcasting.Reverb { endpoint: "https://ws.example.com/", ..reverb("other-app", "other-key", "other-secret") }))
+    provide { std.sys.Clock.Test, std.Log.Null, laravel.client.Http.Fake, Broadcaster.Configured(config) } {
+        std.time.sleep(std.time.seconds(1766577600 - laravel.now().seconds()))
+        assert Broadcaster.connection(.None)? == "discard"
+        Broadcaster.publish("secondary", Message { name: "order.shipped", channels: ["private-orders.42"], data: r#"{"order_id":42}"#, socket: .Some("1.2") })?
+        let sent = laravel.client.sent()
+        assert sent.len() == 1
+        assert sent[0].url == "https://ws.example.com/apps/other-app/events?auth_key=other-key&auth_timestamp=1766577600&auth_version=1.0&body_md5=37f1cc8e746bbc69380b732ade43c81a&auth_signature=75839dde9fe440adc9088cfa405bc867b30b2e23296697a2f96f523c91c913b5"
+        assert sent[0].text() == r#"{"name":"order.shipped","channels":["private-orders.42"],"data":"{\"order_id\":42}","socket_id":"1.2"}"#
+        assert sent[0].header("content-type") == .Some("application/json")
+    }
+}
+
+test "failures name Reverb and its reason, and only refusals are final" {
+    let config = std.Default.default<laravel.config.Broadcasting>()
+    config.add_connection("reverb", .Reverb(reverb("app", "key", "secret")))
+    provide { std.sys.Clock.Test, std.Log.Null, laravel.client.Http.Fake, Broadcaster.Configured(config) } {
+        let many: Vec<str> = []
+        for i in 0..101 { many.push("orders.$i") }
+        let message = Message { name: "Updated", channels: many, data: "{}" }
+        laravel.client.fake_sequence("/apps/app/events*", [
+            laravel.client.response(),
+            laravel.client.response(),
+            laravel.client.response().status(401).text("Authentication signature invalid."),
+            laravel.client.response().status(503),
+            laravel.client.failed_connection(),
+        ])
+        Broadcaster.publish("reverb", message)?
+        laravel.client.assert_sent_count(2)
+        let refused = try Broadcaster.publish("reverb", message)
+        assert refused is .Err(e) && e.kind == REFUSED && e.describe().starts_with("Reverb refused the broadcast with HTTP 401: ")
+            && e.describe().ends_with("Authentication signature invalid.") && !e.describe().contains("auth_signature")
+        assert (try Broadcaster.publish("reverb", message)) is .Err(down) && down.kind != REFUSED && down.describe().contains("503 Service Unavailable")
+        assert (try Broadcaster.publish("reverb", message)) is .Err(lost)
+            && lost.describe().starts_with("couldn't send the broadcast to Reverb: the HTTP request to http://localhost:8080/apps/app/events failed")
+    }
+}
+
+test "unsafe settings are refused without showing them" {
+    check_reverb(laravel.config.Broadcasting.Reverb { endpoint: "https://[::1]:8443", ..reverb("app-1", "key", "secret") })?
+    for endpoint in ["ftp://localhost", "https://key:secret@localhost", "https://localhost/path", "https://localhost?secret=value", "https://localhost#secret"] {
+        let refused = try check_reverb(laravel.config.Broadcasting.Reverb { endpoint: endpoint.clone(), ..reverb("app", "key", "secret") })
+        assert refused is .Err(e) && !e.message.contains(endpoint)
+    }
+    for id in ["", "../app", "app/id", "app?query", "äpp"] { assert (try check_reverb(reverb(id, "key", "secret"))) is .Err(_) }
+    assert (try check_reverb(reverb("app", "", "secret"))) is .Err(_)
+}
+
+priv layer Channels.Test: Channels {
+    fn registered() -> Vec<ChannelPattern> {
+        [private_channel("orders.{order}"), private_channel("orders.7"), presence_channel("teams.{team}"), private_channel("lost")]
+    }
+
+    fn authorize(to: Subscription, mut request: laravel.http.Request) -> Decision fails { laravel.Error } {
+        let user = request.user.clone() ?? fail laravel.abort(401)
+        match to.pattern {
+            "orders.{order}" => allow_if(to.integer("order")? == 42)
+            "teams.{team}" => {
+                let info = Map.new<str, str>()
+                info.insert("name", "Taylor")
+                if to.param("team")? == user { .Join(Member.new(user, info)?) } else { .Deny }
+            }
+            "lost" => fail laravel.Error.msg("the database is gone")
+            _ => fail to.unknown()
+        }
+    }
+}
+
+priv fn ask(socket: str, channel: str, user: Option<str> = .Some("7")) -> laravel.http.Response needs { Channels, Broadcaster } fails { laravel.Error } {
+    let request = laravel.http.Request.new(.Post, "/broadcasting/auth")
+        .with_body("application/x-www-form-urlencoded", "socket_id=$socket&channel_name=$channel")
+    request.load_input()?
+    request.user = user.clone()
+    authenticate(mut request)
+}
+
+/// The signatures come from Python's `hmac`.
+test "subscriptions are signed for whom the channel allows" {
+    let config = std.Default.default<laravel.config.Broadcasting>()
+    config.default = "reverb"
+    config.add_connection("reverb", .Reverb(reverb("app", "key", "secret")))
+    provide { std.sys.Clock.Test, std.Log.Null, laravel.client.Http.Fake, Broadcaster.Configured(config), Channels.Test } {
+        check_channels()?
+        let private = ask("1234.1234", "private-orders.42")?
+        assert private.body_text() == .Some(r#"{"auth":"key:60d2b024469ec89d27a7153edb83e546d35bc683191998becbfec892394d7ca9"}"#)
+        assert private.header("cache-control") == .Some("no-store, private")
+        let presence = ask("1234.1234", "presence-teams.7")?
+        assert presence.body_text() == .Some(r#"{"auth":"key:4b38228804e5958e64e3b7d0b1bd319c94e8c6706bd0b182755f5c7772f2b572","channel_data":"{\"user_id\":\"7\",\"user_info\":{\"name\":\"Taylor\"}}"}"#)
+        // The first match decides, a kind doesn't match the other, and names match as a whole...
+        for denied in ["private-orders.7", "private-orders.x", "presence-orders.42", "private-orders.42.items", "private-", "orders.42",
+                       "private-encrypted-orders.42", "private-Orders.42", "presence-teams.8"] {
+            let status = ask("1.2", denied)?.status
+            assert status == 403 || (denied == "private-" && status == 400)
+        }
+        assert ask("1.2", "private-orders.42", .None)?.status == 403
+        assert ask("1.2", "private-lost")?.status == 500
+        assert ask("nope", "private-orders.42")?.status == 400 && ask("1.2", "private-a/b")?.status == 400
+    }
+    provide { Broadcaster.Discard, Channels.Test } { assert ask("1.2", "private-orders.42")?.status == 403 }
+}

@@ -1,0 +1,85 @@
+/// Sending events to browsers over WebSockets, through a Reverb server.
+namespace laravel.broadcast
+
+/// Who may subscribe to a [[Channel]].
+@derive(Copy, Eq, Show, std.Json)
+pub enum ChannelKind {
+    /// Anyone may subscribe.
+    Public
+    /// Subscriptions require authorization.
+    Private
+    /// Subscriptions require authorization, and subscribers see who else is subscribed.
+    Presence
+}
+
+/// What the names of the kind's channels start with on the wire.
+pub fn ChannelKind.prefix(kind: ChannelKind) -> str {
+    match kind {
+        .Public => ""
+        .Private => "private-"
+        .Presence => "presence-"
+    }
+}
+
+/// A channel to broadcast on, from [[Channel.public]], [[Channel.private]] or [[Channel.presence]].
+@derive(Eq, Show)
+pub struct Channel {
+    priv kind: ChannelKind
+    priv name: str
+}
+
+/// A channel that anyone may subscribe to.
+pub fn Channel.public(name: str) -> Channel fails { laravel.Error } { new_channel(.Public, name)? }
+
+/// A channel whose subscriptions require authorization, named without its `private-` prefix.
+pub fn Channel.private(name: str) -> Channel fails { laravel.Error } { new_channel(.Private, name)? }
+
+/// A channel whose subscribers see each other, named without its `presence-` prefix.
+pub fn Channel.presence(name: str) -> Channel fails { laravel.Error } { new_channel(.Presence, name)? }
+
+/// Who may subscribe to the channel.
+pub fn Channel.kind(channel: Channel) -> ChannelKind { channel.kind }
+
+/// The channel's name, without its prefix.
+pub fn Channel.name(channel: Channel) -> str { channel.name.clone() }
+
+/// The channel's name with its prefix, such as `private-orders.42`.
+pub fn Channel.wire_name(channel: Channel) -> str { "${channel.kind.prefix()}${channel.name}" }
+
+/// Whether a channel can have this name, which leaves out its prefix.
+priv fn is_channel_name(kind: ChannelKind, name: str) -> bool {
+    if name.is_empty() || kind.prefix().len() + name.len() > 200 { return false }
+    for i in 0..name.len() { if !is_channel_byte(name.byte(i)) { return false } }
+    true
+}
+
+priv fn is_channel_byte(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
+        || b == '_' || b == '-' || b == '=' || b == '@' || b == ',' || b == '.' || b == ';'
+}
+
+priv fn new_channel(kind: ChannelKind, name: str) -> Channel fails { laravel.Error } {
+    if !is_channel_name(kind, name) {
+        fail laravel.Error.msg("the broadcast channel `${kind.prefix()}${printable(name)}` must contain ASCII letters, digits, or _ - = @ , . ;, up to 200 bytes including its prefix")
+    }
+    Channel { kind, name: name.clone() }
+}
+
+/// Text for an error message, without control characters.
+priv fn printable(text: str) -> str {
+    let out = ""
+    for c in text.chars() { if c < 32 || c == 127 { out.push("?") } else { std.text.push_scalar(mut out, c) } }
+    out
+}
+
+/// Refuses a socket ID that isn't like `123.456`, with status 400.
+pub fn check_socket(socket: str) fails { laravel.Error } {
+    let dot = std.text.find_byte_in(socket, 0, socket.len(), '.')
+    let valid = socket.len() <= 200 && dot < socket.len() && all_digits(socket, 0, dot) && all_digits(socket, dot + 1, socket.len())
+    if !valid { fail laravel.abort_with(400, "A broadcast socket ID must have the form `digits.digits`.") }
+}
+
+priv fn all_digits(text: str, from: u64, to: u64) -> bool {
+    for i in from..to { if text.byte(i) < '0' || text.byte(i) > '9' { return false } }
+    from < to
+}

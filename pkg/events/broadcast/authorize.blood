@@ -1,0 +1,185 @@
+/// Deciding who may subscribe to private and presence channels.
+namespace laravel.broadcast
+
+/// A pattern of channels that [[Channels]] decides about, from [[private_channel]] or
+/// [[presence_channel]].
+@derive(Eq, Show)
+pub struct ChannelPattern {
+    pub kind: ChannelKind
+    pub pattern: str
+}
+
+/// Private channels such as `orders.{order}`. A pattern leaves out the `private-` prefix, and each
+/// `{parameter}` stands for the text between two dots.
+pub fn private_channel(pattern: str) -> ChannelPattern { ChannelPattern { kind: .Private, pattern: pattern.clone() } }
+
+/// Presence channels such as `teams.{team}`, without the `presence-` prefix.
+pub fn presence_channel(pattern: str) -> ChannelPattern { ChannelPattern { kind: .Presence, pattern: pattern.clone() } }
+
+/// Who joins a presence channel: an ID, and what the other subscribers see. Take both from the
+/// signed-in user, never from the request's input.
+@derive(Eq, Show)
+pub struct Member {
+    pub id: str
+    pub info: std.json.Value
+}
+
+/// A member with the fields of `info`.
+pub fn Member.new<T: std.Json>(id: str, info: T) -> Member fails { laravel.Error } {
+    if id.is_empty() { fail laravel.Error.msg("a presence member requires a nonempty ID") }
+    Member { id: id.clone(), info: payload(info)? }
+}
+
+/// Whether a visitor may subscribe.
+@derive(Eq, Show)
+pub enum Decision {
+    Deny
+    /// Lets the visitor subscribe to a private channel.
+    Allow
+    /// Lets the visitor subscribe to a presence channel as this member.
+    Join(Member)
+}
+
+/// `Allow` when `condition` holds, and `Deny` otherwise.
+pub fn allow_if(condition: bool) -> Decision { if condition { .Allow } else { .Deny } }
+
+/// A visitor's wish to subscribe to a channel.
+@derive(Eq, Show)
+pub struct Subscription {
+    pub kind: ChannelKind
+    /// The channel's name without its prefix, such as `orders.42`.
+    pub channel: str
+    /// The pattern that it matches, such as `orders.{order}`.
+    pub pattern: str
+    pub params: Vec<(str, str)>
+}
+
+/// The text that a pattern's `{name}` stands for. Fails with 403 for a name the pattern doesn't have.
+pub fn Subscription.param(s: Subscription, name: str) -> str fails { laravel.Error } {
+    for (key, value) in s.params { if key == name { return value.clone() } }
+    fail laravel.abort(403)
+}
+
+/// [[Subscription.param]] as a whole number. Fails with 403 when it isn't one.
+pub fn Subscription.integer(s: Subscription, name: str) -> i64 fails { laravel.Error } {
+    std.text.parse_i64(s.param(name)?) catch { _ => fail laravel.abort(403) }
+}
+
+/// The error for a pattern that no arm of [[Channels.authorize]] matches.
+pub fn Subscription.unknown(s: Subscription) -> laravel.Error { laravel.Error.msg("no broadcast channel handles `${s.pattern}`") }
+
+/// Your application's channels. Your layer matches on the pattern:
+///
+/// ```
+/// pub layer Channels.App: laravel.broadcast.Channels needs { Orders } {
+///     fn registered() -> Vec<laravel.broadcast.ChannelPattern> { [laravel.broadcast.private_channel("orders.{order}")] }
+///
+///     fn authorize(to: laravel.broadcast.Subscription, mut request: laravel.http.Request) -> laravel.broadcast.Decision fails { laravel.Error } {
+///         let user = request.user.clone() ?? return .Deny
+///         match to.pattern {
+///             "orders.{order}" => laravel.broadcast.allow_if(Orders.owner(to.integer("order")?)? == user)
+///             _ => fail to.unknown()
+///         }
+///     }
+/// }
+/// ```
+pub service Channels {
+    /// The patterns, of which the first that matches decides. Channels that match none are denied.
+    fn registered() -> Vec<ChannelPattern>
+
+    /// Decides one subscription. An error with status 401 or 404 denies it.
+    fn authorize(to: Subscription, mut request: laravel.http.Request) -> Decision fails { laravel.Error }
+}
+
+/// Refuses patterns that can't match, and duplicates. Call it when your application starts.
+pub fn check_channels() needs { Channels } fails { laravel.Error } {
+    let seen: Vec<ChannelPattern> = []
+    for one in Channels.registered() {
+        if seen.contains(one) { fail laravel.Error.msg("duplicate broadcast channel pattern `${one.pattern}`") }
+        let names: Vec<str> = []
+        for segment in one.pattern.split(".") {
+            if parameter_name(segment) is .Some(name) {
+                if names.contains(name) { fail laravel.Error.msg("duplicate broadcast channel parameter `$name`") }
+                names.push(name)
+            } else if !is_channel_name(.Public, segment) { fail laravel.Error.msg("invalid broadcast channel pattern `${one.pattern}`") }
+        }
+        seen.push(one.clone())
+    }
+}
+
+/// Answers `POST /broadcasting/auth`, which Echo sends before it subscribes to a private or presence
+/// channel. Route it with the `web` group's middleware, and call it from your handler:
+///
+/// ```
+/// "broadcasting.auth" => laravel.broadcast.authenticate(mut request)?
+/// ```
+///
+/// The credentials of the default broadcast connection sign the answer, or those of `via`.
+pub fn authenticate(mut request: laravel.http.Request, via: Option<str> = .None) -> laravel.http.Response needs { Channels, Broadcaster } {
+    let answer = try { granted(mut request, via)? } catch { e => laravel.http.Response.failed(e) }
+    answer.with_header("cache-control", "no-store, private")
+}
+
+@derive(std.Json)
+priv struct Granted {
+    auth: str
+    @std.Json(omit_empty: true)
+    channel_data: Option<str> = .None
+}
+
+@derive(std.Json)
+priv struct ChannelData { user_id: str, user_info: std.json.Value }
+
+priv fn granted(mut request: laravel.http.Request, via: Option<str>) -> laravel.http.Response needs { Channels, Broadcaster } fails { laravel.Error } {
+    request.session.reflash()
+    let .Some(socket) = request.text("socket_id") else { fail laravel.abort_with(400, "Broadcast authorization requires a `socket_id` string.") }
+    check_socket(socket)?
+    let .Some(wire) = request.text("channel_name") else { fail laravel.abort_with(400, "Broadcast authorization requires a `channel_name` string.") }
+    let to = requested(wire)?
+    let .Some(settings) = Broadcaster.credentials(Broadcaster.connection(via)?) else { fail laravel.abort(403) }
+    let data: Option<str> = match (decide(to, mut request)?, to.kind) {
+        (.Allow, .Private) => .None
+        (.Join(member), .Presence) => .Some(std.json.encode(ChannelData { user_id: member.id.clone(), user_info: member.info.clone() }))
+        _ => fail laravel.abort(403)
+    }
+    let signed = if data is .Some(text) { "$socket:$wire:$text" } else { "$socket:$wire" }
+    laravel.http.Response.json(Granted { auth: "${settings.key}:${signature(settings, signed)}", channel_data: data })
+}
+
+priv fn decide(to: Subscription, mut request: laravel.http.Request) -> Decision needs { Channels } fails { laravel.Error } {
+    Channels.authorize(to, mut request) catch { e => fail if e.status == 401 || e.status == 404 { laravel.abort(403) } else { e } }
+}
+
+/// The pattern that a channel matches. Encrypted channels aren't supported.
+priv fn requested(wire: str) -> Subscription needs { Channels } fails { laravel.Error } {
+    let kind: ChannelKind = if wire.starts_with("private-encrypted-") { fail laravel.abort(403) }
+        else if wire.starts_with("private-") { .Private }
+        else if wire.starts_with("presence-") { .Presence }
+        else { fail laravel.abort(403) }
+    let channel = wire[kind.prefix().len()..].clone()
+    if !is_channel_name(kind, channel) { fail laravel.abort_with(400, "Invalid broadcast channel name.") }
+    for one in Channels.registered() {
+        if one.kind != kind { continue }
+        if captures(one.pattern, channel) is .Some(params) {
+            return Subscription { kind, channel, pattern: one.pattern.clone(), params: params.clone() }
+        }
+    }
+    fail laravel.abort(403)
+}
+
+priv fn parameter_name(segment: str) -> Option<str> {
+    if segment.len() < 3 || !segment.starts_with("{") || !segment.ends_with("}") { return .None }
+    .Some(segment[1..segment.len() - 1].clone())
+}
+
+priv fn captures(pattern: str, channel: str) -> Option<Vec<(str, str)>> {
+    let wanted = pattern.split(".")
+    let given = channel.split(".")
+    if wanted.len() != given.len() { return .None }
+    let params: Vec<(str, str)> = []
+    for i in 0..wanted.len() {
+        if given[i].is_empty() { return .None }
+        if parameter_name(wanted[i]) is .Some(name) { params.push((name, given[i].clone())) } else if wanted[i] != given[i] { return .None }
+    }
+    .Some(params)
+}
