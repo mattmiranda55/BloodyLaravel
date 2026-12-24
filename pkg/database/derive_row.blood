@@ -1,0 +1,51 @@
+/// The deriver behind `@derive(laravel.db.FromRow)`.
+namespace laravel.db
+
+/// What `@laravel.db.FromRow(..)` on a field accepts.
+pub struct FromRowAttrs {
+    /// The column the field reads, when it isn't the field's name.
+    pub rename: str = ""
+    /// The column holds a JSON document that the field decodes.
+    pub json: bool = false
+}
+
+priv fn refused(field: str, reason: str) -> std.meta.Refused {
+    std.meta.Refused { field: field.clone(), reason: reason.clone() }
+}
+
+/// The named fields of the struct that `trait_name` is derived for.
+priv fn named_fields(s: std.meta.Schema, trait_name: str) -> Vec<std.meta.Field> fails { std.meta.Refused } {
+    let info = std.meta.def_info(s, s.target)
+    if info.type_args.len() > 0 { fail refused("", "`$trait_name` requires a struct without generic parameters") }
+    let fields = match info.shape {
+        std.meta.DefShape.Struct { linear: false, fields } => fields
+        _ => fail refused("", "`$trait_name` requires a named-field struct")
+    }
+    if fields.is_empty() || std.meta.is_positional(fields) { fail refused("", "`$trait_name` requires a named-field struct") }
+    fields
+}
+
+/// Builds `from_row`, which reads each field from the column of its name.
+@budget(max_steps: 4000000)
+pub fn derive_from_row(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Refused } {
+    let plain = std.meta.declared_use(s, "laravel.db.column")?
+    let json = std.meta.declared_use(s, "laravel.db.json_column")?
+    let optional = std.meta.declared_use(s, "laravel.db.optional_json_column")?
+    let b = std.meta.builder(s)
+    let columns = std.meta.param(mut b, 0)
+    let cells = std.meta.param(mut b, 1)
+    let inits: Vec<std.meta.FieldInit> = []
+    for f in named_fields(s, "FromRow")? {
+        let name = std.meta.attr_str(f.attrs, "rename", f.name)?
+        let (reader, ty) = if !std.meta.attr_bool(f.attrs, "json")? { (plain, f.ty) } else {
+            match std.meta.instance_item(s, f.ty, "std.Option") {
+                .Some(inner) => (optional, inner)
+                .None => (json, f.ty)
+            }
+        }
+        let call: std.meta.Expr = quote { $reader::<$ty>($columns, $cells, $name)? }
+        inits.push(std.meta.FieldInit { name: f.name.clone(), value: call })
+    }
+    let body = std.meta.quote_record(mut b, s.target, inits)
+    std.meta.emit(b, [std.meta.ImplFn { name: "from_row", overflow: .Default, body }])
+}

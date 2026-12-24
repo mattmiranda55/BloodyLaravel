@@ -1,0 +1,96 @@
+/// The methods of a query that write rows.
+namespace laravel.db
+
+/// Each of the columns set to the value an upsert tried to insert.
+priv fn updates_of(columns: [str]) -> Values {
+    let out = values()
+    for column in columns { out = out.set(column, excluded(column)) }
+    out
+}
+
+/// Inserts the rows, which must give values to the same columns, and returns how many there were.
+pub fn Query.insert(q: Query, rows: [Values]) -> u64 needs { sql.Db } fails { laravel.Error } { q.insert_rows(rows, .Fail)? }
+
+/// [[Query.insert]] that skips the rows that break a unique index.
+pub fn Query.insert_or_ignore(q: Query, rows: [Values]) -> u64 needs { sql.Db } fails { laravel.Error } { q.insert_rows(rows, .Ignore)? }
+
+/// Inserts the rows. One whose `unique_by` columns match a row updates that row's `updates` columns
+/// to its values instead.
+pub fn Query.upsert(q: Query, rows: [Values], unique_by: [str], updates: [str]) -> u64 needs { sql.Db } fails { laravel.Error } {
+    q.upsert_with(rows, unique_by, updates_of(updates))?
+}
+
+/// [[Query.upsert]] with updates of your own, which may use [[excluded]] and the row's columns.
+pub fn Query.upsert_with(q: Query, rows: [Values], unique_by: [str], updates: Values) -> u64 needs { sql.Db } fails { laravel.Error } {
+    let columns: Vec<Expr> = []
+    for column in unique_by { columns.push(col(column)) }
+    q.insert_rows(rows, .Update { unique_by: columns, updates: updates.clone() })?
+}
+
+priv fn Query.insert_rows(q: Query, rows: [Values], conflict: laravel.db.compiler.Conflict) -> u64 needs { sql.Db } fails { laravel.Error } {
+    if rows.len == 0 { return 0 }
+    laravel.db.compiler.insert_sql(driver()?, q.source, rows, conflict, .Nothing)?.execute()?
+}
+
+/// Inserts the rows of another query into these columns.
+pub fn Query.insert_using<T: IntoColumn>(q: Query, columns: [T], rows: Query) -> u64 needs { sql.Db } fails { laravel.Error } {
+    let names: Vec<Expr> = []
+    for column in columns { names.push(T.into_column(column)) }
+    laravel.db.compiler.insert_select_sql(driver()?, q.source, names, rows)?.execute()?
+}
+
+/// Inserts one row and returns the `id` the database gave it.
+pub fn Query.insert_get_id(q: Query, row: Values, column: str = "id") -> i64 needs { sql.Db } fails { laravel.Error } {
+    let rows = laravel.db.compiler.insert_sql(driver()?, q.source, [row.clone()], .Fail, .Id(column.clone()))?.returning()?
+    read_first<i64>(rows)? ?? fail laravel.Error.msg("the insert didn't return `$column`")
+}
+
+/// Inserts one row and returns it as the database stored it, with every default filled in.
+pub fn Query.insert_returning<T: FromRow>(q: Query, row: Values) -> T needs { sql.Db } fails { laravel.Error } {
+    let rows = laravel.db.compiler.insert_sql(driver()?, q.source, [row.clone()], .Fail, .Row(q.columns.clone()))?.returning()?
+    read_first<T>(rows)? ?? fail laravel.Error.msg("the insert returned no row")
+}
+
+/// Updates every row that matches, and returns how many did.
+pub fn Query.update(q: Query, set: Values) -> u64 needs { sql.Db } fails { laravel.Error } {
+    laravel.db.compiler.update_sql(driver()?, q, .None, set, false)?.execute()?
+}
+
+/// Updates the rows that match a row of `source`, whose columns the new values may use.
+pub fn Query.update_from<S: IntoSource, C: IntoCondition>(q: Query, source: S, on: C, set: Values) -> u64 needs { sql.Db } fails { laravel.Error } {
+    laravel.db.compiler.update_sql(driver()?, q, .Some((S.into_source(source), condition(on))), set, false)?.execute()?
+}
+
+/// Updates every row that matches and returns them, on SQLite and PostgreSQL.
+pub fn Query.update_returning<T: FromRow>(q: Query, set: Values) -> Vec<T> needs { sql.Db } fails { laravel.Error } {
+    read_all<T>(laravel.db.compiler.update_sql(driver()?, q, .None, set, true)?.returning()?)?
+}
+
+/// Updates the row that has these attributes, or inserts one with both when there is none. Two
+/// requests can both find none, so prefer [[Query.upsert]] when the attributes are unique.
+pub fn Query.update_or_insert(q: Query, attributes: Values, set: Values) needs { sql.Db } fails { laravel.Error } {
+    let matching = q.clone()
+    for one in attributes.conditions() { matching.filters.push(one.clone()) }
+    if !matching.exists()? {
+        let row = attributes.clone()
+        row.merge(set)
+        let _ = q.insert([row])?
+    } else if !set.is_empty() {
+        let _ = matching.update(set)?
+    }
+}
+
+/// Adds `amount` to a column of every row that matches.
+pub fn Query.increment<T: IntoExpr>(q: Query, column: str, amount: T) -> u64 needs { sql.Db } fails { laravel.Error } {
+    q.update(values().set(column, col(column).plus(amount)))?
+}
+
+/// Subtracts `amount` from a column of every row that matches.
+pub fn Query.decrement<T: IntoExpr>(q: Query, column: str, amount: T) -> u64 needs { sql.Db } fails { laravel.Error } {
+    q.update(values().set(column, col(column).minus(amount)))?
+}
+
+/// Deletes every row that matches, and returns how many did.
+pub fn Query.delete(q: Query) -> u64 needs { sql.Db } fails { laravel.Error } {
+    laravel.db.compiler.delete_sql(driver()?, q)?.execute()?
+}

@@ -1,0 +1,108 @@
+/// Running statements on the connection in scope.
+namespace laravel.db
+
+/// Runs the statement and returns its rows.
+pub fn Sql.rows(s: Sql) -> sql.Rows needs { sql.Db } fails { laravel.Error } {
+    match s.send(.Query)? {
+        .Rows { rows } => rows
+        .Exec { .. } => sql.Rows { columns: [], items: [] }
+    }
+}
+
+/// Runs a write that returns the rows it wrote.
+pub fn Sql.returning(s: Sql) -> sql.Rows needs { sql.Db } fails { laravel.Error } {
+    match s.send(.Returning)? {
+        .Rows { rows } => rows
+        .Exec { .. } => sql.Rows { columns: [], items: [] }
+    }
+}
+
+/// Runs the statement and returns how many rows it wrote.
+pub fn Sql.execute(s: Sql) -> u64 needs { sql.Db } fails { laravel.Error } {
+    match s.send(.Exec)? {
+        .Exec { changes } => if changes > 0 { changes.to_u64() } else { 0 }
+        .Rows { rows } => rows.len()
+    }
+}
+
+priv fn Sql.send(s: Sql, kind: sql.BatchKind) -> sql.BatchOut needs { sql.Db } fails { laravel.Error } {
+    let driver = driver()?
+    let params = s.params(driver)?
+    sql.Db.run(.Auto, kind, s.text, params, 0) catch { e => fail query_error(e, driver, s.text) }
+}
+
+/// The error for a statement the database refused. Its `kind` is the variant of `sql.Error`, such as
+/// `UniqueViolation`.
+priv fn query_error(e: sql.Error, driver: Driver, statement: str) -> laravel.Error {
+    let (kind, reason) = describe(e)
+    laravel.Error.msg("$reason (Driver: ${driver.name()}, SQL: $statement)").with_kind(kind)
+}
+
+priv fn describe(e: sql.Error) -> (str, str) {
+    match e {
+        .Connection => ("Connection", "lost the connection to the database")
+        .Busy => ("Busy", "the database is locked")
+        .Timeout => ("Timeout", "timed out waiting for a database connection")
+        .UniqueViolation => ("UniqueViolation", "a row with the same unique values already exists")
+        .ForeignKeyViolation => ("ForeignKeyViolation", "a foreign key constraint failed")
+        .Constraint => ("Constraint", "a constraint failed")
+        .Syntax { at } => ("Syntax", "the statement is invalid near byte $at")
+        .NotFound => ("NotFound", "the query returned no row")
+        .Decode => ("Decode", "the database returned a value that can't be read")
+        .Transaction => ("Transaction", "the transaction is no longer usable")
+        .MigrationMismatch { version } => ("MigrationMismatch", "migration $version changed after it ran")
+        .Usage => ("Usage", "the statement was used in a way the connection doesn't support")
+        .Internal => ("Internal", "the database driver failed")
+    }
+}
+
+/// The error for a failure outside any statement, such as a commit.
+priv fn connection_error(e: sql.Error) -> laravel.Error {
+    let (kind, reason) = describe(e)
+    laravel.Error.msg(reason).with_kind(kind)
+}
+
+/// Whether a statement failed because a row with the same unique values exists.
+pub fn is_unique_violation(e: laravel.Error) -> bool { e.kind == "UniqueViolation" }
+
+/// Whether a statement failed because a foreign key matched nothing, or still refers to the row.
+pub fn is_foreign_key_violation(e: laravel.Error) -> bool { e.kind == "ForeignKeyViolation" }
+
+/// The 404 that [[Query.first_or_fail]] and its kind end with.
+pub fn record_not_found() -> laravel.Error { laravel.Error.new(404, "No query results.").with_kind("RecordNotFound") }
+
+/// The error of [[Query.sole]] when more than one row matches.
+pub fn multiple_records_found() -> laravel.Error {
+    laravel.Error.msg("several records match the query").with_kind("MultipleRecordsFound")
+}
+
+/// Every row as a `T`.
+priv fn read_all<T: FromRow>(rows: sql.Rows) -> Vec<T> fails { laravel.Error } {
+    let out: Vec<T> = Vec.with_capacity<T>(rows.items.len())
+    for record in rows.items { out.push(T.from_row(rows.columns, record.vals)?) }
+    out
+}
+
+/// The first row as a `T`.
+priv fn read_first<T: FromRow>(rows: sql.Rows) -> Option<T> fails { laravel.Error } {
+    if rows.items.is_empty() { return .None }
+    .Some(T.from_row(rows.columns, rows.items[0].vals)?)
+}
+
+/// Runs the SQL as a read: `laravel.db.raw"select * from users where id = $id".get<User>()`.
+pub fn Raw.get<T: FromRow>(r: Raw) -> Vec<T> needs { sql.Db } fails { laravel.Error } {
+    read_all<T>(r.to_sql(driver()?)?.rows()?)?
+}
+
+/// The first row the SQL returns.
+pub fn Raw.first<T: FromRow>(r: Raw) -> Option<T> needs { sql.Db } fails { laravel.Error } {
+    read_first<T>(r.to_sql(driver()?)?.rows()?)?
+}
+
+/// Runs the SQL as a write, and returns how many rows it wrote.
+pub fn Raw.execute(r: Raw) -> u64 needs { sql.Db } fails { laravel.Error } { r.to_sql(driver()?)?.execute()? }
+
+/// Runs one or more statements, separated by semicolons, that take no values.
+pub fn unprepared(script: str) needs { sql.Db } fails { laravel.Error } {
+    sql.Db.exec_script(script) catch { e => fail query_error(e, driver()?, script) }
+}

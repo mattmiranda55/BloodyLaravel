@@ -1,0 +1,213 @@
+namespace laravel.db
+
+@derive(Eq, Show, laravel.db.FromRow)
+priv struct User {
+    id: i64
+    name: str
+    email: str
+    votes: i64
+    active: bool
+}
+
+priv const SCHEMA: str = """
+    CREATE TABLE users (id INTEGER PRIMARY KEY AUTOINCREMENT, name VARCHAR(255) NOT NULL, email VARCHAR(255) NOT NULL UNIQUE, votes BIGINT NOT NULL DEFAULT 0, active BOOLEAN NOT NULL DEFAULT TRUE, options TEXT);
+    CREATE TABLE posts (id INTEGER PRIMARY KEY AUTOINCREMENT, user_id BIGINT NOT NULL, title VARCHAR(255) NOT NULL);
+    CREATE TABLE names (name VARCHAR(255) NOT NULL, votes BIGINT NOT NULL);
+    CREATE TABLE tags (position BIGINT NOT NULL, tag_id INTEGER PRIMARY KEY AUTOINCREMENT, name VARCHAR(255) NOT NULL);
+    """
+
+priv fn user(name: str, email: str, votes: i64) -> Values {
+    values().set("name", name).set("email", "$email@example.com").set("votes", votes)
+}
+
+/// Four users: Taylor (10 votes), Abigail (3), James (7, inactive) and Mohamed (0).
+priv fn seed() needs { sql.Db } fails { laravel.Error } {
+    unprepared(SCHEMA)?
+    let users = table("users")
+    let taylor = users.insert_get_id(user("Taylor", "taylor", 10))?
+    if taylor != 1 { fail laravel.Error.msg("the first id is $taylor") }
+    let inserted = users.insert([
+        user("Abigail", "abigail", 3).set("active", true)
+        user("James", "james", 7).set("active", false)
+    ])?
+    if inserted != 2 { fail laravel.Error.msg("inserted $inserted rows") }
+    let _ = users.insert([user("Mohamed", "mohamed", 0)])?
+}
+
+test "inserts report ids and counts, and can skip duplicates" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        seed()?
+        let users = table("users")
+        assert users.insert_or_ignore([user("Copy", "taylor", 0)])? == 0
+        assert users.insert_or_ignore([user("Jess", "jess", 0)])? == 1
+        assert users.insert([])? == 0
+        let duplicate = try users.insert([user("Copy", "taylor", 0)])
+        let .Err(error) = duplicate else { fail laravel.Error.msg("expected an error") }
+        assert is_unique_violation(error)
+        assert !is_foreign_key_violation(error)
+        assert error.message == "a row with the same unique values already exists (Driver: sqlite, SQL: insert into `users` (`name`, `email`, `votes`) values (?, ?, ?))"
+        let tags = table("tags")
+        assert tags.insert_get_id(values().set("position", 50i64).set("name", "rust"), "tag_id")? == 1
+        assert tags.insert_get_id(values().set("position", 60i64).set("name", "sql"), "tag_id")? == 2
+        let stored = users.insert_returning<User>(user("Nuno", "nuno", 4))?
+        assert stored.name == "Nuno" && stored.active
+    }
+}
+
+test "queries return structs, single rows and errors" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        seed()?
+        let users = table("users")
+        let active = users.clone().filter(col("active").eq(true).and(col("votes").ge(0i64))).order_by(col("votes").desc()).get<User>()?
+        assert active.len() == 3 && active[0].name == "Taylor" && active[2].name == "Mohamed"
+        let taylor = User { id: 1, name: "Taylor", email: "taylor@example.com", votes: 10, active: true }
+        assert users.find<User, i64>(1)? == .Some(taylor.clone())
+        assert users.find<User, i64>(99)? == .None
+        assert users.find_or_fail<User, i64>(1)? == taylor
+        let inactive = users.clone().filter(col("active").eq(false))
+        assert inactive.first_or_fail<User>()?.name == "James"
+        let .Err(missing) = try inactive.find_or_fail<User, i64>(1) else { fail laravel.Error.msg("expected an error") }
+        assert missing.status == 404 && missing.kind == "RecordNotFound" && missing.message == "No query results."
+        assert users.clone().order_by(col("votes").desc()).first<User>()? == .Some(taylor)
+        assert !users.clone().filter(col("name").eq("James")).sole<User>()?.active
+        let .Err(nobody) = try users.clone().filter(col("name").eq("Nobody")).sole<User>() else { fail laravel.Error.msg("expected an error") }
+        assert nobody.status == 404
+        let .Err(several) = try users.sole<User>() else { fail laravel.Error.msg("expected an error") }
+        assert several.status == 500 && several.message == "several records match the query"
+    }
+}
+
+test "values and plucks read one column" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        seed()?
+        let users = table("users")
+        assert users.clone().filter(col("id").eq(1i64)).value<str>("email")? == .Some("taylor@example.com")
+        assert users.clone().filter(col("id").eq(99i64)).value<str>("email")? == .None
+        assert users.value<str>("options")? == .None
+        assert users.clone().order_by("name").pluck<str>("name")? == ["Abigail", "James", "Mohamed", "Taylor"]
+        let shuffled = users.clone().order_by("name").unordered().order_by(random()).pluck<str>("name")?
+        shuffled.sort()
+        assert shuffled == ["Abigail", "James", "Mohamed", "Taylor"]
+        let loud = users.clone().select([raw("upper(name)").alias("loud")])
+        assert loud.clone().order_by("name").pluck<str>("loud")? == ["ABIGAIL", "JAMES", "MOHAMED", "TAYLOR"]
+        assert loud.filter(col("id").eq(1i64)).value<str>("loud")? == .Some("TAYLOR")
+        assert message_of(try users.value<i64>("email"))
+            == "error occurred while decoding column email: mismatched types; the column's TEXT isn't compatible with `i64`"
+    }
+}
+
+test "aggregates count and sum" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        seed()?
+        let users = table("users")
+        let popular = users.clone().filter(col("votes").gt(100i64))
+        assert users.count()? == 4
+        assert users.clone().filter(col("active").eq(false)).count()? == 1
+        assert users.clone().group_by(["active"]).count()? == 2
+        assert users.clone().filter(col("email").like("%@EXAMPLE.com")).exists()?
+        assert !popular.exists()? && popular.doesnt_exist()?
+        assert users.min<i64>("votes")? == .Some(0)
+        assert users.max<i64>("votes")? == .Some(10)
+        assert popular.max<i64>("votes")? == .None
+        assert users.sum<i64>("votes")? == .Some(20)
+        assert users.sum<decimal.Decimal>("votes")? == .Some(decimal.Decimal.from_i64(20))
+        assert users.clone().filter(col("votes").gt(0i64)).avg("votes")? == .Some(20.0 / 3.0)
+        assert popular.avg("votes")? == .None
+        assert users.clone().order_by("id").limit(2).sum<i64>("votes")? == .Some(13)
+        assert users.clone().select(["active"]).distinct().count()? == 2
+        assert message_of(try users.clone().group_by(["active"]).sum<i64>("votes"))
+            == "`sum` can't aggregate a grouped query; select the aggregate and `get` each group instead"
+        // A misspelled column has to fail, not match nothing.
+        let misspelled = try users.clone().filter(col("nmae").eq("Taylor")).count()
+        assert misspelled is .Err(_)
+    }
+}
+
+test "updates, increments, upserts and deletes change rows" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        seed()?
+        let users = table("users")
+        let taylor = users.clone().filter(col("id").eq(1i64))
+        assert taylor.increment("votes", 5i64)? == 1
+        assert taylor.decrement("votes", 2i64)? == 1
+        assert taylor.update(values().set("name", "Taylor Otwell").set("votes", col("votes").times(2i64)))? == 1
+        assert taylor.value<i64>("votes")? == .Some(26)
+        let james = values().set("email", "james@example.com")
+        let nuno = values().set("email", "nuno@example.com")
+        users.update_or_insert(james, values().set("votes", 8i64))?
+        users.update_or_insert(nuno, nuno.clone().set("name", "Nuno").set("votes", 1i64))?
+        let both = users.clone().filter(col("email").is_in(["james@example.com", "nuno@example.com"])).order_by("email")
+        assert both.pluck<i64>("votes")? == [8, 1]
+        let _ = users.upsert([user("Abigail", "abigail", 30), user("Jess", "jess", 2)], ["email"], ["votes"])?
+        let upserted = users.clone().filter(col("email").is_in(["abigail@example.com", "jess@example.com"])).order_by("email")
+        assert upserted.pluck<i64>("votes")? == [30, 2]
+        let _ = users.upsert_with([user("Jess", "jess", 5)], ["email"], values().set("votes", col("users.votes").plus(excluded("votes"))))?
+        assert upserted.pluck<i64>("votes")? == [30, 7]
+        let renamed = users.clone().filter(col("name").eq("Jess")).select(["name", "votes"]).update_returning<(str, i64)>(values().set("name", "Jessica"))?
+        assert renamed == [("Jessica", 7)]
+        assert users.clone().filter(col("name").eq("Jessica")).delete()? == 1
+        assert users.count()? == 5
+    }
+}
+
+test "inserts take the rows of a query" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        seed()?
+        let names = table("names")
+        let none: Vec<str> = []
+        let users = table("users").select(["name", "votes"])
+        assert names.insert_using(["name", "votes"], users.clone().filter(col("votes").gt(5i64)))? == 2
+        assert names.insert_using(["votes", "name"], table("users").select(["votes", "name"]).filter(col("name").eq("Abigail")))? == 1
+        assert names.insert_using(none, users.clone().filter(col("name").eq("Mohamed")))? == 1
+        assert names.insert_using(["name", "votes"], users.clone().filter(col("votes").gt(100i64)))? == 0
+        assert names.clone().order_by("name").pluck<i64>("votes")? == [3, 7, 0, 10]
+    }
+}
+
+test "chunks page through a query" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        seed()?
+        let users = table("users").order_by("id")
+        let pages = users.chunk<User>(3)?
+        let sizes: Vec<u64> = []
+        while pages.next()? is .Some(page) { sizes.push(page.len()) }
+        assert sizes == [3, 1]
+        let limited = users.clone().limit(3).offset(1).chunk<User>(2)?
+        let ids: Vec<i64> = []
+        while limited.next()? is .Some(page) { for one in page { ids.push(one.id) } }
+        assert ids == [2, 3, 4]
+        // Rows leave the filter as they change, and none is skipped.
+        let zero = table("users").filter(col("votes").gt(0i64)).chunk_by_id<User>(1)?
+        let seen: Vec<i64> = []
+        while zero.next()? is .Some(page) {
+            for one in page {
+                seen.push(one.id)
+                let _ = table("users").filter(col("id").eq(one.id)).update(values().set("votes", 0i64))?
+            }
+        }
+        assert seen == [1, 2, 3]
+        let lazy = table("users").lazy_by_id_desc<User>(2)?
+        let names: Vec<str> = []
+        while lazy.next()? is .Some(one) { names.push(one.name.clone()) }
+        assert names == ["Mohamed", "James", "Abigail", "Taylor"]
+        assert message_of(try table("users").chunk<User>(2)) == "`chunk` needs an `order_by`, so pages don't overlap"
+        assert message_of(try users.chunk<User>(0)) == "`chunk` needs a size of at least 1"
+    }
+}
+
+test "raw SQL reads and writes" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        seed()?
+        let minimum = 5i64
+        let popular = laravel.db.raw"select name, votes from users where votes > $minimum order by votes".get<(str, i64)>()?
+        assert popular == [("James", 7), ("Taylor", 10)]
+        assert laravel.db.raw"select * from users where id = ${1i64}".first<User>()? is .Some(_)
+        assert laravel.db.raw"update users set votes = $minimum where active = ${false}".execute()? == 1
+        let row = laravel.db.raw"select name, votes from users where id = ${3i64}".first<Row>()?
+        let .Some(row) = row else { fail record_not_found() }
+        assert row.get<str>("name")? == "James" && row.get<i64>("votes")? == 5
+        assert message_of(try row.get<i64>("age")) == "no column found for name: age"
+        let wrong = try table("users").select(["id", "name"]).get<(i64, str, i64)>()
+        assert message_of(wrong) == "a database query mapped to a tuple must return one column per element, 3 expected and 2 returned"
+    }
+}

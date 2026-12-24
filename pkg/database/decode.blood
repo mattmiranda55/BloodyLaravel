@@ -1,0 +1,162 @@
+/// Reading values out of the rows a query returns.
+namespace laravel.db
+
+/// A type that one column holds. `Option<T>` reads a column that may be `NULL`, and [[Json]] one
+/// that holds a JSON document.
+pub trait Decode {
+    fn decode(cell: sql.Val) -> Self fails { laravel.Error }
+}
+
+/// A column that holds a JSON document: `Json<Settings>` as a field reads it into `Settings`.
+@derive(Copy, Eq, Show)
+pub struct Json<T> { pub value: T }
+
+impl<T: std.Json> IntoExpr for Json<T> { fn into_expr(v: Json<T>) -> Expr { .Value(json(v.value)) } }
+
+impl<T: std.Json> Decode for Json<T> {
+    fn decode(cell: sql.Val) -> Json<T> fails { laravel.Error } {
+        let value = match cell {
+            .Text(text) => try { std.json.decode<T>(text)? } catch { e => fail laravel.Error.from_show(e) }
+            .Bytes(bytes) => try { std.json.decode<T>(std.text.from_utf8_lossy(bytes))? } catch { e => fail laravel.Error.from_show(e) }
+            _ => fail mismatch("Json", cell)
+        }
+        Json { value }
+    }
+}
+
+/// What a cell holds, in SQLite's words.
+priv fn kind_of(cell: sql.Val) -> str {
+    match cell {
+        .Null => "NULL"
+        .Bool(_) => "BOOLEAN"
+        .Int(_) => "INTEGER"
+        .Real(_) => "REAL"
+        .Text(_) => "TEXT"
+        .Bytes(_) => "BLOB"
+        .Ext { tag, .. } => "type $tag"
+    }
+}
+
+priv fn mismatch(expected: str, cell: sql.Val) -> laravel.Error {
+    if cell.is_null() { return laravel.Error.msg("unexpected null; try decoding as an `Option`") }
+    laravel.Error.msg("mismatched types; the column's ${kind_of(cell)} isn't compatible with `$expected`")
+}
+
+impl Decode for bool {
+    fn decode(cell: sql.Val) -> bool fails { laravel.Error } {
+        match cell {
+            .Bool(b) => b
+            .Int(n) => n != 0
+            _ => fail mismatch("bool", cell)
+        }
+    }
+}
+
+impl Decode for i64 {
+    fn decode(cell: sql.Val) -> i64 fails { laravel.Error } {
+        match cell {
+            .Int(n) => n
+            // PostgreSQL sums `bigint` as `numeric`, which arrives as text.
+            .Text(text) => {
+                let whole = std.text.strip_suffix(text, ".0") ?? text
+                std.text.parse_i64(whole) catch { std.Malformed | std.Overflow => fail mismatch("i64", cell) }
+            }
+            _ => fail mismatch("i64", cell)
+        }
+    }
+}
+
+/// `cell` as an integer from `low` to `high`.
+priv fn integer(cell: sql.Val, low: i64, high: i64, name: str) -> i64 fails { laravel.Error } {
+    let n = Decode.decode<i64>(cell)?
+    if n < low || n > high { fail laravel.Error.msg("$n is out of range for `$name`") }
+    n
+}
+
+impl Decode for i8 { fn decode(cell: sql.Val) -> i8 fails { laravel.Error } { integer(cell, -128, 127, "i8")?.to_i8() } }
+impl Decode for i16 { fn decode(cell: sql.Val) -> i16 fails { laravel.Error } { integer(cell, -32768, 32767, "i16")?.to_i16() } }
+impl Decode for i32 { fn decode(cell: sql.Val) -> i32 fails { laravel.Error } { integer(cell, -2147483648, 2147483647, "i32")?.to_i32() } }
+impl Decode for u8 { fn decode(cell: sql.Val) -> u8 fails { laravel.Error } { integer(cell, 0, 255, "u8")?.to_u8() } }
+impl Decode for u16 { fn decode(cell: sql.Val) -> u16 fails { laravel.Error } { integer(cell, 0, 65535, "u16")?.to_u16() } }
+impl Decode for u32 { fn decode(cell: sql.Val) -> u32 fails { laravel.Error } { integer(cell, 0, 4294967295, "u32")?.to_u32() } }
+impl Decode for u64 { fn decode(cell: sql.Val) -> u64 fails { laravel.Error } { integer(cell, 0, std.i64.MAX, "u64")?.to_u64() } }
+
+impl Decode for f64 {
+    fn decode(cell: sql.Val) -> f64 fails { laravel.Error } {
+        match cell {
+            .Real(n) => n
+            .Int(n) => n.to_f64()
+            .Text(text) => std.num.parse_f64(text) catch { std.Malformed => fail mismatch("f64", cell) }
+            _ => fail mismatch("f64", cell)
+        }
+    }
+}
+
+impl Decode for f32 { fn decode(cell: sql.Val) -> f32 fails { laravel.Error } { Decode.decode<f64>(cell)?.to_f32() } }
+
+impl Decode for str {
+    fn decode(cell: sql.Val) -> str fails { laravel.Error } {
+        let .Text(text) = cell else { fail mismatch("str", cell) }
+        text.clone()
+    }
+}
+
+impl Decode for Vec<u8> {
+    fn decode(cell: sql.Val) -> Vec<u8> fails { laravel.Error } {
+        match cell {
+            .Bytes(bytes) => bytes.clone()
+            .Text(text) => {
+                let out: Vec<u8> = []
+                out.push_bytes(text)
+                out
+            }
+            _ => fail mismatch("Vec<u8>", cell)
+        }
+    }
+}
+
+impl Decode for std.Uuid {
+    fn decode(cell: sql.Val) -> std.Uuid fails { laravel.Error } {
+        let .Text(text) = cell else { fail mismatch("Uuid", cell) }
+        try { std.Uuid.parse(text)? } catch { _ => fail laravel.Error.msg("`$text` isn't a UUID") }
+    }
+}
+
+impl Decode for std.json.Value {
+    fn decode(cell: sql.Val) -> std.json.Value fails { laravel.Error } { Decode.decode<Json<std.json.Value>>(cell)?.value }
+}
+
+impl Decode for decimal.Decimal {
+    fn decode(cell: sql.Val) -> decimal.Decimal fails { laravel.Error } {
+        let text = match cell {
+            .Int(n) => "$n"
+            // A `decimal` column has numeric affinity, so SQLite stores a fraction as a float, and
+            // rounding to 15 significant digits strips the noise of a sum of them.
+            .Real(n) => std.text.fmt_f64_sci(n, 14)
+            .Text(text) => text.clone()
+            _ => fail mismatch("Decimal", cell)
+        }
+        try { decimal.Decimal.parse(text)?.normalize() } catch { _ => fail laravel.Error.msg("`$text` isn't a decimal") }
+    }
+}
+
+/// Reads a cell with the reader that `laravel.time` has for it.
+priv fn read_time<T: sql.FromVal>(cell: sql.Val, name: str) -> T fails { laravel.Error } {
+    if cell.is_null() { fail mismatch(name, cell) }
+    sql.FromVal.from_val<T>(cell) catch { _ => fail mismatch(name, cell) }
+}
+
+impl Decode for laravel.time.Date { fn decode(cell: sql.Val) -> laravel.time.Date fails { laravel.Error } { read_time<laravel.time.Date>(cell, "Date")? } }
+impl Decode for laravel.time.Time { fn decode(cell: sql.Val) -> laravel.time.Time fails { laravel.Error } { read_time<laravel.time.Time>(cell, "Time")? } }
+impl Decode for laravel.time.DateTime { fn decode(cell: sql.Val) -> laravel.time.DateTime fails { laravel.Error } { read_time<laravel.time.DateTime>(cell, "DateTime")? } }
+impl Decode for laravel.time.Timestamp { fn decode(cell: sql.Val) -> laravel.time.Timestamp fails { laravel.Error } { read_time<laravel.time.Timestamp>(cell, "Timestamp")? } }
+
+/// Any value, as the driver returned it.
+impl Decode for Value { fn decode(cell: sql.Val) -> Value fails { laravel.Error } { Value.of(cell)? } }
+
+impl<T: Decode> Decode for Option<T> {
+    fn decode(cell: sql.Val) -> Option<T> fails { laravel.Error } {
+        if cell.is_null() { return .None }
+        .Some(T.decode(cell)?)
+    }
+}

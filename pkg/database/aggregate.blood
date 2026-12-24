@@ -1,0 +1,231 @@
+/// The aggregates of a query's rows.
+namespace laravel.db
+
+/// How many rows match. A grouped query counts its groups.
+pub fn Query.count(q: Query) -> u64 needs { sql.Db } fails { laravel.Error } { q.aggregate_row<u64>(.Count, col("*"))? ?? 0 }
+
+/// The smallest value of a column.
+pub fn Query.min<T: Decode>(q: Query, column: str) -> Option<T> needs { sql.Db } fails { laravel.Error } {
+    q.aggregate<T>(.Min, col(column))?
+}
+
+/// The largest value of a column.
+pub fn Query.max<T: Decode>(q: Query, column: str) -> Option<T> needs { sql.Db } fails { laravel.Error } {
+    q.aggregate<T>(.Max, col(column))?
+}
+
+/// The sum of a column, or `None` when no row has a value.
+pub fn Query.sum<T: Decode>(q: Query, column: str) -> Option<T> needs { sql.Db } fails { laravel.Error } {
+    q.aggregate<T>(.Sum, col(column))?
+}
+
+/// The average of a column, or `None` when no row has a value.
+pub fn Query.avg(q: Query, column: str) -> Option<f64> needs { sql.Db } fails { laravel.Error } {
+    q.aggregate<f64>(.Avg, col(column))?
+}
+
+/// `function` over the rows that match, for an expression rather than a column.
+pub fn Query.aggregate<T: Decode>(q: Query, function: Aggregate, expr: Expr) -> Option<T> needs { sql.Db } fails { laravel.Error } {
+    if !q.groups.is_empty() {
+        fail laravel.Error.msg("`${function.name()}` can't aggregate a grouped query; select the aggregate and `get` each group instead")
+    }
+    q.aggregate_row<T>(function, expr)?
+}
+
+/// The name of the method that computes it.
+pub fn Aggregate.name(a: Aggregate) -> str {
+    match a {
+        .Count => "count"
+        .CountDistinct => "count_distinct"
+        .Sum => "sum"
+        .SumOrZero => "sum_or_zero"
+        .Avg => "avg"
+        .Min => "min"
+        .Max => "max"
+    }
+}
+
+priv fn Query.aggregate_row<T: Decode>(q: Query, function: Aggregate, expr: Expr) -> Option<T> needs { sql.Db } fails { laravel.Error } {
+    let driver = driver()?
+    let query = q.clone()
+    let of = expr.clone()
+    if query.source is .Union { .. } { resolve_union(mut query, mut of)? }
+    let derived = query.is_distinct || !query.groups.is_empty() || !query.havings.is_empty() || query.row_limit is .Some(_) || query.row_offset is .Some(_)
+    let locked = !derived && query.lock is .Some(_) && !(driver is .Sqlite)
+    if derived || locked {
+        if locked { query.columns = [] }
+        if query.columns.is_empty() && (!query.is_distinct || !query.groups.is_empty()) {
+            // Each group already gives one row. Repeating a bound grouping expression in the select
+            // list would give PostgreSQL two different parameters.
+            query.is_distinct = false
+            let counting = function is .Count
+            query.columns.push(Selection { expr: if counting { Expr.Null } else { of.clone() }, alias: .Some("aggregate_value") })
+            if !counting { of = col("aggregate_value") }
+        } else {
+            if query.has_wildcard() && (!query.joins.is_empty() || query.columns.len() > 1) {
+                query.columns = expanded_columns(query)?
+            }
+            unique_output_names(mut query.columns)
+            of = map_columns(of, .Output(query.columns.clone()))
+        }
+        if query.row_limit is .None && query.row_offset is .None { query.orders = [] }
+        query = table(sub(query, "aggregate_table"))
+    }
+    query.columns = [Selection { expr: .Aggregate { function, of }, alias: .Some("aggregate") }]
+    query.orders = []
+    read_first<Option<T>>(query.to_sql(driver)?.rows()?)? ?? .None
+}
+
+/// Whether the query selects a `*`, or everything.
+priv fn Query.has_wildcard(q: Query) -> bool {
+    q.columns.is_empty() || for item in q.columns {
+        if item.expr is .Column(column) && column.is_star() { break true }
+    } else { false }
+}
+
+/// The select list with each `*` replaced by the columns it stands for, which it asks the database.
+priv fn expanded_columns(q: Query) -> Vec<Selection> needs { sql.Db } fails { laravel.Error } {
+    let out: Vec<Selection> = []
+    let columns = q.columns.clone()
+    if columns.is_empty() { columns.push(Selection { expr: col("*") }) }
+    for item in columns {
+        let .Column(column) = item.expr else {
+            out.push(item.clone())
+            continue
+        }
+        if !column.is_star() {
+            out.push(item.clone())
+            continue
+        }
+        let sources: Vec<Vec<str>> = []
+        if column.qualifiers.is_empty() {
+            sources.push(source_qualifiers(q.source)?)
+            for join in q.joins { sources.push(source_qualifiers(join.source)?) }
+        } else {
+            sources.push(column.qualifiers.clone())
+        }
+        for qualifiers in sources {
+            let probe = Query { source: q.source.clone(), joins: q.joins.clone() }
+            probe.columns.push(Selection { expr: .Column(ColumnRef { qualifiers: qualifiers.clone(), name: "*" }) })
+            let names = probe.limit(0).to_sql(driver()?)?.rows()?.columns
+            for name in names {
+                out.push(Selection { expr: .Column(ColumnRef { qualifiers: qualifiers.clone(), name: name.clone() }) })
+            }
+        }
+    }
+    out
+}
+
+/// The parts of the name that qualifies a source's columns.
+priv fn source_qualifiers(source: Source) -> Vec<str> fails { laravel.Error } {
+    let .Some(name) = source.qualifier() else {
+        fail laravel.Error.msg("can't expand `*` from a raw source; select its qualified columns instead")
+    }
+    let out: Vec<str> = []
+    for part in std.text.split(name, ".") { out.push(part.clone()) }
+    out
+}
+
+/// Gives a repeated output name an alias of its own, since a subquery can't have two of one name.
+priv fn unique_output_names(mut columns: Vec<Selection>) {
+    let reserved: Vec<str> = []
+    for item in columns {
+        if item.output_name() is .Some(name) { reserved.push(std.text.ascii_lower_str(name)) }
+    }
+    let seen: Vec<str> = []
+    let next: u64 = 0
+    for i in 0..columns.len() {
+        let .Some(name) = columns[i].output_name() else { continue }
+        let lower = std.text.ascii_lower_str(name)
+        if !seen.contains(lower) {
+            seen.push(lower)
+            continue
+        }
+        while reserved.contains("laravel_aggregate_$next") { next += 1 }
+        columns[i].alias = .Some("laravel_aggregate_$next")
+        next += 1
+    }
+}
+
+/// How [[map_columns]] renames a column.
+priv enum Renaming {
+    /// To the output name it has in a subquery's select list.
+    Output(Vec<Selection>)
+    /// To the output name it has in the first query of a union, whose alias qualifies it.
+    Union { members: Vec<Vec<Selection>>, alias: str }
+}
+
+priv fn Renaming.of(r: Renaming, column: ColumnRef) -> ColumnRef {
+    match r {
+        .Output(columns) => {
+            if selected_column(columns, column) is .Some(i) && columns[i].output_name() is .Some(name) {
+                return ColumnRef { name }
+            }
+            let star = for item in columns {
+                if item.expr is .Column(source) && source.is_star() { break true }
+            } else { columns.is_empty() }
+            if star { ColumnRef { name: column.name.clone() } } else { column.clone() }
+        }
+        .Union { members, alias } => {
+            if column.qualifiers.is_empty() { return column.clone() }
+            for columns in members {
+                let .Some(i) = selected_column(columns, column) else { continue }
+                if i < members[0].len() && members[0][i].output_name() is .Some(name) {
+                    return ColumnRef { qualifiers: [alias.clone()], name }
+                }
+                break
+            }
+            column.clone()
+        }
+    }
+}
+
+/// `expr` with every column in it renamed.
+priv fn map_columns(expr: Expr, by: Renaming) -> Expr {
+    match expr {
+        .Column(column) => .Column(by.of(column))
+        .Json { column, keys } => .Json { column: by.of(column), keys: keys.clone() }
+        .Binary { left, operator, right } => .Binary { left: map_columns(left, by), operator, right: map_columns(right, by) }
+        .CosineDistance { left, right } => .CosineDistance { left: map_columns(left, by), right: map_columns(right, by) }
+        .DatePart { part, of } => .DatePart { part, of: map_columns(of, by) }
+        .Aggregate { function, of } => .Aggregate { function, of: map_columns(of, by) }
+        .JsonLength(of) => .JsonLength(map_columns(of, by))
+        .Raw(raw) => {
+            let out = Raw {}
+            for part in raw.parts {
+                out.parts.push(match part {
+                    .Sql(text) => .Sql(text.clone())
+                    .Expr(inner) => .Expr(map_columns(inner, by))
+                })
+            }
+            .Raw(out)
+        }
+        _ => expr.clone()
+    }
+}
+
+/// Lets an aggregate of a union name a column by the table that any of its queries reads.
+priv fn resolve_union(mut q: Query, mut of: Expr) needs { sql.Db } fails { laravel.Error } {
+    let .Union { all, queries } = q.source else { return }
+    let resolved = queries.clone()
+    if resolved.is_empty() { return }
+    for i in 0..resolved.len() {
+        if resolved[i].has_wildcard() && (!resolved[i].joins.is_empty() || resolved[i].source.qualifier() is .Some(_)) {
+            resolved[i].columns = expanded_columns(resolved[i])?
+        }
+    }
+    unique_output_names(mut resolved[0].columns)
+    if q.joins.is_empty() {
+        let members: Vec<Vec<Selection>> = []
+        for member in resolved { members.push(member.columns.clone()) }
+        let by = Renaming.Union { members, alias: union_alias(resolved) }
+        of = map_columns(of, by)
+        for item in mut q.columns {
+            let name = item.output_name()
+            item.expr = map_columns(item.expr, by)
+            if item.output_name() != name { item.alias = name }
+        }
+        for order in mut q.orders { order.expr = map_columns(order.expr, by) }
+    }
+    q.source = .Union { all, queries: resolved }
+}

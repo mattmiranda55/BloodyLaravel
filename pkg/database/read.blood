@@ -1,0 +1,249 @@
+/// The methods of a query that read rows.
+namespace laravel.db
+
+/// Every row as a `T`.
+pub fn Query.get<T: FromRow>(q: Query) -> Vec<T> needs { sql.Db } fails { laravel.Error } {
+    read_all<T>(q.to_sql(driver()?)?.rows()?)?
+}
+
+/// The first row, when there is one.
+pub fn Query.first<T: FromRow>(q: Query) -> Option<T> needs { sql.Db } fails { laravel.Error } {
+    read_first<T>(q.clone().limit(1).to_sql(driver()?)?.rows()?)?
+}
+
+/// The first row, or a 404 error.
+pub fn Query.first_or_fail<T: FromRow>(q: Query) -> T needs { sql.Db } fails { laravel.Error } {
+    match q.first<T>()? {
+        .Some(row) => row
+        .None => fail record_not_found()
+    }
+}
+
+/// The row whose `id` is `id`, when there is one.
+pub fn Query.find<T: FromRow, K: IntoExpr>(q: Query, id: K) -> Option<T> needs { sql.Db } fails { laravel.Error } {
+    q.clone().filter(col("id").eq(id)).first<T>()?
+}
+
+/// The row whose `id` is `id`, or a 404 error.
+pub fn Query.find_or_fail<T: FromRow, K: IntoExpr>(q: Query, id: K) -> T needs { sql.Db } fails { laravel.Error } {
+    q.clone().filter(col("id").eq(id)).first_or_fail<T>()?
+}
+
+/// The only row that matches. None is a 404 error, and several are an internal one.
+pub fn Query.sole<T: FromRow>(q: Query) -> T needs { sql.Db } fails { laravel.Error } {
+    let rows = q.clone().limit(2).to_sql(driver()?)?.rows()?
+    if rows.len() > 1 { fail multiple_records_found() }
+    match read_first<T>(rows)? {
+        .Some(row) => row
+        .None => fail record_not_found()
+    }
+}
+
+/// One column of the first row. It's `None` when there is no row, or the column is `NULL`.
+pub fn Query.value<T: Decode>(q: Query, column: str) -> Option<T> needs { sql.Db } fails { laravel.Error } {
+    let cells = q.clone().limit(1).pluck<Option<T>>(column)?
+    for cell in move cells { return cell }
+    .None
+}
+
+/// One column of every row. It selects only that column, unless the query's own select list has it,
+/// under its name or its alias, so an aliased expression can be plucked too.
+pub fn Query.pluck<T: Decode>(q: Query, column: str) -> Vec<T> needs { sql.Db } fails { laravel.Error } {
+    let selection = Selection { expr: col(column) }
+    let wanted = q.clone()
+    let place = Place.First
+    if selection.expr is .Column(requested) && selected_column(q.columns, requested) is .Some(index) {
+        if requested.qualifiers.is_empty() {
+            place = .Named(requested.name.clone())
+        } else {
+            wanted.columns[index].expr = selection.expr.clone()
+            place = .At(index)
+            // A star or raw SQL before it can expand to several columns, so read the last instead.
+            for i in 0..index {
+                if wanted.columns[i].output_name() is .None { place = .Last }
+            }
+            if place is .Last { wanted.columns.push(wanted.columns[index].clone()) }
+        }
+    } else {
+        wanted.columns = [selection]
+    }
+    let rows = wanted.to_sql(driver()?)?.rows()?
+    let out: Vec<T> = Vec.with_capacity<T>(rows.items.len())
+    for record in rows.items {
+        out.push(match place {
+            .First => only<T>(rows.columns, record.vals)?
+            .At(i) => cell_at<T>(rows.columns, record.vals, i)?
+            .Last => cell_at<T>(rows.columns, record.vals, std.u64.saturating_sub(record.vals.len(), 1))?
+            .Named(name) => laravel.db.column<T>(rows.columns, record.vals, name)?
+        })
+    }
+    out
+}
+
+/// Where the column that [[Query.pluck]] reads is in each row.
+priv enum Place { First, At(u64), Last, Named(str) }
+
+/// The item of a select list that `column` names.
+priv fn selected_column(columns: Vec<Selection>, column: ColumnRef) -> Option<u64> {
+    if column.is_star() { return .None }
+    for i in 0..columns.len() {
+        if column.qualifiers.is_empty() {
+            if columns[i].output_name() is .Some(name) && name == column.name { return .Some(i) }
+        } else if columns[i].expr is .Column(source) && source.name == column.name && qualifies(source.qualifiers, column.qualifiers) {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// Whether `source` ends with `requested`, or has no qualifiers at all.
+priv fn qualifies(source: Vec<str>, requested: Vec<str>) -> bool {
+    if source.is_empty() { return true }
+    if source.len() < requested.len() { return false }
+    let skipped = source.len() - requested.len()
+    for i in 0..requested.len() {
+        if source[skipped + i] != requested[i] { return false }
+    }
+    true
+}
+
+/// Whether any row matches.
+pub fn Query.exists(q: Query) -> bool needs { sql.Db } fails { laravel.Error } {
+    let query = q.clone().unordered()
+    // A grouped `select *` names ungrouped columns, which PostgreSQL and MySQL reject.
+    if query.columns.is_empty() {
+        for group in q.groups { query.columns.push(Selection { expr: group.clone() }) }
+    }
+    let rows = laravel.db.compiler.exists_sql(driver()?, query)?.rows()?
+    read_first<bool>(rows)? ?? false
+}
+
+/// Whether no row matches.
+pub fn Query.doesnt_exist(q: Query) -> bool needs { sql.Db } fails { laravel.Error } { !q.exists()? }
+
+/// A query read a page at a time, from [[Query.chunk]] or [[Query.chunk_by_id]].
+pub struct Chunks<T> {
+    priv query: Query
+    priv size: u64
+    priv remaining: Option<u64>
+    /// The column that says where the next page starts, or `None` to use offsets.
+    priv key: Option<Order>
+    /// Where that column is in the row, when a join may give another table's the same name.
+    priv position: Option<u64> = .None
+    /// Whether the query's last filter is the one that starts the page.
+    priv paged: bool = false
+    priv done: bool = false
+}
+
+/// The rows in pages of `size`, so they aren't all in memory at once: `let pages = q.chunk<User>(100)?`,
+/// then `while pages.next()? is .Some(users)`. It needs an `order_by`, and rows that change the
+/// filter while you page through it make it skip others, where [[Query.chunk_by_id]] doesn't.
+pub fn Query.chunk<T: FromRow>(q: Query, size: u64) -> Chunks<T> fails { laravel.Error } {
+    if q.orders.is_empty() { fail laravel.Error.msg("`chunk` needs an `order_by`, so pages don't overlap") }
+    if size == 0 { fail laravel.Error.msg("`chunk` needs a size of at least 1") }
+    Chunks { query: q.clone(), size, remaining: q.row_limit, key: .None }
+}
+
+/// The rows in pages of `size`, each starting after the last `key` of the page before, in place of
+/// any ordering. It's safe to change or delete the rows of a page.
+pub fn Query.chunk_by_id<T: FromRow>(q: Query, size: u64, key: str = "id") -> Chunks<T> fails { laravel.Error } {
+    q.chunk_by<T>(size, col(key).asc())?
+}
+
+/// [[Query.chunk_by_id]] from the last key to the first.
+pub fn Query.chunk_by_id_desc<T: FromRow>(q: Query, size: u64, key: str = "id") -> Chunks<T> fails { laravel.Error } {
+    q.chunk_by<T>(size, col(key).desc())?
+}
+
+priv fn Query.chunk_by<T: FromRow>(q: Query, size: u64, order: Order) -> Chunks<T> fails { laravel.Error } {
+    if size == 0 { fail laravel.Error.msg("`chunk_by_id` needs a size of at least 1") }
+    let named = order.expr is .Column(column) && !column.is_star()
+    if !named { fail laravel.Error.msg("the `chunk_by_id` key must be a column name, such as `\"id\"`") }
+    let query = q.clone().unordered().order_by(order.clone())
+    Chunks { query, size, remaining: q.row_limit, key: .Some(order.clone()) }
+}
+
+/// The next page, or `None` after the last.
+pub fn Chunks.next<T: FromRow>(mut c: Chunks<T>) -> Option<Vec<T>> needs { sql.Db } fails { laravel.Error } {
+    let size = match c.remaining {
+        .Some(left) => std.num.min(left, c.size)
+        .None => c.size
+    }
+    if c.done || size == 0 { return .None }
+    if c.key is .Some(key) && !c.paged { c.position = key_position(c.query, key)? }
+    let rows = c.query.clone().limit(size).to_sql(driver()?)?.rows()?
+    let count = rows.len()
+    if count < size { c.done = true }
+    if count == 0 { return .None }
+    if c.remaining is .Some(left) { c.remaining = .Some(left - count) }
+    match c.key {
+        .Some(key) => {
+            let after = key_of(key, c.position, rows)?
+            // The query's offset skips rows before the first page only.
+            c.query.row_offset = .None
+            if c.paged { c.query.filters.truncate(c.query.filters.len() - 1) }
+            c.paged = true
+            c.query.filters.push(if key.direction is .Asc { key.expr.clone().gt(after) } else { key.expr.clone().lt(after) })
+        }
+        .None => c.query.row_offset = .Some((c.query.row_offset ?? 0) + size)
+    }
+    .Some(read_all<T>(rows)?)
+}
+
+/// The key of the last row.
+priv fn key_of(key: Order, position: Option<u64>, rows: sql.Rows) -> Value fails { laravel.Error } {
+    let .Column(column) = key.expr else { return .Null }
+    let cells = rows.items[rows.len() - 1].vals
+    let value = match position {
+        .Some(i) => cell_at<Value>(rows.columns, cells, i)?
+        .None => laravel.db.column<Value>(rows.columns, cells, column.name)?
+    }
+    if value is .Null { fail laravel.Error.msg("`chunk_by_id` found NULL in `${column.name}`; use a non-null key column") }
+    value
+}
+
+/// Where a qualified key is in the rows of a query with joins. Any other key is read by its name.
+priv fn key_position(q: Query, key: Order) -> Option<u64> needs { sql.Db } fails { laravel.Error } {
+    let .Column(column) = key.expr else { return .None }
+    if column.qualifiers.is_empty() || q.joins.is_empty() { return .None }
+    let columns = expanded_columns(q)?
+    let .Some(index) = selected_column(columns, column) else {
+        fail laravel.Error.msg("select `${std.text.join(column.qualifiers, ".")}.${column.name}` to use it as a page key")
+    }
+    // Raw SQL without an alias can select several columns before the key.
+    let prefix = q.clone().unordered().limit(0)
+    prefix.columns = []
+    let raw = false
+    for i in 0..index + 1 {
+        if columns[i].alias is .None && columns[i].expr is .Raw(_) { raw = true }
+        prefix.columns.push(columns[i].clone())
+    }
+    if !raw { return .Some(index) }
+    .Some(prefix.to_sql(driver()?)?.rows()?.columns.len() - 1)
+}
+
+/// The rows of a query one at a time, read a page at a time, from [[Query.lazy_by_id]].
+pub struct LazyRows<T> {
+    priv chunks: Chunks<T>
+    priv page: Vec<T>
+}
+
+/// Each row in turn, reading `size` of them at a time as [[Query.chunk_by_id]] does.
+pub fn Query.lazy_by_id<T: FromRow>(q: Query, size: u64 = 1000, key: str = "id") -> LazyRows<T> fails { laravel.Error } {
+    LazyRows { chunks: q.chunk_by_id<T>(size, key)?, page: [] }
+}
+
+/// [[Query.lazy_by_id]] from the last key to the first.
+pub fn Query.lazy_by_id_desc<T: FromRow>(q: Query, size: u64 = 1000, key: str = "id") -> LazyRows<T> fails { laravel.Error } {
+    LazyRows { chunks: q.chunk_by_id_desc<T>(size, key)?, page: [] }
+}
+
+/// The next row, or `None` after the last.
+pub fn LazyRows.next<T: FromRow>(mut l: LazyRows<T>) -> Option<T> needs { sql.Db } fails { laravel.Error } {
+    if l.page.is_empty() {
+        let .Some(page) = l.chunks.next()? else { return .None }
+        l.page = page
+        l.page.reverse()
+    }
+    (try l.page.pop()).ok()
+}

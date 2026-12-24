@@ -1,0 +1,162 @@
+/// Turning the rows a query returns into structs, tuples and single values.
+namespace laravel.db
+
+/// Builds a value from one row. Derive it for a struct, whose fields read the columns of the same
+/// names. Tuples read columns by position, and a [[Decode]] type reads the row's only column.
+///
+/// ```
+/// @derive(laravel.db.FromRow)
+/// pub struct User {
+///     pub id: i64
+///     @laravel.db.FromRow(rename: "email_address")
+///     pub email: str
+///     @laravel.db.FromRow(json: true)
+///     pub settings: Settings
+/// }
+/// ```
+@deriver(
+    laravel.db.derive_from_row,
+    attrs: laravel.db.FromRowAttrs,
+    uses: [laravel.db.column, laravel.db.json_column, laravel.db.optional_json_column],
+)
+pub trait FromRow {
+    fn from_row(columns: [str], cells: [sql.Val]) -> Self fails { laravel.Error }
+}
+
+/// A row whose columns you read by name, for a query whose shape you don't know.
+@derive(Eq, Show)
+pub struct Row {
+    pub columns: Vec<str>
+    pub cells: Vec<sql.Val>
+}
+
+impl FromRow for Row {
+    fn from_row(columns: [str], cells: [sql.Val]) -> Row fails { laravel.Error } {
+        let row = Row { columns: [], cells: [] }
+        for name in columns { row.columns.push(name.clone()) }
+        for cell in cells { row.cells.push(cell.clone()) }
+        row
+    }
+}
+
+/// The column `name` as a `T`.
+pub fn Row.get<T: Decode>(row: Row, name: str) -> T fails { laravel.Error } { column<T>(row.columns, row.cells, name)? }
+
+/// The column `name` of a row as a `T`. Types that write their own [[FromRow]] call it.
+pub fn column<T: Decode>(columns: [str], cells: [sql.Val], name: str) -> T fails { laravel.Error } {
+    for i in 0..columns.len {
+        if columns[i] == name { return cell_at<T>(columns, cells, i)? }
+    }
+    // SQLite's own names tell case apart, but its lookups don't.
+    for i in 0..columns.len {
+        if std.text.eq_ignore_ascii_case(columns[i], name) { return cell_at<T>(columns, cells, i)? }
+    }
+    fail laravel.Error.msg("no column found for name: $name")
+}
+
+/// The JSON document in the column `name`, for a field marked `json`.
+pub fn json_column<T: std.Json>(columns: [str], cells: [sql.Val], name: str) -> T fails { laravel.Error } {
+    let Json { value } = column<Json<T>>(columns, cells, name)?
+    value
+}
+
+/// [[json_column]] for a column that may be `NULL`, which reads like a JSON `null`.
+pub fn optional_json_column<T: std.Json>(columns: [str], cells: [sql.Val], name: str) -> Option<T> fails { laravel.Error } {
+    match column<Option<Json<Option<T>>>>(columns, cells, name)? {
+        .Some(Json { value }) => value
+        .None => .None
+    }
+}
+
+/// The cell at `i` as a `T`, with the column's name in any error.
+priv fn cell_at<T: Decode>(columns: [str], cells: [sql.Val], i: u64) -> T fails { laravel.Error } {
+    if i >= cells.len || i >= columns.len { fail laravel.Error.msg("no column found for name: $i") }
+    T.decode(cells[i]) catch {
+        e => fail laravel.Error.msg("error occurred while decoding column ${columns[i]}: ${e.message}")
+    }
+}
+
+/// The value of a row that has one column.
+priv fn only<T: Decode>(columns: [str], cells: [sql.Val]) -> T fails { laravel.Error } {
+    if cells.len != 1 { fail laravel.Error.msg("a single-value database query must return exactly one column") }
+    cell_at<T>(columns, cells, 0)?
+}
+
+priv fn tuple_width(cells: [sql.Val], expected: u64) fails { laravel.Error } {
+    if cells.len != expected {
+        fail laravel.Error.msg("a database query mapped to a tuple must return one column per element, $expected expected and ${cells.len} returned")
+    }
+}
+
+impl FromRow for bool { fn from_row(columns: [str], cells: [sql.Val]) -> bool fails { laravel.Error } { only(columns, cells)? } }
+impl FromRow for i8 { fn from_row(columns: [str], cells: [sql.Val]) -> i8 fails { laravel.Error } { only(columns, cells)? } }
+impl FromRow for i16 { fn from_row(columns: [str], cells: [sql.Val]) -> i16 fails { laravel.Error } { only(columns, cells)? } }
+impl FromRow for i32 { fn from_row(columns: [str], cells: [sql.Val]) -> i32 fails { laravel.Error } { only(columns, cells)? } }
+impl FromRow for i64 { fn from_row(columns: [str], cells: [sql.Val]) -> i64 fails { laravel.Error } { only(columns, cells)? } }
+impl FromRow for u8 { fn from_row(columns: [str], cells: [sql.Val]) -> u8 fails { laravel.Error } { only(columns, cells)? } }
+impl FromRow for u16 { fn from_row(columns: [str], cells: [sql.Val]) -> u16 fails { laravel.Error } { only(columns, cells)? } }
+impl FromRow for u32 { fn from_row(columns: [str], cells: [sql.Val]) -> u32 fails { laravel.Error } { only(columns, cells)? } }
+impl FromRow for u64 { fn from_row(columns: [str], cells: [sql.Val]) -> u64 fails { laravel.Error } { only(columns, cells)? } }
+impl FromRow for f32 { fn from_row(columns: [str], cells: [sql.Val]) -> f32 fails { laravel.Error } { only(columns, cells)? } }
+impl FromRow for f64 { fn from_row(columns: [str], cells: [sql.Val]) -> f64 fails { laravel.Error } { only(columns, cells)? } }
+impl FromRow for str { fn from_row(columns: [str], cells: [sql.Val]) -> str fails { laravel.Error } { only(columns, cells)? } }
+impl FromRow for Vec<u8> { fn from_row(columns: [str], cells: [sql.Val]) -> Vec<u8> fails { laravel.Error } { only(columns, cells)? } }
+impl FromRow for std.Uuid { fn from_row(columns: [str], cells: [sql.Val]) -> std.Uuid fails { laravel.Error } { only(columns, cells)? } }
+impl FromRow for std.json.Value { fn from_row(columns: [str], cells: [sql.Val]) -> std.json.Value fails { laravel.Error } { only(columns, cells)? } }
+impl FromRow for decimal.Decimal { fn from_row(columns: [str], cells: [sql.Val]) -> decimal.Decimal fails { laravel.Error } { only(columns, cells)? } }
+impl FromRow for laravel.time.Date { fn from_row(columns: [str], cells: [sql.Val]) -> laravel.time.Date fails { laravel.Error } { only(columns, cells)? } }
+impl FromRow for laravel.time.Time { fn from_row(columns: [str], cells: [sql.Val]) -> laravel.time.Time fails { laravel.Error } { only(columns, cells)? } }
+impl FromRow for laravel.time.DateTime { fn from_row(columns: [str], cells: [sql.Val]) -> laravel.time.DateTime fails { laravel.Error } { only(columns, cells)? } }
+impl FromRow for laravel.time.Timestamp { fn from_row(columns: [str], cells: [sql.Val]) -> laravel.time.Timestamp fails { laravel.Error } { only(columns, cells)? } }
+impl FromRow for Value { fn from_row(columns: [str], cells: [sql.Val]) -> Value fails { laravel.Error } { only(columns, cells)? } }
+impl<T: std.Json> FromRow for Json<T> { fn from_row(columns: [str], cells: [sql.Val]) -> Json<T> fails { laravel.Error } { only(columns, cells)? } }
+impl<T: Decode> FromRow for Option<T> { fn from_row(columns: [str], cells: [sql.Val]) -> Option<T> fails { laravel.Error } { only(columns, cells)? } }
+
+impl<A: Decode, B: Decode> FromRow for (A, B) {
+    fn from_row(columns: [str], cells: [sql.Val]) -> (A, B) fails { laravel.Error } {
+        tuple_width(cells, 2)?
+        (cell_at(columns, cells, 0)?, cell_at(columns, cells, 1)?)
+    }
+}
+
+impl<A: Decode, B: Decode, C: Decode> FromRow for (A, B, C) {
+    fn from_row(columns: [str], cells: [sql.Val]) -> (A, B, C) fails { laravel.Error } {
+        tuple_width(cells, 3)?
+        (cell_at(columns, cells, 0)?, cell_at(columns, cells, 1)?, cell_at(columns, cells, 2)?)
+    }
+}
+
+impl<A: Decode, B: Decode, C: Decode, D: Decode> FromRow for (A, B, C, D) {
+    fn from_row(columns: [str], cells: [sql.Val]) -> (A, B, C, D) fails { laravel.Error } {
+        tuple_width(cells, 4)?
+        (cell_at(columns, cells, 0)?, cell_at(columns, cells, 1)?, cell_at(columns, cells, 2)?, cell_at(columns, cells, 3)?)
+    }
+}
+
+impl<A: Decode, B: Decode, C: Decode, D: Decode, E: Decode> FromRow for (A, B, C, D, E) {
+    fn from_row(columns: [str], cells: [sql.Val]) -> (A, B, C, D, E) fails { laravel.Error } {
+        tuple_width(cells, 5)?
+        (cell_at(columns, cells, 0)?, cell_at(columns, cells, 1)?, cell_at(columns, cells, 2)?, cell_at(columns, cells, 3)?, cell_at(columns, cells, 4)?)
+    }
+}
+
+impl<A: Decode, B: Decode, C: Decode, D: Decode, E: Decode, F: Decode> FromRow for (A, B, C, D, E, F) {
+    fn from_row(columns: [str], cells: [sql.Val]) -> (A, B, C, D, E, F) fails { laravel.Error } {
+        tuple_width(cells, 6)?
+        (cell_at(columns, cells, 0)?, cell_at(columns, cells, 1)?, cell_at(columns, cells, 2)?, cell_at(columns, cells, 3)?, cell_at(columns, cells, 4)?, cell_at(columns, cells, 5)?)
+    }
+}
+
+impl<A: Decode, B: Decode, C: Decode, D: Decode, E: Decode, F: Decode, G: Decode> FromRow for (A, B, C, D, E, F, G) {
+    fn from_row(columns: [str], cells: [sql.Val]) -> (A, B, C, D, E, F, G) fails { laravel.Error } {
+        tuple_width(cells, 7)?
+        (cell_at(columns, cells, 0)?, cell_at(columns, cells, 1)?, cell_at(columns, cells, 2)?, cell_at(columns, cells, 3)?, cell_at(columns, cells, 4)?, cell_at(columns, cells, 5)?, cell_at(columns, cells, 6)?)
+    }
+}
+
+impl<A: Decode, B: Decode, C: Decode, D: Decode, E: Decode, F: Decode, G: Decode, H: Decode> FromRow for (A, B, C, D, E, F, G, H) {
+    fn from_row(columns: [str], cells: [sql.Val]) -> (A, B, C, D, E, F, G, H) fails { laravel.Error } {
+        tuple_width(cells, 8)?
+        (cell_at(columns, cells, 0)?, cell_at(columns, cells, 1)?, cell_at(columns, cells, 2)?, cell_at(columns, cells, 3)?, cell_at(columns, cells, 4)?, cell_at(columns, cells, 5)?, cell_at(columns, cells, 6)?, cell_at(columns, cells, 7)?)
+    }
+}

@@ -1,0 +1,124 @@
+namespace laravel.db
+
+/// Four orders: paid 100, paid 250, refunded 40 and paid 100.
+priv fn orders() needs { sql.Db } fails { laravel.Error } {
+    unprepared("create table orders (id integer primary key autoincrement, status varchar(255) not null, total integer not null)")?
+    let _ = table("orders").insert([order("paid", 100), order("paid", 250), order("refunded", 40), order("paid", 100)])?
+}
+
+priv fn order(status: str, total: i64) -> Values { values().set("status", status).set("total", total) }
+
+/// Every order with each later one: six rows.
+priv fn pairs() -> Query { table("orders").join("orders as peer", col("orders.id").lt(col("peer.id"))) }
+
+test "count reads the rows that a query with having but no grouping returns" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        orders()?
+        let totals = table("orders").select([col("total").sum().alias("revenue")]).having(col("total").sum().gt(400i64))
+        assert totals.pluck<i64>("revenue")? == [490]
+        assert totals.count()? == 1
+        assert totals.clone().having(col("total").sum().gt(1000i64)).count()? == 0
+    }
+}
+
+test "aggregates of derived queries read qualified columns inside expressions" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        orders()?
+        let distinct = table("orders").select(["orders.total"]).distinct()
+        assert distinct.sum<i64>("orders.total")? == .Some(390)
+        assert distinct.aggregate<i64>(.Sum, col("orders.total").times(2i64))? == .Some(780)
+        let first_two = table("orders").order_by("orders.id").limit(2)
+        assert first_two.aggregate<i64>(.Max, col("orders.total").minus(col("orders.id")))? == .Some(248)
+    }
+}
+
+test "aggregates of a union read its rows when its first query is grouped" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        orders()?
+        let per_status = table("orders").select([sel("status"), col("total").sum().alias("revenue")]).group_by(["status"])
+        let small = table("orders").select(["status", "total"]).filter(col("total").lt(50i64))
+        let both = union_all([per_status.clone(), small])
+        assert both.count()? == 3
+        assert both.sum<i64>("revenue")? == .Some(530)
+        assert both.max<i64>("revenue")? == .Some(450)
+        let grouped = try per_status.sum<i64>("revenue")
+        assert grouped is .Err(_)
+    }
+}
+
+test "aggregates of a union read columns that any member qualifies" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        orders()?
+        let both = union_all([
+            table("orders as paid").select(["paid.total"]).filter(col("paid.status").eq("paid"))
+            table("orders as refunded").select(["refunded.total"]).filter(col("refunded.status").eq("refunded"))
+        ])
+        assert both.sum<i64>("refunded.total")? == .Some(490)
+        assert both.aggregate<i64>(.Max, col("paid.total").times(2i64))? == .Some(500)
+        assert both.aggregate<i64>(.Max, .Raw(laravel.db.raw"${col("refunded.total")} * 2"))? == .Some(500)
+    }
+}
+
+test "queries order by a subquery's value" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        orders()?
+        let peers = table("orders as peers").select([col("*").count()]).filter(col("peers.status").eq(col("orders.status")))
+        assert table("orders").order_by(peers.asc()).order_by(col("id").desc()).pluck<i64>("id")? == [3, 4, 2, 1]
+        assert table("orders").order_by(peers.desc()).order_by("id").pluck<i64>("id")? == [1, 2, 4, 3]
+    }
+}
+
+test "joined aggregates resolve sources and aliases" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        orders()?
+        let totals = pairs().select(["orders.total as first_total", "peer.total"]).distinct()
+        assert totals.sum<i64>("orders.total")? == .Some(840)
+        assert totals.sum<i64>("first_total")? == .Some(840)
+        let limited = pairs().select(["orders.id", "peer.id as later"]).order_by("later").offset(1).limit(2)
+        assert limited.max<i64>("peer.id")? == .Some(3)
+        let collapsed = pairs().select(["peer.total"]).distinct()
+        assert collapsed.count()? == 3
+        assert collapsed.sum<i64>("peer.total")? == .Some(390)
+    }
+}
+
+test "duplicate column names don't change an aggregate's rows" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        orders()?
+        let ids = pairs().select(["orders.id", "peer.id"]).distinct()
+        assert ids.max<i64>("peer.id")? == .Some(4)
+        assert ids.count()? == 6
+        assert pairs().limit(3).count()? == 3
+        let wildcard = pairs().distinct()
+        assert wildcard.count()? == 6
+        assert wildcard.sum<i64>("peer.total")? == .Some(630)
+        assert pairs().select(["orders.*", "peer.status"]).distinct().count()? == 5
+        assert pairs().group_by([col("peer.total").plus(1i64)]).count()? == 3
+    }
+}
+
+test "aggregates of a union read joined columns by position" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        orders()?
+        let ids = pairs().select(["orders.id", "peer.id"])
+        let both = union([ids.clone(), ids.clone()])
+        assert both.count()? == 6
+        assert both.max<i64>("peer.id")? == .Some(4)
+        assert both.clone().order_by("peer.id").limit(2).sum<i64>("peer.id")? == .Some(5)
+        let other = table("orders as later").select(["later.id", "later.total"])
+        assert union_all([ids.clone(), other]).sum<i64>("later.total")? == .Some(510)
+        assert union([pairs(), pairs()]).sum<i64>("peer.total")? == .Some(630)
+    }
+}
+
+test "chunks of a join page by the key's position" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        orders()?
+        let pages = pairs().select(["orders.id", "peer.id"]).filter(col("orders.id").eq(1i64)).chunk_by_id<(i64, i64)>(2, "peer.id")?
+        let seen: Vec<i64> = []
+        while pages.next()? is .Some(page) { for (_, peer) in page { seen.push(peer) } }
+        assert seen == [2, 3, 4]
+        let missing = pairs().select(["orders.total"]).chunk_by_id<i64>(2, "peer.id")?
+        assert message_of(try missing.next()) == "select `peer.id` to use it as a page key"
+    }
+}
