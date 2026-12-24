@@ -53,7 +53,7 @@ pub layer Logger.Channels(settings: Settings): Logger, std.Log
     fn end_span(move open: std.log.SpanOpen, _status: std.log.SpanStatus, _fields: [std.log.Field]) { let _ = std.log.SpanOpen.into_parts(move open) }
 }
 
-priv fn opened(settings: Settings) -> Channels needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { laravel.Error } {
+priv fn opened(settings: Settings) -> Channels needs { std.sys.Fs } fails { laravel.Error } {
     let all: Vec<Channel> = []
     let directory = std.path.join(settings.base_path, settings.logging.path)
     for channel in settings.logging.channels {
