@@ -1,0 +1,130 @@
+/// Substrings around a search, and replacements at the start and end.
+namespace laravel.str
+
+/// What follows the first `search`, or the whole string when it isn't there.
+/// `after("app/Http/Kernel", "/")` returns `Http/Kernel`.
+pub fn after(value: str, search: str) -> str {
+    if first_match(value, search) is .Some(at) { value[at + search.len()..].clone() } else { value.clone() }
+}
+
+/// What follows the last `search`, or the whole string when it isn't there.
+/// `after_last("app/Http/Kernel", "/")` returns `Kernel`.
+pub fn after_last(value: str, search: str) -> str {
+    if last_match(value, search) is .Some(at) { value[at + search.len()..].clone() } else { value.clone() }
+}
+
+/// What comes before the first `search`, or the whole string when it isn't there.
+/// `before("app/Http/Kernel", "/")` returns `app`.
+pub fn before(value: str, search: str) -> str {
+    if first_match(value, search) is .Some(at) { value[0..at].clone() } else { value.clone() }
+}
+
+/// What comes before the last `search`, or the whole string when it isn't there.
+/// `before_last("app/Http/Kernel", "/")` returns `app/Http`.
+pub fn before_last(value: str, search: str) -> str {
+    if last_match(value, search) is .Some(at) { value[0..at].clone() } else { value.clone() }
+}
+
+/// What's between the first `from` and the last `to` after it: `between("[a] and [b]", "[", "]")`
+/// returns `a] and [b`. It's the whole string when `from` or `to` is empty.
+pub fn between(value: str, from: str, to: str) -> str {
+    if from.is_empty() || to.is_empty() { value.clone() } else { before_last(after(value, from), to) }
+}
+
+/// What's between the first `from` and the first `to` after it:
+/// `between_first("[a] and [b]", "[", "]")` returns `a`.
+pub fn between_first(value: str, from: str, to: str) -> str {
+    if from.is_empty() || to.is_empty() { value.clone() } else { before(after(value, from), to) }
+}
+
+/// The string without one `prefix` at its start: `chop_start("https://laravel.com", "https://")`
+/// returns `laravel.com`.
+pub fn chop_start(value: str, prefix: str) -> str { std.text.strip_prefix(value, prefix) ?? value.clone() }
+
+/// The string without one `suffix` at its end: `chop_end("Photograph.rs", ".rs")` returns
+/// `Photograph`.
+pub fn chop_end(value: str, suffix: str) -> str { std.text.strip_suffix(value, suffix) ?? value.clone() }
+
+/// The first `count` characters.
+pub fn take(value: str, count: u64) -> str { value[0..index_of(value, count)].clone() }
+
+/// The string with a single `prefix` at its start. `start("this/string", "/")` and
+/// `start("//this/string", "/")` both return `/this/string`.
+pub fn start(value: str, prefix: str) -> str {
+    if prefix.is_empty() { return value.clone() }
+    let at: u64 = 0
+    while std.text.matches_at(value, at, prefix) { at += prefix.len() }
+    "$prefix${value[at..]}"
+}
+
+/// The string with a single `cap` at its end. `finish("this/string", "/")` and
+/// `finish("this/string//", "/")` both return `this/string/`.
+pub fn finish(value: str, cap: str) -> str {
+    if cap.is_empty() { return value.clone() }
+    let end = value.len()
+    while value[0..end].ends_with(cap) { end -= cap.len() }
+    "${value[0..end]}$cap"
+}
+
+/// The string with its last `search` replaced: `replace_last("the fox the dog", "the", "a")`
+/// returns `the fox a dog`.
+pub fn replace_last(value: str, search: str, replace: str) -> str {
+    let .Some(at) = last_match(value, search) else { return value.clone() }
+    "${value[0..at]}$replace${value[at + search.len()..]}"
+}
+
+/// The string with its first `search` replaced.
+pub fn replace_first(value: str, search: str, replace: str) -> str {
+    let .Some(at) = first_match(value, search) else { return value.clone() }
+    "${value[0..at]}$replace${value[at + search.len()..]}"
+}
+
+/// The string with `search` replaced only when it starts with it.
+pub fn replace_start(value: str, search: str, replace: str) -> str {
+    if search.is_empty() || !value.starts_with(search) { return value.clone() }
+    "$replace${value[search.len()..]}"
+}
+
+/// The string with `search` replaced only when it ends with it.
+pub fn replace_end(value: str, search: str, replace: str) -> str {
+    if search.is_empty() || !value.ends_with(search) { return value.clone() }
+    "${value[0..value.len() - search.len()]}$replace"
+}
+
+/// The string with each key replaced by its value in a single pass, so a replacement is never
+/// replaced again. Longer keys go first.
+///
+/// `swap("Tacos are great!", [("Tacos", "Burritos"), ("great", "fantastic")])` returns
+/// `Burritos are fantastic!`.
+pub fn swap(value: str, replacements: [(str, str)]) -> str {
+    let out = ""
+    let at: u64 = 0
+    while at < value.len() {
+        let best: Option<u64> = .None
+        for i in 0..replacements.len() {
+            let key = replacements[i].0
+            let longer = if best is .Some(b) { key.len() > replacements[b].0.len() } else { !key.is_empty() }
+            if longer && std.text.matches_at(value, at, key) { best = .Some(i) }
+        }
+        match best {
+            .Some(i) => {
+                out.push(replacements[i].1)
+                at += replacements[i].0.len()
+            }
+            .None => {
+                let c = std.text.decode_char(value, at)
+                std.text.push_scalar(mut out, c.c)
+                at += c.len
+            }
+        }
+    }
+    out
+}
+
+priv fn first_match(value: str, search: str) -> Option<u64> {
+    if search.is_empty() { .None } else { (try value.find(search)).ok() }
+}
+
+priv fn last_match(value: str, search: str) -> Option<u64> {
+    if search.is_empty() { .None } else { (try std.text.rfind(value, search)).ok() }
+}

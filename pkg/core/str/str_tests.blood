@@ -1,0 +1,293 @@
+namespace laravel.str
+
+test "snake case splits words before capitals" {
+    let cases: Vec<(str, str)> = [
+        ("LaravelPHPFramework", "laravel_p_h_p_framework")
+        ("LaravelPhpFramework", "laravel_php_framework")
+        ("Laravel Php Framework", "laravel_php_framework")
+        ("Laravel    Php      Framework   ", "laravel_php_framework")
+        ("LaravelPhpFramework_", "laravel_php_framework_")
+        ("laravel php Framework", "laravel_php_framework")
+        ("laravel php FrameWork", "laravel_php_frame_work")
+        ("foo-bar", "foo-bar")
+        ("Foo-Bar", "foo-_bar")
+        ("Foo_Bar", "foo__bar")
+        ("ŻółtaŁódka", "żółtałódka")
+        ("userName", "user_name")
+        ("lowercase", "lowercase")
+        ("", "")
+    ]
+    for (value, expected) in cases { assert snake(value) == expected }
+}
+
+test "kebab case joins words with dashes" {
+    let cases: Vec<(str, str)> = [
+        ("LaravelPhpFramework", "laravel-php-framework")
+        ("Laravel Php Framework", "laravel-php-framework")
+        ("Laravel ❤ Php Framework", "laravel❤-php-framework")
+        ("", "")
+    ]
+    for (value, expected) in cases { assert kebab(value) == expected }
+}
+
+test "studly case capitalizes each word" {
+    let cases: Vec<(str, str)> = [
+        ("laravel_p_h_p_framework", "LaravelPHPFramework")
+        ("laravel_php_framework", "LaravelPhpFramework")
+        ("laravel-phP-framework", "LaravelPhPFramework")
+        ("laravel  -_-  php   -_-   framework   ", "LaravelPhpFramework")
+        ("fooBar", "FooBar")
+        ("foo-barBaz", "FooBarBaz")
+        ("foo-bar_baz", "FooBarBaz")
+        ("öffentliche-überraschungen", "ÖffentlicheÜberraschungen")
+        ("❤ multi-byte☆", "❤MultiByte☆")
+        ("laravel rocks!", "LaravelRocks!")
+    ]
+    for (value, expected) in cases { assert studly(value) == expected }
+}
+
+test "camel case lowers the first letter" {
+    let cases: Vec<(str, str)> = [
+        ("Laravel_p_h_p_framework", "laravelPHPFramework")
+        ("Laravel-phP-framework", "laravelPhPFramework")
+        ("Laravel  -_-  php   -_-   framework   ", "laravelPhpFramework")
+        ("FooBar", "fooBar")
+        ("Foo-barBaz", "fooBarBaz")
+        ("", "")
+        ("LARAVEL_PHP_FRAMEWORK", "lARAVELPHPFRAMEWORK")
+        ("   laravel   php   framework   ", "laravelPhpFramework")
+        ("foo1_bar", "foo1Bar")
+        ("1 foo bar", "1FooBar")
+        ("Über uns", "überUns")
+        ("Élan-vital", "élanVital")
+    ]
+    for (value, expected) in cases { assert camel(value) == expected }
+}
+
+test "titles capitalize each word" {
+    let cases: Vec<(str, str)> = [
+        ("jefferson costella", "Jefferson Costella")
+        ("jefFErson coSTella", "Jefferson Costella")
+        ("it's a 1st-class o'neil", "It's A 1st-Class O'neil")
+        ("don’t stop", "Don’t Stop")
+        ("öffentliche überraschungen", "Öffentliche Überraschungen")
+        ("", "")
+    ]
+    for (value, expected) in cases { assert title(value) == expected }
+}
+
+test "headlines split words and capitalize them" {
+    let cases: Vec<(str, str)> = [
+        ("jefferson costella", "Jefferson Costella")
+        ("jefFErson coSTella", "Jefferson Costella")
+        ("emailNotificationSent", "Email Notification Sent")
+        ("EmailNotificationSent", "Email Notification Sent")
+        ("steve_jobs", "Steve Jobs")
+        ("laravel-rust_framework", "Laravel Rust Framework")
+        ("  spaced   out  ", "Spaced Out")
+        ("don’t_stop", "Don’t Stop")
+        ("", "")
+    ]
+    for (value, expected) in cases { assert headline(value) == expected }
+}
+
+test "squish collapses whitespace" {
+    let cases: Vec<(str, str)> = [
+        (" laravel   php  framework ", "laravel php framework")
+        ("laravel\t\tphp\n\nframework", "laravel php framework")
+        ("laravel\u{3164}\u{1160}php", "laravel php")
+        ("", "")
+    ]
+    for (value, expected) in cases { assert squish(value) == expected }
+}
+
+test "slugs keep letters and digits in separated words" {
+    let cases: Vec<(str, str, str)> = [
+        ("hello world", "-", "hello-world")
+        ("hello-world", "-", "hello-world")
+        ("hello_world", "-", "hello-world")
+        ("hello_world", "_", "hello_world")
+        ("hello-world", "_", "hello_world")
+        ("user@host", "-", "user-at-host")
+        ("سلام دنیا", "-", "سلام-دنیا")
+        ("some text", "", "sometext")
+        ("", "-", "")
+        ("  Hello,   World!  ", "-", "hello-world")
+        ("My App!", "_", "my_app")
+        ("Laravel's App", "_", "laravels_app")
+    ]
+    for (value, separator, expected) in cases { assert slug(value, separator) == expected }
+}
+
+test "substrings around a search" {
+    let cases: Vec<(str, str, str, str, str, str)> = [
+        ("app/Http/Kernel", "/", "Http/Kernel", "Kernel", "app", "app/Http")
+        ("hannah", "n", "nah", "ah", "ha", "han")
+        ("hannah", "xxxx", "hannah", "hannah", "hannah", "hannah")
+        ("hannah", "", "hannah", "hannah", "hannah", "hannah")
+        ("ééé hannah", "n", "nah", "ah", "ééé ha", "ééé han")
+    ]
+    for (value, search, rest, last, start, most) in cases {
+        assert after(value, search) == rest
+        assert after_last(value, search) == last
+        assert before(value, search) == start
+        assert before_last(value, search) == most
+    }
+}
+
+test "limits cut characters" {
+    let cases: Vec<(str, u64, str)> = [
+        ("Laravel is a framework", 7, "Laravel...")
+        ("Laravel is a framework", 8, "Laravel...")
+        ("Laravel", 7, "Laravel")
+        ("Laravel", 10, "Laravel")
+        ("这是一段中文", 3, "这是一...")
+        ("", 3, "")
+    ]
+    for (value, count, expected) in cases { assert limit(value, count) == expected }
+}
+
+test "words cut whole words" {
+    let cases: Vec<(str, u64, str)> = [
+        ("Taylor Otwell", 1, "Taylor...")
+        ("Taylor Otwell", 2, "Taylor Otwell")
+        ("Taylor Otwell", 3, "Taylor Otwell")
+        ("Taylor Otwell  ", 2, "Taylor Otwell  ")
+        ("  Taylor   Otwell  Laravel", 2, "  Taylor   Otwell...")
+        ("Taylor\nOtwell", 1, "Taylor...")
+        ("Taylor", 0, "...")
+    ]
+    for (value, count, expected) in cases { assert words(value, count) == expected }
+}
+
+test "word wrap breaks lines at spaces" {
+    let cases: Vec<(str, u64, str)> = [
+        ("The quick brown fox", 10, "The quick\nbrown fox")
+        ("A very long woooooooooooord.", 8, "A very\nlong\nwoooooooooooord.")
+        ("Hello\nthe world", 5, "Hello\nthe\nworld")
+        ("Short", 20, "Short")
+        (" indented line", 8, " indented\nline")
+        ("two  spaces", 3, "two\n spaces")
+    ]
+    for (value, width, expected) in cases { assert word_wrap(value, width) == expected }
+}
+
+test "patterns match with wildcards" {
+    let cases: Vec<(str, str, bool)> = [
+        ("/", "/", true)
+        ("/", " /", false)
+        ("*/", "/a/", true)
+        ("*/", "/", true)
+        ("/*", "/", true)
+        ("*", "anything", true)
+        ("*", "", true)
+        ("git *", "git log\nmain", true)
+        ("foo/*/baz", "foo/bar/baz", true)
+        ("foo/*/baz", "foo/bar/qux", false)
+        ("*.dev", "app.test.dev", true)
+        ("a*b*c", "aXbYc", true)
+        ("a*b*c", "aXbY", false)
+        ("Foo", "foo", false)
+        ("blah/baz", "blah/baz/foo", false)
+        ("ä*", "ä/", true)
+        ("a*a", "a", false)
+        ("a**b", "ab", true)
+        ("a*b*c", "ac", false)
+        ("*.sku", "0.sku", true)
+        ("*.sku", "0.note", false)
+    ]
+    for (pattern, value, expected) in cases { assert resembles(value, pattern) == expected }
+}
+
+test "excerpts surround the phrase" {
+    let cases: Vec<(str, str, u64, Option<str>)> = [
+        ("This is my name", "my", 3, .Some("...is my na..."))
+        ("This is my name", "name", 3, .Some("...my name"))
+        ("This is my name", "This", 3, .Some("This is..."))
+        ("This is my name", "MY", 3, .Some("...is my na..."))
+        ("This is my name", "my", 100, .Some("This is my name"))
+        ("This is my name", "", 4, .Some("This..."))
+        ("This is my name", "my", 0, .Some("...my..."))
+        ("Ölçü birimi", "birimi", 2, .Some("...ü birimi"))
+        ("This is my name", "nothing", 3, .None)
+    ]
+    for (value, phrase, radius, expected) in cases { assert excerpt(value, phrase, radius) == expected }
+}
+
+test "split_upper splits before capitals" {
+    assert split_upper("Laravel_p_h_p_framework") == ["Laravel_p_h_p_framework"]
+    assert split_upper("LaravelPHPFramework") == ["Laravel", "P", "H", "P", "Framework"]
+    assert split_upper("laravelFramework") == ["laravel", "Framework"]
+    assert split_upper("ÖffentlicheÜberraschungen") == ["Öffentliche", "Überraschungen"]
+    assert split_upper("").is_empty()
+}
+
+test "between finds the text inside delimiters" {
+    assert between("[a] and [b]", "[", "]") == "a] and [b"
+    assert between_first("[a] and [b]", "[", "]") == "a"
+    assert between("abc", "", "c") == "abc"
+    assert between("abc", "x", "c") == "ab"
+    assert between("hannah", "ha", "ah") == "nn"
+}
+
+test "prefixes and suffixes are added or removed once" {
+    assert start("//this/string", "/") == "/this/string"
+    assert start("this/string", "/") == "/this/string"
+    assert finish("this/string//", "/") == "this/string/"
+    assert finish("this/string", "/") == "this/string/"
+    assert finish("///", "/") == "/"
+    assert chop_start("http://http://x", "http://") == "http://x"
+    assert chop_end("file.rs.rs", ".rs") == "file.rs"
+    assert chop_end("file", ".rs") == "file"
+    assert take("这是一段中文", 2) == "这是"
+    assert take("abc", 10) == "abc"
+}
+
+test "replacements target the first, last, start or end" {
+    assert replace_last("the fox the dog", "the", "a") == "the fox a dog"
+    assert replace_first("the fox the dog", "the", "a") == "a fox the dog"
+    assert replace_start("Hello World Hello", "Hello", "Hi") == "Hi World Hello"
+    assert replace_start("World Hello", "Hello", "Hi") == "World Hello"
+    assert replace_end("Hello World World", "World", "Laravel") == "Hello World Laravel"
+    assert replace_last("abc", "", "x") == "abc"
+}
+
+test "small helpers work on characters" {
+    assert upper_first("taylor otwell") == "Taylor otwell"
+    assert lower_first("Élan") == "élan"
+    assert digits("(555) 123-4567") == "5551234567"
+    assert word_count(" Hello   world \n") == 2
+    assert pad_start("42", 5, "0") == "00042"
+    assert plural(snake("BlogPost")) == "blog_posts"
+    assert singular("people") == "person"
+}
+
+test "masks cover a range of characters" {
+    assert mask("taylor@email.com", "*", 3) == "tay*************"
+    assert mask("taylor@email.com", "*", 0, 6) == "******@email.com"
+    assert mask("taylor@email.com", "*", 2, 5) == "ta***r@email.com"
+    assert mask("这是一段中文", "*", 1, 3) == "这**段中文"
+    assert mask("short", "*", 10) == "short"
+}
+
+test "padding fills to a width in characters" {
+    assert pad_start("Alien", 10, "-") == "-----Alien"
+    assert pad_end("Alien", 10, "-") == "Alien-----"
+    assert pad_both("Alien", 10, "_") == "__Alien___"
+    assert pad_both("❤MultiByte☆", 13, "❤") == "❤❤MultiByte☆❤"
+    assert pad_start("Alien", 3, "-") == "Alien"
+}
+
+test "deduplicate collapses runs of one character" {
+    assert deduplicate(" laravel   php  framework ") == " laravel php framework "
+    assert deduplicate("whaaat", "a") == "what"
+    assert deduplicate("/some//odd//path/", "/") == "/some/odd/path/"
+    assert deduplicate("ムだだム", "だ") == "ムだム"
+}
+
+test "swaps replace every key once, preferring longer keys" {
+    assert swap("Tacos are great!", [("Tacos", "Burritos"), ("great", "fantastic")]) == "Burritos are fantastic!"
+    assert swap("ab", [("a", "b"), ("b", "a")]) == "ba"
+    assert swap("abc", [("a", "x"), ("ab", "y")]) == "yc"
+    assert swap("abc", [("", "x")]) == "abc"
+}

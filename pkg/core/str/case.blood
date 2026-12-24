@@ -1,0 +1,135 @@
+/// Conversions between naming conventions, titles and slugs.
+///
+/// Lengths, positions and widths in `laravel.str` count characters, not bytes.
+namespace laravel.str
+
+/// Snake case, with a word before each capital letter and at whitespace.
+///
+/// `BlogPostTitle` and `Blog Post Title` both become `blog_post_title`. A string of lowercase
+/// letters stays as it is.
+pub fn snake(value: str) -> str { delimited(value, "_") }
+
+/// Kebab case: `BlogPostTitle` becomes `blog-post-title`.
+pub fn kebab(value: str) -> str { delimited(value, "-") }
+
+/// Studly case, also called Pascal case, with words split at whitespace, `-` and `_`.
+/// `blog_post_title` becomes `BlogPostTitle`.
+pub fn studly(value: str) -> str {
+    let out = ""
+    for word in pieces(value, { c => c == '-' || c == '_' || is_space(c) }) { out.push(upper_first(word)) }
+    out
+}
+
+/// Camel case: `blog_post_title` becomes `blogPostTitle`.
+pub fn camel(value: str) -> str { lower_first(studly(value)) }
+
+/// Title case, with each word's first letter in uppercase and the rest in lowercase.
+///
+/// A word starts after any character that isn't a letter, a digit or an apostrophe, so
+/// `o'neil's first-class` becomes `O'neil's First-Class`.
+pub fn title(value: str) -> str {
+    let out = ""
+    let word_starts = true
+    for c in value.chars() {
+        std.text.push_scalar(mut out, if word_starts { upper(c) } else { lower(c) })
+        word_starts = !is_alphanumeric(c) && c != '\'' && c != RIGHT_QUOTE
+    }
+    out
+}
+
+priv const RIGHT_QUOTE: u32 = 0x2019
+
+/// Title case with words split at whitespace, `-`, `_` and capitals.
+///
+/// `email_notification_sent` and `EmailNotificationSent` both become `Email Notification Sent`.
+pub fn headline(value: str) -> str {
+    let parts = pieces(value, { c => is_space(c) })
+    if parts.len() == 1 { parts = split_upper(parts[0]) }
+    let words: Vec<str> = []
+    for part in parts {
+        for word in pieces(part, { c => c == '-' || c == '_' }) { words.push(title(word)) }
+    }
+    std.text.join(words, " ")
+}
+
+/// The string with its first letter in uppercase.
+pub fn upper_first(value: str) -> str {
+    if value.is_empty() { return "" }
+    let first = std.text.decode_char(value, 0)
+    "${std.text.from_scalar(upper(first.c))}${value[first.len..]}"
+}
+
+/// The string with its first letter in lowercase.
+pub fn lower_first(value: str) -> str {
+    if value.is_empty() { return "" }
+    let first = std.text.decode_char(value, 0)
+    "${std.text.from_scalar(lower(first.c))}${value[first.len..]}"
+}
+
+/// The string split before each uppercase letter: `laravelFramework` becomes `laravel` and
+/// `Framework`.
+pub fn split_upper(value: str) -> Vec<str> {
+    let found: Vec<str> = []
+    let start: u64 = 0
+    let at: u64 = 0
+    while at < value.len() {
+        let c = std.text.decode_char(value, at)
+        if is_upper(c.c) && at > start {
+            found.push(value[start..at].clone())
+            start = at
+        }
+        at += c.len
+    }
+    if start < value.len() { found.push(value[start..].clone()) }
+    found
+}
+
+/// A slug for a URL: `Hello World!` becomes `hello-world`, and `user@host` becomes `user-at-host`.
+///
+/// It keeps letters and digits as they are, accents included, and drops other characters. For a
+/// slug in ASCII, call [[ascii]] first.
+pub fn slug(value: str, separator: str = "-") -> str {
+    let flip: u32 = if separator == "-" { '_' } else { '-' }
+    let out = ""
+    let separates = false
+    for c in value.replace("@", "${separator}at$separator").chars() {
+        if is_alphanumeric(c) {
+            if separates && !out.is_empty() { out.push(separator) }
+            std.text.push_scalar(mut out, lower(c))
+            separates = false
+        } else if c == flip || is_space(c) || separator.contains(std.text.from_scalar(c)) {
+            separates = true
+        }
+    }
+    out
+}
+
+/// The plural of an English word, or of the last word in a name, in the same case.
+///
+/// `post` becomes `posts`, `child` becomes `children`, and `BlogPost` becomes `BlogPosts`. A word
+/// that's already plural stays as it is. So do uncountable words, such as `sheep`, and words that
+/// end in a letter outside ASCII, such as `café`.
+pub fn plural(value: str) -> str { laravel.inflector.plural(value) }
+
+/// The singular of an English word, or of the last word in a name: `categories` becomes
+/// `category`.
+pub fn singular(value: str) -> str { laravel.inflector.singular(value) }
+
+/// The words in lowercase, with `delimiter` before each ASCII capital and each new word.
+priv fn delimited(value: str, delimiter: str) -> str {
+    let out = ""
+    let plain = true
+    let word_starts = true
+    for c in value.chars() {
+        if c < 'a' || c > 'z' { plain = false }
+        if is_space(c) {
+            word_starts = true
+            continue
+        }
+        let capital = c >= 'A' && c <= 'Z' || word_starts && c >= 'a' && c <= 'z'
+        if capital && !out.is_empty() { out.push(delimiter) }
+        std.text.push_scalar(mut out, lower(c))
+        word_starts = false
+    }
+    if plain { value.clone() } else { out }
+}

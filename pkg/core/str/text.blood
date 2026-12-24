@@ -1,0 +1,206 @@
+/// Shortening, wrapping, padding, masking, cleaning and matching.
+namespace laravel.str
+
+/// The first `limit` characters, with `end` after them when there were more:
+/// `limit("The quick brown fox", 9)` returns `The quick...`.
+///
+/// `end` doesn't count toward the limit, and whitespace before it goes.
+pub fn limit(value: str, limit: u64, end: str = "...") -> str {
+    let at = index_of(value, limit)
+    if at == value.len() { value.clone() } else { "${trimmed_end(value[0..at])}$end" }
+}
+
+/// The first `count` words, with `end` after them when there were more:
+/// `words("Perfectly balanced, as all things should be.", 3)` returns `Perfectly balanced, as...`.
+pub fn words(value: str, count: u64, end: str = "...") -> str {
+    let seen: u64 = 0
+    let in_word = false
+    let at: u64 = 0
+    while at < value.len() {
+        let c = std.text.decode_char(value, at)
+        if is_space(c.c) {
+            in_word = false
+        } else if !in_word {
+            if seen == count { return "${trimmed_end(value[0..at])}$end" }
+            seen += 1
+            in_word = true
+        }
+        at += c.len
+    }
+    value.clone()
+}
+
+/// The number of words, counting text between whitespace.
+pub fn word_count(value: str) -> u64 { pieces(value, { c => is_space(c) }).len() }
+
+/// The text around the first `phrase`, in any case, with up to `radius` characters on each side and
+/// `...` where the text is cut. It's `.None` when the phrase isn't there.
+///
+/// `excerpt("This is my name", "my", 3)` returns `...is my na...`.
+pub fn excerpt(value: str, phrase: str, radius: u64) -> Option<str> {
+    let (start, end) = find_ignoring_case(value, phrase)?
+
+    let before = trimmed_start(value[0..start])
+    let size = length(before)
+    let kept = trimmed_start(before[index_of(before, std.u64.saturating_sub(size, radius))..])
+    let left = if kept == before { kept } else { "...$kept" }
+
+    let after = trimmed_end(value[end..])
+    let shown = trimmed_end(after[0..index_of(after, radius)])
+    let right = if shown == after { shown } else { "$shown..." }
+
+    .Some("$left${value[start..end]}$right")
+}
+
+/// The string broken into lines at spaces, so that each is at most `width` characters where its
+/// words allow. A longer word gets a line of its own.
+pub fn word_wrap(value: str, width: u64) -> str {
+    let out = ""
+    let first_line = true
+    for line in value.split("\n") {
+        if !first_line { out.push("\n") }
+        first_line = false
+        let column: u64 = 0
+        let first_word = true
+        for word in line.split(" ") {
+            let size = length(word)
+            if !first_word {
+                // Break only after something, so a leading or repeated space doesn't make an empty line.
+                if column > 0 && column + 1 + size > width {
+                    out.push("\n")
+                    column = 0
+                } else {
+                    out.push(" ")
+                    column += 1
+                }
+            }
+            first_word = false
+            out.push(word)
+            column += size
+        }
+    }
+    out
+}
+
+/// The string trimmed, with a single space for each run of whitespace.
+pub fn squish(value: str) -> str {
+    std.text.join(pieces(value, { c => is_space(c) || c == HANGUL_FILLER || c == HANGUL_JUNGSEONG_FILLER }), " ")
+}
+
+/// Characters that look like spaces, and that Unicode counts as letters.
+priv const HANGUL_FILLER: u32 = 0x3164
+priv const HANGUL_JUNGSEONG_FILLER: u32 = 0x1160
+
+/// The string with a single `character` for each run of it: `deduplicate("a   b")` returns `a b`.
+pub fn deduplicate(value: str, character: str = " ") -> str {
+    if character.is_empty() { return value.clone() }
+    let out = ""
+    let at: u64 = 0
+    let repeats = false
+    while at < value.len() {
+        if std.text.matches_at(value, at, character) {
+            if !repeats { out.push(character) }
+            repeats = true
+            at += character.len()
+            continue
+        }
+        repeats = false
+        let c = std.text.decode_char(value, at)
+        std.text.push_scalar(mut out, c.c)
+        at += c.len
+    }
+    out
+}
+
+/// The string with the characters from `from` up to `to` replaced by `character`. Without `to`,
+/// the rest of the string is.
+///
+/// `mask("taylor@example.com", "*", 3)` returns `tay***************`, and
+/// `mask("4242424242424242", "*", 0, 12)` returns `************4242`.
+pub fn mask(value: str, character: str, from: u64, to: u64 = 18446744073709551615) -> str {
+    let out = ""
+    let position: u64 = 0
+    for c in value.chars() {
+        if position >= from && position < to { out.push(character) } else { std.text.push_scalar(mut out, c) }
+        position += 1
+    }
+    out
+}
+
+/// The string with `pad` before it, up to `width` characters: `pad_start("42", 5, "0")` returns
+/// `00042`.
+pub fn pad_start(value: str, width: u64, pad: str = " ") -> str { "${padding(value, width, pad)}$value" }
+
+/// The string with `pad` after it, up to `width` characters.
+pub fn pad_end(value: str, width: u64, pad: str = " ") -> str { "$value${padding(value, width, pad)}" }
+
+/// The string with `pad` on both sides, up to `width` characters. An extra one goes at the end:
+/// `pad_both("James", 10, "_")` returns `__James___`.
+pub fn pad_both(value: str, width: u64, pad: str = " ") -> str {
+    let missing = std.u64.saturating_sub(width, length(value))
+    "${std.text.repeat(pad, missing / 2)}$value${std.text.repeat(pad, missing - missing / 2)}"
+}
+
+priv fn padding(value: str, width: u64, pad: str) -> str {
+    std.text.repeat(pad, std.u64.saturating_sub(width, length(value)))
+}
+
+/// Only the ASCII digits: `digits("(555) 123-4567")` returns `5551234567`.
+pub fn digits(value: str) -> str {
+    let out = ""
+    for c in value.chars() { if is_digit(c) { std.text.push_scalar(mut out, c) } }
+    out
+}
+
+/// Whether the whole string matches a pattern in which `*` stands for any characters, including
+/// none: `resembles("posts/1/edit", "posts/*")` is `true`. The case has to match.
+pub fn resembles(value: str, pattern: str) -> bool {
+    // Bytes match the same strings as characters, because `*` is ASCII and no character's first
+    // byte is inside another.
+    let v: u64 = 0
+    let p: u64 = 0
+    let star: Option<(u64, u64)> = .None
+    while v < value.len() {
+        if p < pattern.len() && pattern.byte(p) == '*' {
+            star = .Some((p, v))
+            p += 1
+        } else if p < pattern.len() && pattern.byte(p) == value.byte(v) {
+            p += 1
+            v += 1
+        } else {
+            let .Some((star_p, star_v)) = star else { return false }
+            p = star_p + 1
+            v = star_v + 1
+            star = .Some((star_p, v))
+        }
+    }
+    while p < pattern.len() && pattern.byte(p) == '*' { p += 1 }
+    p == pattern.len()
+}
+
+/// Whether the string matches any of `patterns`. See [[resembles]].
+pub fn resembles_any(value: str, patterns: [str]) -> bool {
+    for pattern in patterns { if resembles(value, pattern) { return true } }
+    false
+}
+
+/// Where the first `phrase` starts and ends, in any case.
+priv fn find_ignoring_case(value: str, phrase: str) -> Option<(u64, u64)> {
+    let start: u64 = 0
+    loop {
+        if end_ignoring_case(value, start, phrase) is .Some(end) { return .Some((start, end)) }
+        if start >= value.len() { return .None }
+        start += std.text.decode_char(value, start).len
+    }
+}
+
+priv fn end_ignoring_case(value: str, start: u64, phrase: str) -> Option<u64> {
+    let at = start
+    for wanted in phrase.chars() {
+        if at >= value.len() { return .None }
+        let c = std.text.decode_char(value, at)
+        if lower(c.c) != lower(wanted) { return .None }
+        at += c.len
+    }
+    .Some(at)
+}

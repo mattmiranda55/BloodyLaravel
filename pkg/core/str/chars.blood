@@ -1,0 +1,71 @@
+/// Characters: what the string helpers share.
+namespace laravel.str
+
+priv fn is_space(c: u32) -> bool { std.text.is_whitespace(std.text.Char(c)) }
+
+priv fn is_alphanumeric(c: u32) -> bool { std.text.is_alphanumeric(std.text.Char(c)) }
+
+priv fn is_digit(c: u32) -> bool { c >= '0' && c <= '9' }
+
+priv fn upper(c: u32) -> u32 { std.text.upper_char(std.text.Char(c)) }
+
+priv fn lower(c: u32) -> u32 { std.text.lower_char(std.text.Char(c)) }
+
+/// Whether the character is a capital letter.
+priv fn is_upper(c: u32) -> bool { lower(c) != c && upper(c) == c }
+
+/// The number of characters in `value`.
+pub fn length(value: str) -> u64 {
+    let count: u64 = 0
+    for _ in value.chars() { count += 1 }
+    count
+}
+
+/// Where the character at `position` starts, or the end when there are fewer.
+priv fn index_of(value: str, position: u64) -> u64 {
+    let at: u64 = 0
+    let left = position
+    while left > 0 && at < value.len() {
+        at += std.text.decode_char(value, at).len
+        left -= 1
+    }
+    at
+}
+
+/// The text without whitespace at its end, by Unicode's definition.
+priv fn trimmed_end(value: str) -> str {
+    let end: u64 = 0
+    let at: u64 = 0
+    while at < value.len() {
+        let c = std.text.decode_char(value, at)
+        at += c.len
+        if !is_space(c.c) { end = at }
+    }
+    value[0..end].clone()
+}
+
+/// The text without whitespace at its start, by Unicode's definition.
+priv fn trimmed_start(value: str) -> str {
+    let at: u64 = 0
+    while at < value.len() {
+        let c = std.text.decode_char(value, at)
+        if !is_space(c.c) { break }
+        at += c.len
+    }
+    value[at..].clone()
+}
+
+/// The pieces between the characters that `separates` picks, without empty ones.
+priv fn pieces(value: str, separates: u32 -> bool) -> Vec<str> {
+    let found: Vec<str> = []
+    let piece = ""
+    for c in value.chars() {
+        if !separates(c) {
+            std.text.push_scalar(mut piece, c)
+        } else if !piece.is_empty() {
+            found.push(std.mem.take(mut piece))
+        }
+    }
+    if !piece.is_empty() { found.push(piece) }
+    found
+}
