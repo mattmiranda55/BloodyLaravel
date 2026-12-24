@@ -1,0 +1,46 @@
+/// Expected values are from NIST SP 800-38A and `openssl enc -aes-{128,256}-cbc`.
+namespace laravel.crypt
+
+priv const KEY_256: str = "603deb1015ca71be2b73aef0857d77811f352c073b6108d72d9810a30914dff4"
+priv const KEY_128: str = "2b7e151628aed2a6abf7158809cf4f3c"
+priv const IV: str = "000102030405060708090a0b0c0d0e0f"
+
+priv fn unhex(text: str) -> Vec<u8> { std.enc.hex_decode_vec(text) ?? [] }
+
+priv fn encrypt_hex(key: str, plain: [u8]) -> str {
+    std.enc.hex_str(cbc_encrypt(AesKey.new(unhex(key)), unhex(IV), plain))
+}
+
+priv fn hundred_bytes() -> Vec<u8> { [(i * 7 % 256).to_u8() for i in 0..100] }
+
+test "CBC matches the vectors of NIST SP 800-38A" {
+    let plain = unhex("6bc1bee22e409f96e93d7e117393172aae2d8a571e03ac9c9eb76fac45af8e5130c81c46a35ce411e5fbc1191a0a52eff69f2445df4f9b17ad2b417be66c3710")
+    assert encrypt_hex(KEY_128, plain).starts_with("7649abac8119b246cee98e9b12e9197d5086cb9b507219ee95db113a917678b273bed6b8e3c1743b7116e69e222295163ff1caa1681fac09120eca307586e1a7")
+    assert encrypt_hex(KEY_256, plain).starts_with("f58c4c04d6e5f1ba779eabfb5f7bfbd69cfc4e967edb808d679f777bc6702c7d39f23369a9d9bacfa530e26304231461b2eb05e2c39be9fcda6c19078c6a9d1b")
+}
+
+test "padded messages match openssl" {
+    assert encrypt_hex(KEY_256, hundred_bytes()) == "e942c2ae9277d5e4c2ac3710675f2d180517920a7a544571679bdf5cc8bec4c9391f2ad71d4e272f85c21cc42944bfb4b496001871ee76167a2508f6039c69934d9168ab35eed4b0bb701b20b2cf8645a55db84098de6b313a4a5d55a6a3801c16df7ba5cc537696e5e5244f1bd5e5f3"
+    assert encrypt_hex(KEY_128, hundred_bytes()) == "7f807b311707f722e7e237b65a78a537b527ff950cafb2b093d2d2052cf27fd49d481d5ef9b116b36e7b5b1253e8c49cf6e2333bbe8160bdb1f55df6aa8b415a6cfefc86152e49740ab054b204dc276bda613bc737f333c2fe1a200855b92ce43a25e51104bc32fef0d27def3a01299f"
+    assert encrypt_hex(KEY_256, "") == "7e9248e5d829ca7593f0c549db2f5b8c"
+    assert encrypt_hex(KEY_128, "0123456789abcdef") == "64768548007aef9f3d258e5c34cdc21bde0a1268436e159434fc21de3696d928"
+}
+
+test "openssl's messages decrypt" {
+    let key = AesKey.new(unhex(KEY_256))
+    let sealed = unhex("e942c2ae9277d5e4c2ac3710675f2d180517920a7a544571679bdf5cc8bec4c9391f2ad71d4e272f85c21cc42944bfb4b496001871ee76167a2508f6039c69934d9168ab35eed4b0bb701b20b2cf8645a55db84098de6b313a4a5d55a6a3801c16df7ba5cc537696e5e5244f1bd5e5f3")
+    assert cbc_decrypt(key, unhex(IV), sealed)? == hundred_bytes()
+    assert cbc_decrypt(key, unhex(IV), unhex("7e9248e5d829ca7593f0c549db2f5b8c"))?.is_empty()
+    let short = AesKey.new(unhex(KEY_128))
+    let text = cbc_decrypt(short, unhex(IV), unhex("64768548007aef9f3d258e5c34cdc21bde0a1268436e159434fc21de3696d928"))?
+    assert std.text.from_utf8(text)? == "0123456789abcdef"
+}
+
+test "partial blocks and bad padding are refused" {
+    let key = AesKey.new(unhex(KEY_128))
+    assert (try cbc_decrypt(key, unhex(IV), "")) == .Err(.BadLength)
+    assert (try cbc_decrypt(key, unhex(IV), "fifteen bytes..")) == .Err(.BadLength)
+    // openssl -nopad: a last byte of 0x66, then the bytes 01 02.
+    assert (try cbc_decrypt(key, unhex(IV), unhex("64768548007aef9f3d258e5c34cdc21b"))) == .Err(.BadPadding)
+    assert (try cbc_decrypt(key, unhex(IV), unhex("1a1a87f3eb6b86721cc4b9d755708176"))) == .Err(.BadPadding)
+}

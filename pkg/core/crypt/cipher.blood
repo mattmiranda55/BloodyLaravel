@@ -1,0 +1,104 @@
+/// The ciphers `APP_CIPHER` selects, and how `APP_KEY` spells a key.
+namespace laravel.crypt
+
+/// The cipher an [[Encrypter]] uses, which `APP_CIPHER` sets.
+///
+/// `Show` writes its name in upper case, such as `AES-256-CBC`.
+@derive(Copy, Eq)
+pub enum Cipher {
+    /// AES-128 in CBC mode, with an HMAC-SHA256 MAC.
+    Aes128Cbc
+    /// AES-256 in CBC mode, with an HMAC-SHA256 MAC. The default.
+    Aes256Cbc
+    /// AES-128 in GCM mode.
+    Aes128Gcm
+    /// AES-256 in GCM mode.
+    Aes256Gcm
+}
+
+impl std.Default for Cipher {
+    fn default() -> Self { .Aes256Cbc }
+}
+
+impl std.Show for Cipher {
+    fn show(x: Self, mut s: str) { s.push(x.name().ascii_upper_str()) }
+}
+
+/// The size of the cipher's key, in bytes.
+pub fn Cipher.key_size(cipher: Cipher) -> u64 {
+    match cipher {
+        .Aes128Cbc | .Aes128Gcm => 16
+        .Aes256Cbc | .Aes256Gcm => 32
+    }
+}
+
+/// The cipher's name, such as `aes-256-cbc`.
+pub fn Cipher.name(cipher: Cipher) -> str {
+    match cipher {
+        .Aes128Cbc => "aes-128-cbc"
+        .Aes256Cbc => "aes-256-cbc"
+        .Aes128Gcm => "aes-128-gcm"
+        .Aes256Gcm => "aes-256-gcm"
+    }
+}
+
+/// Whether the cipher authenticates its own ciphertext, so the payload has a tag instead of a MAC.
+pub fn Cipher.is_aead(cipher: Cipher) -> bool { cipher is .Aes128Gcm | .Aes256Gcm }
+
+/// The size of the cipher's initialization vector, in bytes.
+pub fn Cipher.iv_size(cipher: Cipher) -> u64 { if cipher.is_aead() { 12 } else { 16 } }
+
+/// The cipher with this name, in any case.
+pub fn Cipher.parse(name: str) -> Cipher fails { KeyError } {
+    match name.ascii_lower_str() {
+        "aes-128-cbc" => .Aes128Cbc
+        "aes-256-cbc" => .Aes256Cbc
+        "aes-128-gcm" => .Aes128Gcm
+        "aes-256-gcm" => .Aes256Gcm
+        _ => fail .UnsupportedCipher(name.clone())
+    }
+}
+
+/// The bytes of `key`: the raw key, or `base64:` followed by the encoded key.
+pub fn Cipher.parse_key(cipher: Cipher, key: str) -> Vec<u8> fails { KeyError } {
+    let bytes: Vec<u8> = if key.starts_with("base64:") {
+        std.enc.base64_decode_vec(key[7..], .Standard) catch { std.Malformed { .. } => fail .InvalidEncoding }
+    } else {
+        std.bytes.of_str(key)
+    }
+    if bytes.len() != cipher.key_size() { fail .InvalidLength { cipher, length: bytes.len() } }
+    bytes
+}
+
+/// The application key is missing or invalid.
+@derive(Eq)
+pub enum KeyError {
+    /// There's no `APP_KEY`.
+    Missing
+    /// The key isn't valid base64.
+    InvalidEncoding
+    /// The key isn't the cipher's key size.
+    InvalidLength { cipher: Cipher, length: u64 }
+    /// A previous key isn't valid base64, or isn't the cipher's key size. Positions count from 1.
+    InvalidPreviousKey { cipher: Cipher, position: u64 }
+    /// The cipher isn't supported.
+    UnsupportedCipher { name: str }
+}
+
+impl std.Show for KeyError {
+    fn show(x: Self, mut s: str) {
+        match x {
+            .Missing => s.push("no application encryption key has been specified; run `key:generate` to create one")
+            .InvalidEncoding => s.push("the application encryption key isn't valid base64")
+            .InvalidLength { cipher, length } => {
+                s.push("the application encryption key is $length bytes, but $cipher needs ${cipher.key_size()}; run `key:generate` to create a new one")
+            }
+            .InvalidPreviousKey { cipher, position } => {
+                s.push("key $position of `APP_PREVIOUS_KEYS` isn't a valid $cipher key; list previous keys as they were set in `APP_KEY`, with their `base64:` prefix")
+            }
+            .UnsupportedCipher(name) => {
+                s.push("the cipher `$name` isn't supported; supported ciphers are: aes-128-cbc, aes-256-cbc, aes-128-gcm, aes-256-gcm")
+            }
+        }
+    }
+}

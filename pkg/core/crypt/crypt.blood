@@ -1,0 +1,34 @@
+/// Encryption with the application's key: `laravel.crypt.encrypt_string(token)?`.
+///
+/// Provide [[Crypt.Live]] with the encrypter the application built from `APP_KEY`.
+namespace laravel.crypt
+
+/// Holds the application's [[Encrypter]].
+pub shareable service Crypt {
+    fn encrypter() -> Encrypter
+}
+
+/// Encrypts with `encrypter`.
+pub layer Crypt.Live(move encrypter: Encrypter): Crypt {
+    fn encrypter() -> Encrypter { encrypter.clone() }
+}
+
+/// Encrypts a string with the application's key.
+pub fn encrypt_string(value: str) -> str needs { Crypt, std.sys.Random } fails { laravel.Error } {
+    Crypt.encrypter().encrypt_string(value) catch { e => fail laravel.Error.from_show(e) }
+}
+
+/// Decrypts a string from [[encrypt_string]], trying the current key, then each previous key.
+pub fn decrypt_string(payload: str) -> str needs { Crypt } fails { laravel.Error } {
+    Crypt.encrypter().decrypt_string(payload) catch { e => fail laravel.Error.from_show(e) }
+}
+
+/// Encrypts a value as JSON with the application's key.
+pub fn encrypt<T: std.Json>(value: T) -> str needs { Crypt, std.sys.Random } fails { laravel.Error } {
+    Crypt.encrypter().encrypt(value) catch { e => fail laravel.Error.from_show(e) }
+}
+
+/// Decrypts a value from [[encrypt]], trying the current key, then each previous key.
+pub fn decrypt<T: std.Json>(payload: str) -> T needs { Crypt } fails { laravel.Error } {
+    Crypt.encrypter().decrypt<T>(payload) catch { e => fail laravel.Error.from_show(e) }
+}

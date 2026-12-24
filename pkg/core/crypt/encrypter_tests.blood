@@ -1,0 +1,156 @@
+/// Reference payloads from Laravel for PHP, using the key `[7; 32]` (its first 16 bytes for
+/// AES-128). The Rust framework tests against the same ones.
+namespace laravel.crypt
+
+priv const PLAINTEXT: str = "Hello from Laravel, with ünïcödé & </script>"
+
+priv const AES_256_CBC: str = "eyJpdiI6Inl5QmRvUE4wQnN0VW9vOUR1TUloRGc9PSIsInZhbHVlIjoiQzZxQktOa1hrVE5TWEl4YUVCdWlPM2d1cW0xbCszeWpTbHJEMjFNVldXK1lxZXhCSXJMaFNIOTYvdVI3bWY5cERlclBna0p0NXpMS2Z5UjN4d25wTGc9PSIsIm1hYyI6ImU2NGI2ODEzMGU5YWU1MjFhZGEwNDdlZmEyOGQwYmEwOWYyMzgyNzllYmY4NjMyYjNiN2Q1ODFiNGNhYmRjYTgiLCJ0YWciOiIifQ=="
+priv const AES_128_CBC: str = "eyJpdiI6InErUHA2aGU2NmpuUHJRdUJWUkFWVEE9PSIsInZhbHVlIjoiREwxWmhFdlcyTHpjWWl0V2wrN3RHNXpLcDh5VU9SQXJXeE9qejk0QjZPZDRJV1BnYU95bzZLcFd3Nm9nNTZ0WjBsS0FGTTBma05Jdi9UcHhQRUNmc2c9PSIsIm1hYyI6IjVhNGJiMWZiNzZjMDUzZDA5YTJiZjJhYzkxZjQ5NGQ2NzE4ZjU1M2FjOGMwYTMzNmJlNDI3NDQzMTE4YTdmMDAiLCJ0YWciOiIifQ=="
+priv const AES_256_GCM: str = "eyJpdiI6Ii9RY3hCVEtpM0htVFZWVGoiLCJ2YWx1ZSI6ImJUZ0t0a1NtR2ZwbmxJS0RhTExGRUp3SHBtSW5wZXY2Z2tmdmE5OFZCalhUNTNMUURTTFhheVBFL2pnLzE2a1YiLCJtYWMiOiIiLCJ0YWciOiJ2MThIdWVVSXBsaE1oZldyaWFhUFdnPT0ifQ=="
+priv const AES_128_GCM: str = "eyJpdiI6ImpiaVJmaVVvMWhoNzQyN3EiLCJ2YWx1ZSI6IkxGTlhGSDdvc2RLQWFjenRSTktCSm9ZRXhGRENTaTNJZXI1K3J5ay9wNVdjVFRubmlUMEVYTHhOTlJ1ckJWY00iLCJtYWMiOiIiLCJ0YWciOiJrS3luYk11UmVRY3V6NGw1VHZXakhBPT0ifQ=="
+/// `rotated`, encrypted with the key `[9; 32]`.
+priv const PREVIOUS_KEY: str = "eyJpdiI6IjRnd0dxVjl6djRSN1ZOQzEvRGhOK3c9PSIsInZhbHVlIjoiUE1TS1VDRGZvTXMybjFnd2JkSU00QT09IiwibWFjIjoiMjY0YjcxNzc2YjkwMDJkNjYxNmI1MWU5ZDc1MDE1Yjg1ZWNjMzZiNDM2MmI0NWZkMGM0ODNlMTAwNDFmZWVlYiIsInRhZyI6IiJ9"
+
+priv const CIPHERS: [Cipher; 4] = [.Aes128Cbc, .Aes256Cbc, .Aes128Gcm, .Aes256Gcm]
+
+priv fn key_of(byte: u8, len: u64) -> str {
+    let bytes: Vec<u8> = [byte for _i in 0..len]
+    "base64:${std.enc.base64_str(bytes, .Standard)}"
+}
+
+priv fn sevens(cipher: Cipher) -> Encrypter fails { KeyError } { Encrypter.new(key_of(7, cipher.key_size()), cipher)? }
+
+/// `payload` with `change` made to the bytes of its `value`.
+priv fn tamper(payload: str, change: (mut Vec<u8>) -> ()) -> str fails { DecryptError, std.json.Bad } {
+    let fields = std.json.decode_bytes<Payload>(decode64(payload)?)?
+    let value = decode64(fields.value)?
+    change(mut value)
+    fields.value = std.enc.base64_str(value, .Standard)
+    std.enc.base64_str(std.json.encode(fields), .Standard)
+}
+
+test "Laravel's payloads decrypt" {
+    assert sevens(.Aes256Cbc)?.decrypt_string(AES_256_CBC)? == PLAINTEXT
+    assert sevens(.Aes128Cbc)?.decrypt_string(AES_128_CBC)? == PLAINTEXT
+    assert sevens(.Aes256Gcm)?.decrypt_string(AES_256_GCM)? == PLAINTEXT
+    assert sevens(.Aes128Gcm)?.decrypt_string(AES_128_GCM)? == PLAINTEXT
+}
+
+test "encrypting with a payload's IV gives Laravel's payload byte for byte" {
+    for (cipher, payload) in [(Cipher.Aes256Cbc, AES_256_CBC), (Cipher.Aes128Cbc, AES_128_CBC), (Cipher.Aes256Gcm, AES_256_GCM), (Cipher.Aes128Gcm, AES_128_GCM)] {
+        let fields = std.json.decode_bytes<Payload>(decode64(payload)?)?
+        assert seal(sevens(cipher)?, decode64(fields.iv)?, PLAINTEXT)? == payload
+    }
+}
+
+test "values round trip with a new IV each time" {
+    provide { std.sys.Random.Live } {
+        for cipher in CIPHERS {
+            let encrypter = sevens(cipher)?
+            let first = encrypter.encrypt_string(PLAINTEXT)?
+            let second = encrypter.encrypt_string(PLAINTEXT)?
+            assert first != second
+            assert encrypter.decrypt_string(first)? == PLAINTEXT
+            assert encrypter.decrypt_string(second)? == PLAINTEXT
+        }
+    }
+}
+
+test "tampered payloads are refused" {
+    provide { std.sys.Random.Live } {
+        for cipher in CIPHERS {
+            let encrypter = sevens(cipher)?
+            let payload = encrypter.encrypt_string("secret")?
+            let changed = tamper(payload, { mut value => for i in 0..value.len() { value[i] = value[i] ^ 1 } })?
+            let expected: DecryptError = if cipher.is_aead() { .Failed } else { .InvalidMac }
+            assert (try encrypter.decrypt_string(changed)) == .Err(expected)
+        }
+    }
+}
+
+test "truncated payloads are refused" {
+    provide { std.sys.Random.Live } {
+        for cipher in CIPHERS {
+            let encrypter = sevens(cipher)?
+            let payload = encrypter.encrypt_string("secret secret secret secret secret secret secret secret ")?
+            let shorter = tamper(payload, { mut value => value.truncate(value.len() - 16) })?
+            assert (try encrypter.decrypt_string(shorter)).is_err()
+            assert (try encrypter.decrypt_string(payload[..payload.len() - 8])) == .Err(.InvalidPayload)
+        }
+    }
+}
+
+test "text that isn't a payload is refused" {
+    let encrypter = sevens(.Aes256Cbc)?
+    for text in ["", "not base64!", "e30=", "W10=", "eyJpdiI6"] {
+        assert (try encrypter.decrypt_string(text)) == .Err(.InvalidPayload)
+    }
+    // A payload of the other kind of cipher has an IV of the wrong size.
+    assert (try encrypter.decrypt_string(AES_256_GCM)) == .Err(.InvalidPayload)
+}
+
+test "payloads encrypted with another key are refused" {
+    assert (try sevens(.Aes256Cbc)?.decrypt_string(PREVIOUS_KEY)) == .Err(.InvalidMac)
+}
+
+test "after rotating, the current and previous keys decrypt" {
+    let encrypter = Encrypter.from_keys(.Some(key_of(7, 32)), [key_of(9, 32)], .Aes256Cbc)?
+    assert encrypter.decrypt_string_with_key(PREVIOUS_KEY)? == ("rotated", 1)
+    assert encrypter.decrypt_string_with_key(AES_256_CBC)? == (PLAINTEXT, 0)
+}
+
+test "generated keys are valid for their cipher" {
+    provide { std.sys.Random.Live } {
+        for cipher in CIPHERS {
+            let key = Encrypter.generate_key(cipher)?
+            let payload = Encrypter.new(key, cipher)?.encrypt_string("secret")?
+            assert Encrypter.from_keys(.Some(key), [], cipher)?.decrypt_string(payload)? == "secret"
+        }
+        assert Encrypter.generate_key(.Aes256Cbc)? != Encrypter.generate_key(.Aes256Cbc)?
+    }
+}
+
+test "a raw key works without base64" {
+    let raw = Encrypter.new("0123456789abcdef", .Aes128Cbc)?
+    assert std.text.from_utf8_lossy(raw.key()) == "0123456789abcdef"
+}
+
+test "a missing key and a key of the wrong size are errors" {
+    assert (try Encrypter.from_keys(.None, [], .Aes256Cbc)).err() == .Some(.Missing)
+    let wrong = (try Encrypter.new(key_of(7, 32), .Aes128Cbc)).err()
+    assert wrong == .Some(.InvalidLength { cipher: .Aes128Cbc, length: 32 })
+    let message = "${KeyError.InvalidLength { cipher: .Aes128Cbc, length: 32 }}"
+    assert message == "the application encryption key is 32 bytes, but AES-128-CBC needs 16; run `key:generate` to create a new one"
+}
+
+test "ciphers parse in any case, and unknown ones are named" {
+    assert Cipher.parse("AES-256-GCM")? == .Aes256Gcm
+    assert (try Cipher.parse("aes-256-gcn")) == .Err(.UnsupportedCipher("aes-256-gcn"))
+}
+
+test "an invalid previous key is named without blaming the current key" {
+    for previous in ["base64:not-base64!", "2nLsGFGzyoae2ax3EF2Lyq/hH6QghBGLIq5uL+Gp8/w="] {
+        let result = try Encrypter.from_keys(.Some(key_of(7, 32)), [key_of(9, 32), previous.clone()], .Aes256Cbc)
+        let .Some(error) = (move result).err() else { fail std.NotFound {} }
+        assert error == .InvalidPreviousKey { cipher: .Aes256Cbc, position: 2 }
+        assert !"$error".contains("key:generate")
+    }
+}
+
+test "showing an encrypter doesn't show its keys" {
+    assert "${Encrypter.new("0123456789abcdef", .Aes128Cbc)?}" == "Encrypter { cipher: AES-128-CBC, .. }"
+}
+
+@derive(std.Json, Eq, Show)
+priv struct Token { access: str, scopes: Vec<str> }
+
+test "structs encrypt as JSON with the application's key" {
+    provide { Crypt.Live(sevens(.Aes256Cbc)?), std.sys.Random.Live } {
+        let token = Token { access: "abc", scopes: ["repo"] }
+        let payload = encrypt(token)?
+        assert decrypt<Token>(payload)? == token
+        assert decrypt_string(payload)? == "{\"access\":\"abc\",\"scopes\":[\"repo\"]}"
+        assert decrypt_string(encrypt_string("plain")?)? == "plain"
+        assert (try decrypt<Token>(encrypt_string("plain")?)) == .Err(laravel.Error.msg("Could not decrypt the data."))
+    }
+}

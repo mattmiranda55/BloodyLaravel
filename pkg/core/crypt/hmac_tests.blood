@@ -1,0 +1,22 @@
+/// RFC 4231, test case 2.
+namespace laravel.crypt.hmac
+
+priv const KEY: str = "Jefe"
+priv const MESSAGE: str = "what do ya want for nothing?"
+priv const SIGNATURE: str = "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843"
+
+test "parts are signed as one message" {
+    assert sign(KEY, MESSAGE) == SIGNATURE
+    assert sign_pair(KEY, "what do ya want ", "for nothing?") == SIGNATURE
+}
+
+test "only the whole signature of the message and key verifies" {
+    assert verify(KEY, MESSAGE, SIGNATURE)
+    assert verify_pair(KEY, "what do ya want ", "for nothing?", SIGNATURE)
+    assert !verify("Jeff", MESSAGE, SIGNATURE)
+    assert !verify(KEY, "what do ya want for nothing", SIGNATURE)
+    assert !verify(KEY, MESSAGE, SIGNATURE[..62])
+    assert !verify(KEY, MESSAGE, "not hex")
+    assert !verify(KEY, MESSAGE, "zz${SIGNATURE[2..]}")
+    assert !verify(KEY, MESSAGE, "")
+}

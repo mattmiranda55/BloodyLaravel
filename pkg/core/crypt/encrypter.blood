@@ -1,0 +1,196 @@
+/// Encrypts values with the application's key, in Laravel's payload format.
+///
+/// A payload is the base64 of a JSON object with the base64 fields `iv`, `value` and `tag`, and
+/// `mac`: the hex HMAC-SHA256 of `iv` followed by `value`. CBC ciphers leave `tag` empty and GCM
+/// ciphers leave `mac` empty. Laravel for PHP and Laravel for Rust read and write the same format.
+///
+/// UNAUDITED: Blood's `std.crypto`, and the AES-CBC in this folder, haven't had an independent
+/// security review.
+namespace laravel.crypt
+
+/// Encrypts with a current key, and decrypts with the current key or a previous one.
+///
+/// `Show` writes the cipher and never the keys.
+pub struct Encrypter {
+    /// The current key, then the previous keys. Never empty.
+    priv keys: Vec<Vec<u8>>
+    priv cipher: Cipher
+}
+
+impl std.Show for Encrypter {
+    fn show(x: Self, mut s: str) { s.push("Encrypter { cipher: ${x.cipher}, .. }") }
+}
+
+/// A value couldn't be encrypted.
+@derive(Copy, Eq)
+pub enum EncryptError {
+    /// The operating system couldn't provide random bytes.
+    Random { cause: std.os.Errno }
+    /// The value is longer than AES-GCM takes in one message, 64 GiB.
+    TooLong
+}
+
+impl std.Show for EncryptError {
+    fn show(x: Self, mut s: str) {
+        match x {
+            .Random(cause) => s.push("couldn't encrypt the data: the operating system couldn't provide random bytes ($cause)")
+            .TooLong => s.push("couldn't encrypt the data: it's too long")
+        }
+    }
+}
+
+/// A payload couldn't be decrypted.
+@derive(Copy, Eq)
+pub enum DecryptError {
+    /// The payload isn't an encrypted payload.
+    InvalidPayload
+    /// A CBC payload's MAC doesn't match any key, so someone changed it or it was encrypted with
+    /// another key.
+    InvalidMac
+    /// The ciphertext didn't decrypt, or the plaintext isn't the expected text or type. A GCM
+    /// payload that someone changed, or that was encrypted with another key, fails this way.
+    Failed
+}
+
+impl std.Show for DecryptError {
+    fn show(x: Self, mut s: str) {
+        s.push(match x {
+            .InvalidPayload => "The payload is invalid."
+            .InvalidMac => "The MAC is invalid."
+            .Failed => "Could not decrypt the data."
+        })
+    }
+}
+
+@derive(std.Json)
+priv struct Payload {
+    iv: str
+    value: str
+    mac: str
+    tag: str = ""
+}
+
+/// An encrypter with one key: the raw key, or `base64:` followed by the encoded key.
+pub fn Encrypter.new(key: str, cipher: Cipher) -> Encrypter fails { KeyError } {
+    Encrypter { keys: [cipher.parse_key(key)?], cipher }
+}
+
+/// An encrypter from `APP_KEY`, `APP_PREVIOUS_KEYS` and `APP_CIPHER`.
+pub fn Encrypter.from_keys(key: Option<str>, previous_keys: Vec<str>, cipher: Cipher) -> Encrypter fails { KeyError } {
+    let .Some(current) = key else { fail .Missing }
+    let encrypter = Encrypter.new(current, cipher)?
+    for i in 0..previous_keys.len() {
+        encrypter.keys.push(
+            cipher.parse_key(previous_keys[i]) catch { _ => fail .InvalidPreviousKey { cipher, position: i + 1 } }
+        )
+    }
+    encrypter
+}
+
+/// A random key for `cipher`, written as `base64:...` for `APP_KEY`.
+pub fn Encrypter.generate_key(cipher: Cipher) -> str needs { std.sys.Random } fails { EncryptError } {
+    "base64:${std.enc.base64_str(random_bytes(cipher.key_size())?, .Standard)}"
+}
+
+/// The current key.
+pub fn Encrypter.key(e: Encrypter) -> [u8] from { e } { e.keys[0].view_of() }
+
+/// How many keys there are, counting the current one.
+pub fn Encrypter.key_count(e: Encrypter) -> u64 { e.keys.len() }
+
+/// Key `i`: 0 is the current key, 1 the first previous key. Traps at [[Encrypter.key_count]].
+pub fn Encrypter.key_at(e: Encrypter, i: u64) -> [u8] from { e } { e.keys[i].view_of() }
+
+/// The cipher.
+pub fn Encrypter.cipher(e: Encrypter) -> Cipher { e.cipher }
+
+/// Encrypts a string.
+pub fn Encrypter.encrypt_string(e: Encrypter, value: str) -> str needs { std.sys.Random } fails { EncryptError } {
+    let iv = random_bytes(e.cipher.iv_size())?
+    seal(e, iv, value)?
+}
+
+/// Decrypts a string from [[Encrypter.encrypt_string]], trying the current key, then each previous
+/// key.
+pub fn Encrypter.decrypt_string(e: Encrypter, payload: str) -> str fails { DecryptError } {
+    let (value, _) = e.decrypt_string_with_key(payload)?
+    value
+}
+
+/// Decrypts a string, with the position of the key that decrypted it: 0 for the current key, 1 for
+/// the first previous key. A position above 0 means the value should be encrypted again.
+pub fn Encrypter.decrypt_string_with_key(e: Encrypter, payload: str) -> (str, u64) fails { DecryptError } {
+    let (bytes, position) = open(e, payload)?
+    (std.text.from_utf8(bytes) catch { std.Malformed { .. } => fail .Failed }, position)
+}
+
+/// Encrypts a value as JSON.
+pub fn Encrypter.encrypt<T: std.Json>(e: Encrypter, value: T) -> str needs { std.sys.Random } fails { EncryptError } {
+    e.encrypt_string(std.json.encode(value))?
+}
+
+/// Decrypts a value from [[Encrypter.encrypt]].
+pub fn Encrypter.decrypt<T: std.Json>(e: Encrypter, payload: str) -> T fails { DecryptError } {
+    let (bytes, _) = open(e, payload)?
+    std.json.decode_bytes<T>(bytes) catch { std.json.Bad { .. } => fail .Failed }
+}
+
+priv fn random_bytes(n: u64) -> Vec<u8> needs { std.sys.Random } fails { EncryptError } {
+    std.sys.Random.bytes(n) catch { cause => fail .Random(cause) }
+}
+
+priv fn seal(e: Encrypter, iv: [u8], plain: [u8]) -> str fails { EncryptError } requires iv.len == e.cipher.iv_size() {
+    let iv64 = std.enc.base64_str(iv, .Standard)
+    let payload = if e.cipher.is_aead() {
+        let sealed = std.bytes.Bytes.with_capacity(plain.len + 16)
+        std.crypto.aes_gcm_seal(e.key(), iv, "", plain, mut sealed) catch { _ => fail .TooLong }
+        let text = sealed.view_range(0, sealed.len() - 16)
+        let tag = sealed.view_range(sealed.len() - 16, sealed.len())
+        Payload { iv: iv64, value: std.enc.base64_str(text, .Standard), mac: "", tag: std.enc.base64_str(tag, .Standard) }
+    } else {
+        let value = std.enc.base64_str(cbc_encrypt(AesKey.new(e.key()), iv, plain), .Standard)
+        let mac = laravel.crypt.hmac.sign_pair(e.key(), iv64, value)
+        Payload { iv: iv64, value, mac }
+    }
+    std.enc.base64_str(std.json.encode(payload), .Standard)
+}
+
+priv fn open(e: Encrypter, text: str) -> (Vec<u8>, u64) fails { DecryptError } {
+    let json = decode64(text.trim())?
+    let payload = std.json.decode_bytes<Payload>(json) catch { std.json.Bad { .. } => fail .InvalidPayload }
+    let iv = decode64(payload.iv)?
+    let sealed = decode64(payload.value)?
+    let tag = decode64(payload.tag)?
+    if iv.len() != e.cipher.iv_size() { fail .InvalidPayload }
+    if e.cipher.is_aead() { open_gcm(e, iv, move sealed, tag)? } else { open_cbc(e, payload, iv, sealed, tag)? }
+}
+
+priv fn open_cbc(e: Encrypter, payload: Payload, iv: [u8], sealed: [u8], tag: [u8]) -> (Vec<u8>, u64) fails { DecryptError } {
+    if !tag.is_empty() { fail .Failed }
+    for i in 0..e.keys.len() {
+        if laravel.crypt.hmac.verify_pair(e.keys[i], payload.iv, payload.value, payload.mac) {
+            return (cbc_decrypt(AesKey.new(e.keys[i]), iv, sealed) catch { _ => fail .Failed }, i)
+        }
+    }
+    fail .InvalidMac
+}
+
+priv fn open_gcm(e: Encrypter, iv: [u8], move sealed: Vec<u8>, tag: [u8]) -> (Vec<u8>, u64) fails { DecryptError } {
+    if tag.len != 16 { fail .Failed }
+    sealed.push_bytes(tag)
+    for i in 0..e.keys.len() {
+        let plain = std.bytes.Bytes.with_capacity(sealed.len())
+        let opened = try { std.crypto.aes_gcm_open(e.keys[i], iv, "", sealed, mut plain)?; true } catch {
+            std.crypto.AeadError.BadTag
+                | std.crypto.AeadError.InvalidKeyLength
+                | std.crypto.AeadError.InvalidNonceLength
+                | std.crypto.AeadError.InputTooLong => false
+        }
+        if opened { return (plain.into_vec(), i) }
+    }
+    fail .Failed
+}
+
+priv fn decode64(text: str) -> Vec<u8> fails { DecryptError } {
+    std.enc.base64_decode_vec(text, .Standard) catch { std.Malformed { .. } => fail .InvalidPayload }
+}

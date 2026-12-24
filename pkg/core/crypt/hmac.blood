@@ -1,0 +1,26 @@
+/// HMAC-SHA256 signatures, written as lowercase hex. Signed URLs and encrypted payloads use them.
+namespace laravel.crypt.hmac
+
+/// The signature of `message` under `key`.
+pub fn sign(key: [u8], message: [u8]) -> str { sign_pair(key, message, "") }
+
+/// Whether `signature` is the hex of `message`'s signature under `key`, compared in constant time.
+pub fn verify(key: [u8], message: [u8], signature: str) -> bool { verify_pair(key, message, "", signature) }
+
+/// The signature of `first` followed by `second`, signed as one message.
+pub fn sign_pair(key: [u8], first: [u8], second: [u8]) -> str { std.enc.hex_32(mac(key, first, second)) }
+
+/// Whether `signature` is the hex of the signature of `first` followed by `second`, compared in
+/// constant time.
+pub fn verify_pair(key: [u8], first: [u8], second: [u8], signature: str) -> bool {
+    if signature.len() != 64 { return false }
+    let claimed: Vec<u8> = std.enc.hex_decode_vec(signature) catch { std.Malformed { .. } => return false }
+    std.crypto.ct_eq(claimed, mac(key, first, second))
+}
+
+priv fn mac(key: [u8], first: [u8], second: [u8]) -> [u8; 32] {
+    let m = std.crypto.HmacSha256.new(key)
+    m.update(first)
+    m.update(second)
+    m.finish()
+}
