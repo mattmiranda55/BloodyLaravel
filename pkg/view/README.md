@@ -54,6 +54,8 @@ Markdown, into HTML. `Engine.Test` in `renderer_tests.blood` is an example of ea
 - In `laravel.head`: schema.org data, `og:video` and `og:audio`, metadata on routes and route
   groups, metadata for one error status, and the testing helpers.
 
+A render stops with an error after 2 million steps or 64 MiB of output, so a runaway template can't tie up the server. The Rust framework has no such limit.
+
 ## Not ported
 
 - `feature()`: the feature package can add it with an `Engine` layer.

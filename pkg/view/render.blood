@@ -102,7 +102,7 @@ const MAX_DEPTH: u64 = 500
 const MAX_CALLS: u64 = 100
 
 /// How much a render may do: about one for each part of the template it runs.
-const MAX_STEPS: u64 = 20000000
+const MAX_STEPS: u64 = 2_000_000
 
 /// The most a render may print, in bytes.
 const MAX_OUTPUT: u64 = 67108864
