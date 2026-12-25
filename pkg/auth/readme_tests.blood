@@ -1,0 +1,51 @@
+/// The README's example.
+namespace laravel.auth.tests
+
+layer AppRoutes: laravel.http.Routes {
+    fn map(mut route: laravel.routing.Router) {
+        route.web { route =>
+            route.add(laravel.routing.Route.get("/login", "login").with_name("login").with_middleware("guest"))
+            route.post("/login", "login.store")
+            route.add(laravel.routing.Route.get("/dashboard", "dashboard").with_middleware("auth"))
+        }
+        route.api { route => route.add(laravel.routing.Route.get("/me", "dashboard").with_middleware("auth")) }
+    }
+}
+
+layer AppHandlers: laravel.http.Handlers needs { laravel.auth.Guard } {
+    fn call(action: str, mut request: laravel.http.Request) -> laravel.http.Response fails { laravel.Error } {
+        match action {
+            "login" => laravel.http.Response.text("Log in")
+            "login.store" => {
+                let password = laravel.hash.Password.new(request.text("password") ?? "")
+                let _user = laravel.auth.attempt(mut request, request.text("email") ?? "", password, request.text("remember") is .Some(_))?
+                laravel.auth.intended(mut request, "/dashboard")
+            }
+            "dashboard" => laravel.http.Response.text("Hi, ${laravel.auth.user_or_fail<User>(mut request)?.name}")
+            _ => fail laravel.Error.msg("no handler for `$action`")
+        }
+    }
+}
+
+test "the README's application signs users in" {
+    let app = testing()
+    let session = laravel.config.Session {}
+    provide {
+        Testing, AppUsers, laravel.hash.Hasher.Bcrypt(4), laravel.cache.Store.Memory, laravel.crypt.Crypt.Live(key()?), laravel.session.Store.Memory,
+        laravel.auth.AccessTokens.Database("acme_"), laravel.auth.Guard.Session(laravel.auth.SessionGuard {}), laravel.auth.Guard.Tokens,
+        AppRoutes, AppHandlers, laravel.errors.Errors.Live(app.clone()), laravel.http.Kernel.Dispatch,
+        laravel.auth.Middleware(app.clone(), session.clone(), laravel.auth.Pages { login: .Some("login"), home: .Some("dashboard") }),
+        laravel.session.StartSession(app.clone(), session.clone()), laravel.http.EncryptCookies([]), laravel.http.Kernel.Routing
+    } {
+        seed()?
+        laravel.auth.create_tokens_table()?
+        let browser = Browser {}
+        assert location(browser.send(http.TestReq.get("/dashboard"))) == "http://localhost/login"
+        assert location(browser.send(login_form("taylor@example.com", "secret-password"))) == "http://localhost/dashboard"
+        assert browser.see("/dashboard")? == "Hi, Taylor"
+
+        let user = laravel.auth.Account.of<User>(find("taylor@example.com")?)?
+        let phone = laravel.auth.AccessTokens.create(user, "phone", ["*"], .None)?
+        assert http.call_req(with_token(http.TestReq.get("/api/me"), phone.plain_text)).body_text()? == "Hi, Taylor"
+    }
+}
