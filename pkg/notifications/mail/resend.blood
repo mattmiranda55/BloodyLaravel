@@ -1,0 +1,89 @@
+/// Sending through Resend's HTTP API.
+namespace laravel.mail
+
+@derive(std.Json)
+priv struct ResendAttachment {
+    filename: str
+    content_type: str
+    content: str
+    @std.Json(omit_empty: true)
+    content_id: Option<str>
+}
+
+/// The body of a `POST /emails` request.
+@derive(std.Json)
+priv struct ResendEmail {
+    from: str
+    to: Vec<str>
+    @std.Json(omit_empty: true)
+    cc: Vec<str>
+    @std.Json(omit_empty: true)
+    bcc: Vec<str>
+    @std.Json(omit_empty: true)
+    reply_to: Vec<str>
+    @std.Json(omit_empty: true)
+    subject: str
+    @std.Json(omit_empty: true)
+    html: Option<str>
+    @std.Json(omit_empty: true)
+    text: Option<str>
+    @std.Json(omit_empty: true)
+    headers: Option<std.json.Value>
+    @std.Json(omit_empty: true)
+    tags: Vec<Tag>
+    @std.Json(omit_empty: true)
+    attachments: Vec<ResendAttachment>
+}
+
+@derive(std.Json)
+priv struct ResendCreated { id: str }
+
+@derive(std.Json)
+priv struct ResendRefusal { message: str }
+
+priv fn resend_body(email: Email) -> ResendEmail {
+    let attachments: Vec<ResendAttachment> = []
+    for a in email.attachments {
+        attachments.push(ResendAttachment {
+            filename: a.name.clone(), content_type: a.content_type.clone(), content: a.base64.clone(), content_id: a.content_id.clone(),
+        })
+    }
+    let headers = std.json.object()
+    for h in email.headers { headers.push(h.name, .Str { value: h.value.clone() }) }
+    ResendEmail {
+        from: "${email.sender}"
+        to: shown_addresses(email.to)
+        cc: shown_addresses(email.cc)
+        bcc: shown_addresses(email.bcc)
+        reply_to: shown_addresses(email.reply_to)
+        subject: email.subject.clone()
+        html: email.html.clone()
+        text: email.text.clone()
+        headers: if email.headers.is_empty() { .None } else { .Some(headers.finish()) }
+        tags: email.tags.clone()
+        attachments
+    }
+}
+
+/// Sends an email with its ID as the idempotency key, so a retry can't send it twice.
+priv fn send_to_resend(settings: laravel.config.Mail.Resend, email: Email) -> SentMessage needs { laravel.client.Http } fails { laravel.Error } {
+    if settings.key.is_empty() { fail laravel.Error.msg("the Resend mailer has no API key; set `RESEND_API_KEY`") }
+    let endpoint = settings.endpoint.clone()
+    if endpoint.ends_with("/") { endpoint = endpoint[0..endpoint.len() - 1].clone() }
+    let sent = laravel.client.post("$endpoint/emails")
+        .token(settings.key)
+        .header("Idempotency-Key", email.id)
+        .json(resend_body(email))
+        .timeout(settings.timeout.to_std())
+        .try_send()
+    let response = match sent {
+        .Err(e) => fail e.into_error().context("couldn't send the email to Resend")
+        .Ok(response) => response
+    }
+    if !response.successful() {
+        let reason = match try response.json<ResendRefusal>() { .Ok(refusal) => refusal.message.clone(), .Err(_) => response.text() }
+        let error = laravel.Error.msg("Resend rejected the email with HTTP ${response.status}: $reason")
+        fail if laravel.client.is_permanent_status(response.status) { error.with_kind(REFUSED) } else { error }
+    }
+    SentMessage { id: .Some(response.json<ResendCreated>()?.id) }
+}

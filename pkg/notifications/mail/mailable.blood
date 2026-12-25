@@ -1,0 +1,56 @@
+/// Mailables: the kinds of email that an application sends.
+namespace laravel.mail
+
+/// What `@Mailable(..)` accepts on a struct, and on its fields.
+pub struct Attrs {
+    /// The subject, where `{field}` stands for a field's value and `{{` for a brace. Without one,
+    /// it's the struct's name in words: `Order Shipped`.
+    pub subject: str = ""
+    /// The view of the HTML body, `mail.order-shipped` for the struct `OrderShipped` without one.
+    pub view: str = ""
+    /// The view of the plain text body, which is made from the HTML without one. With `text` and no
+    /// `view`, the email has no HTML.
+    pub text: str = ""
+    /// Sends the email to this field, a type with [[Recipients]].
+    pub to: bool = false
+    pub cc: bool = false
+    pub bcc: bool = false
+    pub reply_to: bool = false
+    /// Attaches this [[Attachment]], and leaves it out of the views' data.
+    pub attach: bool = false
+}
+
+/// One kind of email. Derive it for a view that shows the struct's fields:
+///
+/// ```
+/// @derive(std.Json, laravel.mail.Mailable)
+/// @laravel.mail.Mailable(subject: "Order #{order_id} has shipped")
+/// pub struct OrderShipped { pub order_id: i64, pub url: str }
+///
+/// laravel.mail.to("taylor@laravel.com").queue(OrderShipped { order_id: 42, url })?
+/// ```
+///
+/// Write the `impl` by hand for headers, tags, or a message that depends on its data.
+@deriver(
+    laravel.mail.derive_mailable,
+    attrs: laravel.mail.Attrs,
+    uses: [
+        laravel.mail.internal.compose, laravel.mail.internal.fields, laravel.mail.internal.with_to, laravel.mail.internal.with_cc,
+        laravel.mail.internal.with_bcc, laravel.mail.internal.with_reply_to, laravel.mail.internal.with_attachment,
+    ],
+)
+pub trait Mailable {
+    /// What fakes and `queue:work` call it.
+    fn mailable_name() -> str from {}
+    /// The message to send.
+    fn build(mailable: Self) -> Message fails { laravel.Error }
+    /// The mailable as JSON, for tests to read it back from [[Mailer.Fake]].
+    fn fields(mailable: Self) -> std.json.Value fails { laravel.Error } { .Null }
+}
+
+/// A message is sent as it is: `laravel.mail.to("ops@acme.test").send(Message.new().subject("Hi"))?`.
+impl Mailable for Message {
+    fn mailable_name() -> str { "laravel.mail.Message" }
+    fn build(message: Message) -> Message fails { laravel.Error } { message.clone() }
+    fn fields(message: Message) -> std.json.Value fails { laravel.Error } { std.json.Value.Null }
+}

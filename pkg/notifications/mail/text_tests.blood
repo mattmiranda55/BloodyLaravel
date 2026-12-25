@@ -1,0 +1,32 @@
+namespace laravel.mail
+
+test "paragraphs, links and headings" {
+    assert text_from_html(r#"<h1>Your order
+ shipped</h1><p>Hi <b>Taylor</b>,
+   order #42 is on its way.</p><p><a href="https://acme.test/track">Track your order</a></p><p>Questions? <a href="mailto:help@acme.test">help@acme.test</a> or <a href="https://acme.test">https://acme.test</a></p>"#)
+        == "Your order shipped\n==================\n\nHi Taylor, order #42 is on its way.\n\nTrack your order: https://acme.test/track\n\nQuestions? help@acme.test or https://acme.test"
+}
+
+test "escaped values decode once, and markup in them stays text" {
+    assert text_from_html("<p>Q&amp;A with &lt;b&gt;Ann&lt;/b&gt; &copy; Acme&nbsp;Inc &amp;amp; &#x1F600; &bogus;</p>")
+        == "Q&A with <b>Ann</b> © Acme Inc &amp; 😀 &bogus;"
+}
+
+test "layout tables are blocks, and data tables are rows" {
+    assert text_from_html(r#"<table role="presentation"><tr><td>Acme</td></tr><tr><td>Body</td></tr></table><table><thead><tr><th>Item</th><th>Price</th></tr></thead><tbody><tr><td>Mug<td>$12</tr><tr><td>Tee</td><td>$20</td></tr></tbody></table>"#)
+        == "Acme\n\nBody\n\nItem | Price\nMug | $$12\nTee | $$20"
+}
+
+test "quotes, lists, breaks and preformatted text" {
+    assert text_from_html("<blockquote><p>Arriving Friday</p><p>Signed for</p></blockquote><ul><li>One<li>Two</ul><ol><li>First</li><li><p>Second</p><p>more</p></li></ol><p>Line one<br>Line two</p><pre>  keep\n    this</pre><hr>")
+        == "    Arriving Friday\n\n    Signed for\n\n- One\n- Two\n\n1. First\n2. Second\n   more\n\nLine one\nLine two\n\n  keep\n    this\n\n---"
+}
+
+test "what doesn't show disappears, and broken markup still gives its text" {
+    assert text_from_html(r#"<!DOCTYPE html><html><head><title>Acme</title><style>p { color: red; }</style></head><body><!-- hidden --><script>alert(1)</script><img src="a.png"><img src="b.png" alt="Logo"><p>Shown</p></body></html>"#)
+        == "Logo\n\nShown"
+    assert text_from_html("<p>Open <b>bold</p><p>Next</i> 3 < 4 <") == "Open bold\n\nNext 3 < 4 <"
+    assert text_from_html("<a href='https://acme.test'") == "https://acme.test"
+    assert text_from_html("${"<div>".repeat(5000)}deep</p>") == "deep"
+    assert text_from_html("<style>never closed é") == ""
+}

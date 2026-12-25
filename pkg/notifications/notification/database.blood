@@ -1,0 +1,73 @@
+/// Notifications in the application's database.
+namespace laravel.notification
+
+/// A row of the `notifications` table.
+@derive(Eq, laravel.db.FromRow)
+pub struct DatabaseNotification {
+    pub id: str
+    /// The notification's name.
+    @laravel.db.FromRow(rename: "type")
+    pub name: str
+    @laravel.db.FromRow(json: true)
+    pub data: std.json.Value
+    pub read_at: Option<laravel.time.Timestamp>
+    pub created_at: laravel.time.Timestamp
+}
+
+/// Creates the `notifications` table. Call it from a migration.
+pub fn create_table() needs { sql.Db } fails { laravel.Error } {
+    laravel.db.schema.create("notifications", |table| [
+        table.uuid("id").primary()
+        table.string("type")
+        table.morphs("notifiable")
+        table.text("data")
+        table.timestamp("read_at").nullable()
+        table.timestamps()
+    ])?
+}
+
+/// Stores notifications in the `notifications` table, on the connection that it's provided beside,
+/// so a transaction that rolls back takes them with it.
+pub layer Notifications.Database: Notifications needs { sql.Db, std.sys.Random, std.sys.Clock } {
+    fn store(name: str, key: Key, data: std.json.Value) fails { laravel.Error } {
+        let now = laravel.now()
+        let row = laravel.db.values()
+            .set("id", "${laravel.str.uuid7()?}").set("type", name)
+            .set("notifiable_type", key.kind).set("notifiable_id", key.id)
+            .set("data", data.encode()).set("created_at", now).set("updated_at", now)
+        let _ = laravel.db.table("notifications").insert([row])?
+    }
+}
+
+priv fn rows_of<N: Notifiable>(to: N) -> laravel.db.Query fails { laravel.Error } {
+    let .Some(key) = to.database_key() else { fail laravel.Error.msg("notifications are stored for a receiver with a `database_key`") }
+    laravel.db.table("notifications").filter(laravel.db.col("notifiable_type").eq(key.kind)).filter(laravel.db.col("notifiable_id").eq(key.id))
+}
+
+/// The receiver's notifications, newest first.
+pub fn all<N: Notifiable>(to: N, limit: u64 = 100) -> Vec<DatabaseNotification> needs { sql.Db } fails { laravel.Error } {
+    rows_of(to)?.latest("created_at").latest("id").limit(limit).get<DatabaseNotification>()?
+}
+
+/// The receiver's notifications that they haven't read, newest first.
+pub fn unread<N: Notifiable>(to: N, limit: u64 = 100) -> Vec<DatabaseNotification> needs { sql.Db } fails { laravel.Error } {
+    rows_of(to)?.filter(laravel.db.col("read_at").is_null()).latest("created_at").latest("id").limit(limit).get<DatabaseNotification>()?
+}
+
+/// Marks one notification as read, and says whether this receiver had it and hadn't read it. The ID
+/// may come from a request: another receiver's notification stays as it is.
+pub fn mark_as_read<N: Notifiable>(to: N, id: str) -> bool needs { sql.Db, std.sys.Clock } fails { laravel.Error } {
+    // PostgreSQL refuses to compare a UUID with anything else.
+    let known = std.Uuid.parse(id) ?? return false
+    rows_of(to)?.filter(laravel.db.col("id").eq("$known")).filter(laravel.db.col("read_at").is_null()).update(read_now())? > 0
+}
+
+/// Marks all of the receiver's notifications as read, and returns how many weren't.
+pub fn mark_all_as_read<N: Notifiable>(to: N) -> u64 needs { sql.Db, std.sys.Clock } fails { laravel.Error } {
+    rows_of(to)?.filter(laravel.db.col("read_at").is_null()).update(read_now())?
+}
+
+priv fn read_now() -> laravel.db.Values needs { std.sys.Clock } {
+    let now = laravel.now()
+    laravel.db.values().set("read_at", now).set("updated_at", now)
+}

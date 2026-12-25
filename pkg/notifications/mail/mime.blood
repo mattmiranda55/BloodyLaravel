@@ -1,0 +1,133 @@
+/// Writing an email as MIME, for a transport that sends raw messages.
+namespace laravel.mail
+
+/// One part of a message: its headers, and its body as it's sent.
+priv struct Part {
+    headers: Vec<str>
+    body: str
+}
+
+/// The whole message as RFC 5322 and MIME write it, with CRLF line ends and only ASCII. Blind copies
+/// aren't in it, so give a transport `email.bcc` with the other recipients.
+pub fn Email.to_mime(e: Email) -> str needs { std.sys.Clock } fails { laravel.Error } {
+    let at = e.sender.email.rfind("@") ?? 0
+    let lines: Vec<str> = [
+        "Message-ID: <${e.id}@${e.sender.email[at + 1..]}>",
+        "Date: ${laravel.now().format("%a, %d %b %Y %H:%M:%S +0000")?}",
+        "From: ${address_header([e.sender.clone()])}",
+        "Subject: ${encoded_words(e.subject)}",
+    ]
+    if !e.to.is_empty() { lines.push("To: ${address_header(e.to)}") }
+    if !e.cc.is_empty() { lines.push("Cc: ${address_header(e.cc)}") }
+    if !e.reply_to.is_empty() { lines.push("Reply-To: ${address_header(e.reply_to)}") }
+    for h in e.headers { lines.push("${h.name}: ${encoded_words(h.value)}") }
+    lines.push("MIME-Version: 1.0")
+    let body = email_part(e)
+    for header in body.headers { lines.push(header.clone()) }
+    "${std.text.join(lines, "\r\n")}\r\n\r\n${body.body}"
+}
+
+/// The bodies, with inline images beside the HTML that shows them and the files after both.
+priv fn email_part(e: Email) -> Part {
+    let inline: Vec<Part> = []
+    let files: Vec<Part> = []
+    for a in e.attachments { if a.content_id is .Some(_) && e.html is .Some(_) { inline.push(file_part(a)) } else { files.push(file_part(a)) } }
+    let bodies: Vec<Part> = []
+    if e.text is .Some(text) { bodies.push(text_part("text/plain", text)) }
+    if e.html is .Some(html) {
+        let page = text_part("text/html", html)
+        if inline.is_empty() { bodies.push(page) } else {
+            let related: Vec<Part> = [page]
+            for part in inline { related.push(part.clone()) }
+            bodies.push(multipart("related", e.id, related))
+        }
+    }
+    let body = if bodies.is_empty() { text_part("text/plain", "") } else if bodies.len() == 1 { bodies[0].clone() } else { multipart("alternative", e.id, bodies) }
+    if files.is_empty() { return body }
+    let all: Vec<Part> = [body]
+    for part in files { all.push(part.clone()) }
+    multipart("mixed", e.id, all)
+}
+
+/// The boundary has the email's random ID, and Base64 never has a `=_`, so no part can contain it.
+priv fn multipart(kind: str, id: str, parts: Vec<Part>) -> Part {
+    let boundary = "=_${kind}_$id"
+    let body = ""
+    for part in parts { body.push("--$boundary\r\n${std.text.join(part.headers, "\r\n")}\r\n\r\n${part.body}\r\n") }
+    body.push("--$boundary--\r\n")
+    Part { headers: ["Content-Type: multipart/$kind;\r\n boundary=\"$boundary\""], body }
+}
+
+priv fn text_part(kind: str, text: str) -> Part {
+    let lines = text.replace("\r\n", "\n").replace("\n", "\r\n")
+    Part {
+        headers: ["Content-Type: $kind; charset=\"utf-8\"", "Content-Transfer-Encoding: base64"]
+        body: wrapped(std.enc.base64_str(std.bytes.of_str(lines), .Standard))
+    }
+}
+
+priv fn file_part(a: Attachment) -> Part {
+    let headers: Vec<str> = ["Content-Type: ${a.content_type}", "Content-Transfer-Encoding: base64"]
+    match a.content_id {
+        .Some(id) => {
+            headers.push("Content-ID: <$id>")
+            headers.push("Content-Disposition: inline;${file_name(a.name)}")
+        }
+        .None => headers.push("Content-Disposition: attachment;${file_name(a.name)}")
+    }
+    Part { headers, body: wrapped(a.base64) }
+}
+
+/// The `filename` of a file, or `filename*` for a name that isn't ASCII.
+priv fn file_name(name: str) -> str {
+    if is_ascii(name) { return "\r\n filename=${quoted(name)}" }
+    let out = "\r\n filename*=utf-8''"
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        if b >= 'a' && b <= 'z' || b >= 'A' && b <= 'Z' || b >= '0' && b <= '9' || b == '.' || b == '-' || b == '_' { std.text.push_scalar(mut out, b.to_u32()) }
+        else { out.push("%${std.text.from_scalar(std.enc.hex_digit_upper(b.to_u64() / 16).to_u32())}${std.text.from_scalar(std.enc.hex_digit_upper(b.to_u64() % 16).to_u32())}") }
+    }
+    out
+}
+
+/// Base64 in lines of 76 characters.
+priv fn wrapped(text: str) -> str {
+    let out = ""
+    let at: u64 = 0
+    while at < text.len() {
+        let end = std.num.min(at + 76, text.len())
+        if at > 0 { out.push("\r\n") }
+        out.push(text[at..end])
+        at = end
+    }
+    out
+}
+
+/// Addresses, one on each line.
+priv fn address_header(addresses: Vec<Address>) -> str {
+    let all: Vec<str> = []
+    for a in addresses {
+        let name = a.name ?? ""
+        all.push(if name.is_empty() || is_ascii(name) { "$a" } else { "${encoded_words(name)}\r\n <${a.email}>" })
+    }
+    std.text.join(all, ",\r\n ")
+}
+
+priv fn is_ascii(text: str) -> bool {
+    for i in 0..text.len() { if text.byte(i) >= 128 { return false } }
+    true
+}
+
+/// Text for a header: as it is, or as encoded words of UTF-8 in Base64, each at most 75 characters.
+priv fn encoded_words(text: str) -> str {
+    if is_ascii(text) && !text.contains("=?") { return text.clone() }
+    let words: Vec<str> = []
+    let at: u64 = 0
+    while at < text.len() {
+        let end = std.num.min(at + 45, text.len())
+        while !text.is_char_boundary(end) { end -= 1 }
+        words.push("=?utf-8?B?${std.enc.base64_str(std.bytes.of_str(text[at..end]), .Standard)}?=")
+        at = end
+    }
+    std.text.join(words, "\r\n ")
+}

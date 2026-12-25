@@ -1,0 +1,82 @@
+/// What a notification says, and who receives it.
+namespace laravel.notification
+
+/// The record that a stored notification belongs to.
+@derive(Eq, Show, std.Json)
+pub struct Key {
+    /// The kind of record, such as `user`. It's stored, so keep it when you rename a type.
+    pub kind: str
+    pub id: i64
+}
+
+/// Who receives notifications. A channel without an address is skipped.
+///
+/// ```
+/// impl laravel.notification.Notifiable for User {
+///     fn mail_address(user: User) -> Option<laravel.mail.Address> { .Some(laravel.mail.Address.new(user.email)) }
+///     fn database_key(user: User) -> Option<laravel.notification.Key> { .Some(laravel.notification.Key { kind: "user", id: user.id }) }
+/// }
+/// ```
+pub trait Notifiable {
+    fn mail_address(to: Self) -> Option<laravel.mail.Address> { .None }
+    fn database_key(to: Self) -> Option<Key> { .None }
+}
+
+/// Something to tell an `N`. A channel whose message is `.None` isn't used, so the notification
+/// chooses its channels for each receiver.
+///
+/// ```
+/// @derive(std.Json)
+/// pub struct InvoicePaid { pub invoice_id: i64 }
+///
+/// impl laravel.notification.Notification<User> for InvoicePaid {
+///     fn notification_name(_paid: InvoicePaid) -> str { "invoice-paid" }
+///     fn mail(paid: InvoicePaid, to: User) -> Option<laravel.mail.Message> fails { laravel.Error } {
+///         .Some(laravel.notification.MailMessage.new().line("Invoice #${paid.invoice_id} is paid.").build())
+///     }
+///     fn database(paid: InvoicePaid, to: User) -> Option<std.json.Value> fails { laravel.Error } {
+///         .Some(laravel.queue.encode_data(paid)?)
+///     }
+/// }
+/// ```
+pub trait Notification<N> {
+    /// What the database, `queue:work` and fakes call it. Its words are the subject of an email
+    /// without one: `Invoice Paid` for `invoice-paid`.
+    fn notification_name(notification: Self) -> str from {}
+    fn mail(notification: Self, to: N) -> Option<laravel.mail.Message> fails { laravel.Error } { .None }
+    /// What to store for the application's own pages to show.
+    fn database(notification: Self, to: N) -> Option<std.json.Value> fails { laravel.Error } { .None }
+}
+
+/// A notification to one receiver, as [[Notifications.Fake]] keeps it.
+@derive(Eq)
+pub struct SentNotification {
+    pub name: str
+    /// The notification's own fields, which [[SentNotification.notification]] reads.
+    pub fields: std.json.Value
+    pub address: Option<laravel.mail.Address>
+    pub key: Option<Key>
+    /// The rendered email, if it went by email.
+    pub mail: Option<laravel.mail.Email>
+    /// What was stored, if it was.
+    pub database: Option<std.json.Value>
+    /// Whether its email was queued.
+    pub queued: bool
+}
+
+/// Where notifications are stored. Provide [[Notifications.Database]], or [[Notifications.MailOnly]]
+/// without one.
+pub service Notifications {
+    /// Stores a notification for the application's own pages.
+    fn store(name: str, key: Key, data: std.json.Value) fails { laravel.Error }
+
+    /// Keeps the notification in place of sending it, as [[Notifications.Fake]] does.
+    fn keep(sent: SentNotification) -> bool { false }
+}
+
+/// For an application whose notifications are only email.
+pub layer Notifications.MailOnly: Notifications {
+    fn store(name: str, key: Key, data: std.json.Value) fails { laravel.Error } {
+        fail laravel.Error.msg("the notification `$name` has a database message, which needs the layer `laravel.notification.Notifications.Database`")
+    }
+}

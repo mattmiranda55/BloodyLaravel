@@ -1,0 +1,62 @@
+/// The deriver behind `@derive(laravel.mail.Mailable)`.
+namespace laravel.mail
+
+priv fn refused(field: str, reason: str) -> std.meta.Refused { std.meta.Refused { field: field.clone(), reason: reason.clone() } }
+
+/// The one role that a field has besides being the views' data, or `""`.
+priv fn role_of(f: std.meta.Field) -> str fails { std.meta.Refused } {
+    let role = ""
+    for name in ["to", "cc", "bcc", "reply_to", "attach"] {
+        if !std.meta.attr_bool(f.attrs, name)? { continue }
+        if !role.is_empty() { fail refused(f.name, "a field is `$role` or `$name`, not both") }
+        role = name.clone()
+    }
+    role
+}
+
+/// The deriver behind [[Mailable]].
+@budget(max_steps: 4000000)
+pub fn derive_mailable(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Refused } {
+    let info = std.meta.def_info(s, s.target)
+    let fields = match info.shape {
+        std.meta.DefShape.Struct { linear: false, fields } => fields
+        _ => fail refused("", "a mailable is a struct")
+    }
+    let attrs = std.meta.def_attrs(s, s.target)
+    let subject = std.meta.attr_str(attrs, "subject", "")?
+    let view = std.meta.attr_str(attrs, "view", "")?
+    let text = std.meta.attr_str(attrs, "text", "")?
+    for name in internal.placeholders(subject) {
+        let found = false
+        for f in fields { if f.name == name { found = true } }
+        if !found { fail refused("", "the subject names `{$name}`, which isn't a field") }
+    }
+
+    let b = std.meta.builder(s)
+    let mailable = std.meta.param(mut b, 0)
+    let attached = ""
+    for f in fields { if role_of(f)? == "attach" { attached.push("${f.name} ") } }
+    let compose = std.meta.declared_use(s, "laravel.mail.internal.compose")?
+    let short = info.name
+    let body: std.meta.Expr = quote { $compose($mailable, $short, ($subject, $view, $text), $attached)? }
+    for f in fields {
+        let role = role_of(f)?
+        if role.is_empty() { continue }
+        let value: std.meta.Expr = quote { $mailable.$(f.name) }
+        if role == "attach" {
+            let attach = std.meta.declared_use(s, "laravel.mail.internal.with_attachment")?
+            body = quote { $attach($body, $value) }
+        } else {
+            let add = std.meta.declared_use(s, "laravel.mail.internal.with_$role")?
+            body = quote { $add::<$(f.ty)>($body, $value) }
+        }
+    }
+    let as_fields = std.meta.declared_use(s, "laravel.mail.internal.fields")?
+    let json: std.meta.Expr = quote { $as_fields($mailable)? }
+    let path = std.meta.str_lit(mut b, info.path)
+    std.meta.emit(b, [
+        std.meta.ImplFn { name: "mailable_name", overflow: .Default, body: path },
+        std.meta.ImplFn { name: "build", overflow: .Default, body },
+        std.meta.ImplFn { name: "fields", overflow: .Default, body: json },
+    ])
+}

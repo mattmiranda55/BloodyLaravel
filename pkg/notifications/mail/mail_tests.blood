@@ -1,0 +1,165 @@
+namespace laravel.mail
+
+@derive(std.Json, Eq)
+priv struct User { name: str, email: str }
+
+impl Recipients for User {
+    fn addresses(user: User) -> Vec<Address> { [Address.new(user.email).with_name(user.name)] }
+}
+
+@derive(Copy, std.Json, laravel.mail.Mailable)
+@laravel.mail.Mailable(subject: "Order #{order_id} has shipped")
+priv struct OrderShipped { order_id: i64 }
+
+@derive(std.Json, laravel.mail.Mailable)
+priv struct OrderConfirmed {
+    @laravel.mail.Mailable(to: true)
+    customer: User
+    total: f64
+    @laravel.mail.Mailable(attach: true)
+    receipt: Attachment
+}
+
+@derive(std.Json, laravel.mail.Mailable)
+@laravel.mail.Mailable(view: "mail.topic", text: "mail.topic-text", subject: "{{{topic}}} is {hot} {topic")
+priv struct Announcement {
+    topic: str
+    hot: bool = true
+    @laravel.mail.Mailable(bcc: true)
+    audit: Vec<str> = ["audit@acme.test"]
+}
+
+@derive(std.Json, laravel.mail.Mailable)
+@laravel.mail.Mailable(text: "mail.topic-text")
+priv struct Deployed { topic: str }
+
+@derive(Copy, std.Json, laravel.mail.Mailable)
+priv struct Ping { id: i64 = 0 }
+
+test "a fake records rendered email with everyone it goes to" {
+    provide {
+        Around, laravel.head.Document.Scoped(no_head(), no_page()), laravel.view.vite.Assets.Files(no_vite()),
+        laravel.context.Context.Scoped(no_values()), laravel.view.Views.Files(test_views()), laravel.view.Renderer.Scoped,
+        laravel.queue.Queue.Memory, laravel.crypt.Crypt.Live(encrypter()?), Mailer.Fake(settings())
+    } {
+        write_views()?
+        assert_nothing_sent()
+        let taylor = User { name: "Taylor Otwell", email: "taylor@laravel.com" }
+        let copies: Vec<str> = ["ops@acme.test", "support@acme.test"]
+        assert to(taylor).cc(copies).bcc("audit@acme.test").send(OrderShipped { order_id: 42 })? == SentMessage {}
+        to("ops@acme.test").send(OrderShipped { order_id: 7 })?
+        assert_sent_times<OrderShipped>(2)
+        assert_sent_to<OrderShipped>("taylor@laravel.com")
+        assert_not_sent<Ping>()
+        assert_sent_where<OrderShipped> { sent =>
+            sent.email.has_to("TAYLOR@laravel.com") && sent.email.has_cc("support@acme.test") && sent.email.has_bcc("audit@acme.test")
+                && !sent.email.has_to("ops@acme.test") && sent.email.subject == "Order #42 has shipped"
+                && sent.email.html == .Some("<p>Order #42 is on its way.</p>") && sent.email.text == .Some("Order #42 is on its way.")
+        }
+        let first = sent<OrderShipped>()[0]
+        assert first.mailable<OrderShipped>()?.order_id == 42
+        assert "${first.email.sender}" == "Acme <orders@acme.test>" && "${first.email.to[0]}" == "Taylor Otwell <taylor@laravel.com>"
+        assert first.email.id.len() == 36 && first.mailer == "log"
+
+        to("ops@acme.test").on_queue("mail").delay(laravel.time.minutes(10)).tries(5).queue(OrderShipped { order_id: 8 })?
+        assert_queued_to<OrderShipped>("ops@acme.test")
+        assert_queued_where<OrderShipped> { q =>
+            q.queued is .Some(at) && at.queue == "mail" && at.connection == "memory" && at.delay == laravel.time.ExactDuration.from_seconds(600)
+                && at.tries == 5 && at.backoff.len() == 2
+        }
+        assert_sent_times<OrderShipped>(2)
+    }
+}
+
+test "derived mailables take their subject, views, recipients and attachments from the struct" {
+    provide {
+        Around, laravel.head.Document.Scoped(no_head(), no_page()), laravel.view.vite.Assets.Files(no_vite()),
+        laravel.context.Context.Scoped(no_values()), laravel.view.Views.Files(test_views()), laravel.view.Renderer.Scoped,
+        Mailer.Fake(settings())
+    } {
+        write_views()?
+        let confirmed = OrderConfirmed {
+            customer: User { name: "Taylor <Otwell>", email: "taylor@laravel.com" }, total: 9.5
+            receipt: Attachment.from_bytes(std.bytes.of_str("paid"), "receipt.pdf")
+        }
+        send(confirmed)?
+        let email = sent<OrderConfirmed>()[0].email
+        assert email.subject == "Order Confirmed"
+        assert "${email.to[0]}" == "\"Taylor <Otwell>\" <taylor@laravel.com>"
+        assert email.html == .Some("<p>Hi Taylor &lt;Otwell&gt;, that's 9.5.</p>")
+        assert email.attachments.len() == 1 && email.attachments[0].content_type == "application/pdf"
+        assert std.text.from_utf8_lossy(email.attachments[0].contents()) == "paid"
+        assert sent<OrderConfirmed>()[0].mailable<OrderConfirmed>()?.customer.email == "taylor@laravel.com"
+
+        let topic = "Q&A: <script> isn't \"code\" {hot}"
+        let news = render(Announcement { topic: topic.clone() })?
+        assert news.subject == "{$topic} is true {topic"
+        assert news.html == .Some("<p>Q&amp;A: &lt;script&gt; isn&#039;t &quot;code&quot; {hot}</p>")
+        assert news.text == .Some("Acme & Co: $topic") && news.has_bcc("audit@acme.test")
+        let deployed = render(Deployed { topic: "v2" })?
+        assert deployed.subject == "Deployed" && deployed.html is .None && deployed.text == .Some("Acme & Co: v2")
+        assert (try render(Ping {})) is .Err(e) && e.message.contains("mail/ping.html")
+    }
+}
+
+test "views render in the framework's layout, and again for the text body" {
+    provide {
+        Around, laravel.head.Document.Scoped(no_head(), no_page()), laravel.view.vite.Assets.Files(no_vite()),
+        laravel.context.Context.Scoped(no_values()), laravel.view.Views.Files(test_views()), laravel.view.Renderer.Scoped,
+        Mailer.Fake(settings())
+    } {
+        write_views()?
+        let data = laravel.view.Data.new().with("name", "Q&A <b>Ann</b>").with("url", "https://acme.test/track?a=1&b=2")
+        let view = laravel.view.View.new("shop::delivered", data)
+        let email = render(Message.new().view(view))?
+        assert email.text == .Some("Acme: https://acme.test\n\nYour order shipped\n==================\n\nHi Q&A <b>Ann</b>, order #42 is on its way.\n\n    Arriving Friday\n\nTrack your order: https://acme.test/track?a=1&b=2\n\nItem | Price\nMug | $$12\n\nTrouble? Paste https://acme.test/track?a=1&b=2 into your browser.\n\n© Acme. All rights reserved.")
+        let html = email.html ?? ""
+        assert html.starts_with("<!DOCTYPE html>") && html.contains(r#"<img src="https://acme.test/logo.png" alt="Acme""#)
+        assert html.contains(r#"<a href="https://acme.test/track?a=1&amp;b=2" class="button button-primary""#)
+        assert html.contains(">Arriving Friday</td>") && html.contains("Hi Q&amp;A &lt;b&gt;Ann&lt;/b&gt;")
+        assert render(Message.new().text("Mine").view(view))?.text == .Some("Mine")
+        assert render(Message.new().view(view).text("Mine"))?.text == .Some("Mine")
+    }
+}
+
+test "messages that would add headers or can't be sent fail before a mailer runs" {
+    provide {
+        Around, laravel.head.Document.Scoped(no_head(), no_page()), laravel.view.vite.Assets.Files(no_vite()),
+        laravel.context.Context.Scoped(no_values()), laravel.view.Views.Files(test_views()), laravel.view.Renderer.Scoped,
+        Mailer.Fake(settings())
+    } {
+        write_views()?
+        let long: Vec<u8> = Vec.filled(1024, 7)
+        let twice = Message.new().embed("logo", Attachment.from_bytes(long, "a.png")).embed("logo", Attachment.from_bytes(long, "b.png"))
+        let huge = Attachment.from_bytes(long, "a.zip")
+        huge.size = ATTACHMENT_LIMIT + 1
+        let cases: Vec<(Message, str)> = [
+            (Message.new().subject("Hi\r\nBcc: victim@example.com"), "the subject `Hi\\r\\nBcc: victim@example.com` can't contain line breaks"),
+            (Message.new().header("From", "attacker@example.com"), "the `From` header comes from the message's own fields"),
+            (Message.new().header("X-Note", "a\nb"), "the `X-Note` header `a\\nb` can't contain line breaks"),
+            (Message.new().header("X-Note\r\nBcc", "a"), "the header name `X-Note\\r\\nBcc` must be printable ASCII"),
+            (Message.new().header("X Note", "a"), "the header name `X Note` must be printable ASCII"),
+            (Message.new().tag("category", "order shipped"), "the `category` tag's value `order shipped` must be 1 to 256 ASCII letters"),
+            (Message.new().cc("a@example.com\r\nBcc: b@example.com"), "the recipient address `a@example.com\\r\\nBcc: b@example.com` isn't a valid"),
+            (Message.new().to("not an address"), "the recipient address `not an address` isn't a valid email address"),
+            (Message.new().bcc(Address.new("a@example.com").with_name("A\r\nX: y")), "the recipient display name `A\\r\\nX: y` can't contain"),
+            (Message.new().reply_to("nope"), "the reply-to address `nope` isn't"),
+            (Message.new().sender(Address.new("a@b.test").with_name("A\nB")), "the sender display name `A\\nB` can't contain"),
+            (Message.new().attach(Attachment.from_bytes(long, "a\r\nb.pdf")), "an attachment's file name `a\\r\\nb.pdf` can't contain line breaks"),
+            (Message.new().attach(Attachment.from_bytes(long, "a.pdf").with_content_type("text/plain\r\nX: y")), "an attachment's content type `text/plain\\r\\nX: y`"),
+            (twice, "the content ID `logo` is used by more than one inline image"),
+            (Message.new().attach(huge), "the attachment `a.zip` would take the email's attachments over 25 MiB"),
+        ]
+        for (message, expected) in cases {
+            let result = try to("taylor@laravel.com").send(message)
+            assert result is .Err(e) && e.message.contains(expected)
+        }
+        assert (try send(Message.new().text("Hi"))) is .Err(e) && e.message == "the email has no recipients"
+        assert (try mailer("missing").to("a@b.test").send(Message.new())) is .Err(e) && e.message == "mailer `missing` isn't defined"
+        assert_nothing_sent()
+        // An international domain is sent in its ASCII form, and found in either.
+        to("info@bücher.example").send(Message.new().text("Hi"))?
+        assert_sent_to<Message>("info@xn--bcher-kva.example")
+        assert_sent_to<Message>("info@BÜCHER.example")
+    }
+}

@@ -1,0 +1,268 @@
+/// The plain text body that's made from an email's HTML.
+namespace laravel.mail
+
+priv enum Node {
+    Element(Element)
+    Text(str)
+}
+
+priv struct Element {
+    name: str = ""
+    attributes: Vec<(str, str)> = []
+    children: Vec<Node> = []
+}
+
+priv fn Element.attribute(e: Element, name: str) -> str {
+    for (key, value) in e.attributes { if key == name { return value.clone() } }
+    ""
+}
+
+/// Elements deeper than this are read as if they were beside each other.
+priv const DEEPEST: u64 = 100
+
+priv const VOID: Vec<str> = [
+    "area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "param", "source", "track", "wbr",
+]
+priv const SKIPPED: Vec<str> = ["head", "script", "style", "template", "title", "noscript"]
+/// Tags that close an open tag of the same name, as a second `<li>` closes the first.
+priv const CLOSES_ITSELF: Vec<str> = ["p", "li", "tr", "td", "th", "option"]
+priv const BLOCKS: Vec<str> = [
+    "address", "article", "aside", "body", "center", "dd", "div", "dl", "dt", "figcaption", "figure", "footer", "form",
+    "header", "html", "main", "nav", "p", "section", "table", "tbody", "td", "tfoot", "th", "thead", "tr",
+]
+
+/// Paragraphs with blank lines between them, links as `text: url`, headings underlined, quotes
+/// indented, lists with markers, and data tables as rows of cells. A table with
+/// `role="presentation"` is layout.
+priv fn text_from_html(html: str) -> str { std.text.join(blocks_of(parse_html(html)), "\n\n") }
+
+priv fn parse_html(html: str) -> Vec<Node> {
+    let stack: Vec<Element> = [Element {}]
+    let at: u64 = 0
+    while at < html.len() {
+        let start = html.find_from("<", at) ?? html.len()
+        if start > at { add_child(mut stack, .Text(laravel.html.decode(html[at..start]))) }
+        at = start
+        if at == html.len() { break }
+        let next = if at + 1 < html.len() { html.byte(at + 1) } else { 0 }
+        if std.text.matches_at(html, at, "<!--") {
+            at = after(html, at + 4, "-->")
+        } else if next == '!' || next == '?' {
+            at = after(html, at, ">")
+        } else if next == '/' {
+            let end = html.find_from(">", at) ?? html.len()
+            close_tag(mut stack, std.text.ascii_lower_str(html[at + 2..end].trim()))
+            at = std.num.min(end + 1, html.len())
+        } else if next >= 'a' && next <= 'z' || next >= 'A' && next <= 'Z' {
+            at += 1
+            open_tag(mut stack, html, mut at)
+        } else {
+            add_child(mut stack, .Text("<"))
+            at += 1
+        }
+    }
+    while stack.len() > 1 { close_last(mut stack) }
+    stack[0].children.clone()
+}
+
+/// Where the text after the next `end` starts.
+priv fn after(html: str, at: u64, end: str) -> u64 {
+    let found = html.find_from(end, at) ?? return html.len()
+    found + end.len()
+}
+
+priv fn open_tag(mut stack: Vec<Element>, html: str, mut at: u64) {
+    let tag = laravel.html.start_tag(html, mut at)
+    if SKIPPED.contains(tag.name) {
+        if !tag.self_closed { at = after_contents(html, at, tag.name) }
+        return
+    }
+    if stack.len() > 1 && CLOSES_ITSELF.contains(tag.name) && stack[stack.len() - 1].name == tag.name { close_last(mut stack) }
+    let element = Element { name: tag.name.clone(), attributes: tag.attributes.clone() }
+    if tag.self_closed || VOID.contains(tag.name) || stack.len() > DEEPEST { add_child(mut stack, .Element(element)) } else { stack.push(element) }
+}
+
+/// Skips the contents of an element that never shows, such as `<style>`, and its end tag.
+priv fn after_contents(html: str, from: u64, name: str) -> u64 {
+    let at = from
+    loop {
+        at = html.find_from("</", at) ?? return html.len()
+        let end = at + 2 + name.len()
+        if end <= html.len() && html.is_char_boundary(end) && std.text.eq_ignore_ascii_case(html[at + 2..end], name) { return after(html, at, ">") }
+        at += 2
+    }
+}
+
+priv fn close_tag(mut stack: Vec<Element>, name: str) {
+    let open = stack.len() - 1
+    while open > 0 && stack[open].name != name { open -= 1 }
+    if open == 0 { return }
+    while stack.len() > open { close_last(mut stack) }
+}
+
+priv fn close_last(mut stack: Vec<Element>) {
+    let element = stack.pop() ?? return
+    add_child(mut stack, .Element(element))
+}
+
+priv fn add_child(mut stack: Vec<Element>, node: Node) { stack[stack.len() - 1].children.push(node.clone()) }
+
+/// The blocks that are finished, and the text of the one that's being written.
+priv struct TextWriter {
+    blocks: Vec<str> = []
+    line: str = ""
+}
+
+/// The blocks that nodes write by themselves, as in a quote or a list's item.
+priv fn blocks_of(nodes: Vec<Node>) -> Vec<str> {
+    let w = TextWriter {}
+    write_nodes(mut w, nodes)
+    w.flush()
+    w.blocks
+}
+
+priv fn write_nodes(mut w: TextWriter, nodes: Vec<Node>) {
+    for node in nodes {
+        match node {
+            .Text(text) => w.text(text)
+            .Element(element) => write_element(mut w, element)
+        }
+    }
+}
+
+/// Adds text in a line, with its spaces collapsed as HTML does.
+priv fn TextWriter.text(mut w: TextWriter, text: str) {
+    for c in text.chars() {
+        if !std.text.is_whitespace(std.text.Char(c)) { std.text.push_scalar(mut w.line, c) }
+        else if !w.line.is_empty() && !w.line.ends_with(" ") && !w.line.ends_with("\n") { w.line.push(" ") }
+    }
+}
+
+priv fn write_element(mut w: TextWriter, e: Element) {
+    match e.name {
+        "br" => w.line.push("\n")
+        "hr" => w.block("---")
+        "img" => w.text(e.attribute("alt"))
+        "a" => w.text(link_text(e))
+        "h1" | "h2" => {
+            let title = inline_text(e.children)
+            let count: u64 = 0
+            for c in title.chars() { count += 1 }
+            w.block("$title\n${(if e.name == "h1" { "=" } else { "-" }).repeat(count)}")
+        }
+        "h3" | "h4" | "h5" | "h6" => w.block(inline_text(e.children))
+        "blockquote" => for quoted in blocks_of(e.children) { w.block(indented(quoted, "    ", "    ")) }
+        "ul" | "ol" => w.block(list_text(e))
+        "li" => w.block("- ${std.text.join(blocks_of(e.children), "\n")}")
+        "pre" => {
+            w.flush()
+            let text = trim_newlines(raw_text(e.children))
+            if !text.is_empty() { w.blocks.push(text) }
+        }
+        _ => {
+            if e.name == "table" && e.attribute("role") != "presentation" { return w.block(table_text(e)) }
+            let block = BLOCKS.contains(e.name)
+            if block { w.flush() }
+            write_nodes(mut w, e.children)
+            if block { w.flush() }
+        }
+    }
+}
+
+/// Finishes the block that's being written, and adds another.
+priv fn TextWriter.block(mut w: TextWriter, text: str) {
+    w.flush()
+    if !text.trim().is_empty() { w.blocks.push(text.clone()) }
+}
+
+priv fn TextWriter.flush(mut w: TextWriter) {
+    let lines: Vec<str> = []
+    for line in w.line.split("\n") { lines.push(line.trim().clone()) }
+    let text = trim_newlines(std.text.join(lines, "\n"))
+    if !text.is_empty() { w.blocks.push(text) }
+    w.line = ""
+}
+
+priv fn trim_newlines(text: str) -> str {
+    let start: u64 = 0
+    let end = text.len()
+    while start < end && text.byte(start) == '\n' { start += 1 }
+    while end > start && text.byte(end - 1) == '\n' { end -= 1 }
+    text[start..end].clone()
+}
+
+/// A link as `text: url`, or just one of them when that says it all.
+priv fn link_text(e: Element) -> str {
+    let text = inline_text(e.children)
+    let href = e.attribute("href").trim().clone()
+    if href.is_empty() || href.starts_with("#") || href.starts_with("javascript:") { return text }
+    let target = if href.starts_with("mailto:") { href[7..].clone() } else { href }
+    if text.is_empty() || text == target { target } else { "$text: $target" }
+}
+
+/// What nodes write, in one line.
+priv fn inline_text(nodes: Vec<Node>) -> str {
+    let w = TextWriter {}
+    w.text(std.text.join(blocks_of(nodes), " "))
+    w.line.trim().clone()
+}
+
+priv fn raw_text(nodes: Vec<Node>) -> str {
+    let out = ""
+    for node in nodes {
+        match node {
+            .Text(text) => out.push(text)
+            .Element(e) => out.push(if e.name == "br" { "\n" } else { raw_text(e.children) })
+        }
+    }
+    out
+}
+
+priv fn list_text(list: Element) -> str {
+    let items: Vec<str> = []
+    let number: u64 = 0
+    for node in list.children {
+        let .Element(item) = node else { continue }
+        if item.name != "li" { continue }
+        number += 1
+        let marker = if list.name == "ol" { "$number. " } else { "- " }
+        let text = std.text.join(blocks_of(item.children), "\n")
+        if !text.trim().is_empty() { items.push(indented(text, marker, " ".repeat(marker.len()))) }
+    }
+    std.text.join(items, "\n")
+}
+
+/// A line for each row, with `|` between its cells.
+priv fn table_text(table: Element) -> str {
+    let rows: Vec<str> = []
+    add_rows(mut rows, table.children)
+    std.text.join(rows, "\n")
+}
+
+priv fn add_rows(mut rows: Vec<str>, nodes: Vec<Node>) {
+    for node in nodes {
+        let .Element(e) = node else { continue }
+        match e.name {
+            "tr" => {
+                let cells: Vec<str> = []
+                for child in e.children {
+                    if child is .Element(cell) && (cell.name == "td" || cell.name == "th") { cells.push(inline_text(cell.children)) }
+                }
+                let row = std.text.join(cells, " | ")
+                if !row.trim().is_empty() { rows.push(row) }
+            }
+            "thead" | "tbody" | "tfoot" => add_rows(mut rows, e.children)
+            _ => {}
+        }
+    }
+}
+
+/// Puts `first` before the first line, and `rest` before the others.
+priv fn indented(text: str, first: str, rest: str) -> str {
+    let lines: Vec<str> = []
+    for line in text.split("\n") {
+        let prefix = if lines.is_empty() { first } else { rest }
+        lines.push(if line.is_empty() { prefix.trim_end().clone() } else { "$prefix$line" })
+    }
+    std.text.join(lines, "\n")
+}

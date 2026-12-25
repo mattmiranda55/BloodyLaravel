@@ -1,0 +1,113 @@
+/// Sending notifications.
+namespace laravel.notification
+
+/// Where a notification's email is queued, and how long it waits.
+@derive(Eq, Show)
+pub struct QueueOptions {
+    /// The connection, instead of `MAIL_QUEUE_CONNECTION`.
+    pub connection: Option<str> = .None
+    /// The queue, instead of `MAIL_QUEUE`.
+    pub queue: Option<str> = .None
+    pub delay: laravel.time.Span = laravel.time.Span {}
+}
+
+/// One receiver's messages, with every template rendered.
+priv struct Prepared {
+    sent: SentNotification
+    email: Option<laravel.mail.PreparedMail> = .None
+}
+
+/// Builds a receiver's messages, or `.None` when no channel reaches them.
+priv fn prepare<N: Notifiable, T: Notification<N> + std.Json>(to: N, notification: T, options: Option<QueueOptions>) -> Option<Prepared>
+    needs { laravel.mail.Mailer, laravel.view.Renderer, std.sys.Random, std.sys.Clock } fails { laravel.Error }
+{
+    let name = notification.notification_name().clone()
+    let address = to.mail_address()
+    let key = to.database_key()
+    let email: Option<laravel.mail.PreparedMail> = .None
+    if address is .Some(at) {
+        if notification.mail(to)? is .Some(message) {
+            let pending = laravel.mail.to(at).display_name(name)
+            if options is .Some(o) {
+                pending = pending.delay(o.delay)
+                if o.connection is .Some(connection) { pending = pending.on_connection(connection) }
+                if o.queue is .Some(queue) { pending = pending.on_queue(queue) }
+            }
+            email = .Some(pending.prepare(message.subject_or(laravel.str.headline(name)))?)
+        }
+    }
+    let database: Option<std.json.Value> = if key is .Some(_) { notification.database(to)? } else { .None }
+    if email is .None && database is .None { return .None }
+    let sent = SentNotification {
+        name, fields: laravel.queue.encode_data(notification)?, address, key, database, queued: options is .Some(_)
+        mail: match email { .Some(ready) => .Some(ready.email()), .None => .None }
+    }
+    .Some(Prepared { sent, email })
+}
+
+/// Stores what the notification has for the database.
+priv fn Prepared.store(p: Prepared) needs { Notifications } fails { laravel.Error } {
+    let .Some(data) = p.sent.database else { return }
+    if p.sent.key is .Some(key) { Notifications.store(p.sent.name, key, data)? }
+}
+
+/// Sends a notification now, and waits for the mail provider. Every message is built and rendered
+/// before the first one goes out.
+pub fn send<N: Notifiable, T: Notification<N> + std.Json>(to: N, notification: T)
+    needs { Notifications, laravel.mail.Mailer, laravel.view.Renderer, std.sys.Random, std.sys.Clock }
+    fails { laravel.Error }
+{
+    let .Some(ready) = prepare(to, notification, .None)? else { return }
+    ready.send()?
+}
+
+/// [[send]] to each of these receivers.
+pub fn send_to_all<N: Notifiable, T: Notification<N> + std.Json>(all: Vec<N>, notification: T)
+    needs { Notifications, laravel.mail.Mailer, laravel.view.Renderer, std.sys.Random, std.sys.Clock }
+    fails { laravel.Error }
+{
+    let ready: Vec<Prepared> = []
+    for to in all { if prepare(to, notification, .None)? is .Some(one) { ready.push(one.clone()) } }
+    for one in ready { one.send()? }
+}
+
+priv fn Prepared.send(p: Prepared) needs { Notifications, laravel.mail.Mailer } fails { laravel.Error } {
+    if Notifications.keep(p.sent) { return }
+    if p.email is .Some(email) { let _ = email.send()? }
+    p.store()?
+}
+
+/// Has a queue worker send the notification's email, with its own retries for each receiver. What
+/// it has for the database is stored at once.
+pub fn queue<N: Notifiable, T: Notification<N> + std.Json>(to: N, notification: T, options: QueueOptions = QueueOptions {})
+    needs {
+        Notifications, laravel.mail.Mailer, laravel.view.Renderer, laravel.queue.Queue, laravel.crypt.Crypt, laravel.context.Context,
+        std.sys.Random, std.sys.Clock
+    }
+    fails { laravel.Error }
+{
+    let .Some(ready) = prepare(to, notification, .Some(options.clone()))? else { return }
+    ready.queue()?
+}
+
+/// [[queue]] for each of these receivers.
+pub fn queue_to_all<N: Notifiable, T: Notification<N> + std.Json>(all: Vec<N>, notification: T, options: QueueOptions = QueueOptions {})
+    needs {
+        Notifications, laravel.mail.Mailer, laravel.view.Renderer, laravel.queue.Queue, laravel.crypt.Crypt, laravel.context.Context,
+        std.sys.Random, std.sys.Clock
+    }
+    fails { laravel.Error }
+{
+    let ready: Vec<Prepared> = []
+    for to in all { if prepare(to, notification, .Some(options.clone()))? is .Some(one) { ready.push(one.clone()) } }
+    for one in ready { one.queue()? }
+}
+
+priv fn Prepared.queue(p: Prepared)
+    needs { Notifications, laravel.mail.Mailer, laravel.queue.Queue, laravel.crypt.Crypt, laravel.context.Context, std.sys.Random, std.sys.Clock }
+    fails { laravel.Error }
+{
+    if Notifications.keep(p.sent) { return }
+    if p.email is .Some(email) { email.queue()? }
+    p.store()?
+}

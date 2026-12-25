@@ -1,0 +1,75 @@
+/// Notifications, which reach a user by email and in the application's database.
+namespace laravel.notification
+
+priv struct Action { text: str, url: str }
+
+/// An email written in lines, in the framework's design:
+///
+/// ```
+/// laravel.notification.MailMessage.new()
+///     .greeting("Hello ${user.name}!")
+///     .line("Your invoice has been paid.")
+///     .action("View Invoice", url)
+///     .line("Thank you for using our application!")
+///     .build()
+/// ```
+pub struct MailMessage {
+    priv subject: str = ""
+    priv greeting: str = ""
+    priv salutation: str = ""
+    priv is_error: bool = false
+    priv intro: Vec<str> = []
+    priv action: Option<Action> = .None
+    priv outro: Vec<str> = []
+}
+
+/// A message that greets with "Hello!" and ends with "Regards" and the application's name.
+pub fn MailMessage.new() -> MailMessage { MailMessage {} }
+
+/// The subject, instead of the notification's name in words.
+pub fn MailMessage.subject(move m: MailMessage, subject: str) -> MailMessage {
+    m.subject = subject.clone()
+    m
+}
+
+pub fn MailMessage.greeting(move m: MailMessage, greeting: str) -> MailMessage {
+    m.greeting = greeting.clone()
+    m
+}
+
+/// How it ends, instead of "Regards" and the application's name.
+pub fn MailMessage.salutation(move m: MailMessage, salutation: str) -> MailMessage {
+    m.salutation = salutation.clone()
+    m
+}
+
+/// Adds a paragraph: above the button before [[MailMessage.action]], and below it after.
+pub fn MailMessage.line(move m: MailMessage, line: str) -> MailMessage {
+    if m.action is .None { m.intro.push(line.clone()) } else { m.outro.push(line.clone()) }
+    m
+}
+
+/// Adds a button. A message has one.
+pub fn MailMessage.action(move m: MailMessage, text: str, url: str) -> MailMessage {
+    m.action = .Some(Action { text: text.clone(), url: url.clone() })
+    m
+}
+
+/// Says that something went wrong, with the greeting "Whoops!".
+pub fn MailMessage.error(move m: MailMessage) -> MailMessage {
+    m.is_error = true
+    m
+}
+
+/// The message to send, whose HTML and text are the view `laravel::mail.notification`. Add
+/// attachments, headers or copies to it.
+pub fn MailMessage.build(m: MailMessage) -> laravel.mail.Message {
+    let view = laravel.view.View.page("laravel::mail.notification")
+        .with("greeting", m.greeting)
+        .with("salutation", m.salutation)
+        .with("is_error", m.is_error)
+        .with("intro_lines", m.intro)
+        .with("outro_lines", m.outro)
+    if m.action is .Some(action) { view = view.with("action_text", action.text).with("action_url", action.url) }
+    laravel.mail.Message.new().subject(m.subject).view(view)
+}

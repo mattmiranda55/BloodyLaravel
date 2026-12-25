@@ -1,0 +1,110 @@
+namespace laravel.notification
+
+@derive(std.Json)
+priv struct User { id: i64, name: str, email: str = "", wants_mail: bool = true }
+
+impl Notifiable for User {
+    fn mail_address(to: User) -> Option<laravel.mail.Address> {
+        if to.email.is_empty() { .None } else { .Some(laravel.mail.Address.new(to.email).with_name(to.name)) }
+    }
+    fn database_key(to: User) -> Option<Key> { .Some(Key { kind: "user", id: to.id }) }
+}
+
+@derive(Copy, std.Json, Eq)
+priv struct InvoicePaid { invoice_id: i64 }
+
+impl Notification<User> for InvoicePaid {
+    fn notification_name(_n: InvoicePaid) -> str { "invoice-paid" }
+    fn mail(notification: InvoicePaid, to: User) -> Option<laravel.mail.Message> fails { laravel.Error } {
+        if !to.wants_mail { return .None }
+        if notification.invoice_id < 0 { fail laravel.Error.msg("no such invoice") }
+        .Some(
+            MailMessage.new()
+                .greeting("Hello <${to.name}>!")
+                .line("Invoice #${notification.invoice_id} is paid.")
+                .action("View Invoice", "https://acme.test/invoices/${notification.invoice_id}?a=1&b=2")
+                .line("Thank you for using our application!")
+                .build(),
+        )
+    }
+    fn database(notification: InvoicePaid, to: User) -> Option<std.json.Value> fails { laravel.Error } { .Some(laravel.queue.encode_data(notification)?) }
+}
+
+@derive(std.Json)
+priv struct ServerDown { host: str }
+
+impl Notification<User> for ServerDown {
+    fn notification_name(_n: ServerDown) -> str { "server-down" }
+    fn mail(notification: ServerDown, to: User) -> Option<laravel.mail.Message> fails { laravel.Error } {
+        .Some(MailMessage.new().error().subject("${notification.host} is down").line("Look at it.").salutation("The robots").build())
+    }
+}
+
+priv fn taylor() -> User { User { id: 1, name: "Taylor", email: "taylor@laravel.com" } }
+
+test "a notification goes out by email and into the database" {
+    provide {
+        laravel.mail.Around, laravel.head.Document.Scoped(laravel.mail.no_head(), laravel.mail.no_page()), laravel.view.vite.Assets.Files(laravel.mail.no_vite()),
+        laravel.context.Context.Scoped(laravel.mail.no_values()), laravel.view.Views.Files(laravel.mail.test_views()), laravel.view.Renderer.Scoped,
+        laravel.mail.Mailer.Fake(laravel.mail.settings()), sql.sqlite.Memory, Notifications.Database,
+        laravel.queue.Queue.Memory, laravel.crypt.Crypt.Live(laravel.mail.encrypter()?),
+    } {
+        create_table()?
+        send(taylor(), InvoicePaid { invoice_id: 7 })?
+        let email = laravel.mail.sent<laravel.mail.Message>()[0].email
+        assert email.subject == "Invoice Paid" && "${email.to[0]}" == "Taylor <taylor@laravel.com>"
+        assert email.text == .Some("Acme: https://acme.test\n\nHello <Taylor>!\n===============\n\nInvoice #7 is paid.\n\nView Invoice: https://acme.test/invoices/7?a=1&b=2\n\nThank you for using our application!\n\nRegards,\nAcme\n\n© Acme. All rights reserved.")
+        let html = email.html ?? ""
+        assert html.contains("<h1>Hello &lt;Taylor&gt;!</h1>") && html.contains("If you&#039;re having trouble clicking the &quot;View Invoice&quot; button, copy and paste the URL below")
+
+        let quiet = User { id: 2, name: "Jess", email: "jess@laravel.com", wants_mail: false }
+        queue(quiet, InvoicePaid { invoice_id: 8 }, QueueOptions { queue: .Some("low") })?
+        assert laravel.mail.queued<laravel.mail.Message>().is_empty()
+        std.time.sleep(std.time.seconds(1))
+        queue(taylor(), InvoicePaid { invoice_id: 9 }, QueueOptions { queue: .Some("low"), delay: laravel.time.minutes(5) })?
+        laravel.mail.assert_queued_where<laravel.mail.Message> { q => q.queued is .Some(at) && at.queue == "low" && at.delay == laravel.time.ExactDuration.from_seconds(300) }
+
+        let stored = all(taylor())?
+        assert stored.len() == 2 && stored[0].name == "invoice-paid" && stored[0].read_at is .None
+        assert stored[0].data.encode() == r#"{"invoice_id":9}"# && stored[1].data.encode() == r#"{"invoice_id":7}"#
+        let other = all(quiet)?[0]
+        assert !mark_as_read(taylor(), other.id)? && !mark_as_read(taylor(), "' or 1=1 --")? && unread(quiet)?.len() == 1
+        assert mark_as_read(taylor(), stored[1].id)? && !mark_as_read(taylor(), stored[1].id)?
+        assert unread(taylor())?.len() == 1 && all(taylor())?[1].read_at is .Some(_)
+        assert mark_all_as_read(taylor())? == 1 && unread(taylor())?.is_empty() && unread(quiet)?.len() == 1
+
+        // One receiver's message that can't be built stops them all.
+        let everyone: Vec<User> = [quiet.clone(), taylor()]
+        assert (try send_to_all(everyone, InvoicePaid { invoice_id: -1 })) is .Err(e) && e.message == "no such invoice"
+        assert all(quiet)?.len() == 1
+
+        send(taylor(), ServerDown { host: "web-1" })?
+        let down = laravel.mail.sent<laravel.mail.Message>()[1].email
+        assert down.subject == "web-1 is down" && (down.text ?? "").contains("Whoops!\n=======\n\nLook at it.\n\nThe robots\n\n©")
+    }
+}
+
+test "a fake records who was notified, and skips receivers that no channel reaches" {
+    provide {
+        laravel.mail.Around, laravel.head.Document.Scoped(laravel.mail.no_head(), laravel.mail.no_page()), laravel.view.vite.Assets.Files(laravel.mail.no_vite()),
+        laravel.context.Context.Scoped(laravel.mail.no_values()), laravel.view.Views.Files(laravel.mail.test_views()), laravel.view.Renderer.Scoped,
+        laravel.mail.Mailer.Fake(laravel.mail.settings()), Notifications.Fake, laravel.queue.Queue.Memory, laravel.crypt.Crypt.Live(laravel.mail.encrypter()?),
+    } {
+        assert_nothing_sent()
+        let unreachable = User { id: 3, name: "Nobody" }
+        let everyone: Vec<User> = [taylor(), unreachable.clone()]
+        send_to_all(everyone, ServerDown { host: "web-1" })?
+        assert_sent_times("server-down", 1)
+        assert_not_sent_to(unreachable, "server-down")
+        queue(unreachable, InvoicePaid { invoice_id: 7 })?
+        assert_sent_to(unreachable, "invoice-paid")
+        assert_not_sent_to(taylor(), "invoice-paid")
+        assert_sent_to_where(taylor(), "server-down") { sent => !sent.queued && sent.mail is .Some(email) && email.subject == "web-1 is down" && sent.database is .None }
+        assert sent("invoice-paid")[0].notification<InvoicePaid>()? == InvoicePaid { invoice_id: 7 }
+        assert sent("invoice-paid")[0].queued && sent("invoice-paid")[0].mail is .None
+        laravel.mail.assert_nothing_sent()
+    }
+    provide { Notifications.MailOnly } {
+        assert (try Notifications.store("invoice-paid", Key { kind: "user", id: 1 }, .Null)) is .Err(e) && e.message.contains("Notifications.Database")
+    }
+}

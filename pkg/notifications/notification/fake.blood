@@ -1,0 +1,81 @@
+/// Checking what a test notified.
+namespace laravel.notification
+
+/// The notifications that a fake recorded.
+pub service Notified {
+    fn all() -> Vec<SentNotification>
+}
+
+/// Records notifications instead of sending, queueing or storing them. Their messages are still
+/// built and rendered.
+pub layer Notifications.Fake: Notifications, Notified {
+    let state: Shared<Mutex<Vec<SentNotification>>> = Shared.new_mutex<Vec<SentNotification>>([])
+
+    fn all() -> Vec<SentNotification> { Shared.with_mutex(state) { mut notified => notified.clone() } }
+    fn store(name: str, key: Key, data: std.json.Value) {}
+    fn keep(sent: SentNotification) -> bool {
+        Shared.with_mutex(state) { mut notified => notified.push(sent.clone()) }
+        true
+    }
+}
+
+/// The notification itself.
+pub fn SentNotification.notification<T: std.Json>(s: SentNotification) -> T fails { laravel.Error } {
+    laravel.queue.decode_data<T>(s.fields, "the notification `${s.name}`")?
+}
+
+/// Whether it went to this receiver.
+pub fn SentNotification.is_to<N: Notifiable>(s: SentNotification, to: N) -> bool { s.address == to.mail_address() && s.key == to.database_key() }
+
+/// The notifications named `name`, one for each receiver, in order.
+pub fn sent(name: str) -> Vec<SentNotification> needs { Notified } {
+    let found: Vec<SentNotification> = []
+    for one in Notified.all() { if one.name == name { found.push(one.clone()) } }
+    found
+}
+
+priv fn recorded() -> Vec<str> needs { Notified } {
+    let lines: Vec<str> = []
+    for one in Notified.all() {
+        let to: Vec<str> = []
+        if one.address is .Some(address) { to.push("$address") }
+        if one.key is .Some(key) { to.push("${key.kind} ${key.id}") }
+        lines.push("${one.name} to ${std.text.join(to, ", ")}")
+    }
+    lines
+}
+
+/// Checks that a notification was sent or queued.
+pub fn assert_sent(name: str) needs { Notified, std.test.Asserts } {
+    std.test.assert_msg(!sent(name).is_empty(), "`$name` wasn't sent; recorded notifications: ${recorded()}")
+}
+
+/// Checks that a notification was sent or queued to this receiver.
+pub fn assert_sent_to<N: Notifiable>(to: N, name: str) needs { Notified, std.test.Asserts } { assert_sent_to_where(to, name) { _ => true } }
+
+/// Checks that a notification to this receiver matches:
+/// `assert_sent_to_where(user, "invoice-paid") { sent => sent.queued && sent.mail is .Some(_) }`.
+pub fn assert_sent_to_where<N: Notifiable>(to: N, name: str, matches: |SentNotification| -> bool) needs { Notified, std.test.Asserts } {
+    let found = false
+    for one in sent(name) { if one.is_to(to) && matches(one) { found = true } }
+    std.test.assert_msg(found, "no matching `$name` was sent to the receiver; recorded notifications: ${recorded()}")
+}
+
+/// Checks that a notification wasn't sent or queued to this receiver.
+pub fn assert_not_sent_to<N: Notifiable>(to: N, name: str) needs { Notified, std.test.Asserts } {
+    let found = false
+    for one in sent(name) { if one.is_to(to) { found = true } }
+    std.test.assert_msg(!found, "`$name` was sent to the receiver; recorded notifications: ${recorded()}")
+}
+
+/// Checks how many receivers a notification went to.
+pub fn assert_sent_times(name: str, expected: u64) needs { Notified, std.test.Asserts } {
+    let actual = sent(name).len()
+    std.test.assert_msg(actual == expected, "expected `$name` to reach $expected receiver(s), not $actual; recorded notifications: ${recorded()}")
+}
+
+/// Checks that nothing was sent or queued.
+pub fn assert_nothing_sent() needs { Notified, std.test.Asserts } {
+    let lines = recorded()
+    std.test.assert_msg(lines.is_empty(), "unexpected notifications were recorded: $lines")
+}

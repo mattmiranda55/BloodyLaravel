@@ -1,0 +1,77 @@
+/// Rendered email, which mailers send.
+namespace laravel.mail
+
+/// An email that's rendered and checked.
+@derive(Eq, std.Json)
+pub struct Email {
+    /// A UUID, which stays the same when a queue worker tries again.
+    pub id: str
+    pub sender: Address
+    pub reply_to: Vec<Address>
+    pub to: Vec<Address>
+    pub cc: Vec<Address>
+    pub bcc: Vec<Address>
+    pub subject: str
+    pub html: Option<str>
+    pub text: Option<str>
+    pub attachments: Vec<Attachment>
+    pub headers: Vec<Header>
+    pub tags: Vec<Tag>
+}
+
+/// Whether the email goes to this address. Copies don't count.
+pub fn Email.has_to(e: Email, email: str) -> bool { has_address(e.to, email) }
+
+/// Whether a copy goes to this address.
+pub fn Email.has_cc(e: Email, email: str) -> bool { has_address(e.cc, email) }
+
+/// Whether a blind copy goes to this address.
+pub fn Email.has_bcc(e: Email, email: str) -> bool { has_address(e.bcc, email) }
+
+priv fn has_address(addresses: Vec<Address>, email: str) -> bool {
+    let wanted = ascii(Address.new(email))
+    for a in addresses { if std.text.eq_ignore_ascii_case(a.email, wanted.email) { return true } }
+    false
+}
+
+/// Renders a message's bodies, after checking everything that goes in a header.
+priv fn render_message(m: Message, sender: laravel.config.Mail.Sender) -> Email
+    needs { laravel.view.Renderer, std.sys.Random, std.sys.Clock } fails { laravel.Error }
+{
+    let from = m.sender.clone() ?? Address { email: sender.address.clone(), name: .Some(sender.name.clone()) }
+    check_address(from, "sender")?
+    for a in m.reply_to { check_address(a, "reply-to")? }
+    for list in [m.to.clone(), m.cc.clone(), m.bcc.clone()] { for a in list { check_address(a, "recipient")? } }
+    check_line(m.subject, "the subject")?
+    for h in m.headers { check_header(h.name, h.value)? }
+    for tag in m.tags {
+        check_token(tag.name, "a tag name")?
+        check_token(tag.value, "the `${tag.name}` tag's value")?
+    }
+    check_attachments(m.attachments)?
+    Email {
+        id: "${laravel.str.uuid7()?}"
+        sender: ascii(from)
+        reply_to: all_ascii(m.reply_to)
+        to: all_ascii(m.to)
+        cc: all_ascii(m.cc)
+        bcc: all_ascii(m.bcc)
+        subject: m.subject.clone()
+        html: rendered_body(m.html, false)?
+        text: rendered_body(m.text, true)?
+        attachments: m.attachments.clone()
+        headers: m.headers.clone()
+        tags: m.tags.clone()
+    }
+}
+
+priv fn rendered_body(body: Option<Body>, text: bool) -> Option<str> needs { laravel.view.Renderer } fails { laravel.Error } {
+    let .Some(found) = body else { return .None }
+    .Some(render_body(found, text)?)
+}
+
+priv fn all_ascii(addresses: Vec<Address>) -> Vec<Address> {
+    let all: Vec<Address> = []
+    for a in addresses { all.push(ascii(a)) }
+    all
+}

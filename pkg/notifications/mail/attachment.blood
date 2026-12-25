@@ -1,0 +1,78 @@
+/// Files in an email.
+namespace laravel.mail
+
+/// How many bytes an email's attachments may have in all: 25 MiB.
+pub const ATTACHMENT_LIMIT: u64 = 26214400
+
+/// A file to send with an email.
+@derive(Eq, std.Json)
+pub struct Attachment {
+    /// What the recipient sees it named.
+    pub name: str
+    pub content_type: str
+    /// What an inline image's `cid:` URL names.
+    @std.Json(omit_empty: true)
+    pub content_id: Option<str> = .None
+    /// The contents in Base64, as every transport sends them.
+    pub base64: str
+    /// How many bytes the contents have.
+    pub size: u64
+}
+
+/// Attaches contents that are in memory, or that `laravel.storage.get` read. The name's extension
+/// gives the content type.
+pub fn Attachment.from_bytes(contents: [u8], name: str) -> Attachment {
+    Attachment {
+        name: name.clone()
+        content_type: if std.mime.from_path(name) is .Some(found) { found.clone() } else { "application/octet-stream" }
+        base64: std.enc.base64_str(contents, .Standard)
+        size: contents.len
+    }
+}
+
+/// Reads a file that's part of the application, now rather than when the email is sent.
+pub fn Attachment.from_path(path: str) -> Attachment needs { std.sys.Fs } fails { laravel.Error } {
+    let contents = std.sys.Fs.read(path) catch { e => fail laravel.Error.from_show(e).context("couldn't read the attachment `$path`") }
+    let start = if (try path.rfind("/")) is .Ok(slash) { slash + 1 } else { 0 }
+    let name = path[start..].clone()
+    Attachment.from_bytes(contents, name)
+}
+
+/// Shows another name to the recipient.
+pub fn Attachment.named(move a: Attachment, name: str) -> Attachment {
+    a.name = name.clone()
+    a
+}
+
+/// Sends another content type than the name's.
+pub fn Attachment.with_content_type(move a: Attachment, content_type: str) -> Attachment {
+    a.content_type = content_type.clone()
+    a
+}
+
+/// The contents.
+pub fn Attachment.contents(a: Attachment) -> Vec<u8> {
+    let empty: Vec<u8> = []
+    std.enc.base64_decode_vec(std.bytes.of_str(a.base64), .Standard) ?? empty
+}
+
+impl std.Show for Attachment {
+    fn show(a: Attachment, mut out: str) { out.push("Attachment { name: ${a.name}, content_type: ${a.content_type}, size: ${a.size} }") }
+}
+
+priv fn check_attachments(attachments: Vec<Attachment>) fails { laravel.Error } {
+    let ids: Vec<str> = []
+    let total: u64 = 0
+    for a in attachments {
+        check_line(a.name, "an attachment's file name")?
+        check_line(a.content_type, "an attachment's content type")?
+        total = total.saturating_add(a.size)
+        if total > ATTACHMENT_LIMIT {
+            fail laravel.abort_with(413, "the attachment `${a.name}` would take the email's attachments over 25 MiB")
+        }
+        let .Some(id) = a.content_id else { continue }
+        check_token(id, "an inline image's content ID")?
+        if ids.contains(id) { fail laravel.Error.msg("the content ID `$id` is used by more than one inline image") }
+        ids.push(id.clone())
+    }
+}

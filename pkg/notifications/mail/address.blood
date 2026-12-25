@@ -1,0 +1,85 @@
+/// Email: messages, mailables and the mailers that send them.
+namespace laravel.mail
+
+/// An email address, with the name that mail clients show.
+@derive(Eq, std.Json)
+pub struct Address {
+    pub email: str
+    @std.Json(omit_empty: true)
+    pub name: Option<str> = .None
+}
+
+/// An address without a name.
+pub fn Address.new(email: str) -> Address { Address { email: email.clone() } }
+
+/// Gives the address a name.
+pub fn Address.with_name(move a: Address, name: str) -> Address {
+    a.name = .Some(name.clone())
+    a
+}
+
+/// As a header writes it: `Taylor Otwell <taylor@laravel.com>`, with quotes around a name that needs
+/// them.
+impl std.Show for Address {
+    fn show(a: Address, mut out: str) {
+        let name = a.name ?? ""
+        if name.is_empty() {
+            out.push(a.email)
+            return
+        }
+        let plain = true
+        for c in name.chars() {
+            let letter = c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9'
+            if c < 128 && !letter && !" !#$$%&'*+-/=?^_`{|}~".contains(std.text.from_scalar(c)) { plain = false }
+        }
+        if plain { out.push("$name <${a.email}>") } else { out.push("${quoted(name)} <${a.email}>") }
+    }
+}
+
+/// A quoted string, as headers write names and parameters.
+priv fn quoted(text: str) -> str { "\"${text.replace("\\", "\\\\").replace("\"", "\\\"")}\"" }
+
+/// What an email can be addressed to: an email address, an [[Address]], or a list of either. Write
+/// an `impl` for your users:
+///
+/// ```
+/// impl laravel.mail.Recipients for User {
+///     fn addresses(user: User) -> Vec<laravel.mail.Address> { [laravel.mail.Address.new(user.email).with_name(user.name)] }
+/// }
+/// ```
+pub trait Recipients {
+    fn addresses(to: Self) -> Vec<Address>
+}
+
+impl Recipients for str {
+    fn addresses(to: str) -> Vec<Address> { [Address.new(to)] }
+}
+
+impl Recipients for Address {
+    fn addresses(to: Address) -> Vec<Address> { [to.clone()] }
+}
+
+impl Recipients for Vec<Address> {
+    fn addresses(to: Vec<Address>) -> Vec<Address> { to.clone() }
+}
+
+impl Recipients for Vec<str> {
+    fn addresses(to: Vec<str>) -> Vec<Address> {
+        let all: Vec<Address> = []
+        for email in to { all.push(Address.new(email)) }
+        all
+    }
+}
+
+/// The address with an international domain in its ASCII form.
+priv fn ascii(a: Address) -> Address {
+    let at = a.email.rfind("@") ?? return a.clone()
+    let domain = std.url.domain_to_ascii_with(a.email[at + 1..].clone(), std.url.IdnaOptions {}) ?? return a.clone()
+    Address { email: "${a.email[0..at]}@$domain", name: a.name.clone() }
+}
+
+/// Refuses an address that isn't valid, and a name that would add lines to the header.
+priv fn check_address(a: Address, role: str) fails { laravel.Error } {
+    if !laravel.validation.is_email(a.email) { fail laravel.Error.msg("the $role address `${shown(a.email)}` isn't a valid email address") }
+    if a.name is .Some(name) { check_line(name, "the $role display name")? }
+}

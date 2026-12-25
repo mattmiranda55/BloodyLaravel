@@ -1,0 +1,51 @@
+/// What may go in an email's headers.
+namespace laravel.mail
+
+/// Refuses text that would end a header's line, and so could add headers.
+priv fn check_line(text: str, what: str) fails { laravel.Error } {
+    for c in text.chars() {
+        if is_control(c) && c != '\t' { fail laravel.Error.msg("$what `${shown(text)}` can't contain line breaks or control characters") }
+    }
+}
+
+priv fn is_control(c: u32) -> bool { c < 32 || c >= 127 && c < 160 }
+
+/// Text for an error, with its control characters escaped.
+priv fn shown(text: str) -> str {
+    let out = ""
+    for c in text.chars() {
+        match c {
+            '\n' => out.push("\\n")
+            '\r' => out.push("\\r")
+            '\t' => out.push("\\t")
+            _ => if is_control(c) { out.push("\\u${c.to_u64()}") } else { std.text.push_scalar(mut out, c) }
+        }
+    }
+    out
+}
+
+/// Refuses anything but letters, digits, `_` and `-`.
+priv fn check_token(text: str, what: str) fails { laravel.Error } {
+    let valid = !text.is_empty() && text.len() <= 256
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        if !(b >= 'a' && b <= 'z' || b >= 'A' && b <= 'Z' || b >= '0' && b <= '9' || b == '_' || b == '-') { valid = false }
+    }
+    if !valid { fail laravel.Error.msg("$what `${shown(text)}` must be 1 to 256 ASCII letters, digits, `_`, or `-`") }
+}
+
+/// The headers that a message's own fields write.
+priv const RESERVED: Vec<str> = [
+    "bcc", "cc", "content-transfer-encoding", "content-type", "date", "from", "message-id", "mime-version", "reply-to",
+    "sender", "subject", "to",
+]
+
+priv fn check_header(name: str, value: str) fails { laravel.Error } {
+    let valid = !name.is_empty()
+    for i in 0..name.len() { if name.byte(i) <= 32 || name.byte(i) >= 127 || name.byte(i) == ':' { valid = false } }
+    if !valid { fail laravel.Error.msg("the header name `${shown(name)}` must be printable ASCII without spaces or colons") }
+    if RESERVED.contains(std.text.ascii_lower_str(name)) {
+        fail laravel.Error.msg("the `$name` header comes from the message's own fields, so it can't be set as a header")
+    }
+    check_line(value, "the `$name` header")?
+}

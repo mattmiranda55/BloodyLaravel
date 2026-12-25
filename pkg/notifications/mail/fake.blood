@@ -1,0 +1,102 @@
+/// Checking what a test emailed.
+namespace laravel.mail
+
+/// The email that a fake recorded.
+pub service Outbox {
+    fn all() -> Vec<Recorded>
+}
+
+/// Records email instead of sending or queueing it. It's still rendered and checked:
+/// `provide { laravel.mail.Mailer.Fake(laravel.config.Mail {}) } { .. }`.
+pub layer Mailer.Fake(config: laravel.config.Mail): Mailer, Outbox {
+    let state: Shared<Mutex<Vec<Recorded>>> = Shared.new_mutex<Vec<Recorded>>([])
+
+    fn all() -> Vec<Recorded> { Shared.with_mutex(state) { mut emails => emails.clone() } }
+    fn config() -> laravel.config.Mail { config.clone() }
+    fn send(mailer: str, email: Email) -> SentMessage { SentMessage {} }
+    fn keep(email: Recorded) -> bool {
+        Shared.with_mutex(state) { mut emails => emails.push(email.clone()) }
+        true
+    }
+}
+
+/// The mailable that made the email, for one with `@derive(laravel.mail.Mailable)`.
+pub fn Recorded.mailable<M: std.Json>(r: Recorded) -> M fails { laravel.Error } { laravel.queue.decode_data<M>(r.fields, "the mailable `${r.name}`")? }
+
+/// The email of `M` that was sent at once, in order.
+pub fn sent<M: Mailable>() -> Vec<Recorded> needs { Outbox } { matching(Mailable.mailable_name<M>(), false) }
+
+/// The email of `M` that was queued, in order.
+pub fn queued<M: Mailable>() -> Vec<Recorded> needs { Outbox } { matching(Mailable.mailable_name<M>(), true) }
+
+priv fn matching(name: str, queued: bool) -> Vec<Recorded> needs { Outbox } {
+    let found: Vec<Recorded> = []
+    for one in Outbox.all() { if one.name == name && one.queued is .Some(_) == queued { found.push(one.clone()) } }
+    found
+}
+
+/// Every email in words, for the messages of assertions.
+priv fn recorded() -> Vec<str> needs { Outbox } {
+    let lines: Vec<str> = []
+    for one in Outbox.all() {
+        let how = if one.queued is .Some(_) { "queued" } else { "sent" }
+        lines.push("${one.name} $how via `${one.mailer}` to [${address_list(one.email.to)}]: ${one.email.subject}")
+    }
+    lines
+}
+
+priv fn assert_count(name: str, queued: bool, expected: u64) needs { Outbox, std.test.Asserts } {
+    let actual = matching(name, queued).len()
+    std.test.assert_msg(actual == expected, "expected $expected `$name` ${if queued { "queued" } else { "sent" }}, but there are $actual; recorded email: ${recorded()}")
+}
+
+priv fn assert_to(name: str, queued: bool, email: str) needs { Outbox, std.test.Asserts } {
+    let found = false
+    for one in matching(name, queued) { if one.email.has_to(email) { found = true } }
+    std.test.assert_msg(found, "no `$name` was ${if queued { "queued" } else { "sent" }} to $email; recorded email: ${recorded()}")
+}
+
+/// Checks that an `M` was sent.
+pub fn assert_sent<M: Mailable>() needs { Outbox, std.test.Asserts } { assert_sent_where<M> { _ => true } }
+
+/// Checks that an `M` was sent to this address. A copy doesn't count.
+pub fn assert_sent_to<M: Mailable>(email: str) needs { Outbox, std.test.Asserts } { assert_to(Mailable.mailable_name<M>(), false, email) }
+
+/// Checks that an `M` that was sent matches: `assert_sent_where<OrderShipped> { sent => sent.email.has_cc("a@b.c") }`.
+pub fn assert_sent_where<M: Mailable>(matches: |Recorded| -> bool) needs { Outbox, std.test.Asserts } {
+    let found = false
+    for one in sent<M>() { if matches(one) { found = true } }
+    std.test.assert_msg(found, "no matching `${Mailable.mailable_name<M>()}` was sent; recorded email: ${recorded()}")
+}
+
+/// Checks how many of `M` were sent.
+pub fn assert_sent_times<M: Mailable>(expected: u64) needs { Outbox, std.test.Asserts } { assert_count(Mailable.mailable_name<M>(), false, expected) }
+
+/// Checks that an `M` was queued.
+pub fn assert_queued<M: Mailable>() needs { Outbox, std.test.Asserts } { assert_queued_where<M> { _ => true } }
+
+/// Checks that an `M` was queued for this address. A copy doesn't count.
+pub fn assert_queued_to<M: Mailable>(email: str) needs { Outbox, std.test.Asserts } { assert_to(Mailable.mailable_name<M>(), true, email) }
+
+/// Checks that an `M` that was queued matches. Its `queued` has the connection, queue, delay and
+/// retries.
+pub fn assert_queued_where<M: Mailable>(matches: |Recorded| -> bool) needs { Outbox, std.test.Asserts } {
+    let found = false
+    for one in queued<M>() { if matches(one) { found = true } }
+    std.test.assert_msg(found, "no matching `${Mailable.mailable_name<M>()}` was queued; recorded email: ${recorded()}")
+}
+
+/// Checks how many of `M` were queued.
+pub fn assert_queued_times<M: Mailable>(expected: u64) needs { Outbox, std.test.Asserts } { assert_count(Mailable.mailable_name<M>(), true, expected) }
+
+/// Checks that no `M` was sent or queued.
+pub fn assert_not_sent<M: Mailable>() needs { Outbox, std.test.Asserts } {
+    assert_sent_times<M>(0)
+    assert_queued_times<M>(0)
+}
+
+/// Checks that no email was sent or queued.
+pub fn assert_nothing_sent() needs { Outbox, std.test.Asserts } {
+    let lines = recorded()
+    std.test.assert_msg(lines.is_empty(), "unexpected email was recorded: $lines")
+}

@@ -1,0 +1,57 @@
+/// Rendering for tests, and the views that it renders.
+namespace laravel.mail
+
+/// What rendering needs besides `Document.Scoped`, `Assets.Files`, `Context.Scoped` and
+/// `Views.Files`, which take arguments.
+pub bundle Around = { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live, std.Log.Null, laravel.lang.Translator.English, laravel.view.Site.Detached, laravel.view.Engine.Plain }
+
+pub fn no_head() -> laravel.head.Config { laravel.head.Config {} }
+pub fn no_page() -> laravel.head.Page { laravel.head.Page {} }
+pub fn no_vite() -> laravel.view.vite.Options { laravel.view.vite.Options { public_dir: "/app/public" } }
+pub fn no_values() -> laravel.context.Values { laravel.context.Values {} }
+
+/// An application named Acme.
+pub fn test_views() -> laravel.view.Config {
+    let views = laravel.view.Config {
+        finder: laravel.view.Finder { directory: "/app/resources/views" }
+        app_name: "Acme"
+        app_url: "https://acme.test"
+        mail_logo: .Some("https://acme.test/logo.png")
+    }
+    let files: Map<str, str> = Map.new()
+    files.insert("delivered.html", r##"{% extends "laravel::mail.message" %}
+{% import "laravel::mail.components" as mail %}
+{% block content %}
+<h1>Your order shipped</h1>
+<p>Hi {{ name }}, order #42 is on its way.</p>
+{% call mail.panel() %}Arriving Friday{% endcall %}
+{{ mail.button("Track your order", url) }}
+{% call mail.table() %}<table><tr><th>Item</th><th>Price</th></tr><tr><td>Mug</td><td>$12</td></tr></table>{% endcall %}
+{% endblock %}
+{% block subcopy %}{% call mail.subcopy() %}Trouble? Paste {{ url }} into your browser.{% endcall %}{% endblock %}"##)
+    views.add_package("shop", .Embedded(files))
+    add_views(mut views)
+    views
+}
+
+/// Writes the application's own views.
+pub fn write_views() needs { std.sys.Fs } fails { laravel.Error } {
+    let files: Vec<(str, str)> = [
+        ("mail/order-shipped.html", "<p>Order #{{ order_id }} is on its way.</p>"),
+        ("mail/order-confirmed.html", "<p>Hi {{ customer.name }}, that's {{ total }}{% if receipt %}!{% endif %}.</p>"),
+        ("mail/topic.html", "<p>{{ topic }}</p>"),
+        ("mail/topic-text.html", "{{ app_name }} & Co: {{ topic }}"),
+    ]
+    for (path, source) in files {
+        try {
+            std.sys.Fs.make_dir_all("/app/resources/views/mail")?
+            std.sys.Fs.write("/app/resources/views/$path", std.bytes.of_str(source))?
+        } catch { e => fail laravel.Error.from_show(e) }
+    }
+}
+
+pub fn settings() -> laravel.config.Mail { laravel.config.Mail { from: laravel.config.Mail.Sender { address: "orders@acme.test", name: "Acme" } } }
+
+pub fn encrypter() -> laravel.crypt.Encrypter fails { laravel.Error } {
+    laravel.crypt.Encrypter.new("0123456789abcdef0123456789abcdef", .Aes256Cbc) catch { e => fail laravel.Error.from_show(e) }
+}

@@ -1,0 +1,86 @@
+/// What `@derive(laravel.mail.Mailable)` calls.
+namespace laravel.mail.internal
+
+/// The message of a mailable. `name` is its struct's, and spaces separate the `attached` fields.
+pub fn compose<M: std.Json>(mailable: M, name: str, bodies: (str, str, str), attached: str) -> laravel.mail.Message fails { laravel.Error } {
+    let (subject, view, text) = bodies
+    let data = fields(mailable)?
+    let shown = without(data, attached)
+    let title = if subject.is_empty() { laravel.str.headline(name) } else { filled(subject, data) }
+    let message = laravel.mail.Message.new().subject(title)
+    if text.is_empty() || !view.is_empty() {
+        let template = if view.is_empty() { "mail.${laravel.str.kebab(name)}" } else { view.clone() }
+        message = message.view(laravel.view.View.new(template, shown))
+    }
+    if text.is_empty() { message } else { message.text_view(laravel.view.View.new(text, shown)) }
+}
+
+/// A mailable as JSON.
+pub fn fields<M: std.Json>(mailable: M) -> std.json.Value fails { laravel.Error } { laravel.queue.encode_data(mailable)? }
+
+pub fn with_to<R: laravel.mail.Recipients>(move m: laravel.mail.Message, to: R) -> laravel.mail.Message { m.to(to) }
+pub fn with_cc<R: laravel.mail.Recipients>(move m: laravel.mail.Message, to: R) -> laravel.mail.Message { m.cc(to) }
+pub fn with_bcc<R: laravel.mail.Recipients>(move m: laravel.mail.Message, to: R) -> laravel.mail.Message { m.bcc(to) }
+pub fn with_reply_to<R: laravel.mail.Recipients>(move m: laravel.mail.Message, to: R) -> laravel.mail.Message { m.reply_to(to) }
+pub fn with_attachment(move m: laravel.mail.Message, attachment: laravel.mail.Attachment) -> laravel.mail.Message { m.attach(attachment) }
+
+priv fn without(data: std.json.Value, names: str) -> std.json.Value {
+    let .Object { keys, values } = data else { return .Null }
+    let hidden = names.split(" ")
+    let kept = std.json.object()
+    for i in 0..keys.len() { if !hidden.contains(keys.get(i)) { kept.push(keys.get(i), values.get(i)) } }
+    kept.finish()
+}
+
+/// The names between the braces of a subject, where `{{` is a brace.
+pub fn placeholders(subject: str) -> Vec<str> {
+    let names: Vec<str> = []
+    for (literal, name) in pieces(subject) { if !name.is_empty() { names.push(name.clone()) } }
+    names
+}
+
+/// The subject with the values of its fields, which aren't searched for more placeholders.
+pub fn filled(subject: str, data: std.json.Value) -> str {
+    let out = ""
+    for (literal, name) in pieces(subject) {
+        out.push(literal)
+        if name.is_empty() { continue }
+        let .Some(value) = data.get_view(name) else { continue }
+        match value {
+            .Str { value: text } => out.push(text)
+            .Null => {}
+            _ => out.push(value.encode())
+        }
+    }
+    out
+}
+
+/// Each literal text with the name of the placeholder after it, or `""`.
+priv fn pieces(subject: str) -> Vec<(str, str)> {
+    let all: Vec<(str, str)> = []
+    let literal = ""
+    let at: u64 = 0
+    while at < subject.len() {
+        let next = at
+        while next < subject.len() && subject.byte(next) != '{' && subject.byte(next) != '}' { next += 1 }
+        literal.push(subject[at..next])
+        if next >= subject.len() { break }
+        let brace = if subject.byte(next) == '{' { "{" } else { "}" }
+        if std.text.matches_at(subject, next + 1, brace) {
+            literal.push(brace)
+            at = next + 2
+            continue
+        }
+        let close = subject.find_from("}", next) ?? next
+        if close == next {
+            literal.push(brace)
+            at = next + 1
+            continue
+        }
+        all.push((literal, subject[next + 1..close].clone()))
+        literal = ""
+        at = close + 1
+    }
+    all.push((literal, ""))
+    all
+}

@@ -1,0 +1,137 @@
+/// Building a message.
+namespace laravel.mail
+
+/// An email's body before it's rendered.
+priv enum Body {
+    Written(str)
+    View(laravel.view.View)
+    /// The text that's made from the HTML of this view.
+    TextOf(laravel.view.View)
+}
+
+/// A header of a message's own.
+@derive(Eq, Show, std.Json)
+pub struct Header { pub name: str, pub value: str }
+
+/// What a provider keeps with an email.
+@derive(Eq, Show, std.Json)
+pub struct Tag { pub name: str, pub value: str }
+
+/// The email to send: who it's from and to, its subject, its bodies, and what's attached.
+///
+/// ```
+/// laravel.mail.Message.new().subject("Import finished").text("The nightly import finished.")
+/// ```
+pub struct Message {
+    priv sender: Option<Address> = .None
+    priv reply_to: Vec<Address> = []
+    priv to: Vec<Address> = []
+    priv cc: Vec<Address> = []
+    priv bcc: Vec<Address> = []
+    priv subject: str = ""
+    priv html: Option<Body> = .None
+    priv text: Option<Body> = .None
+    priv attachments: Vec<Attachment> = []
+    priv headers: Vec<Header> = []
+    priv tags: Vec<Tag> = []
+}
+
+/// An empty message.
+pub fn Message.new() -> Message { Message {} }
+
+/// The sender, instead of `MAIL_FROM_ADDRESS`.
+pub fn Message.sender(move m: Message, address: Address) -> Message {
+    m.sender = .Some(address.clone())
+    m
+}
+
+/// Who replies go to.
+pub fn Message.reply_to<R: Recipients>(move m: Message, addresses: R) -> Message {
+    for a in addresses.addresses() { m.reply_to.push(a.clone()) }
+    m
+}
+
+/// Recipients, besides those the send names.
+pub fn Message.to<R: Recipients>(move m: Message, addresses: R) -> Message {
+    for a in addresses.addresses() { m.to.push(a.clone()) }
+    m
+}
+
+/// Recipients of a copy.
+pub fn Message.cc<R: Recipients>(move m: Message, addresses: R) -> Message {
+    for a in addresses.addresses() { m.cc.push(a.clone()) }
+    m
+}
+
+/// Recipients of a copy that the others don't see.
+pub fn Message.bcc<R: Recipients>(move m: Message, addresses: R) -> Message {
+    for a in addresses.addresses() { m.bcc.push(a.clone()) }
+    m
+}
+
+pub fn Message.subject(move m: Message, subject: str) -> Message {
+    m.subject = subject.clone()
+    m
+}
+
+/// The subject, unless the message has one.
+pub fn Message.subject_or(m: Message, subject: str) -> Message { if m.subject.is_empty() { m.clone().subject(subject) } else { m.clone() } }
+
+/// The HTML body from a view, and a plain text body made from the same view unless the message has
+/// its own.
+pub fn Message.view(move m: Message, view: laravel.view.View) -> Message {
+    if m.text is .None | .Some(.TextOf(_)) { m.text = .Some(.TextOf(view.clone())) }
+    m.html = .Some(.View(view.clone()))
+    m
+}
+
+/// The HTML body, which must be safe markup already.
+pub fn Message.html(move m: Message, markup: str) -> Message {
+    m.html = .Some(.Written(markup.clone()))
+    m
+}
+
+/// The plain text body.
+pub fn Message.text(move m: Message, text: str) -> Message {
+    m.text = .Some(.Written(text.clone()))
+    m
+}
+
+/// The plain text body from a view, which doesn't escape its values.
+pub fn Message.text_view(move m: Message, view: laravel.view.View) -> Message {
+    m.text = .Some(.View(view.clone()))
+    m
+}
+
+pub fn Message.attach(move m: Message, attachment: Attachment) -> Message {
+    m.attachments.push(attachment.clone())
+    m
+}
+
+/// An image that the HTML shows with `<img src="cid:{content_id}">`.
+pub fn Message.embed(move m: Message, content_id: str, image: Attachment) -> Message {
+    let inline = image.clone()
+    inline.content_id = .Some(content_id.clone())
+    m.attachments.push(inline)
+    m
+}
+
+/// A header of your own, such as `List-Unsubscribe`.
+pub fn Message.header(move m: Message, name: str, value: str) -> Message {
+    m.headers.push(Header { name: name.clone(), value: value.clone() })
+    m
+}
+
+/// A name and value that the provider keeps with the email, for filtering and webhooks.
+pub fn Message.tag(move m: Message, name: str, value: str) -> Message {
+    m.tags.push(Tag { name: name.clone(), value: value.clone() })
+    m
+}
+
+priv fn render_body(body: Body, text: bool) -> str needs { laravel.view.Renderer } fails { laravel.Error } {
+    match body {
+        .Written(written) => written.clone()
+        .View(view) => view.render_for_mail(if text { .PlainText } else { .Html })?.markup
+        .TextOf(view) => text_from_html(view.render_for_mail(.TextVersion)?.markup)
+    }
+}

@@ -1,2 +1,0 @@
-/// Mail, SMS, Slack and notifications.
-namespace laravel.notifications

@@ -1,0 +1,137 @@
+namespace laravel.mail
+
+/// Renders nothing, for messages whose bodies are written already.
+priv layer Renderer.None: laravel.view.Renderer {
+    fn render(view: laravel.view.View, format: laravel.view.Format, in_request: bool) -> laravel.view.Html fails { laravel.Error } { fail laravel.Error.msg("no views") }
+    fn share(name: str, value: laravel.view.Value) {}
+    fn use_nonce(nonce: str) {}
+    fn nonce() -> str { "" }
+    fn vite(entries: Vec<str>) -> laravel.view.Html { laravel.view.Html.raw("") }
+    fn vite_react_refresh() -> laravel.view.Html { laravel.view.Html.raw("") }
+}
+
+priv layer Jobs.None: laravel.queue.Jobs {
+    fn registered() -> Vec<laravel.queue.Registered> { [] }
+    fn run(mut attempt: laravel.queue.Attempt) fails { laravel.Error } { fail attempt.unknown() }
+}
+
+priv bundle Sending = { std.sys.Clock.Test, std.sys.Random.Live, std.Log.Null, laravel.client.Http.Fake, Renderer.None }
+
+priv fn with_mailer(default: str) -> laravel.config.Mail {
+    let config = settings()
+    config.default = default.clone()
+    config.add_mailer("resend", .Resend(laravel.config.Mail.Resend { key: "re_test" }))
+    config.add_mailer("nothing", .Resend(laravel.config.Mail.Resend {}))
+    config.add_mailer("backup", .Failover(["resend", "log"]))
+    config.add_mailer("loop", .Failover(["loop"]))
+    config
+}
+
+test "Resend receives every field, with the email's ID as its idempotency key" {
+    provide { Sending, Mailer.Configured(with_mailer("resend")) } {
+        laravel.client.fake("api.resend.com/emails", laravel.client.response().text(r#"{"id":"re_email_1"}"#))
+        let replies: Vec<str> = ["help@acme.test", "billing@acme.test"]
+        let sent = to(Address.new("taylor@laravel.com").with_name("Taylor Otwell")).bcc("audit@acme.test").send(
+            Message.new()
+                .sender(Address.new("billing@acme.test").with_name("Acme Billing"))
+                .reply_to(replies)
+                .subject("Your invoice")
+                .html(r#"<img src="cid:logo"> Thanks!"#)
+                .text("Thanks!")
+                .header("List-Unsubscribe", "<https://acme.test/unsubscribe>")
+                .tag("category", "invoice")
+                .attach(Attachment.from_bytes(std.bytes.of_str("pdf bytes"), "42.pdf").named("Invoice.pdf"))
+                .embed("logo", Attachment.from_bytes(std.bytes.of_str("logo bytes"), "logo.png")),
+        )?
+        assert sent.id == .Some("re_email_1")
+        let request = laravel.client.sent()[0]
+        assert request.header("authorization") == .Some("Bearer re_test")
+        assert (request.header("idempotency-key") ?? "").len() == 36
+        assert std.text.from_utf8_lossy(request.body) == r#"{"from":"Acme Billing <billing@acme.test>","to":["Taylor Otwell <taylor@laravel.com>"],"bcc":["audit@acme.test"],"reply_to":["help@acme.test","billing@acme.test"],"subject":"Your invoice","html":"<img src=\"cid:logo\"> Thanks!","text":"Thanks!","headers":{"List-Unsubscribe":"<https://acme.test/unsubscribe>"},"tags":[{"name":"category","value":"invoice"}],"attachments":[{"filename":"Invoice.pdf","content_type":"application/pdf","content":"cGRmIGJ5dGVz"},{"filename":"logo.png","content_type":"image/png","content":"bG9nbyBieXRlcw==","content_id":"logo"}]}"#
+    }
+}
+
+test "failures say what the provider said, and a failover mailer goes on to the next one" {
+    provide { Sending, Mailer.Configured(with_mailer("resend")) } {
+        let hi = Message.new().subject("Hello").text("Hi")
+        laravel.client.fake_sequence("api.resend.com/emails", [
+            laravel.client.response().status(422).text(r#"{"statusCode":422,"name":"validation_error","message":"Invalid `from` field."}"#),
+            laravel.client.response().status(503).text("busy"),
+            laravel.client.failed_connection(),
+        ])
+        assert (try to("a@b.test").send(hi)) is .Err(e) && e.kind == REFUSED && e.message == "Resend rejected the email with HTTP 422: Invalid `from` field."
+        assert (try to("a@b.test").send(hi)) is .Err(e) && e.kind != REFUSED && e.message == "Resend rejected the email with HTTP 503: busy"
+        assert to("a@b.test").mailer("backup").send(hi)? == SentMessage {}
+        assert (try mailer("nothing").to("a@b.test").send(hi)) is .Err(e) && e.message == "the Resend mailer has no API key; set `RESEND_API_KEY`"
+        assert (try mailer("ses").to("a@b.test").send(hi)) is .Err(e) && e.message.contains("Amazon SES")
+        assert (try mailer("loop").to("a@b.test").send(hi)) is .Err(e) && e.message == "the failover mailer `loop` leads back to itself"
+    }
+}
+
+/// Fails as the subject says, or notes what it sent.
+priv layer Mailer.Flaky: Mailer needs { std.Log } {
+    fn config() -> laravel.config.Mail { with_mailer("log") }
+    fn send(mailer: str, email: Email) -> SentMessage fails { laravel.Error } {
+        if email.subject == "refuse" { fail laravel.Error.msg("bounced").with_kind(REFUSED) }
+        if email.subject == "down" { fail laravel.Error.msg("unreachable") }
+        SentMessage {}
+    }
+}
+
+test "queued email is encrypted, and a worker sends what was rendered" {
+    provide {
+        Sending, laravel.context.Context.Scoped(no_values()), laravel.crypt.Crypt.Live(encrypter()?), laravel.queue.Queue.Memory,
+        Jobs.None, Mailer.Flaky, MailJobs,
+    } {
+        for subject in ["Reset", "refuse", "down"] { to("taylor@laravel.com").on_queue("mail").queue(Message.new().subject(subject).text("secret-token"))? }
+        assert laravel.queue.find_registered(DELIVER)?.options.tries == .Some(3)
+        let outcomes: Vec<str> = []
+        for i in 0..3 {
+            let .Some(job) = laravel.queue.Queue.reserve("memory", ["mail"])? else { fail laravel.Error.msg("the queue is empty") }
+            assert !job.payload.contains("secret-token") && !job.payload.contains("taylor")
+            let payload = laravel.queue.Payload.decode(job.payload)?
+            assert payload.name() == "laravel.mail.Message" && payload.retries is .Some(r) && r.tries == 3 && r.backoff.len() == 2
+            let attempt = laravel.queue.Attempt.new(payload, job.connection, job.queue, job.attempts)
+            let result = try laravel.queue.Jobs.run(mut attempt)
+            outcomes.push(match result {
+                .Err(e) => "again: ${e.message}"
+                .Ok(_) => if attempt.requested is .Some(.Fail(e)) { "failed: ${e.message}" } else { "sent" }
+            })
+        }
+        assert outcomes == ["sent", "failed: bounced", "again: unreachable"]
+    }
+}
+
+test "MIME nests the bodies, inline images and files, and leaves out blind copies" {
+    provide { Sending, Mailer.Fake(settings()) } {
+        let email = render(
+            Message.new()
+                .to(Address.new("jess@laravel.com").with_name("Jéss"))
+                .bcc("audit@acme.test")
+                .subject("Überweisung für Bestellung 42 ist eingegangen, danke schön")
+                .html(r#"<img src="cid:logo">"#)
+                .text("one\ntwo")
+                .header("X-Order", "42")
+                .embed("logo", Attachment.from_bytes(std.bytes.of_str("logo bytes"), "logo.png"))
+                .attach(Attachment.from_bytes(std.bytes.of_str("x".repeat(100)), "Rechnung für Jess.pdf")),
+        )?
+        let mime = email.to_mime()?
+        assert mime.replace(email.id, "ID") == std.text.join([
+            "Message-ID: <ID@acme.test>", "Date: ${laravel.now().format("%a, %d %b %Y %H:%M:%S +0000")?}",
+            "From: Acme <orders@acme.test>",
+            "Subject: =?utf-8?B?w5xiZXJ3ZWlzdW5nIGbDvHIgQmVzdGVsbHVuZyA0MiBpc3QgZWluZ2VnYW5n?=", " =?utf-8?B?ZW4sIGRhbmtlIHNjaMO2bg==?=",
+            "To: =?utf-8?B?SsOpc3M=?=", " <jess@laravel.com>", "X-Order: 42", "MIME-Version: 1.0",
+            "Content-Type: multipart/mixed;", " boundary=\"=_mixed_ID\"", "",
+            "--=_mixed_ID", "Content-Type: multipart/alternative;", " boundary=\"=_alternative_ID\"", "",
+            "--=_alternative_ID", "Content-Type: text/plain; charset=\"utf-8\"", "Content-Transfer-Encoding: base64", "", "b25lDQp0d28=",
+            "--=_alternative_ID", "Content-Type: multipart/related;", " boundary=\"=_related_ID\"", "",
+            "--=_related_ID", "Content-Type: text/html; charset=\"utf-8\"", "Content-Transfer-Encoding: base64", "", "PGltZyBzcmM9ImNpZDpsb2dvIj4=",
+            "--=_related_ID", "Content-Type: image/png", "Content-Transfer-Encoding: base64", "Content-ID: <logo>",
+            "Content-Disposition: inline;", " filename=\"logo.png\"", "", "bG9nbyBieXRlcw==",
+            "--=_related_ID--", "", "--=_alternative_ID--", "",
+            "--=_mixed_ID", "Content-Type: application/pdf", "Content-Transfer-Encoding: base64",
+            "Content-Disposition: attachment;", " filename*=utf-8''Rechnung%20f%C3%BCr%20Jess.pdf", "",
+            "eHh4".repeat(19), "eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eA==", "--=_mixed_ID--", "",
+        ], "\r\n")
+    }
+}

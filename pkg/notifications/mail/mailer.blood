@@ -1,0 +1,124 @@
+/// Mailers, which send rendered email.
+namespace laravel.mail
+
+/// The kind of the error for an email that a provider refuses, which a queue doesn't try again.
+pub const REFUSED: str = "MailRefused"
+
+/// What a provider answered.
+@derive(Eq, Show)
+pub struct SentMessage {
+    /// The provider's ID for the email, if it gave one.
+    pub id: Option<str> = .None
+}
+
+/// Where a queued email went.
+@derive(Eq, Show)
+pub struct QueuedTo {
+    pub connection: str
+    pub queue: str
+    pub delay: laravel.time.ExactDuration
+    pub tries: u32
+    pub backoff: Vec<laravel.time.ExactDuration>
+}
+
+/// An email that was sent or queued, as [[Mailer.Fake]] keeps it.
+@derive(Eq)
+pub struct Recorded {
+    /// The mailable's name.
+    pub name: str
+    /// The mailable's fields, which [[Recorded.mailable]] reads.
+    pub fields: std.json.Value
+    pub mailer: str
+    pub email: Email
+    /// `.None` when it was sent at once.
+    pub queued: Option<QueuedTo> = .None
+}
+
+/// Sends email. Provide [[Mailer.Configured]], and wrap it to send through another provider:
+///
+/// ```
+/// pub layer Mailer.Postmark: laravel.mail.Mailer needs { laravel.mail.Mailer, laravel.client.Http } {
+///     fn send(mailer: str, email: laravel.mail.Email) -> laravel.mail.SentMessage fails { laravel.Error } {
+///         if mailer == "postmark" { send_to_postmark(email)? } else { Mailer.send(mailer, email)? }
+///     }
+///     ..
+/// }
+/// ```
+pub service Mailer {
+    /// The `mail` configuration, with the sender and the queue.
+    fn config() -> laravel.config.Mail
+
+    /// Sends an email through a mailer. An error of the kind [[REFUSED]] can't be fixed by trying
+    /// again.
+    fn send(mailer: str, email: Email) -> SentMessage fails { laravel.Error }
+
+    /// Keeps the email in place of sending or queueing it, as [[Mailer.Fake]] does.
+    fn keep(email: Recorded) -> bool { false }
+}
+
+/// Sends through the mailers of the `mail` configuration: `resend`, `log`, and `failover`.
+pub layer Mailer.Configured(config: laravel.config.Mail): Mailer needs { std.Log, laravel.client.Http } {
+    fn config() -> laravel.config.Mail { config.clone() }
+    fn send(mailer: str, email: Email) -> SentMessage fails { laravel.Error } { send_through(config, mailer, email, 0)? }
+}
+
+/// Logs every email, whichever mailer it's for.
+pub layer Mailer.Log(config: laravel.config.Mail): Mailer needs { std.Log } {
+    fn config() -> laravel.config.Mail { config.clone() }
+    fn send(mailer: str, email: Email) -> SentMessage {
+        log_email(email)
+        SentMessage {}
+    }
+}
+
+priv fn undefined(mailer: str) -> laravel.Error { laravel.Error.msg("mailer `$mailer` isn't defined") }
+
+/// `depth` counts the failover mailers around this one, which could name each other forever.
+priv fn send_through(config: laravel.config.Mail, mailer: str, email: Email, depth: u64) -> SentMessage
+    needs { std.Log, laravel.client.Http } fails { laravel.Error }
+{
+    match (config.mailer(mailer) ?? fail undefined(mailer)) {
+        .Resend(settings) => send_to_resend(settings, email)?
+        .Log => {
+            log_email(email)
+            SentMessage {}
+        }
+        .Failover(mailers) => {
+            if depth > 4 { fail laravel.Error.msg("the failover mailer `$mailer` leads back to itself") }
+            let failure = laravel.Error.msg("the failover mailer `$mailer` has no mailers")
+            for next in mailers {
+                match try send_through(config, next, email, depth + 1) {
+                    .Ok(sent) => return sent
+                    .Err(e) => {
+                        std.Log.log(.Warn, "laravel::mail", "Mailer failed, trying the next one", [.Str("failover", mailer), .Str("mailer", next), .Str("error", e.message)])
+                        failure = e
+                    }
+                }
+            }
+            fail failure
+        }
+        .Ses(_) => fail laravel.Error.msg("mailer `$mailer` uses Amazon SES, which Laravel for Blood doesn't support").with_kind(REFUSED)
+        .Custom(driver) => fail laravel.Error.msg("mailer `$mailer` uses the driver `$driver`, which no layer of `laravel.mail.Mailer` sends for").with_kind(REFUSED)
+    }
+}
+
+/// Addresses as one header value.
+priv fn address_list(addresses: Vec<Address>) -> str { std.text.join(shown_addresses(addresses), ", ") }
+
+priv fn shown_addresses(addresses: Vec<Address>) -> Vec<str> {
+    let all: Vec<str> = []
+    for a in addresses { all.push("$a") }
+    all
+}
+
+priv fn log_email(email: Email) needs { std.Log } {
+    let (sender, to, cc, bcc) = ("${email.sender}", address_list(email.to), address_list(email.cc), address_list(email.bcc))
+    let attachments = "${email.attachments.len()}"
+    let fields: Vec<std.log.Field> = [
+        .Str("id", email.id), .Str("from", sender), .Str("to", to), .Str("cc", cc),
+        .Str("bcc", bcc), .Str("subject", email.subject), .Str("attachments", attachments),
+    ]
+    if email.text is .Some(text) { fields.push(.Str("text", text)) }
+    std.Log.log(.Info, "laravel::mail", "Mail logged", fields)
+    if email.html is .Some(html) { std.Log.log(.Debug, "laravel::mail", "Mail logged HTML", [.Str("id", email.id), .Str("html", html)]) }
+}

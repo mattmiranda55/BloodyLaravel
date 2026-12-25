@@ -1,0 +1,201 @@
+/// Sending and queueing email.
+namespace laravel.mail
+
+/// The name of the job that sends a queued email.
+pub const DELIVER: str = "laravel.mail.deliver.v1"
+
+/// An email that's about to be sent, from [[to]] or [[mailer]].
+pub struct PendingMail {
+    priv to: Vec<Address> = []
+    priv cc: Vec<Address> = []
+    priv bcc: Vec<Address> = []
+    priv mailer: Option<str> = .None
+    priv connection: Option<str> = .None
+    priv queue: Option<str> = .None
+    priv delay: laravel.time.Span = laravel.time.Span {}
+    priv tries: Option<u32> = .None
+    priv backoff: Option<Vec<laravel.time.ExactDuration>> = .None
+    priv display_name: Option<str> = .None
+}
+
+/// Starts an email to these recipients.
+///
+/// ```
+/// laravel.mail.to(order.user).cc("sales@example.com").queue(OrderShipped { .. })?
+/// ```
+pub fn to<R: Recipients>(recipients: R) -> PendingMail { PendingMail {}.to(recipients) }
+
+/// Starts an email through another mailer than the default one.
+pub fn mailer(name: str) -> PendingMail { PendingMail { mailer: .Some(name.clone()) } }
+
+/// Sends a mailable that names its own recipients.
+pub fn send<M: Mailable>(mailable: M) -> SentMessage needs { Mailer, laravel.view.Renderer, std.sys.Random, std.sys.Clock } fails { laravel.Error } {
+    PendingMail {}.send(mailable)?
+}
+
+/// Queues a mailable that names its own recipients.
+pub fn queue<M: Mailable>(mailable: M)
+    needs { Mailer, laravel.view.Renderer, laravel.queue.Queue, laravel.crypt.Crypt, laravel.context.Context, std.sys.Random, std.sys.Clock }
+    fails { laravel.Error }
+{
+    PendingMail {}.queue(mailable)?
+}
+
+/// Renders a mailable without sending it, for a preview or a test. It needs no recipients.
+pub fn render<M: Mailable>(mailable: M) -> Email needs { Mailer, laravel.view.Renderer, std.sys.Random, std.sys.Clock } fails { laravel.Error } {
+    render_message(mailable.build()?, Mailer.config().from)?
+}
+
+pub fn PendingMail.to<R: Recipients>(move p: PendingMail, recipients: R) -> PendingMail {
+    for a in recipients.addresses() { p.to.push(a.clone()) }
+    p
+}
+
+pub fn PendingMail.cc<R: Recipients>(move p: PendingMail, recipients: R) -> PendingMail {
+    for a in recipients.addresses() { p.cc.push(a.clone()) }
+    p
+}
+
+pub fn PendingMail.bcc<R: Recipients>(move p: PendingMail, recipients: R) -> PendingMail {
+    for a in recipients.addresses() { p.bcc.push(a.clone()) }
+    p
+}
+
+/// Uses another mailer than the default one.
+pub fn PendingMail.mailer(move p: PendingMail, name: str) -> PendingMail {
+    p.mailer = .Some(name.clone())
+    p
+}
+
+/// Queues on another connection than `MAIL_QUEUE_CONNECTION`.
+pub fn PendingMail.on_connection(move p: PendingMail, connection: str) -> PendingMail {
+    p.connection = .Some(connection.clone())
+    p
+}
+
+/// Queues on another queue than `MAIL_QUEUE`.
+pub fn PendingMail.on_queue(move p: PendingMail, queue: str) -> PendingMail {
+    p.queue = .Some(queue.clone())
+    p
+}
+
+/// Keeps a queued email from being sent for this long.
+pub fn PendingMail.delay(move p: PendingMail, delay: laravel.time.Span) -> PendingMail {
+    p.delay = delay
+    p
+}
+
+/// How often a worker tries to send a queued email, instead of `MAIL_TRIES`.
+pub fn PendingMail.tries(move p: PendingMail, tries: u32) -> PendingMail {
+    p.tries = .Some(std.num.max(tries, 1))
+    p
+}
+
+/// How long to wait before each retry, instead of `MAIL_BACKOFF`. The last one repeats.
+pub fn PendingMail.backoff(move p: PendingMail, delays: Vec<laravel.time.ExactDuration>) -> PendingMail {
+    p.backoff = .Some(delays.clone())
+    p
+}
+
+/// What `queue:work` and `queue:failed` call the job, instead of the mailable's name.
+pub fn PendingMail.display_name(move p: PendingMail, name: str) -> PendingMail {
+    p.display_name = .Some(name.clone())
+    p
+}
+
+/// An email that's rendered, from [[PendingMail.prepare]].
+pub struct PreparedMail {
+    priv mail: Recorded
+    priv pending: PendingMail
+}
+
+/// Renders the email without sending it yet. Prepare every email first when one that can't be
+/// rendered must stop them all.
+pub fn PendingMail.prepare<M: Mailable>(p: PendingMail, mailable: M) -> PreparedMail
+    needs { Mailer, laravel.view.Renderer, std.sys.Random, std.sys.Clock } fails { laravel.Error }
+{
+    let config = Mailer.config()
+    let mailer = p.mailer.clone() ?? config.default.clone()
+    if config.mailer(mailer) is .None { fail undefined(mailer) }
+    let message = mailable.build()?.to(p.to).cc(p.cc).bcc(p.bcc)
+    let email = render_message(message, config.from)?
+    if email.to.is_empty() && email.cc.is_empty() && email.bcc.is_empty() { fail laravel.Error.msg("the email has no recipients") }
+    PreparedMail { mail: Recorded { name: Mailable.mailable_name<M>().clone(), fields: mailable.fields()?, mailer, email }, pending: p.clone() }
+}
+
+/// The rendered email.
+pub fn PreparedMail.email(p: PreparedMail) -> Email { p.mail.email.clone() }
+
+/// Renders the email and sends it now. The provider's error is the send's.
+pub fn PendingMail.send<M: Mailable>(p: PendingMail, mailable: M) -> SentMessage
+    needs { Mailer, laravel.view.Renderer, std.sys.Random, std.sys.Clock } fails { laravel.Error }
+{
+    p.prepare(mailable)?.send()?
+}
+
+/// Sends the email now.
+pub fn PreparedMail.send(p: PreparedMail) -> SentMessage needs { Mailer } fails { laravel.Error } {
+    if Mailer.keep(p.mail) { return SentMessage {} }
+    Mailer.send(p.mail.mailer, p.mail.email)?
+}
+
+@derive(std.Json)
+priv struct Deliver { mailer: str, email: str }
+
+/// Renders the email now and has a queue worker send it. It's encrypted in the queue with the
+/// application's key.
+pub fn PendingMail.queue<M: Mailable>(p: PendingMail, mailable: M)
+    needs { Mailer, laravel.view.Renderer, laravel.queue.Queue, laravel.crypt.Crypt, laravel.context.Context, std.sys.Random, std.sys.Clock }
+    fails { laravel.Error }
+{
+    p.prepare(mailable)?.queue()?
+}
+
+/// Has a queue worker send the email.
+pub fn PreparedMail.queue(p: PreparedMail)
+    needs { Mailer, laravel.queue.Queue, laravel.crypt.Crypt, laravel.context.Context, std.sys.Random, std.sys.Clock } fails { laravel.Error }
+{
+    let config = Mailer.config()
+    let pending = p.pending
+    let connection = laravel.queue.Queue.connection(if pending.connection is .Some(_) { pending.connection } else { config.queue_connection })?
+    let to = QueuedTo {
+        connection: connection.name.clone()
+        queue: pending.queue.clone() ?? config.queue.clone() ?? connection.queue.clone()
+        delay: pending.delay.exact()
+        tries: pending.tries ?? config.tries
+        backoff: pending.backoff.clone() ?? config.backoff.clone()
+    }
+    let ready = p.mail.clone()
+    ready.queued = .Some(to.clone())
+    if Mailer.keep(ready) { return }
+
+    let data = laravel.queue.encode_data(Deliver { mailer: ready.mailer.clone(), email: laravel.crypt.encrypt(ready.email)? })?
+    let job = laravel.queue.EncodedJob { id: laravel.queue.JobId.generate()?, job: DELIVER, data }
+    let payload = laravel.queue.Payload.new(job, laravel.context.values())
+    payload.display_name = .Some(pending.display_name.clone() ?? ready.name.clone())
+    payload.retries = .Some(laravel.queue.Retries { tries: to.tries, backoff: to.backoff.clone() })
+    laravel.queue.Queue.push(to.connection, to.queue, [laravel.queue.PendingJob { payload, delay: to.delay }])?
+}
+
+/// Sends queued email, and hands other jobs to the application's own layer. Name it after that
+/// layer, where the queue worker runs: `provide { Jobs.App, laravel.mail.MailJobs, .. }`.
+pub layer MailJobs: laravel.queue.Jobs needs { laravel.queue.Jobs, Mailer, laravel.crypt.Crypt } {
+    fn registered() -> Vec<laravel.queue.Registered> {
+        let all = laravel.queue.Jobs.registered()
+        let config = Mailer.config()
+        all.push(laravel.queue.Registered { name: DELIVER, options: laravel.queue.JobOptions { tries: .Some(config.tries), backoff: config.backoff.clone() } })
+        all
+    }
+
+    fn run(mut attempt: laravel.queue.Attempt) fails { laravel.Error } {
+        if attempt.name != DELIVER { return laravel.queue.Jobs.run(mut attempt)? }
+        let job = attempt.job<Deliver>()?
+        let email = laravel.crypt.decrypt<Email>(job.email)?
+        if (try Mailer.send(job.mailer, email)) is .Err(e) { if e.kind == REFUSED { attempt.fail_with(e) } else { fail e } }
+    }
+
+    fn failed(attempt: laravel.queue.Attempt, error: laravel.Error) fails { laravel.Error } {
+        if attempt.name != DELIVER { laravel.queue.Jobs.failed(attempt, error)? }
+    }
+    ..
+}
