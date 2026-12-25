@@ -39,7 +39,7 @@ In tests, provide `Mailer.Fake(config)` or `Notifications.Fake`. Both still buil
 - **Mailables.** `@derive(laravel.mail.Mailable)` with a subject that names fields, views, recipients and attachments, or an `impl` with `build`.
 - **Refusals.** A line break or control character in an address, name, subject, header, tag or file name fails the send, as do headers that the message writes itself, no recipients and more than 25 MiB of attachments.
 - **Mailers.** Resend with the email's ID as its idempotency key, `log`, and `failover`.
-- **Queued email.** Rendered when it's queued, encrypted with the application's key, and sent by a worker with `MAIL_QUEUE_TRIES` and its waits. An email that the provider refuses fails without more tries.
+- **Queued email.** Rendered when it's queued, encrypted with the application's key, and sent by a worker with `MAIL_TRIES` and `MAIL_BACKOFF`. An email that the provider refuses fails without more tries.
 - **Fakes.** `sent`, `queued`, `assert_sent`, `assert_sent_to`, `assert_queued`, `assert_nothing_sent` and the rest.
 - **The mail design.** `laravel::mail.message`, `laravel::mail.layout` and `laravel::mail.components`.
 
