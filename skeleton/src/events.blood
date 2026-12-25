@@ -1,0 +1,5 @@
+/// The application's events.
+namespace app
+
+@derive(Copy, std.Json, laravel.event.Event)
+pub struct ExampleEvent { pub id: u64 }

@@ -1,0 +1,28 @@
+namespace app
+
+@derive(Eq, Show, laravel.model.Model)
+pub struct User {
+    pub id: u64
+    pub name: str
+    pub email: str
+    pub email_verified_at: Option<laravel.time.Timestamp>
+    @laravel.model.Model(hidden: true) pub password: laravel.hash.PasswordHash
+    @laravel.model.Model(hidden: true) pub remember_token: Option<laravel.auth.RememberToken>
+    pub created_at: laravel.time.Timestamp
+    pub updated_at: laravel.time.Timestamp
+}
+
+impl laravel.auth.Authenticatable for User {}
+
+impl laravel.model.HasFactory for User {
+    fn definition(mut fake: laravel.model.Faker) -> laravel.model.Draft {
+        laravel.model.draft(User.New {
+            name: fake.name(), email: fake.email(), email_verified_at: .Some(fake.now()), password: laravel.hash.PasswordHash.new("")
+        }).without(User.c().password)
+    }
+}
+
+/// Starts creating users with fake data, whose password is `password`.
+pub fn User.factory(count: u64 = 1) -> laravel.model.Factory<User> needs { laravel.hash.Hasher, std.sys.Random, std.sys.Clock } fails { laravel.Error } {
+    laravel.model.factory<User>(count)?.set(User.c().password, laravel.hash.make("password")?)
+}

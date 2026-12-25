@@ -1,0 +1,8 @@
+namespace laravel.testing
+
+/// Drops what the application logs. Provide it with `std.Log.Null`. In debug mode a failed request still says why, in
+/// the response that its failed check shows.
+pub layer NoLogs: laravel.logging.Logger {
+    fn wants(_level: std.log.Level, _target: str) -> bool { false }
+    fn write(_line: laravel.logging.Line) {}
+}

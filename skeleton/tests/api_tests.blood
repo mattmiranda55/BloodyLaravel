@@ -1,0 +1,12 @@
+namespace app
+
+@derive(std.Json)
+struct Reported { laravel: str }
+
+test "the api reports laravel's version" {
+    provide { laravel.config.Settings.Of(testing_config()?), laravel.crypt.Crypt.Live(testing_encrypter()?), Testing } {
+        let response = laravel.testing.get("/api/version").send()?
+        response.assert_ok()
+        response.assert_exact_json(Reported { laravel: laravel.console.VERSION })
+    }
+}

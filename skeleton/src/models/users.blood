@@ -1,0 +1,11 @@
+namespace app
+
+/// Finds the users that `laravel.auth` signs in.
+pub layer Users: laravel.auth.Users needs { sql.Db, laravel.model.Events, std.sys.Clock } {
+    fn find(id: std.json.Value) -> Option<laravel.auth.Account> fails { laravel.Error } { laravel.auth.model.find<User>(id)? }
+    fn find_for_login(login: str) -> Option<laravel.auth.Account> fails { laravel.Error } { laravel.auth.model.find_for_login<User>(login)? }
+    fn find_by_email(email: str) -> Option<laravel.auth.Account> fails { laravel.Error } { laravel.auth.model.find_by_email<User>(email)? }
+    fn update_password(user: laravel.auth.Account, password: laravel.hash.PasswordHash) fails { laravel.Error } { laravel.auth.model.update_password<User>(user, password)? }
+    fn update_remember_token(user: laravel.auth.Account, token: str) fails { laravel.Error } { laravel.auth.model.update_remember_token<User>(user, token)? }
+    fn mark_email_as_verified(user: laravel.auth.Account) fails { laravel.Error } { laravel.auth.model.mark_email_as_verified<User>(user)? }
+}

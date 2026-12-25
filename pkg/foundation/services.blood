@@ -1,11 +1,10 @@
 /// The services an application provides to its requests, commands and jobs.
 namespace laravel.foundation
 
-/// Chooses what the configuration names, over the layers that keep the `memory` drivers' data. Provide them with the
-/// layers of [[Services]] that take a section of the configuration.
+/// Chooses what the configuration names, over the layers that keep the `memory` drivers' data. Provide them inside
+/// the database, as they may use it.
 pub bundle Configured = {
     laravel.cache.Store.Memory, CacheStore, laravel.session.Store.Memory, SessionStore, laravel.lottery.Draws.Random,
-    laravel.routing.RouteTable.Live,
 }
 
 /// What the process shares: write `needs { laravel.foundation.Services }` on the layers that give each request, command

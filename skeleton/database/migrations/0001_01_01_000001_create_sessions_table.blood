@@ -1,0 +1,5 @@
+namespace app
+
+fn create_sessions_table() needs { sql.Db, laravel.config.Settings } fails { laravel.Error } {
+    laravel.session.create_table(laravel.config.current().session.table)?
+}

@@ -1,0 +1,6 @@
+namespace app
+
+/// Runs around every route. Change the request before the call, or the response after it.
+pub layer ExampleMiddleware: laravel.http.Kernel needs { laravel.http.Kernel } {
+    fn handle(mut request: laravel.http.Request) -> laravel.http.Response { laravel.http.Kernel.handle(mut request) }
+}

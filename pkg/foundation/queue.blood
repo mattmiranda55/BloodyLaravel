@@ -123,3 +123,24 @@ pub layer Dispatching: laravel.queue.Queue, laravel.event.Events
         provide { Dispatching } { provide { laravel.event.Events.Live } { laravel.event.Events.deliver(event, stage)? } }
     }
 }
+
+/// Keeps batches in the tables that the `queue` configuration names, on the connection it's provided with.
+pub layer BatchTables: laravel.queue.Batches needs { laravel.config.Settings, sql.Db, std.sys.Clock } {
+    let config: laravel.config.Queue = queue_section()
+
+    fn create(spec: laravel.queue.BatchSpec) fails { laravel.Error } {
+        provide { laravel.queue.Batches.Database(config.batches.clone()) } { laravel.queue.Batches.create(spec)? }
+    }
+    fn add(id: laravel.queue.BatchId, jobs: Vec<laravel.queue.JobId>) -> laravel.queue.BatchOptions fails { laravel.Error } {
+        provide { laravel.queue.Batches.Database(config.batches.clone()) } { laravel.queue.Batches.add(id, jobs)? }
+    }
+    fn record(id: laravel.queue.BatchId, job: laravel.queue.JobId, ended: laravel.queue.Ended) -> Option<laravel.queue.Reached> fails { laravel.Error } {
+        provide { laravel.queue.Batches.Database(config.batches.clone()) } { laravel.queue.Batches.record(id, job, ended)? }
+    }
+    fn find(id: laravel.queue.BatchId) -> Option<laravel.queue.Batch> fails { laravel.Error } {
+        provide { laravel.queue.Batches.Database(config.batches.clone()) } { laravel.queue.Batches.find(id)? }
+    }
+    fn cancel(id: laravel.queue.BatchId) fails { laravel.Error } {
+        provide { laravel.queue.Batches.Database(config.batches.clone()) } { laravel.queue.Batches.cancel(id)? }
+    }
+}

@@ -1,0 +1,10 @@
+/// The application's routes. Each names an action, which [[Handlers]] runs.
+namespace app
+
+pub layer Routes: laravel.http.Routes {
+    fn map(mut route: laravel.routing.Router) {
+        route.health = "/up"
+        route.web { route => web(mut route) }
+        route.api { route => api(mut route) }
+    }
+}

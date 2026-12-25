@@ -1,0 +1,24 @@
+/// The application's configuration, read once when it starts.
+namespace app
+
+/// Reads the environment, over the defaults of each section. Change what the environment doesn't say here.
+pub fn config(mut env: laravel.config.Env) -> laravel.config.Config {
+    let config = laravel.config.Config.from_env(mut env)
+    config.cors = cors()
+
+    let database = laravel.config.Database.from_env(mut env)
+    if !env.is_set("DB_CONNECTION") { database.default = "postgres" }
+    if database.connection("") is .None && database.default == "postgres" {
+        database.add_connection("postgres", laravel.config.Database.Connection.new("postgres://postgres@127.0.0.1/laravel"))
+    }
+    database.apply_env(mut env)
+    config.database = database
+    config
+}
+
+priv fn cors() -> laravel.config.Cors {
+    laravel.config.Cors {
+        paths: ["api/*"], methods: .Any, origins: .Any, origin_patterns: [], headers: .Any, exposed_headers: []
+        max_age: .Some(laravel.time.ExactDuration.from_seconds(0)), credentials: false
+    }
+}

@@ -1,0 +1,41 @@
+/// The starter application.
+namespace app
+
+pub fn main() -> u8 needs { std.sys.Host } {
+    let env = laravel.config.Env.from_process()
+    let config = config(mut env)
+    let args = std.os.args()
+    env.validate() catch { e => return stop("$e") }
+    try {
+        let views = laravel.view.Config.for_app(config)
+        laravel.foundation.add_views(mut views)
+        let logging = laravel.logging.Settings {
+            logging: config.logging.clone(), base_path: config.app.base_path.clone(), local: config.app.env.is_local(), colors: laravel.logging.Colors.detect()
+        }
+        provide {
+            // Requests and jobs run on several threads, which can't share the process's own environment and terminal.
+            std.sys.Env.Fixed(std.sys.Env.snapshot()), laravel.foundation.Tty, std.tasks.PoolTasks, http.DnsLookup, http.Client.Live, laravel.config.Settings.Of(config.clone()), laravel.logging.Logger.Channels(logging),
+            laravel.crypt.Crypt.Live(laravel.foundation.encrypter(config.app, args)?), laravel.hash.Hasher.Bcrypt(config.hashing.rounds),
+            laravel.url.Urls.Live(config.app.clone()), laravel.errors.Errors.Live(config.app.clone()), laravel.lang.Translator.Files(config.app.clone()),
+            laravel.view.Views.Files(views), laravel.view.Engine.Plain, laravel.view.vite.Assets.Files(laravel.view.vite.Options.for_app(config.app)),
+            laravel.client.Http.Live(laravel.client.Options {}), laravel.redis.Manager.Connect(config.redis.clone()), laravel.mail.Mailer.Configured(config.mail.clone()),
+            laravel.broadcast.Broadcaster.Configured(config.broadcasting.clone()), laravel.storage.Disks.Local(config.filesystems.clone()),
+            laravel.process.Runner.System(config.app.base_path.clone()), laravel.console.Console.Terminal, Routes, laravel.routing.RouteTable.Live,
+        } {
+            match laravel.foundation.database(config)? {
+                .Sqlite { path, options } => try {
+                    provide { sql.sqlite.Open(path, options) } { try { provide { laravel.foundation.Configured, Http } { run(args)? } } catch { e => stop(e.describe()) } }
+                } catch { e => stop("the database `$path` can't be opened: $e") }
+                .Postgres { pool } => try {
+                    provide { sql.pg.Open(pool) } { try { provide { laravel.foundation.Configured, Http } { run(args)? } } catch { e => stop(e.describe()) } }
+                } catch { e => stop("the database can't be opened: $e") }
+                .Unavailable { reason } => provide { laravel.foundation.NoDatabase(reason) } { try { provide { laravel.foundation.Configured, Http } { run(args)? } } catch { e => stop(e.describe()) } }
+            }
+        }
+    } catch { e => stop(e.describe()) }
+}
+
+priv fn stop(problem: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(problem)
+    1
+}

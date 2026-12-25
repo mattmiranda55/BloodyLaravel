@@ -99,7 +99,7 @@ priv fn about() -> u8 needs { laravel.console.Console, laravel.config.Settings }
     ]
     let drivers = [
         ("Broadcasting", config.broadcasting.default.clone()), ("Cache", config.cache.default.clone()), ("Database", config.database.default.clone())
-        ("Mail", config.mail.default.clone()), ("Queue", config.queue.default.clone()), ("Session", "${config.session.driver}")
+        ("Mail", config.mail.default.clone()), ("Queue", config.queue.default.clone()), ("Session", laravel.str.after("${config.session.driver}", ".").lower())
     ]
     about_section("Environment", environment)
     laravel.console.new_line()

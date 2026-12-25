@@ -1,0 +1,7 @@
+namespace app
+
+/// Displays an inspiring quote.
+fn inspire() -> u8 needs { laravel.console.Console, std.sys.Random } {
+    laravel.console.line(laravel.foundation.quote())
+    0
+}

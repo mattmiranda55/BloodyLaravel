@@ -1,0 +1,11 @@
+namespace app
+
+/// Routes with a session, cookies and protection against forged requests.
+fn web(mut route: laravel.routing.Router) {
+    route.get("/", "welcome.show")
+
+    // Browsers ask here before they listen on a private channel: see `channels.blood`.
+    route.post("/broadcasting/auth", "broadcasting.auth")
+
+    route.fallback("missing")
+}

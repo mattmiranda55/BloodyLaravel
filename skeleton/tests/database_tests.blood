@@ -1,0 +1,28 @@
+namespace app
+
+test "the migrations and the seeder prepare the database" {
+    provide { laravel.config.Settings.Of(testing_config()?), laravel.crypt.Crypt.Live(testing_encrypter()?), laravel.hash.Hasher.Bcrypt(4), Testing } {
+        refresh_database()?
+        for table in ["users", "sessions", "cache", "cache_locks", "jobs", "failed_jobs", "job_batches"] { laravel.testing.assert_database_empty(table)? }
+
+        provide { laravel.db.AfterCommit.None } { provide { laravel.db.Connection, laravel.db.Seeding.InMemory } { provide { Seeders } { laravel.db.seed()? } } }
+        laravel.testing.assert_database_count("users", 1)?
+        laravel.testing.assert_database_has("users", laravel.db.values().set("name", "Test User").set("email", "test@example.com"))?
+
+        let user = User.query().first_or_fail()?
+        assert user.email_verified_at is .Some(_) && laravel.hash.check("password", user.password.text)
+        assert User.unverified(User.factory()?).create()?.email_verified_at is .None
+        // Neither secret is shown when a user is sent as JSON.
+        assert !std.json.encode(user).contains("password") && !std.json.encode(user).contains("remember_token")
+    }
+}
+
+test "a page knows the user who is signed in" {
+    provide { laravel.config.Settings.Of(testing_config()?), laravel.crypt.Crypt.Live(testing_encrypter()?), laravel.hash.Hasher.Bcrypt(4), Testing } {
+        refresh_database()?
+        let user = User.factory()?.create()?
+        let page = laravel.testing.get("/").acting_as(user)?.with_session("status", "Welcome back").send()?
+        page.assert_authenticated_as(user)?
+        page.assert_inertia().assert_equals("status", "Welcome back")
+    }
+}

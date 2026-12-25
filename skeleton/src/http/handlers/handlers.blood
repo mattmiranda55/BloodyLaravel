@@ -1,0 +1,17 @@
+/// Runs the action that a route names. Add a line for each new handler, and name the services it uses in `needs`.
+namespace app
+
+pub layer Handlers: laravel.http.Handlers needs { laravel.inertia.Middleware, laravel.url.Urls, laravel.broadcast.Channels, laravel.broadcast.Broadcaster } {
+    fn call(action: str, mut request: laravel.http.Request) -> laravel.http.Response fails { laravel.Error } {
+        match action {
+            "welcome.show" => show_welcome(request)?
+            "version.show" => laravel.http.Response.json(Version { laravel: laravel.console.VERSION })
+            "broadcasting.auth" => laravel.broadcast.authenticate(mut request)
+            "missing" => fail laravel.abort(404)
+            _ => fail laravel.Error.msg("no handler for the action `$action`")
+        }
+    }
+}
+
+@derive(std.Json)
+priv struct Version { laravel: str }

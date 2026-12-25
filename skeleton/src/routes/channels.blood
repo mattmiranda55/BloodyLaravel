@@ -1,0 +1,13 @@
+namespace app
+
+/// Who may listen on which broadcast channel.
+pub layer Channels: laravel.broadcast.Channels {
+    fn registered() -> Vec<laravel.broadcast.ChannelPattern> { [laravel.broadcast.private_channel("example-channel")] }
+
+    fn authorize(to: laravel.broadcast.Subscription, mut request: laravel.http.Request) -> laravel.broadcast.Decision fails { laravel.Error } {
+        match to.pattern {
+            "example-channel" => laravel.broadcast.allow_if(true)
+            _ => fail to.unknown()
+        }
+    }
+}

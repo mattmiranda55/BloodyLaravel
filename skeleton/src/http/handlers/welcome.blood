@@ -1,0 +1,6 @@
+namespace app
+
+/// The welcome page, `resources/js/pages/Welcome.tsx`.
+fn show_welcome(request: laravel.http.Request) -> laravel.http.Response needs { laravel.inertia.Middleware, laravel.url.Urls } fails { laravel.Error } {
+    laravel.inertia.render(request, "Welcome")?.with("laravelVersion", laravel.console.VERSION).response()?
+}

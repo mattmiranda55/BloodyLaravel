@@ -1,0 +1,23 @@
+/// The application's own commands, and its schedule.
+namespace app
+
+pub layer AppCommands: laravel.console.Commands needs { laravel.console.Commands, laravel.console.Console, std.sys.Random } {
+    fn all() -> Vec<laravel.console.Definition> {
+        let all = laravel.console.Commands.all()
+        all.push(laravel.console.plain_command("inspire", "Display an inspiring quote."))
+        all
+    }
+
+    fn run(input: laravel.console.Input) -> u8 fails { laravel.Error } {
+        match input.command {
+            "inspire" => inspire()
+            _ => laravel.console.Commands.run(input)?
+        }
+    }
+}
+
+pub layer Schedule: laravel.schedule.Schedule {
+    fn tasks() -> Vec<laravel.schedule.Task> { [laravel.schedule.command("inspire").hourly()] }
+
+    fn run(task: str) fails { laravel.Error } { fail laravel.schedule.unknown_task(task) }
+}

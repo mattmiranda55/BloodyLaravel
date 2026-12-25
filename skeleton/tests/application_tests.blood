@@ -1,0 +1,75 @@
+/// The application as tests run it, with a database, a cache and sessions in memory.
+///
+/// ```blood
+/// test "the welcome page renders" {
+///     provide { laravel.config.Settings.Of(testing_config()?), laravel.crypt.Crypt.Live(testing_encrypter()?), Testing } {
+///         laravel.testing.get("/").send()?.assert_ok()
+///     }
+/// }
+/// ```
+namespace app
+
+/// What stands in for the outside world. Each test gets a database of its own, which [[refresh_database]] migrates.
+bundle Testing = {
+    std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live, std.Log.Null, laravel.testing.NoLogs, sql.sqlite.Memory, laravel.cache.Store.Memory, laravel.session.Store.Memory,
+    laravel.lottery.Draws.Random, laravel.redis.Manager.Fake, laravel.client.Http.Fake, laravel.broadcast.Broadcaster.Fake, laravel.storage.Disks.Fake,
+    laravel.lang.Translator.English, laravel.view.Engine.Plain, laravel.model.Events.None, Routes, laravel.routing.RouteTable.Live, TestHttp,
+}
+
+/// The configuration without an environment, except for what tests change. `.env` has no part in it.
+fn testing_config() -> laravel.config.Config fails { laravel.Error } {
+    let env = laravel.config.Env.from_pairs([
+        ("APP_ENV", "testing"), ("APP_DEBUG", "true"), ("APP_URL", "http://localhost"), ("BCRYPT_ROUNDS", "4"), ("BROADCAST_CONNECTION", "discard")
+        ("CACHE_STORE", "memory"), ("MAIL_MAILER", "log"), ("QUEUE_CONNECTION", "sync"), ("SESSION_DRIVER", "memory")
+    ])
+    let config = config(mut env)
+    env.validate() catch { e => fail laravel.Error.from_show(e) }
+    config
+}
+
+fn testing_encrypter() -> laravel.crypt.Encrypter fails { laravel.Error } {
+    laravel.crypt.Encrypter.new("base64:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=", .Aes256Cbc) catch { e => fail laravel.Error.from_show(e) }
+}
+
+/// Runs the migrations on the test's empty database.
+fn refresh_database() needs { sql.Db, laravel.config.Settings } fails { laravel.Error } {
+    provide { laravel.db.AfterCommit.None } { provide { laravel.db.Connection } { provide { Migrations } { let _ = laravel.db.migrate()? } } }
+}
+
+/// [[Http]] with what depends on the test's configuration.
+priv layer TestHttp: http.App
+    needs {
+        std.sys.Fs, std.sys.Clock, std.sys.Random, std.Log, laravel.logging.Logger, sql.Db, laravel.config.Settings, laravel.crypt.Crypt, laravel.cache.Store,
+        laravel.session.Store, laravel.lottery.Draws, laravel.redis.Manager, laravel.client.Http, laravel.broadcast.Broadcaster,
+        laravel.storage.Disks, laravel.lang.Translator, laravel.view.Engine, laravel.routing.RouteTable
+    }
+{
+    let config: laravel.config.Config = located_config()
+
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } { laravel.http.accept_paths(mut b)? }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        let views = laravel.view.Config.for_app(config)
+        laravel.foundation.add_views(mut views)
+        try {
+            provide {
+                laravel.config.Settings.Of(config.clone()), laravel.hash.Hasher.Bcrypt(config.hashing.rounds),
+                laravel.url.Urls.Live(config.app.clone()), laravel.errors.Errors.Live(config.app.clone()), laravel.mail.Mailer.Configured(config.mail.clone()),
+                laravel.view.Views.Files(views), laravel.view.vite.Assets.Files(laravel.view.vite.Options.for_app(config.app)),
+                laravel.process.Runner.Fake([]), Http,
+            } { http.App.handle(mut req) }
+        } catch { e => http.Response.text(500, e.describe()) }
+    }
+}
+
+// Tests start in the application's directory, or in the one above it.
+priv fn located_config() -> laravel.config.Config needs { std.sys.Fs, laravel.config.Settings } {
+    let config = laravel.config.current()
+    if std.sys.Fs.exists("skeleton/resources/views") ?? false { config.app.base_path = "skeleton" }
+    config
+}
+
+/// The factory's users, who haven't verified their email address: `User.unverified(User.factory()?).create()?`.
+fn User.unverified(move users: laravel.model.Factory<User>) -> laravel.model.Factory<User> {
+    users.set(User.c().email_verified_at, .None)
+}

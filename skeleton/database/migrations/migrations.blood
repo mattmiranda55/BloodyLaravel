@@ -1,0 +1,23 @@
+/// The database's tables. Migrations run in this order, each once.
+namespace app
+
+pub layer Migrations: laravel.db.Migrations needs { sql.Db, laravel.config.Settings } {
+    fn all() -> Vec<laravel.db.Migration> {
+        [
+            laravel.db.migration("0001_01_01_000000_create_users_table"),
+            laravel.db.migration("0001_01_01_000001_create_sessions_table"),
+            laravel.db.migration("0001_01_01_000002_create_cache_table"),
+            laravel.db.migration("0001_01_01_000003_create_jobs_table"),
+        ]
+    }
+
+    fn migrate(name: str) fails { laravel.Error } {
+        match name {
+            "0001_01_01_000000_create_users_table" => create_users_table()?
+            "0001_01_01_000001_create_sessions_table" => create_sessions_table()?
+            "0001_01_01_000002_create_cache_table" => create_cache_table()?
+            "0001_01_01_000003_create_jobs_table" => create_jobs_table()?
+            _ => fail laravel.db.unknown_migration(name)
+        }
+    }
+}

@@ -1,0 +1,23 @@
+/// The jobs that a queue worker runs.
+namespace app
+
+/// Add each job to both functions:
+///
+/// ```blood
+/// @derive(Copy, std.Json, laravel.queue.Job)
+/// @laravel.queue.Job(name: "podcasts.process")
+/// pub struct ProcessPodcast { pub podcast: i64 }
+///
+/// fn registered() -> Vec<laravel.queue.Registered> { [laravel.queue.registered<ProcessPodcast>()] }
+///
+/// "podcasts.process" => process(attempt.job<ProcessPodcast>()?.podcast)?
+/// ```
+pub layer Jobs: laravel.queue.Jobs {
+    fn registered() -> Vec<laravel.queue.Registered> { [] }
+
+    fn run(mut attempt: laravel.queue.Attempt) fails { laravel.Error } {
+        match attempt.name {
+            _ => fail attempt.unknown()
+        }
+    }
+}

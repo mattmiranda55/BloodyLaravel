@@ -1,0 +1,24 @@
+/// Fills the database with data to start with.
+namespace app
+
+pub layer Seeders: laravel.db.Seeders needs { laravel.db.Seeding, sql.Db, laravel.hash.Hasher, std.sys.Random, std.sys.Clock } {
+    fn names() -> Vec<str> { ["database"] }
+    fn default_seeder() -> Option<str> { .Some("database") }
+    fn seed(name: str) fails { laravel.Error } {
+        laravel.db.seeder(name, || {
+            // Models created here don't run their events.
+            provide { laravel.model.Events.None } {
+                match name {
+                    "database" => seed_database()?
+                    _ => fail laravel.Error.msg("seeder `$name` isn't defined")
+                }
+            }
+        })?
+    }
+}
+
+priv fn seed_database() needs { laravel.model.Writes, laravel.hash.Hasher } fails { laravel.Error } {
+    // let _ = User.factory(10)?.create_many()?
+
+    let _ = User.factory()?.set(User.c().name, "Test User").set(User.c().email, "test@example.com").create()?
+}

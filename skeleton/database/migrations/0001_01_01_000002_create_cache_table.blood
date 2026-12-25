@@ -1,0 +1,9 @@
+namespace app
+
+fn create_cache_table() needs { sql.Db, laravel.config.Settings } fails { laravel.Error } {
+    let tables = match laravel.config.current().cache.stores.lookup("database") {
+        .Some(.Database(store)) => store.clone()
+        _ => laravel.config.Cache.DatabaseStore {}
+    }
+    laravel.cache.create_tables(tables)?
+}

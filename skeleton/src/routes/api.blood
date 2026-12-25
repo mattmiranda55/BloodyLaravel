@@ -1,0 +1,4 @@
+namespace app
+
+/// Routes without a session, whose paths start with `/api`.
+fn api(mut route: laravel.routing.Router) { route.get("/version", "version.show") }

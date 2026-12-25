@@ -60,7 +60,8 @@ fn settings(vars: [(str, str)]) -> laravel.config.Config fails { laravel.config.
 }
 
 bundle Fakes = {
-    std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live, std.sys.Stdio.Capture, laravel.redis.Manager.Fake, sql.sqlite.Memory, Configured, laravel.client.Http.Fake,
+    std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live, std.sys.Stdio.Capture, laravel.redis.Manager.Fake, sql.sqlite.Memory, Configured, laravel.routing.RouteTable.Live,
+    laravel.client.Http.Fake,
     laravel.broadcast.Broadcaster.Discard, laravel.view.Engine.Plain, laravel.lang.Translator.English,
 }
 

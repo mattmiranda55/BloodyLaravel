@@ -1,0 +1,13 @@
+/// What happens after each event.
+namespace app
+
+pub layer Listeners: laravel.event.Listeners needs { std.Log } {
+    fn registered() -> Vec<laravel.event.Listener> { [laravel.event.listen<ExampleEvent>("handle_example")] }
+
+    fn handle(mut call: laravel.event.Call) fails { laravel.Error } {
+        match call.listener {
+            "handle_example" => std.Log.info("Example event received", [.Uint("id", call.event<ExampleEvent>()?.id)])
+            _ => fail call.unknown()
+        }
+    }
+}

@@ -1,0 +1,67 @@
+/// How the application is put together: what a request, a command and a job each get.
+///
+/// Layers are listed from the inside out. Those that wrap the same service, such as middleware, have to be listed in
+/// the `provide` itself, since a `bundle` doesn't keep their order.
+namespace app
+
+/// What the whole process shares, which `main` provides.
+pub bundle Shared = { laravel.foundation.Services, laravel.storage.Disks.Local, laravel.process.Runner.System }
+
+/// The addresses of the proxies whose `X-Forwarded-*` headers to believe. The README says when `*` is safe.
+priv const PROXIES: [str; 0] = []
+
+/// Answers each request with a database connection, a session and a context of its own.
+pub layer Http: http.App needs { Shared } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } { laravel.http.accept_paths(mut b)? }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        let arrival = laravel.foundation.Arrival.of(req)
+        // What runs once a transaction has committed, on a connection outside of it.
+        provide {
+            laravel.context.Context.Scoped(laravel.context.Values {}), laravel.logging.Logger.In(arrival.work()), laravel.foundation.Defaults,
+            Jobs, laravel.mail.MailJobs, Listeners, laravel.foundation.BatchTables, laravel.foundation.Dispatching,
+            laravel.db.AfterCommit.None, laravel.event.AfterCommitEvents,
+        } { provide { laravel.db.Connection } { provide {
+            // Jobs and events.
+            Jobs, laravel.mail.MailJobs, Listeners, laravel.foundation.BatchTables, laravel.foundation.Dispatching, laravel.event.Events.Transactional,
+            Channels, laravel.model.Events.None,
+            // Views and email.
+            laravel.head.Document.Scoped(laravel.head.Config {}, laravel.head.Page {}), laravel.view.Site.Detached, laravel.view.Renderer.Scoped,
+            laravel.http.Views.Templates,
+            // Users.
+            Users, laravel.auth.Guard.Session(laravel.auth.SessionGuard {}), laravel.auth.Gate.None,
+            // The handlers, and the middleware around them.
+            HandleInertiaRequests, Handlers, laravel.http.Kernel.Dispatch, laravel.inertia.HandleInertiaRequests, ExampleMiddleware,
+            laravel.foundation.WebMiddleware(laravel.auth.Pages {}),
+            laravel.http.Kernel.Routing, laravel.storage.ServeStorage, laravel.foundation.PublicFiles,
+            laravel.foundation.GlobalMiddleware(arrival, std.slice.to_vec(PROXIES)), laravel.http.App, laravel.foundation.RequestLog(arrival),
+        } { http.App.handle(mut req) } } }
+    }
+}
+
+/// Runs the command that the arguments name, or `serve`. A queue worker's jobs run in the command's scope.
+fn run(args: [str]) -> u8
+    needs {
+        Shared, http.App, laravel.console.Console, std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Signals
+    }
+    fails { laravel.Error }
+{
+    let config = laravel.config.current()
+    let work = laravel.logging.Work.command(command_name(args))
+    provide {
+        laravel.context.Context.Scoped(laravel.context.Values {}), laravel.logging.Logger.In(work), laravel.foundation.Defaults,
+        Jobs, laravel.mail.MailJobs, Listeners, laravel.foundation.BatchTables, laravel.foundation.Dispatching,
+        laravel.db.AfterCommit.None, laravel.event.AfterCommitEvents,
+    } { provide { laravel.db.Connection } { provide {
+        Jobs, laravel.mail.MailJobs, Listeners, laravel.foundation.BatchTables, laravel.foundation.Dispatching, laravel.event.Events.Transactional,
+        laravel.queue.FailedJobs.Database(laravel.config.Queue.FailedTable {}), laravel.db.Seeding.InMemory,
+    } { provide {
+        laravel.event.EventJobs, Migrations, Seeders, Schedule, laravel.console.Commands.None, AppCommands, laravel.foundation.Commands.BuiltIn,
+        laravel.queue.Commands.Queue, laravel.schedule.Commands.Schedule(config.app.env),
+    } { laravel.console.run(args) } } } }
+}
+
+priv fn command_name(args: [str]) -> str {
+    for arg in args { if !arg.starts_with("-") { return arg.clone() } }
+    "serve"
+}

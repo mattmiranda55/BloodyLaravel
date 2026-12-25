@@ -5,5 +5,25 @@ Package {
     deps: [
         Dep { name: "laravel.foundation", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }
         Dep { name: "laravel.core", caps: [.Clock, .Fs] }
+        Dep { name: "laravel.console", caps: [.Clock, .Fs, .Net, .Random, .Stdio] }
+        Dep { name: "laravel.database", caps: [.Clock, .Fs, .Net, .Random, .Stdio] }
+        Dep { name: "laravel.model", caps: [.Clock, .Fs, .Net, .Random, .Stdio] }
+        Dep { name: "laravel.cache", caps: [.Clock, .Fs, .Net, .Random, .Stdio] }
+        Dep { name: "laravel.client", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "laravel.view", caps: [.Clock, .Fs] }
+        Dep { name: "laravel.validation", caps: [.Clock, .Fs, .Net, .Random, .Stdio] }
+        Dep { name: "laravel.http", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }
+        Dep { name: "laravel.queue", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }
+        Dep { name: "laravel.events", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }
+        Dep { name: "laravel.notifications", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }
+        Dep { name: "laravel.storage", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }
+        Dep { name: "laravel.schedule", caps: [.Clock, .Fs, .Net, .Random, .Stdio] }
+        Dep { name: "laravel.inertia", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }
+        Dep { name: "laravel.auth", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }
+        Dep { name: "laravel.testing", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "sql", source: .Blood, caps: [.Clock] }
+        Dep { name: "sql.sqlite", source: .Blood, caps: [.Clock, .Fs, .Stdio] }
+        Dep { name: "sql.pg", source: .Blood, caps: [.Clock, .Fs, .Net, .Random] }
     ]
 }

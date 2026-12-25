@@ -1,0 +1,29 @@
+namespace app
+
+test "the welcome page renders" {
+    provide { laravel.config.Settings.Of(testing_config()?), laravel.crypt.Crypt.Live(testing_encrypter()?), Testing } {
+        let page = laravel.testing.get("/").send()?
+        page.assert_ok()
+        page.assert_header("x-frame-options", "SAMEORIGIN")
+        page.assert_inertia().assert_component("Welcome")
+        page.assert_inertia().assert_equals("laravelVersion", laravel.console.VERSION)
+        page.assert_inertia().assert_equals("name", "Laravel")
+        page.assert_see_html(">Laravel</title>")
+
+        laravel.testing.get("/up").send()?.assert_ok()
+        let robots = laravel.testing.get("/robots.txt").send()?
+        robots.assert_ok()
+        robots.assert_see("User-agent")
+    }
+}
+
+test "a missing page shows the application's error page" {
+    let config = testing_config()?
+    config.app.debug = false
+    provide { laravel.config.Settings.Of(config), laravel.crypt.Crypt.Live(testing_encrypter()?), Testing } {
+        let missing = laravel.testing.get("/nowhere").send()?
+        missing.assert_not_found()
+        missing.assert_inertia().assert_component("Error")
+        missing.assert_inertia().assert_equals("error.status", 404i64)
+    }
+}

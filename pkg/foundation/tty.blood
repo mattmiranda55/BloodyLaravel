@@ -1,0 +1,67 @@
+namespace laravel.foundation
+
+/// What `stty` said before the terminal's mode changed, and the size it had when first asked.
+priv struct Terminal {
+    mode: str = ""
+    size: Option<std.sys.Winsize> = .None
+}
+
+priv fn new_terminal() -> std.sync.Shared<std.sync.Mutex<Terminal>> { std.sync.Shared.new_mutex<Terminal>(Terminal {}) }
+
+/// The process's terminal, controlled by the `stty` program, as Laravel does in PHP.
+///
+/// An application needs it instead of `std.sys.Tty.Live`, which can't be in a program that shares its layers between
+/// threads, as a server and a queue worker do. Only the terminal of the standard input is known, and its size is read once.
+pub layer Tty: std.sys.Tty needs { std.sys.Process } {
+    let state: std.sync.Shared<std.sync.Mutex<Terminal>> = new_terminal()
+
+    fn winsize(_fd: std.os.Fd) -> std.sys.Winsize fails { std.sys.IoError } {
+        let known = std.sync.Shared.with_mutex(state) { mut terminal => terminal.size }
+        if known is .Some(size) { return size }
+        let size = parse_size(stty(["size"])?)
+        std.sync.Shared.with_mutex(state) { mut terminal => terminal.size = .Some(size) }
+        size
+    }
+
+    fn raw_mode(_fd: std.os.Fd) -> std.sys.TtyMode fails { std.sys.IoError } {
+        let mode = stty(["-g"])?.trim().clone()
+        let _ = stty(["raw", "-echo"])?
+        std.sync.Shared.with_mutex(state) { mut terminal => terminal.mode = mode }
+        // The mode itself stays here, as `stty` writes it.
+        std.sys.TtyMode { words: [0; 9] }
+    }
+
+    fn restore(_fd: std.os.Fd, _mode: std.sys.TtyMode) fails { std.sys.IoError } {
+        let mode = std.sync.Shared.with_mutex(state) { mut terminal => terminal.mode.clone() }
+        if !mode.is_empty() { let _ = stty([mode])? }
+    }
+}
+
+/// Runs `stty` on this process's own terminal, and returns its output.
+priv fn stty(args: Vec<str>) -> str needs { std.sys.Process } fails { std.sys.IoError } {
+    let command = std.sys.command("stty")
+    command.args = args.clone()
+    command.timeout_ns = 5_000_000_000
+    let options = std.sys.SpawnOptions.piped()
+    options.stdin = .Inherit
+    // A program in a group of its own may not change the terminal.
+    options.own_group = false
+    let done = std.sys.spawn_io(command, options)?.close()?
+    if !(done.status is .Code { code: 0 }) { fail std.sys.io_of(std.os.ENOTTY, "stty") }
+    done.stdout
+}
+
+/// Reads `24 80`, the rows and columns. Zeros say that the size isn't known.
+priv fn parse_size(text: str) -> std.sys.Winsize {
+    let words = text.trim().split(" ")
+    let rows = std.num.parse_u16(words.get(0) ?? "") ?? 0
+    let cols = std.num.parse_u16(words.get(1) ?? "") ?? 0
+    std.sys.Winsize { rows, cols, x_pixels: 0, y_pixels: 0 }
+}
+
+test "the terminal's size is read from stty's answer" {
+    let size = parse_size("24 80\n")
+    assert size.rows == 24 && size.cols == 80
+    let unknown = parse_size("")
+    assert unknown.rows == 0 && unknown.cols == 0
+}
