@@ -1,0 +1,226 @@
+namespace laravel.inertia
+
+layer Demo: Middleware {
+    fn share(request: laravel.http.Request, move page: Page) -> Page fails { laravel.Error } { page.with("appName", "Demo").with("auth.check", true) }
+}
+
+layer NoRoutes: laravel.http.Routes { fn map(mut route: laravel.routing.Router) {} }
+
+layer Named: laravel.url.Urls needs { laravel.routing.RouteTable } {
+    fn app() -> laravel.config.App { laravel.config.App { name: "Demo" } }
+    fn destination(name: str, params: Vec<(str, str)>, origin: str) -> laravel.url.Destination fails { laravel.Error } {
+        laravel.routing.RouteTable.destination(name, params, origin)?
+    }
+}
+
+bundle PageServices = { Demo, NoRoutes, laravel.routing.RouteTable.Live, Named, laravel.errors.Reporter.Fake }
+
+fn json(text: str) -> std.json.Value { std.json.Value.parse(text) ?? .Null }
+
+fn visit(headers: Vec<(str, str)>) -> laravel.http.Request {
+    let request = laravel.http.Request.new(.Get, "/users?page=1").with_header("x-inertia", "true")
+    for (name, value) in headers { request.set_header(name, value) }
+    // As the middleware would.
+    request.set(VERSION, laravel.http.json_text("1"))
+    request
+}
+
+fn reload(headers: Vec<(str, str)>) -> laravel.http.Request { (visit(headers)).with_header("x-inertia-partial-component", "Users") }
+
+fn only(names: str) -> laravel.http.Request { reload([("x-inertia-partial-data", names.clone())]) }
+
+fn sent(page: Page) -> AssertablePage needs { Middleware, laravel.url.Urls, std.test.Asserts } fails { laravel.Error } {
+    assert_inertia(page.clone().response()?.body_text() ?? "")
+}
+
+// The props besides the head, which has tests of its own.
+fn props(page: AssertablePage) -> str {
+    let shown = std.json.object()
+    if page.page.get_view("props") is .Some(.Object { keys, values }) {
+        for i in 0..keys.len() { if keys.get(i) != "head" { shown.push(keys.get(i), values.get(i)) } }
+    }
+    shown.finish().encode()
+}
+
+fn users(request: laravel.http.Request, component: str = "Users") -> Page needs { Middleware } fails { laravel.Error } {
+    render(request, component)?
+        .with("users", json("[\"Taylor\",\"Jess\"]"))
+        .with("auth.user.id", 1u64)
+        .with("auth.user.name", "Taylor")
+        .lazy("lazy", { => "computed" })
+        .optional("nested.b", { => 2u64 })
+        .with("literal", json("{\"x\":1,\"y\":{\"z\":2}}"))
+        .optional("optional", { => "optional" })
+        .with("always", "always").always()
+}
+
+@derive(std.Json)
+struct UsersProps { users: Vec<str>, count: u64 }
+
+test "a page has the shared props and its own" {
+    provide { PageServices } {
+        let page = sent(users(visit([]))?)?
+        assert props(page) == "{\"errors\":{},\"appName\":\"Demo\",\"users\":[\"Taylor\",\"Jess\"],\"lazy\":\"computed\",\"literal\":{\"x\":1,\"y\":{\"z\":2}},\"always\":\"always\",\"auth\":{\"check\":true,\"user\":{\"id\":1,\"name\":\"Taylor\"}}}"
+        page.assert_component("Users")
+        page.assert_url("/users?page=1")
+        page.assert_version("1")
+        page.assert_missing("optional")
+        page.assert_missing("nested")
+        assert page.at("sharedProps") is .Some(shared) && shared.encode() == "[\"errors\",\"appName\",\"auth\",\"head\"]"
+        for key in ["mergeProps", "deferredProps", "rescuedProps", "clearHistory", "encryptHistory", "flash", "preserveFragment"] { assert page.at(key) is .None }
+    }
+}
+
+test "structs give props, and other values are refused" {
+    provide { PageServices } {
+        let page = sent(render(visit([]), "Users")?.with_all(UsersProps { users: ["Taylor"], count: 1 }))?
+        page.assert_equals("users", json("[\"Taylor\"]"))
+        page.assert_equals("count", 1u64)
+        let message = try { render(visit([]), "Users")?.with_all(json("[1,2]")).response()?; "" } catch { e => e.message.clone() }
+        assert message.contains("must serialize to a JSON object")
+    }
+}
+
+test "partial reloads have the props that the client asks for" {
+    provide { PageServices } {
+        assert props(sent(users(only("users, optional"))?)?) == "{\"errors\":{},\"users\":[\"Taylor\",\"Jess\"],\"optional\":\"optional\",\"always\":\"always\"}"
+        let nested = sent(users(only("auth.user.name,nested.b,literal.y"))?)?
+        nested.assert_equals("auth", json("{\"user\":{\"name\":\"Taylor\"}}"))
+        nested.assert_equals("nested.b", 2u64)
+        nested.assert_equals("literal", json("{\"y\":{\"z\":2}}"))
+        nested.assert_missing("users")
+        nested.assert_equals("always", "always")
+        let excepted = sent(users(reload([("x-inertia-partial-except", "auth,literal.x,errors")]))?)?
+        excepted.assert_missing("auth")
+        excepted.assert_has("errors")
+        excepted.assert_equals("literal", json("{\"y\":{\"z\":2}}"))
+        excepted.assert_equals("optional", "optional")
+        // Another component's page is a full visit.
+        let other = sent(users(only("users"), "Dashboard")?)?
+        other.assert_equals("appName", "Demo")
+        other.assert_missing("optional")
+    }
+}
+
+test "callbacks run only when their prop is sent" {
+    provide { PageServices } {
+        let runs: u64 = 0
+        let _page = render(only("users"), "Users")?.lazy("a", { => runs += 1; runs }).optional("b", { => runs += 1; runs }).defer("c", { => runs += 1; runs })
+        assert runs == 0
+        let _full = render(visit([]), "Users")?.lazy("a", { => runs += 1; runs }).optional("b", { => runs += 1; runs }).defer("c", { => runs += 1; runs })
+        assert runs == 1
+    }
+}
+
+fn deferred(request: laravel.http.Request) -> Page needs { Middleware, laravel.errors.Reporter } fails { laravel.Error } {
+    render(request, "Users")?
+        .defer("users", { => json("[\"Taylor\"]") })
+        .defer("stats", { => 42u64 }).group("stats")
+        .defer_rescued("broken", { => try no_stats() })
+}
+
+fn no_stats() -> u64 fails { laravel.Error } { fail laravel.Error.msg("The stats are down") }
+
+test "deferred props are announced, then loaded by group" {
+    provide { PageServices } {
+        let page = sent(deferred(visit([]))?)?
+        page.assert_missing("users")
+        page.assert_deferred("users")
+        page.assert_deferred("broken")
+        page.assert_deferred("stats", "stats")
+        laravel.errors.assert_nothing_reported()
+        let loaded = sent(deferred(only("users,broken"))?)?
+        assert props(loaded) == "{\"errors\":{},\"users\":[\"Taylor\"]}"
+        assert loaded.at("deferredProps") is .None
+        assert loaded.at("rescuedProps") is .Some(rescued) && rescued.encode() == "[\"broken\"]"
+        laravel.errors.assert_reported("The stats are down")
+        let failure = try { render(visit([]), "Users")?.lazy("broken", { => no_stats()? })?; "" } catch { e => e.message.clone() }
+        assert failure == "The stats are down"
+    }
+}
+
+fn merged(request: laravel.http.Request) -> Page needs { Middleware } fails { laravel.Error } {
+    render(request, "Users")?
+        .with("append", json("[1,2]")).merge()
+        .with("prepend", json("[1]")).prepend()
+        .with("deep", UsersProps { users: [], count: 1 }).deep_merge()
+        .defer("posts", { => json("[1]") }).merge().match_on("id")
+}
+
+test "merged props say how to merge" {
+    provide { PageServices } {
+        let page = sent(merged(visit([]))?)?
+        for (key, names) in [("mergeProps", "[\"append\",\"posts\"]"), ("prependProps", "[\"prepend\"]"), ("deepMergeProps", "[\"deep\"]"), ("matchPropsOn", "[\"posts.id\"]")] {
+            assert page.at(key) is .Some(listed) && listed.encode() == names
+        }
+        let reset = sent(merged(reload([("x-inertia-partial-data", "append,posts"), ("x-inertia-reset", "append")]))?)?
+        assert reset.at("mergeProps") is .Some(left) && left.encode() == "[\"posts\"]"
+        assert reset.at("prependProps") is .None && reset.at("deepMergeProps") is .None
+        reset.assert_equals("append", json("[1,2]"))
+        reset.assert_equals("posts", json("[1]"))
+    }
+}
+
+test "pages carry flash data, history flags, a status and headers" {
+    provide { PageServices } {
+        let request = visit([])
+        flash(mut request, "toast", "Saved!")?
+        clear_history(mut request)?
+        preserve_fragment(mut request)?
+        encrypt_history(mut request)?
+        share(mut request, "section", "billing")?
+        let response = render(request, "Users")?.flash("more", 1u64).with_status(429).with_header("x-page", "users").response()?
+        assert response.status == 429 && response.header("x-page") == .Some("users") && response.header("x-inertia") == .Some("true")
+        let page = assert_inertia(response.body_text() ?? "")
+        page.assert_flash("toast", "Saved!")
+        page.assert_flash("more", 1u64)
+        page.assert_equals("section", "billing")
+        for key in ["clearHistory", "encryptHistory", "preserveFragment"] { assert page.at(key) is .Some(.Bool { value: true }) }
+    }
+}
+
+test "errors have one message each, under the form that the client named" {
+    provide { PageServices, std.sys.Random.Live } {
+        let request = visit([])
+        request.session = laravel.session.Session.fresh()?
+        request.session.put_value("errors", json("{\"default\":{\"email\":[\"Taken.\",\"Bad.\"]}}"))
+        let plain = sent(render(request, "Users")?)?
+        plain.assert_equals("errors.email", "Taken.")
+        request.set_header("x-inertia-error-bag", "login")
+        let scoped = sent(render(request, "Users")?)?
+        scoped.assert_equals("errors.login.email", "Taken.")
+        scoped.assert_missing("errors.email")
+        request.session.put_value("errors", json("{\"login\":{\"email\":[\"Bad.\"]}}"))
+        let named = sent(render(request, "Users")?)?
+        named.assert_equals("errors.login.email", "Bad.")
+    }
+}
+
+test "the head is a prop, which no other prop may replace" {
+    provide { PageServices } {
+        let page = sent(render(visit([]), "Users")?.with_head(laravel.head.Head.new().title("People").description("Everyone")))?
+        let .Some(head) = page.prop("head") else { assert false; return }
+        assert head.encode().contains("People") && head.encode().contains("Everyone") && head.encode().contains("data-inertia")
+        let message = try { render(visit([]), "Users")?.with("head", "x").response()?; "" } catch { e => e.message.clone() }
+        assert message.contains("the page prop `head` would replace the head that Laravel shares")
+    }
+}
+
+test "helpers need the middleware" {
+    provide { PageServices } {
+        let request = laravel.http.Request.new(.Get, "/")
+        let message = try { render(request, "Users")?; "" } catch { e => e.message.clone() }
+        assert message == "`laravel.inertia.render()` needs Inertia's middleware: use it in routes of the `web` group, which has it"
+        let flashed = try { flash(mut request, "toast", 1u64)?; "" } catch { e => e.message.clone() }
+        assert flashed.contains("laravel.inertia.flash()")
+    }
+}
+
+test "a first visit's page can't break out of its script" {
+    let root = RootPage { page: json("{\"component\":\"Home\",\"props\":{\"bio\":\"</script><!-- & \u{2028}\"}}"), head: "", data: [] }
+    let element = root_element(root.page)
+    assert element == "<script data-page=\"app\" type=\"application/json\">{\"component\":\"Home\",\"props\":{\"bio\":\"\\u003c\\/script\\u003e\\u003c!-- \\u0026 \\u2028\"}}</script><div id=\"app\"></div>"
+    assert root.component() == "Home"
+    let page = assert_inertia("<body>$element</body>")
+    page.assert_equals("bio", "</script><!-- & \u{2028}")
+}

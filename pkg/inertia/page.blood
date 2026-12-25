@@ -1,0 +1,248 @@
+/// Pages and their props.
+///
+/// ```blood
+/// laravel.inertia.render(request, "Users/Show")?
+///     .with("user", user)
+///     .defer("posts", { => posts_of(user)? })?
+///     .response()?
+/// ```
+namespace laravel.inertia
+
+priv enum Loading {
+    Eager
+    /// Only when a partial reload asks for it.
+    Optional
+    /// In a request that the client makes once the page is there.
+    Deferred { group: str }
+}
+
+priv struct Merge {
+    deep: bool = false
+    prepend: bool = false
+    match_on: Vec<str> = []
+}
+
+struct Prop {
+    key: str
+    // `None` until the client asks for it.
+    value: Option<std.json.Value> = .None
+    // Whether a callback made it. The client gets all of such a prop, or none.
+    computed: bool = false
+    // Whether its callback failed, which the page puts up with.
+    rescued: bool = false
+    loading: Loading = .Eager
+    always: bool = false
+    merge: Option<Merge> = .None
+    shared: bool = false
+}
+
+/// A page component and its props. [[render]] makes one, and [[Page.response]] sends it.
+///
+/// Props with a dotted name, such as `auth.user`, nest. A prop takes the place of a shared one with
+/// the same name. Everything in a prop is visible to the visitor.
+pub struct Page {
+    priv component: str
+    priv visit: Visit
+    priv place: laravel.head.Page
+    priv url: str
+    priv version: str
+    priv props: Vec<Prop> = []
+    // The prop that `always`, `merge` and the like change.
+    priv last: u64 = 0
+    priv sharing: bool = true
+    priv problem: Option<laravel.Error> = .None
+    priv status: u16 = 200
+    priv headers: Vec<(str, str)> = []
+    priv head: laravel.head.Head = laravel.head.Head.new()
+    priv error_status: u16 = 0
+    priv view_data: Vec<(str, std.json.Value)> = []
+    priv flash: Vec<(str, std.json.Value)> = []
+    priv encrypts: bool = false
+    priv clears: bool = false
+    priv keeps_fragment: bool = false
+}
+
+/// Adds a prop.
+pub fn Page.with<T: std.Json>(move page: Page, key: str, value: T) -> Page {
+    page.put(Prop { key: key.clone(), value: .Some(to_json(value)) })
+    page
+}
+
+/// Adds each field of a struct or map as a prop.
+pub fn Page.with_all<T: std.Json>(move page: Page, props: T) -> Page {
+    match to_json(props) {
+        .Object { keys, values } => { for i in 0..keys.len() { page.put(Prop { key: keys.get(i).clone(), value: .Some(values.get(i).clone()) }) } }
+        .Null => {}
+        other => page.refuse(laravel.Error.msg("page props must serialize to a JSON object, not `${other.encode()}`"))
+    }
+    page
+}
+
+/// Adds a prop that `callback` works out, unless this is a partial reload that leaves it out.
+pub fn Page.lazy<T: std.Json>(move page: Page, key: str, callback: () -> T fails E) -> Page fails { E } {
+    let value: Option<T> = if page.runs(key, .Eager) { .Some(callback()?) } else { .None }
+    page.put(computed(key, .Eager, value))
+    page
+}
+
+/// Adds a prop that's sent only when a partial reload asks for it by name.
+pub fn Page.optional<T: std.Json>(move page: Page, key: str, callback: () -> T fails E) -> Page fails { E } {
+    let value: Option<T> = if page.runs(key, .Optional) { .Some(callback()?) } else { .None }
+    page.put(computed(key, .Optional, value))
+    page
+}
+
+/// Adds a prop that the client asks for in a second request, once it shows the page. Those of one
+/// [[Page.group]] load together.
+pub fn Page.defer<T: std.Json>(move page: Page, key: str, callback: () -> T fails E) -> Page fails { E } {
+    let loading: Loading = .Deferred { group: "default" }
+    let value: Option<T> = if page.runs(key, loading) { .Some(callback()?) } else { .None }
+    page.put(computed(key, loading, value))
+    page
+}
+
+/// Like [[Page.defer]], but a failure is reported and leaves the prop out instead of failing the
+/// page: `.defer_rescued("stats", { => try stats() })`. The client's `<Deferred>` shows its `rescue`.
+pub fn Page.defer_rescued<T: std.Json>(move page: Page, key: str, callback: () -> Result<T, laravel.Error>) -> Page needs { laravel.errors.Reporter } {
+    let loading: Loading = .Deferred { group: "default" }
+    let value: Option<T> = .None
+    let rescued = false
+    if page.runs(key, loading) {
+        match callback() {
+            .Ok(found) => value = .Some(found)
+            .Err(e) => {
+                let _reported = laravel.errors.report(e)
+                rescued = true
+            }
+        }
+    }
+    let prop = computed(key, loading, value)
+    prop.rescued = rescued
+    page.put(prop)
+    page
+}
+
+// Whether this response has a prop, so that its callback has to run.
+priv fn Page.runs(page: Page, key: str, loading: Loading) -> bool {
+    if page.is_partial() { page.visit.wants(key) } else { loading is .Eager }
+}
+
+fn computed<T: std.Json>(key: str, loading: Loading, value: Option<T>) -> Prop {
+    let json: Option<std.json.Value> = if value is .Some(found) { .Some(to_json(found)) } else { .None }
+    Prop { key: key.clone(), computed: true, loading: loading.clone(), value: json }
+}
+
+/// Loads the last prop, a deferred one, along with the others of `group`.
+pub fn Page.group(move page: Page, group: str) -> Page {
+    page.props[page.last].loading = .Deferred { group: group.clone() }
+    page
+}
+
+/// Sends the last prop with every partial reload, even one that doesn't ask for it. It has to be a
+/// value from [[Page.with]].
+pub fn Page.always(move page: Page) -> Page {
+    if page.props[page.last].computed {
+        page.refuse(laravel.Error.msg("the `${page.props[page.last].key}` prop has a callback, so it can't always be sent: give its value to `with`"))
+    }
+    page.props[page.last].always = true
+    page
+}
+
+/// Adds the last prop, a list, to the end of the one the client has, for "load more" buttons.
+pub fn Page.merge(move page: Page) -> Page {
+    page.set_merge(Merge {})
+    page
+}
+
+/// Adds the last prop to the start of the list the client has.
+pub fn Page.prepend(move page: Page) -> Page {
+    page.set_merge(Merge { prepend: true })
+    page
+}
+
+/// Merges the last prop into the one the client has, with the lists and maps inside it.
+pub fn Page.deep_merge(move page: Page) -> Page {
+    page.set_merge(Merge { deep: true })
+    page
+}
+
+/// Replaces items of a merged list that have the same `key`, such as `id`.
+pub fn Page.match_on(move page: Page, key: str) -> Page {
+    let merge = page.props[page.last].merge.clone() ?? Merge {}
+    merge.match_on.push(key.clone())
+    page.set_merge(merge)
+    page
+}
+
+priv fn Page.set_merge(mut page: Page, move merge: Merge) { page.props[page.last].merge = .Some(merge) }
+
+/// Adds to the page's `<head>`: its title, description and other metadata.
+pub fn Page.with_head(move page: Page, head: laravel.head.Head) -> Page {
+    page.head = page.head.clone().overlay(head)
+    page
+}
+
+/// Gives the root view a value that isn't a prop. Inertia visits have no root view, so it's for what
+/// only a document needs.
+pub fn Page.with_view_data<T: std.Json>(move page: Page, key: str, value: T) -> Page {
+    page.view_data.push((key.clone(), to_json(value)))
+    page
+}
+
+/// Sends flash data with this page: `usePage().flash`. For the next page, see [[flash]].
+pub fn Page.flash<T: std.Json>(move page: Page, key: str, value: T) -> Page {
+    set_pair(mut page.flash, key, to_json(value))
+    page
+}
+
+pub fn Page.with_status(move page: Page, status: u16) -> Page {
+    page.status = status
+    page
+}
+
+/// Adds a header to the response.
+pub fn Page.with_header(move page: Page, name: str, value: str) -> Page {
+    page.headers.push((name.clone(), value.clone()))
+    page
+}
+
+/// Whether the browser encrypts the page in its history, so that [[clear_history]] makes it
+/// unreadable.
+pub fn Page.encrypt_history(move page: Page, encrypt: bool = true) -> Page {
+    page.encrypts = encrypt
+    page
+}
+
+/// Makes the encrypted pages in the browser's history unreadable.
+pub fn Page.clear_history(move page: Page) -> Page {
+    page.clears = true
+    page
+}
+
+fn Page.is_partial(page: Page) -> bool { page.visit.partial.len() > 0 && page.visit.partial == page.component }
+
+priv fn Page.refuse(mut page: Page, move problem: laravel.Error) { if page.problem is .None { page.problem = .Some(problem) } }
+
+fn Page.put(mut page: Page, move prop: Prop) {
+    if is_within(prop.key, HEAD) {
+        let kind = if page.sharing { "shared" } else { "page" }
+        page.refuse(laravel.Error.msg("the $kind prop `${prop.key}` would replace the head that Laravel shares as the Inertia prop `$HEAD`: rename it"))
+    }
+    prop.shared = page.sharing
+    page.last = page.props.len()
+    for i in 0..page.props.len() { if page.props[i].key == prop.key { page.last = i } }
+    if page.last < page.props.len() {
+        // A page's prop keeps the place of the shared one, which the client still counts as shared.
+        prop.shared = page.props[page.last].shared || prop.shared
+        page.props[page.last] = prop
+    } else { page.props.push(prop) }
+}
+
+const HEAD: str = "head"
+
+fn to_json<T: std.Json>(value: T) -> std.json.Value { std.json.Value.parse(std.json.encode(value)) ?? .Null }
+
+fn set_pair(mut pairs: Vec<(str, std.json.Value)>, key: str, move value: std.json.Value) {
+    pairs.retain { pair => pair.0 != key }
+    pairs.push((key.clone(), move value))
+}

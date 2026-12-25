@@ -1,0 +1,151 @@
+/// The application's Inertia settings, and rendering pages with them.
+namespace laravel.inertia
+
+/// How the application uses Inertia. Every hook has a default, so a layer defines only what it
+/// changes:
+///
+/// ```blood
+/// layer HandleInertiaRequests: laravel.inertia.Middleware {
+///     fn share(request: laravel.http.Request, move page: laravel.inertia.Page) -> laravel.inertia.Page fails { laravel.Error } {
+///         page.with("name", "Acme").with("status", request.session.get<str>("status"))
+///     }
+///     fn error_page() -> Option<str> { .Some("Error") }
+/// }
+/// ```
+pub service Middleware {
+    /// Adds the props that every page has. It runs when a page is rendered.
+    fn share(request: laravel.http.Request, move page: Page) -> Page fails { laravel.Error } { page }
+    /// The version of the frontend's assets, in place of the hash of Vite's manifest. A client with
+    /// another version loads the whole page again.
+    fn version() -> Option<str> { .None }
+    /// The component that shows errors, such as `Error`.
+    fn error_page() -> Option<str> { .None }
+    /// Whether every page is encrypted in the browser's history.
+    fn encrypt_history() -> bool { false }
+    /// The metadata of every page.
+    fn head(move config: laravel.head.Config) -> laravel.head.Config { config }
+    /// The document of a first visit.
+    fn root_view(page: RootPage) -> laravel.view.View { page.view("app") }
+}
+
+/// The hooks' defaults.
+pub layer Middleware.Defaults: Middleware {}
+
+// What the middleware leaves in a request's attributes.
+const VERSION: str = "inertia.version"
+const SHARED: str = "inertia.shared"
+const FLASH: str = "inertia.flash_data"
+const CLEAR: str = "inertia.clear_history"
+const FRAGMENT: str = "inertia.preserve_fragment"
+const ENCRYPT: str = "inertia.encrypt_history"
+
+/// Starts a page with the props that every page shares. Finish it with [[Page.response]].
+pub fn render(request: laravel.http.Request, component: str) -> Page needs { Middleware } fails { laravel.Error } {
+    let page = start_page(request, component)?
+    page = Middleware.share(request, move page)?
+    page.share_head()
+    page
+}
+
+// A page for a failure. It has no shared props when those fail too.
+fn render_error(request: laravel.http.Request, component: str, status: u16, message: str) -> Page needs { Middleware } fails { laravel.Error } {
+    let page = Middleware.share(request, start_page(request, component)?) catch { _ => start_page(request, component)? }
+    page.share_head()
+    page.error_status = status
+    let error = std.json.object()
+    error.push("status", std.json.Value.from_u64(status.to_u64()))
+    error.push("message", laravel.http.json_text(message))
+    page.with("error", error.finish()).with_status(status)
+}
+
+priv fn start_page(request: laravel.http.Request, component: str) -> Page needs { Middleware } fails { laravel.Error } {
+    let version = require(request, "render")?
+    let query = if request.query_string.len() > 0 { "?${request.query_string}" } else { "" }
+    let page = Page {
+        component: component.clone(), visit: visit_of(request), url: "${request.path}$query", version,
+        place: laravel.head.Page { origin: request.origin(), url: request.url(), query: request.query_string.clone() },
+        encrypts: match request.get(ENCRYPT) {
+            .Some(encrypt) => encrypt.as_bool() ?? false
+            .None => Middleware.encrypt_history()
+        },
+        clears: is_set(request, CLEAR), keeps_fragment: is_set(request, FRAGMENT),
+    }
+    let errors = errors_prop(request, page.visit.error_bag)
+    page = (move page).with("errors", errors).always()
+    for source in [request.session.value(FLASH), request.get(FLASH)] {
+        if source is .Some(.Object { keys, values }) { for i in 0..keys.len() { set_pair(mut page.flash, keys.get(i), values.get(i).clone()) } }
+    }
+    if request.get(SHARED) is .Some(.Object { keys, values }) {
+        for i in 0..keys.len() { page.put(Prop { key: keys.get(i).clone(), value: .Some(values.get(i).clone()) }) }
+    }
+    page
+}
+
+priv fn Page.share_head(mut page: Page) {
+    page.props.push(Prop { key: HEAD, value: .Some(.Null), computed: true, shared: true })
+    page.sharing = false
+}
+
+priv fn is_set(request: laravel.http.Request, key: str) -> bool { request.get(key) is .Some(_) || request.session.has(key) }
+
+/// The version that the middleware set, which says that it ran.
+fn require(request: laravel.http.Request, helper: str) -> str fails { laravel.Error } {
+    if request.get(VERSION) is .Some(.Str { value }) { return value.clone() }
+    fail laravel.Error.msg("`laravel.inertia.$helper()` needs Inertia's middleware: use it in routes of the `web` group, which has it")
+}
+
+/// The first message of each field: of the only form, under the name the client gave it, or of
+/// each form by its name.
+priv fn errors_prop(request: laravel.http.Request, bag: str) -> std.json.Value {
+    let .Some(.Object { keys, values }) = request.session.value("errors") else { return laravel.http.json_empty() }
+    let forms = std.json.object()
+    for i in 0..keys.len() {
+        let messages = first_messages(values.get(i))
+        if keys.get(i) == "default" {
+            if bag.len() == 0 { return messages }
+            let scoped = std.json.object()
+            scoped.push(bag, messages)
+            return scoped.finish()
+        }
+        forms.push(keys.get(i), messages)
+    }
+    forms.finish()
+}
+
+priv fn first_messages(fields: std.json.Value) -> std.json.Value {
+    let messages = std.json.object()
+    if fields is .Object { keys, values } {
+        for i in 0..keys.len() {
+            if values.get(i).at_view(0) is .Some(first) { messages.push(keys.get(i), first.to_owned()) }
+        }
+    }
+    messages.finish()
+}
+
+/// Finishes the page. Fails when one of its props did.
+pub fn Page.response(move page: Page) -> laravel.http.Response needs { Middleware, laravel.url.Urls } fails { laravel.Error } {
+    let tags = page.tags()
+    for i in 0..page.props.len() { if page.props[i].key == HEAD { page.props[i].value = .Some(to_json(tags)) } }
+    let object = page.object()?
+    let response = laravel.http.Response.json(object).with_status(page.status)
+    if page.visit.inertia { response.set_header("x-inertia", "true") } else {
+        // The middleware renders the root view, which needs more than the handler has.
+        let document = std.json.object()
+        document.push("page", object)
+        document.push("head", to_json(tags))
+        document.push("data", object_of(page.view_data))
+        response = laravel.http.Response.json(document.finish()).with_status(page.status).with_header("x-inertia", DOCUMENT)
+    }
+    response.with_headers(page.headers)
+}
+
+const DOCUMENT: str = "document"
+
+priv fn Page.tags(page: Page) -> Vec<str> needs { Middleware, laravel.url.Urls } {
+    let config = Middleware.head(laravel.head.Config { app_name: laravel.url.Urls.app().name.clone() })
+    provide { laravel.head.Document.Scoped(config, page.place.clone()) } {
+        laravel.head.merge(page.head)
+        if page.error_status > 0 { laravel.head.fail_with(page.error_status) }
+        laravel.head.keyed()
+    }
+}

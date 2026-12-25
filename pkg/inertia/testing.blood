@@ -1,0 +1,128 @@
+/// Checks on Inertia pages, for tests.
+namespace laravel.inertia
+
+/// A page that a response has.
+pub struct AssertablePage {
+    /// The page object, as the client reads it.
+    pub page: std.json.Value
+}
+
+/// The page of a response's body, whether it's JSON or a document. Fails the test when there's none:
+///
+/// ```blood
+/// let page = laravel.inertia.assert_inertia(response.body_text()?)
+/// page.assert_component("Users/Show")
+/// page.assert_equals("user.name", "Taylor")
+/// ```
+pub fn assert_inertia(body: str) -> AssertablePage needs { std.test.Asserts } {
+    let page = page_in(body)
+    std.test.assert_msg(page is .Some(_), "Expected an Inertia page, but the response is: ${laravel.str.limit(body, 300)}")
+    AssertablePage { page: page ?? laravel.http.json_empty() }
+}
+
+priv const OPENING: str = "<script data-page=\"app\" type=\"application/json\">"
+
+priv fn page_in(body: str) -> Option<std.json.Value> {
+    let json = if body.contains(OPENING) { laravel.str.before(laravel.str.after(body, OPENING), "</script>") } else { body.clone() }
+    let page = std.json.Value.parse(json) ?? return .None
+    if page.get_view("component") is .Some(.Str { .. }) && page.get_view("props") is .Some(.Object { .. }) { .Some(page) } else { .None }
+}
+
+/// The page's JSON at a dotted path, such as `props.user.name` or `deferredProps.default`.
+pub fn AssertablePage.at(page: AssertablePage, path: str) -> Option<view std.json.Value> { laravel.http.input_at(page.page, path) }
+
+/// A prop, by its dotted path.
+pub fn AssertablePage.prop(page: AssertablePage, path: str) -> Option<view std.json.Value> { page.at("props.$path") }
+
+pub fn AssertablePage.assert_component(page: AssertablePage, component: str) needs { std.test.Asserts } {
+    page.expect("component", component)
+}
+
+/// Checks the page's URL, without its origin.
+pub fn AssertablePage.assert_url(page: AssertablePage, url: str) needs { std.test.Asserts } {
+    page.expect("url", url)
+}
+
+pub fn AssertablePage.assert_version(page: AssertablePage, version: str) needs { std.test.Asserts } {
+    page.expect("version", version)
+}
+
+/// Checks that a prop was sent, `null` included.
+pub fn AssertablePage.assert_has(page: AssertablePage, path: str) needs { std.test.Asserts } {
+    std.test.assert_msg(page.prop(path) is .Some(_), "Expected the Inertia prop `$path` in ${page.shown("props")}")
+}
+
+/// Checks that a prop is a list or map of `count` items.
+pub fn AssertablePage.assert_count(page: AssertablePage, path: str, count: u64) needs { std.test.Asserts } {
+    let found = if page.prop(path) is .Some(value) { value.len() } else { 0 }
+    std.test.assert_msg(page.prop(path) is .Some(_) && found == count, "Expected $count items in the Inertia prop `$path`, not $found")
+}
+
+pub fn AssertablePage.assert_missing(page: AssertablePage, path: str) needs { std.test.Asserts } {
+    std.test.assert_msg(page.prop(path) is .None, "Expected no Inertia prop `$path`, but it's ${page.shown("props.$path")}")
+}
+
+/// Checks a prop's value.
+pub fn AssertablePage.assert_equals<T: std.Json>(page: AssertablePage, path: str, value: T) needs { std.test.Asserts } {
+    page.expect("props.$path", value)
+}
+
+/// Checks that the client loads a prop once it shows the page, in `group`.
+pub fn AssertablePage.assert_deferred(page: AssertablePage, prop: str, group: str = "default") needs { std.test.Asserts } {
+    let announced = false
+    if page.page.get_view("deferredProps") is .Some(groups) {
+        if groups.get_view(group) is .Some(names) { announced = (laravel.http.json_as<Vec<str>>(names) ?? []).contains(prop) }
+    }
+    std.test.assert_msg(announced, "Expected the Inertia prop `$prop` to be deferred in the `$group` group of ${page.shown("deferredProps")}")
+}
+
+/// Checks the page's flash data.
+pub fn AssertablePage.assert_flash<T: std.Json>(page: AssertablePage, path: str, value: T) needs { std.test.Asserts } {
+    page.expect("flash.$path", value)
+}
+
+pub fn AssertablePage.assert_missing_flash(page: AssertablePage, path: str) needs { std.test.Asserts } {
+    std.test.assert_msg(page.at("flash.$path") is .None, "Expected no Inertia flash data `$path`, but it's ${page.shown("flash.$path")}")
+}
+
+/// The headers of an Inertia visit, for a test's request. Give `version` when the application has
+/// assets or its [[Middleware.version]].
+pub fn visit_headers(version: str = "") -> Vec<(str, str)> { [("x-inertia", "true"), ("x-inertia-version", version.clone())] }
+
+/// The headers of a partial reload of some props of this page.
+pub fn AssertablePage.reload_headers(page: AssertablePage, only: Vec<str>) -> Vec<(str, str)> {
+    let headers = visit_headers(page.text("version"))
+    headers.push(("x-inertia-partial-component", page.text("component")))
+    headers.push(("x-inertia-partial-data", std.text.join(only, ",")))
+    headers
+}
+
+priv fn AssertablePage.text(page: AssertablePage, key: str) -> str { if page.page.get_view(key) is .Some(.Str { value }) { value.clone() } else { "" } }
+
+priv fn AssertablePage.shown(page: AssertablePage, path: str) -> str { if page.at(path) is .Some(value) { value.encode() } else { "nothing" } }
+
+priv fn AssertablePage.expect<T: std.Json>(page: AssertablePage, path: str, value: T) needs { std.test.Asserts } {
+    let expected = to_json(value)
+    let same = if page.at(path) is .Some(found) { is_same(found, expected) } else { false }
+    std.test.assert_msg(same, "Expected `$path` of the Inertia page to be ${expected.encode()}, not ${page.shown(path)}")
+}
+
+// Whether two values are equal, whatever order their keys are in.
+priv fn is_same(a: std.json.Value, b: std.json.Value) -> bool {
+    match (a, b) {
+        (.Object { keys, values }, .Object { .. }) => {
+            if a.len() != b.len() { return false }
+            for i in 0..keys.len() {
+                let .Some(other) = b.get_view(keys.get(i)) else { return false }
+                if !is_same(values.get(i), other) { return false }
+            }
+            true
+        }
+        (.List { items }, .List { items: others }) => {
+            if items.len() != others.len() { return false }
+            for i in 0..items.len() { if !is_same(items.get(i), others.get(i)) { return false } }
+            true
+        }
+        _ => a.encode() == b.encode()
+    }
+}

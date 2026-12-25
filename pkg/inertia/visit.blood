@@ -1,0 +1,57 @@
+/// What a request says about the page it wants.
+namespace laravel.inertia
+
+struct Visit {
+    inertia: bool = false
+    // The component whose props the client wants some of, or `""`.
+    partial: str = ""
+    only: Vec<str> = []
+    except: Vec<str> = []
+    reset: Vec<str> = []
+    error_bag: str = ""
+}
+
+/// Whether Inertia's client made the request, so that it gets JSON instead of a document.
+pub fn is_visit(request: laravel.http.Request) -> bool { request.header("x-inertia") is .Some(_) }
+
+fn visit_of(request: laravel.http.Request) -> Visit {
+    Visit {
+        inertia: is_visit(request),
+        partial: header(request, "x-inertia-partial-component"),
+        only: names_in(header(request, "x-inertia-partial-data")),
+        except: names_in(header(request, "x-inertia-partial-except")),
+        reset: names_in(header(request, "x-inertia-reset")),
+        error_bag: header(request, "x-inertia-error-bag"),
+    }
+}
+
+fn header(request: laravel.http.Request, name: str) -> str { (request.header(name) ?? "").to_owned() }
+
+priv fn names_in(list: str) -> Vec<str> { [name.trim() for name in list.split(",") if name.trim().len() > 0] }
+
+/// Whether a partial reload wants the prop at `path`, or something inside it.
+fn Visit.wants(visit: Visit, path: str) -> bool {
+    if visit.only.len() > 0 {
+        let wanted = false
+        for only in visit.only { if is_within(path, only) || is_within(only, path) { wanted = true } }
+        if !wanted { return false }
+    }
+    !visit.leaves_out(path)
+}
+
+/// Whether a partial reload wants all of the prop at `path`.
+fn Visit.wants_all(visit: Visit, path: str) -> bool {
+    if visit.only.len() > 0 {
+        let wanted = false
+        for only in visit.only { if is_within(path, only) { wanted = true } }
+        if !wanted { return false }
+    }
+    !visit.leaves_out(path)
+}
+
+priv fn Visit.leaves_out(visit: Visit, path: str) -> bool {
+    for except in visit.except { if is_within(path, except) { return true } }
+    false
+}
+
+fn is_within(path: str, ancestor: str) -> bool { path == ancestor || path.starts_with("$ancestor.") }

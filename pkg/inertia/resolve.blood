@@ -1,0 +1,105 @@
+/// Turning a page into the JSON that Inertia's client reads.
+namespace laravel.inertia
+
+// Lists of prop names that the client gets beside the props.
+priv struct Metadata {
+    shared: Vec<str> = []
+    merge: Vec<str> = []
+    prepend: Vec<str> = []
+    deep_merge: Vec<str> = []
+    match_on: Vec<str> = []
+    deferred: Vec<(str, Vec<str>)> = []
+    rescued: Vec<str> = []
+}
+
+/// The page object. Empty lists and false flags are left out of it.
+fn Page.object(page: Page) -> std.json.Value fails { laravel.Error } {
+    if page.problem is .Some(problem) { fail problem.clone() }
+    let metadata = Metadata {}
+    let props = page.resolved_props(mut metadata)
+
+    let object = std.json.object()
+    object.push("component", laravel.http.json_text(page.component))
+    object.push("props", props)
+    object.push("url", laravel.http.json_text(page.url))
+    object.push("version", laravel.http.json_text(page.version))
+    for (name, list) in [
+        ("sharedProps", metadata.shared), ("mergeProps", metadata.merge), ("prependProps", metadata.prepend),
+        ("deepMergeProps", metadata.deep_merge), ("matchPropsOn", metadata.match_on),
+    ] { if list.len() > 0 { object.push(name, to_json(list)) } }
+    if metadata.deferred.len() > 0 {
+        let groups = std.json.object()
+        for (group, names) in metadata.deferred { groups.push(group, to_json(names)) }
+        object.push("deferredProps", groups.finish())
+    }
+    if metadata.rescued.len() > 0 { object.push("rescuedProps", to_json(metadata.rescued)) }
+    if page.clears { object.push("clearHistory", .Bool { value: true }) }
+    if page.encrypts { object.push("encryptHistory", .Bool { value: true }) }
+    if page.flash.len() > 0 { object.push("flash", object_of(page.flash)) }
+    if page.keeps_fragment { object.push("preserveFragment", .Bool { value: true }) }
+    object.finish()
+}
+
+fn object_of(pairs: Vec<(str, std.json.Value)>) -> std.json.Value {
+    let object = std.json.object()
+    for (key, value) in pairs { object.push(key, value) }
+    object.finish()
+}
+
+priv fn Page.resolved_props(page: Page, mut metadata: Metadata) -> std.json.Value {
+    let partial = page.is_partial()
+    let plain = std.json.object()
+    let nested: Vec<(str, std.json.Value)> = []
+    for prop in page.props {
+        if prop.shared { metadata.share(prop.key) }
+        if partial && !prop.always && !page.visit.wants(prop.key) { continue }
+        if prop.rescued {
+            metadata.rescued.push(prop.key.clone())
+            continue
+        }
+        page.describe(prop, partial, mut metadata)
+        let .Some(value) = prop.value.clone() else { continue }
+        let shown = if partial && !prop.always && !prop.computed { page.visit.part_of(value, prop.key) } else { value }
+        if prop.key.contains(".") { nested.push((prop.key.clone(), shown)) } else { plain.push(prop.key, shown) }
+    }
+    let props = plain.finish()
+    for (key, value) in nested { props = laravel.http.json_put(move props, key, value.clone()) }
+    props
+}
+
+// What the client has to know about a prop, whether it gets it now or later.
+priv fn Page.describe(page: Page, prop: Prop, partial: bool, mut metadata: Metadata) {
+    if !partial && prop.loading is .Deferred { group } { metadata.defer(group, prop.key) }
+    let .Some(merge) = prop.merge else { return }
+    if page.visit.reset.contains(prop.key) || (partial && !page.visit.wants_all(prop.key)) { return }
+    if merge.deep { metadata.deep_merge.push(prop.key.clone()) }
+    else if merge.prepend { metadata.prepend.push(prop.key.clone()) }
+    else { metadata.merge.push(prop.key.clone()) }
+    for key in merge.match_on { metadata.match_on.push("${prop.key}.$key") }
+}
+
+priv fn Metadata.share(mut metadata: Metadata, key: str) {
+    let name = key[0..std.text.find_byte_in(key, 0, key.len(), '.')].clone()
+    if !metadata.shared.contains(name) { metadata.shared.push(name) }
+}
+
+priv fn Metadata.defer(mut metadata: Metadata, group: str, key: str) {
+    for i in 0..metadata.deferred.len() {
+        if metadata.deferred[i].0 == group {
+            metadata.deferred[i].1.push(key.clone())
+            return
+        }
+    }
+    metadata.deferred.push((group.clone(), [key.clone()]))
+}
+
+// The fields of a value that a partial reload asks for, such as only `name` for `user.name`.
+priv fn Visit.part_of(visit: Visit, value: std.json.Value, path: str) -> std.json.Value {
+    let .Object { keys, values } = value else { return value.clone() }
+    let part = std.json.object()
+    for i in 0..keys.len() {
+        let inner = "$path.${keys.get(i)}"
+        if visit.wants(inner) { part.push(keys.get(i), visit.part_of(values.get(i), inner)) }
+    }
+    part.finish()
+}

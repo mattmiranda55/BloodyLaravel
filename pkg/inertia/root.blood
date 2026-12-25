@@ -1,0 +1,33 @@
+/// What the root view, the document of a first visit, shows.
+namespace laravel.inertia
+
+/// The page of a first visit, for the root view.
+pub struct RootPage {
+    /// The page object, as the client reads it.
+    pub page: std.json.Value
+    head: str
+    data: Vec<(str, std.json.Value)>
+}
+
+/// The name of the page's component.
+pub fn RootPage.component(root: RootPage) -> str {
+    if root.page.get_view("component") is .Some(.Str { value }) { value.clone() } else { "" }
+}
+
+/// A template that has `page`, `inertia` for its body, `inertia_head` for its head, and what
+/// [[Page.with_view_data]] gave.
+pub fn RootPage.view(root: RootPage, name: str) -> laravel.view.View {
+    let view = laravel.view.View.page(name)
+    for (key, value) in root.data { view = (move view).with(key, value) }
+    (move view).with("page", root.page).with_html("inertia", laravel.view.Html.raw(root_element(root.page)))
+        .with_html("inertia_head", laravel.view.Html.raw(root.head.clone()))
+}
+
+// The page's JSON, which can't end its script or start a comment, and the element it's shown in.
+fn root_element(page: std.json.Value) -> str {
+    let json = page.encode()
+    for (from, to) in [("/", "\\/"), ("<", "\\u003c"), (">", "\\u003e"), ("&", "\\u0026"), ("\u{2028}", "\\u2028"), ("\u{2029}", "\\u2029")] {
+        json = json.replace(from, to)
+    }
+    "<script data-page=\"app\" type=\"application/json\">$json</script><div id=\"app\"></div>"
+}

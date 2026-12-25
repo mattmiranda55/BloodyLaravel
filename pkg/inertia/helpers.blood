@@ -1,0 +1,60 @@
+/// What handlers and middleware leave for the next page, and redirects.
+namespace laravel.inertia
+
+/// Shows `value` in the `flash` of the next page, whether this request renders it or redirects to
+/// it. Unlike props, it doesn't come back with the browser's back button.
+pub fn flash<T: std.Json>(mut request: laravel.http.Request, key: str, value: T) fails { laravel.Error } {
+    let _version = require(request, "flash")?
+    request.set(FLASH, with_field(request.get(FLASH), key, to_json(value)))
+}
+
+/// Shares a prop with the page that this request renders. For every page, use [[Middleware]].
+pub fn share<T: std.Json>(mut request: laravel.http.Request, key: str, value: T) fails { laravel.Error } {
+    let _version = require(request, "share")?
+    request.set(SHARED, with_field(request.get(SHARED), key, to_json(value)))
+}
+
+/// Makes the encrypted pages in the browser's history unreadable once the next page shows. Call it
+/// when a visitor signs out.
+pub fn clear_history(mut request: laravel.http.Request) fails { laravel.Error } {
+    let _version = require(request, "clear_history")?
+    request.set(CLEAR, .Bool { value: true })
+}
+
+/// Whether the browser encrypts the page that this request renders in its history.
+pub fn encrypt_history(mut request: laravel.http.Request, encrypt: bool = true) fails { laravel.Error } {
+    let _version = require(request, "encrypt_history")?
+    request.set(ENCRYPT, .Bool { value: encrypt })
+}
+
+/// Keeps the URL's `#fragment` when the next page shows, though a redirect led to it.
+pub fn preserve_fragment(mut request: laravel.http.Request) fails { laravel.Error } {
+    let _version = require(request, "preserve_fragment")?
+    request.set(FRAGMENT, .Bool { value: true })
+}
+
+/// Leaves the application for another URL, which Inertia's client can't follow a redirect to. Only
+/// pass a URL you trust.
+pub fn location(request: laravel.http.Request, url: str) -> laravel.http.Response {
+    if is_visit(request) { laravel.http.Response.empty(409).with_header("x-inertia-location", url) } else { laravel.http.Redirect.to(url) }
+}
+
+fn with_field(current: Option<view std.json.Value>, key: str, move value: std.json.Value) -> std.json.Value {
+    let pairs: Vec<(str, std.json.Value)> = []
+    if current is .Some(.Object { keys, values }) { for i in 0..keys.len() { pairs.push((keys.get(i).clone(), values.get(i).clone())) } }
+    set_pair(mut pairs, key, move value)
+    object_of(pairs)
+}
+
+/// Registers a route that shows a component with only the shared props. [[InertiaRoutes]] answers it.
+pub fn route(mut router: laravel.routing.Router, uri: str, component: str) { router.get(uri, "$ROUTE$component") }
+
+priv const ROUTE: str = "inertia "
+
+/// Answers the routes that [[route]] registers, and leaves the others to the application's handlers.
+pub layer InertiaRoutes: laravel.http.Handlers needs { laravel.http.Handlers, Middleware, laravel.url.Urls } {
+    fn call(action: str, mut request: laravel.http.Request) -> laravel.http.Response fails { laravel.Error } {
+        if action.starts_with(ROUTE) { return render(request, action[ROUTE.len()..].clone())?.response()? }
+        laravel.http.Handlers.call(action, mut request)?
+    }
+}
