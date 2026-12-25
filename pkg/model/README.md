@@ -96,3 +96,5 @@ An application provides `laravel.pagination.Location.At(url, query_string)` arou
 - `create_many` and factories don't open a transaction. Wrap them in `laravel.db.transaction`.
 - A model with a hidden column can't be read back from its own JSON.
 - Everything was tested on SQLite. The queries haven't run against PostgreSQL or MySQL.
+The tests run on SQLite. `postgres_tests.blood` also runs models on the disposable PostgreSQL database of `LARAVEL_TEST_POSTGRES_URL` when it's set.
+

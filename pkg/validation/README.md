@@ -65,7 +65,7 @@ For a check of the whole value, `check: my_check` names a function that takes th
 ## Left out of the proof of concept
 
 - The rest of the variations in the Rust tests, such as `distinct_by` in lists of lists.
-- Tests of database rules on PostgreSQL and MySQL. They ran on SQLite only.
+- Tests of database rules on MySQL, which Blood has no driver for. `postgres_tests.blood` runs them on the disposable PostgreSQL database of `LARAVEL_TEST_POSTGRES_URL` when it's set.
 - Messages in other languages: they aren't read from `laravel.lang` yet.
 
 ## Not ported

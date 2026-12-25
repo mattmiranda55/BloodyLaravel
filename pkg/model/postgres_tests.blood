@@ -1,0 +1,72 @@
+/// Runs models on a real PostgreSQL server when `LARAVEL_TEST_POSTGRES_URL` names a disposable
+/// database. It drops the tables `authors` and `books` there.
+namespace laravel.model.postgres_tests
+
+@derive(Eq, Show, laravel.model.Model)
+pub struct Author {
+    pub id: i64
+    pub name: str
+    @laravel.model.Model(hidden: true) pub password: laravel.hash.PasswordHash
+    @laravel.model.Model(default: true) pub votes: i64
+    pub seen_at: Option<laravel.time.Timestamp>
+    pub created_at: laravel.time.Timestamp
+    pub updated_at: laravel.time.Timestamp
+    pub books: laravel.model.HasMany<Book>
+}
+
+@derive(Eq, Show, laravel.model.Model)
+pub struct Book {
+    pub id: i64
+    pub author_id: i64
+    pub title: str
+    pub author: laravel.model.BelongsTo<Author>
+}
+
+test "an unreachable server is an error, and models work on the server of LARAVEL_TEST_POSTGRES_URL" {
+    provide { std.sys.Host } {
+        let unreachable = sql.pg.PoolConfig.from_pg(pg.Config.from_url("postgres://postgres@127.0.0.1:1/none?sslmode=disable")?)
+        let reached: Option<Vec<Author>> = try { provide { sql.pg.Open(unreachable) } { Author.query().get()? } }
+        assert reached is .None
+
+        let .Some(url) = std.sys.Env.var("LARAVEL_TEST_POSTGRES_URL") else { return }
+        provide { sql.pg.Open(sql.pg.PoolConfig.from_pg(pg.Config.from_url(url)?)), laravel.model.Events.None } {
+            create_tables()?
+            check_models()?
+        }
+    }
+}
+
+priv fn create_tables() needs { sql.Db } fails { laravel.Error } {
+    laravel.db.schema.drop_if_exists("books")?
+    laravel.db.schema.drop_if_exists("authors")?
+    laravel.db.schema.create("authors", |table| [
+        table.id()
+        table.string("name")
+        table.string("password")
+        table.big_integer("votes").default(0i64)
+        table.timestamp("seen_at").nullable()
+        table.timestamps()
+    ])?
+    laravel.db.schema.create("books", |table| [
+        table.id()
+        table.foreign_id("author_id").references("authors").cascade_on_delete()
+        table.string("title")
+    ])?
+}
+
+priv fn check_models() needs { laravel.model.Writes } fails { laravel.Error } {
+    let created = Author.create(Author.New { name: "Taylor", password: laravel.hash.PasswordHash.new("x"), votes: .Some(101) })?
+    assert created.id == 1 && created.seen_at is .None
+    // What was saved reads back the same, with its timestamps to the microsecond.
+    let found = Author.find_or_fail(1)?
+    assert found.created_at == created.created_at && found.updated_at == created.updated_at
+    let seen = laravel.now()
+    let _ = found.update { a => a.seen_at = .Some(seen) }?
+    assert Author.query().filter(Author.c().seen_at.eq(seen)).count()? == 1
+
+    let _ = Book.create(Book.New { author_id: 1, title: "First" })?
+    let _ = Book.create(Book.New { author_id: 1, title: "Second" })?
+    let popular = Author.query().filter(Author.c().votes.gt(100)).with(Author.c().books.order_by(Book.c().id.desc()).limit(1)).get()?
+    assert popular.len() == 1 && popular[0].books.get()?.len() == 1 && popular[0].books.get()?[0].title == "Second"
+    assert Book.query().with(Book.c().author).get()?[0].author.get()?.name == "Taylor"
+}

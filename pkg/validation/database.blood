@@ -18,6 +18,10 @@ pub enum Wanted {
     NotNull
     Is(str)
     IsNot(str)
+    /// A value of the request, compared with the column as text. PostgreSQL refuses to compare a
+    /// number's column with text such as `abc`, which anyone can put in a URL.
+    Given(str)
+    NotGiven(str)
 }
 
 /// A value that a row of `table` has in `column`. [[Rule.filter]] narrows the rows.
@@ -80,15 +84,18 @@ priv fn parse_wanted(arg: str) -> Option<Wanted> needs { Validator } fails { lar
     if arg == "NOT_NULL" { return .Some(.NotNull) }
     if arg.starts_with("!") {
         let .Some(other) = filled_in(arg[1..arg.len()].clone())? else { return .None }
-        return .Some(.IsNot(other))
+        return .Some(if is_from_request(arg[1..arg.len()]) { .NotGiven(other) } else { .IsNot(other) })
     }
     let .Some(value) = filled_in(arg)? else { return .None }
-    .Some(.Is(value))
+    .Some(if is_from_request(arg) { .Given(value) } else { .Is(value) })
 }
+
+/// Whether a rule argument is one such as `{user}`.
+priv fn is_from_request(arg: str) -> bool { arg.len() >= 3 && arg.starts_with("{") && arg.ends_with("}") }
 
 /// A rule argument, with the request's value for one such as `{user}`.
 priv fn filled_in(arg: str) -> Option<str> needs { Validator } fails { laravel.Error } {
-    if arg.len() < 3 || !arg.starts_with("{") || !arg.ends_with("}") { return .Some(arg.clone()) }
+    if !is_from_request(arg) { return .Some(arg.clone()) }
     Validator.context(arg[1..arg.len() - 1].clone())?
 }
 
@@ -121,8 +128,7 @@ pub fn Lookup.run(lookup: Lookup) -> bool needs { sql.Db } fails { laravel.Error
     q.lit("${laravel.db.quote(driver, lookup.column)} = ")
     q.push_val(lookup.value.to_val(driver)?)
     if lookup.ignore is .Some((id, column)) && !(driver is .Postgres && id.contains("\0")) {
-        let kind = if driver.is_mysql_family() { "char" } else { "text" }
-        q.lit(" and (${laravel.db.quote(driver, column)} is null or cast(${laravel.db.quote(driver, column)} as $kind) <> ")
+        q.lit(" and (${laravel.db.quote(driver, column)} is null or ${as_text(driver, column)} <> ")
         q.push_val(.Text(id.clone()))
         q.lit(")")
     }
@@ -134,19 +140,28 @@ pub fn Lookup.run(lookup: Lookup) -> bool needs { sql.Db } fails { laravel.Error
 }
 
 priv fn push_filter(mut q: sql.QueryBuilder, driver: laravel.db.Driver, column: str, wanted: Wanted) {
-    q.lit(" and ${laravel.db.quote(driver, column)} ")
+    let name = laravel.db.quote(driver, column)
     match wanted {
-        .Null => q.lit("is null")
-        .NotNull => q.lit("is not null")
-        .Is(value) => {
-            q.lit("= ")
-            q.push_val(.Text(value.clone()))
-        }
-        .IsNot(value) => {
-            q.lit("<> ")
-            q.push_val(.Text(value.clone()))
-        }
+        .Null => q.lit(" and $name is null")
+        .NotNull => q.lit(" and $name is not null")
+        .Is(value) => push_comparison(mut q, name, "=", value)
+        .IsNot(value) => push_comparison(mut q, name, "<>", value)
+        // PostgreSQL has no text with a NUL, so no column holds this one.
+        .Given(value) if driver is .Postgres && value.contains("\0") => q.lit(" and 1 = 0")
+        .NotGiven(value) if driver is .Postgres && value.contains("\0") => q.lit(" and $name is not null")
+        .Given(value) => push_comparison(mut q, as_text(driver, column), "=", value)
+        .NotGiven(value) => push_comparison(mut q, as_text(driver, column), "<>", value)
     }
+}
+
+priv fn push_comparison(mut q: sql.QueryBuilder, left: str, operator: str, value: str) {
+    q.lit(" and $left $operator ")
+    q.push_val(.Text(value.clone()))
+}
+
+/// A column as text, so an ID from the request matches integer, UUID and text keys.
+priv fn as_text(driver: laravel.db.Driver, column: str) -> str {
+    "cast(${laravel.db.quote(driver, column)} as ${if driver.is_mysql_family() { "char" } else { "text" }})"
 }
 
 priv fn query_failed(e: sql.Error) -> laravel.Error { laravel.Error.msg("a validation rule's query failed: $e") }
