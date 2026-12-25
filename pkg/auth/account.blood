@@ -42,7 +42,9 @@ impl laravel.db.IntoExpr for RememberToken {
 
 /// A user of any model: what guards, gates and middleware need to know, and the model's own columns,
 /// which [[Account.to]] reads back.
-@derive(std.Json)
+///
+/// It holds the password's hash, so it has no `std.Json`, and a response can't include it by accident.
+/// Answer with the model from [[user]] instead, which leaves its hidden fields out.
 pub struct Account {
     /// The model's key as JSON: a number or a string.
     pub id: std.json.Value
@@ -62,7 +64,33 @@ impl std.Show for Account {
 }
 
 impl std.Eq for Account {
-    fn eq(a: Self, b: Self) -> bool { std.json.encode<Account>(a) == std.json.encode<Account>(b) }
+    fn eq(a: Self, b: Self) -> bool { std.json.encode<SavedAccount>(a.saved()) == std.json.encode<SavedAccount>(b.saved()) }
+}
+
+/// An account as a request's attributes hold it, which never leave the server.
+@derive(std.Json)
+struct SavedAccount {
+    id: std.json.Value
+    password: str
+    remember_token: str
+    email: str
+    email_verified: bool
+    model: str
+    priv columns: Vec<Cell>
+}
+
+fn Account.saved(a: Account) -> SavedAccount {
+    SavedAccount {
+        id: a.id.clone(), password: a.password.clone(), remember_token: a.remember_token.clone(), email: a.email.clone()
+        email_verified: a.email_verified, model: a.model.clone(), columns: a.columns.clone()
+    }
+}
+
+fn SavedAccount.account(s: SavedAccount) -> Account {
+    Account {
+        id: s.id.clone(), password: s.password.clone(), remember_token: s.remember_token.clone(), email: s.email.clone()
+        email_verified: s.email_verified, model: s.model.clone(), columns: s.columns.clone()
+    }
 }
 
 /// A column and its value, in a form that a request's attributes can hold.

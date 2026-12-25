@@ -23,7 +23,7 @@ pub layer Guard.Tokens: Guard needs { Guard, AccessTokens, Users, laravel.hash.H
     fn replace_password(mut request: laravel.http.Request, password: laravel.hash.Password) fails { laravel.Error } {
         if request.session.is_started() { return Guard.replace_password(mut request, password)? }
         take_token(mut request)?
-        let user = auth_state(request).account ?? fail unauthenticated()
+        let user = auth_state(request).account() ?? fail unauthenticated()
         Users.update_password(user, laravel.hash.make(password.text)?)?
         match Users.find(user.id)? {
             .Some(updated) => replace_account(mut request, updated)

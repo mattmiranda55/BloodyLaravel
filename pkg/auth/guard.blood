@@ -45,7 +45,7 @@ pub layer Guard.Session(move config: SessionGuard): Guard needs {
             fail laravel.Error.invalid_field(Users.login_field(), "These credentials do not match our records.")
         }
         sign_in(config, mut request, account, remember)?
-        auth_state(request).account ?? account
+        auth_state(request).account() ?? account
     }
 
     fn validate(mut request: laravel.http.Request, login: str, password: laravel.hash.Password, limit: laravel.rate_limit.Limit) -> Option<Account> fails { laravel.Error } {
@@ -112,7 +112,7 @@ priv fn stateful(request: laravel.http.Request, method: str) fails { laravel.Err
 /// The user this request already has, or the one the session names.
 priv fn session_user(mut request: laravel.http.Request) -> Option<Account> needs { Users, laravel.crypt.Crypt, std.sys.Clock, std.sys.Random } fails { laravel.Error } {
     let state = auth_state(request)
-    if state.resolved { return state.account.clone() }
+    if state.resolved { return state.account() }
     if !request.session.is_started() {
         fail laravel.Error.msg("can't authenticate the user: this route has no session; move it to the `web` group, or provide `laravel.auth.Guard.Tokens` for access tokens")
     }

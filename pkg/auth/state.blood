@@ -5,9 +5,9 @@ const STATE: str = "laravel.auth"
 
 @derive(std.Json)
 struct State {
-    /// Whether `account` is known, even when it's a guest's.
+    /// Whether it's known who the user is, even when it's a guest.
     resolved: bool = false
-    account: Option<Account> = .None
+    saved: Option<SavedAccount> = .None
     /// The scopes of the access token that signed the user in. `.None` is every scope.
     scopes: Option<Vec<str>> = .None
     /// The access token's key.
@@ -23,6 +23,14 @@ struct State {
     sends_cookies: bool = false
 }
 
+/// The request's user, when it's known.
+fn State.account(state: State) -> Option<Account> {
+    match state.saved {
+        .Some(saved) => .Some(saved.account())
+        .None => .None
+    }
+}
+
 fn auth_state(request: laravel.http.Request) -> State {
     match request.get(STATE) {
         .Some(value) => laravel.http.json_as<State>(value.to_owned()) ?? State {}
@@ -31,7 +39,7 @@ fn auth_state(request: laravel.http.Request) -> State {
 }
 
 fn set_auth_state(mut request: laravel.http.Request, state: State) {
-    request.user = match state.account {
+    request.user = match state.account() {
         .Some(account) => .Some(account.key())
         .None => .None
     }
@@ -42,7 +50,7 @@ fn set_auth_state(mut request: laravel.http.Request, state: State) {
 fn act_as(mut request: laravel.http.Request, account: Account) {
     let state = auth_state(request)
     state.resolved = true
-    state.account = .Some(account.clone())
+    state.saved = .Some(account.saved())
     state.scopes = .None
     state.token = .None
     state.via_remember = false
@@ -57,6 +65,6 @@ fn become_guest(mut request: laravel.http.Request) {
 /// Updates what the request knows about its user, and keeps how they signed in.
 fn replace_account(mut request: laravel.http.Request, account: Account) {
     let state = auth_state(request)
-    state.account = .Some(account.clone())
+    state.saved = .Some(account.saved())
     set_auth_state(mut request, state)
 }
