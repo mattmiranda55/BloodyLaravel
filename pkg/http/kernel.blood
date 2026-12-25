@@ -29,12 +29,12 @@ pub service Kernel {
 
 /// Renders the views of `route.view(..)`.
 pub service Views {
-    fn render(name: str, request: Request) -> str fails { laravel.Error }
+    fn render(name: str, request: Request) -> Response fails { laravel.Error }
 }
 
 /// For applications without view routes.
 pub layer Views.None: Views {
-    fn render(name: str, request: Request) -> str fails { laravel.Error } {
+    fn render(name: str, request: Request) -> Response fails { laravel.Error } {
         fail laravel.Error.msg("the view `$name` can't be rendered: `Views.None` is provided")
     }
 }
@@ -49,7 +49,7 @@ pub layer Kernel.Dispatch: Kernel needs { Handlers, Views } {
                 if request.session.is_lost() { Response.failed(laravel.session.missing_session()) } else { response }
             }
             .Redirect { to, status } => Redirect.to(laravel.routing.fill_destination(to, request.params)).with_status(status)
-            .View { name } => try { Response.html(Views.render(name, request)?) } catch { e => Response.failed(e) }
+            .View { name } => try { Views.render(name, request)? } catch { e => Response.failed(e) }
             .NotFound => Response.failed(laravel.abort(404))
         }
     }

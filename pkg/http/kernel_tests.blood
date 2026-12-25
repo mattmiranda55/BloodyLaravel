@@ -20,7 +20,7 @@ priv layer Pages: Handlers {
     fn call(action: str, mut request: Request) -> Response fails { laravel.Error } {
         match action {
             "home" => Response.text("Welcome").with_header("x-peer", "a").with_cookie(laravel.cookie.Cookie.new("seen", "yes"))
-            "show" => Response.text("user ${request.params[0].1}")
+            "show" => Response.text("user ${request.param("user") ?? "?"}")
             "store" => Response.text(request.text("name") ?? "")
             "missing" => fail laravel.abort(404)
             "broken" => fail laravel.Error.msg("the database is on fire")

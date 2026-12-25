@@ -43,3 +43,14 @@ test "attributes replace earlier ones" {
     let .Some(locale) = request.get("locale") else { assert false; return }
     assert locale.as_str() == .Some("fr")
 }
+
+test "route parameters are read by name, and IDs must be numbers" {
+    let request = Request.new(.Get, "/users/7/posts/latest")
+    request.params = [("user", "7"), ("post", "latest"), ("big", "99999999999999999999999")]
+    assert request.param("post") == .Some("latest") && request.param("gone") == .None
+    assert request.param_id("user")? == 7
+    for name in ["post", "gone", "big"] {
+        let status = try { request.param_id(name)?; 200u16 } catch { e => e.status }
+        assert status == 404
+    }
+}

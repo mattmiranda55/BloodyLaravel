@@ -189,3 +189,14 @@ priv fn now_seconds() -> u64 needs { std.sys.Clock } {
     let seconds = std.time.wall_ns() / 1_000_000_000
     if seconds < 0 { 0 } else { seconds.to_u64() }
 }
+
+/// Gives every cookie that says nothing else the path, domain, `Secure` and `SameSite` of the `session`
+/// configuration. Provide it outside of [[Kernel.Routing]], so that it sees every response.
+pub layer CookieDefaults(app: laravel.config.App, config: laravel.config.Session): laravel.http.Kernel needs { laravel.http.Kernel } {
+    fn handle(mut request: laravel.http.Request) -> laravel.http.Response {
+        let response = laravel.http.Kernel.handle(mut request)
+        let defaults = cookie_defaults(app, config)
+        response.cookies = [cookie.clone().with_defaults(defaults) for cookie in response.cookies]
+        response
+    }
+}

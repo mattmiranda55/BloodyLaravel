@@ -1,0 +1,61 @@
+/// Typed, validated input: `let user = request.validate<NewUser>()?`.
+namespace laravel.http
+
+/// Reads the form, JSON or query input as a `T` and checks its rules. Invalid input fails with a 422
+/// that names each field: JSON clients get it as it is, and a form's visitors go back to the form
+/// with the errors and what they typed.
+///
+/// `T` derives `laravel.validation.Input`. Files are there under their fields' names.
+pub fn Request.validate<T: laravel.validation.Input>(mut request: Request) -> T needs { laravel.validation.Validator } fails { laravel.Error } {
+    request.validate_with<T>(laravel.validation.Rules.new())?
+}
+
+/// Like [[Request.validate]], with more rules from the handler.
+pub fn Request.validate_with<T: laravel.validation.Input>(mut request: Request, more: laravel.validation.Rules) -> T needs { laravel.validation.Validator } fails { laravel.Error } {
+    let input = request.validation_input()
+    laravel.validation.authorize<T>(input)?
+    try { laravel.validation.validate_with<T>(input, more)? } catch {
+        laravel.Error { status, message, causes, headers, errors, kind, public } => {
+            fail laravel.Error { status, message, causes, headers, errors, kind, public }
+        }
+        invalid => {
+            request.error_bag = invalid.form()
+            fail invalid.into_error()
+        }
+    }
+}
+
+/// Everything the client submitted, for `laravel.validation`: the query, the body and the files.
+pub fn Request.validation_input(request: Request) -> laravel.validation.Value {
+    let input = laravel.validation.Value.from_dom(request.all())
+    for file in request.files {
+        let upload = laravel.validation.File {
+            name: file.client_name.clone()
+            content_type: file.client_content_type.clone() ?? ""
+            contents: file.bytes.clone()
+        }
+        input = place_file(input, file.field, move upload)
+    }
+    input
+}
+
+// `input` with a file at a dotted path. `photos.0` starts a list, which `photos.1` adds to.
+priv fn place_file(input: laravel.validation.Value, path: str, move file: laravel.validation.File) -> laravel.validation.Value {
+    if path.len() == 0 { return .File(file) }
+    let dot = std.text.find_byte_in(path, 0, path.len(), '.')
+    let head = path[0..dot].clone()
+    let rest = if dot < path.len() { path[dot + 1..].clone() } else { "" }
+    let items: Vec<laravel.validation.Value> = if input is .List(known) { known.clone() } else { [] }
+    let starts_list = input is .Null && head == "0"
+    if list_index(head) is .Some(index) && (items.len() > 0 || starts_list) && index <= items.len() {
+        let old: laravel.validation.Value = if items.get_cloned(index) is .Some(old) { old } else { .Null }
+        let changed: Vec<laravel.validation.Value> = []
+        for i in 0..items.len() { if i != index { changed.push(items[i].clone()) } }
+        changed.insert(index, place_file(old, rest, move file)) ?? ()
+        return .List(changed)
+    }
+    let object = if input is .Object(known) { known.clone() } else { laravel.validation.Object.new() }
+    let old: laravel.validation.Value = if object.get(head) is .Some(old) { old.to_owned() } else { .Null }
+    object.set(head, place_file(old, rest, move file))
+    .Object(object)
+}

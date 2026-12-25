@@ -1,0 +1,48 @@
+/// Views as responses, and what their templates ask of the request.
+namespace laravel.http
+
+/// Renders a view for this request, with its session's errors, old input and CSRF token.
+pub fn Request.view(request: Request, view: laravel.view.View) -> Response
+    needs {
+        laravel.url.Urls, laravel.view.Views, laravel.view.Engine, laravel.view.vite.Assets, laravel.lang.Translator, laravel.context.Context,
+        std.sys.Fs, std.sys.Clock, std.Log
+    }
+    fails { laravel.Error }
+{
+    let page = laravel.head.Page { origin: request.origin(), url: request.url(), query: request.query_string.clone() }
+    let head = laravel.head.Config { app_name: laravel.url.Urls.app().name.clone() }
+    provide { laravel.head.Document.Scoped(head, page), laravel.view.Site.Of(request.origin(), request.session.clone()), laravel.view.Renderer.Scoped } {
+        let response = Response.html(view.render()?.markup).with_status(view.status ?? 200)
+        for (name, value) in view.headers { response.set_header(name, value) }
+        response
+    }
+}
+
+/// Renders the views of `route.view(..)` from the application's templates.
+pub layer Views.Templates: Views
+    needs {
+        laravel.url.Urls, laravel.view.Views, laravel.view.Engine, laravel.view.vite.Assets, laravel.lang.Translator, laravel.context.Context,
+        std.sys.Fs, std.sys.Clock, std.Log
+    }
+{
+    fn render(name: str, request: Request) -> Response fails { laravel.Error } { request.view(laravel.view.View.page(name))? }
+}
+
+/// Answers templates from the routes, the address the client used and the visitor's session.
+pub layer laravel.view.Site.Of(origin: str, session: laravel.session.Session): laravel.view.Site needs { laravel.url.Urls } {
+    fn url(path: str) -> str fails { laravel.Error } { laravel.url.join(origin, path) }
+    fn route(name: str, params: laravel.view.Args) -> str fails { laravel.Error } {
+        let given: Vec<(str, str)> = []
+        for value in params.items { given.push(("", laravel.view.route_parameter(value)?)) }
+        for entry in params.named.entries { given.push(("${entry.key}", laravel.view.route_parameter(entry.value)?)) }
+        laravel.url.Urls.destination(name, given, origin)?.url()
+    }
+    fn vendor_asset(package: str, path: str) -> str fails { laravel.Error } { laravel.url.join(origin, "/vendor/$package/$path") }
+    fn csrf_token() -> Option<str> { if session.is_started() { .Some(session.token()) } else { .None } }
+    fn session(name: str) -> Option<laravel.view.Value> { template_value(session, name) }
+    fn old(name: str) -> Option<laravel.view.Value> { template_value(session, "_old_input.$name") }
+}
+
+priv fn template_value(session: laravel.session.Session, key: str) -> Option<laravel.view.Value> {
+    if session.value(key) is .Some(value) { .Some(laravel.view.Value.from_json(value)) } else { .None }
+}

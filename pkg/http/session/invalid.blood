@@ -9,7 +9,7 @@ pub fn redirect_invalid(move response: laravel.http.Response, request: laravel.h
     let is_invalid = error.errors.len() > 0 && error.status is 422 | 429
     if !is_invalid || laravel.errors.wants_json(request) { return response }
     if laravel.errors.Errors.render(error, request) is .Some(_) { return response }
-    laravel.http.Redirect.back().with_errors(error.errors).with_input(request, laravel.errors.Errors.dont_flash())
+    laravel.http.Redirect.back().with_form_errors(request.error_bag, error.errors).with_input(request, laravel.errors.Errors.dont_flash())
 }
 
 /// Flashes the submitted form, for the next page to fill in again. Passwords and the fields in

@@ -37,7 +37,7 @@ test "the database driver keeps sessions with their visitor" {
     }
 }
 
-fn opens(table: str) -> str needs { std.sys.Clock, sql.Db } {
+fn opens(table: str) -> str needs { sql.Db } {
     try {
         let _table = sessions_table(table)?
         "accepted"

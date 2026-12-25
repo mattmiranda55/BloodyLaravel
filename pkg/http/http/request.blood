@@ -36,6 +36,8 @@ pub struct Request {
     pub decrypted: Option<Vec<(str, str)>> = .None
     /// The cookies `EncryptCookies` leaves unencrypted.
     pub unencrypted: Vec<str> = []
+    /// The form that invalid input belongs to, on a page with several. [[Request.validate]] sets it.
+    pub error_bag: str = "default"
     /// The signed-in user's key, which authentication middleware sets.
     pub user: Option<str> = .None
     /// The request's ID, which `AssignRequestId` sets.
@@ -200,4 +202,17 @@ pub fn Request.get(request: Request, key: str) -> Option<view std.json.Value> {
         if request.attributes[i].0 == key { return .Some(request.attributes[i].1) }
     }
     .None
+}
+
+/// A parameter of the matched route, decoded: `7` for `{user}` at `/users/7`. An optional one that
+/// was left out is missing.
+pub fn Request.param(request: Request, name: str) -> Option<str> {
+    for (own, value) in request.params { if own == name { return .Some(value.clone()) } }
+    .None
+}
+
+/// A parameter of the matched route as a number, such as an ID. Anything else is a 404.
+pub fn Request.param_id(request: Request, name: str) -> u64 fails { laravel.Error } {
+    let .Some(text) = request.param(name) else { fail laravel.abort(404) }
+    std.num.parse_u64(text) catch { std.Malformed { .. } | std.Overflow { .. } => fail laravel.abort(404) }
 }
