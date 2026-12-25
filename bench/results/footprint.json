@@ -1,0 +1,1 @@
+[["program size", 15624896, 43623592, "15.6 MB", "43.6 MB", "smaller", "bigger"], ["memory under load", 19, 42, "19 MB", "42 MB", "less", "more"], ["clean build", 120.3, 297.5, "2m 00s", "4m 58s", "faster", "slower"], ["start-up", 2.7, 8.6, "2.7 ms", "8.6 ms", "faster", "slower"]]

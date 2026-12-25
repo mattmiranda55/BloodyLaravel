@@ -1,0 +1,75 @@
+diff --git a/resources/views/users.html b/resources/views/users.html
+new file mode 100644
+index 0000000..0238ecb
+--- /dev/null
++++ b/resources/views/users.html
+@@ -0,0 +1,12 @@
++<!DOCTYPE html>
++<html lang="en">
++<head><meta charset="utf-8"><title>Users</title></head>
++<body>
++<table>
++{% for user in users -%}
++<tr><td>{{ user.id }}</td><td>{{ user.name }}</td><td>{{ user.email }}</td></tr>
++{% endfor -%}
++</table>
++<form method="post">{{ csrf_field() }}</form>
++</body>
++</html>
+diff --git a/src/http/handlers/handlers.blood b/src/http/handlers/handlers.blood
+index 5627cae..536cebb 100644
+--- a/src/http/handlers/handlers.blood
++++ b/src/http/handlers/handlers.blood
+@@ -1,11 +1,14 @@
+ /// Runs the action that a route names. Add a line for each new handler, and name the services it uses in `needs`.
+ namespace app
+ 
+-pub layer Handlers: laravel.http.Handlers needs { laravel.inertia.Middleware, laravel.url.Urls, laravel.broadcast.Channels, laravel.broadcast.Broadcaster } {
++pub layer Handlers: laravel.http.Handlers needs { laravel.inertia.Middleware, laravel.url.Urls, laravel.broadcast.Channels, laravel.broadcast.Broadcaster, sql.Db, laravel.view.Views, laravel.view.Engine,
++    laravel.view.vite.Assets, laravel.lang.Translator, laravel.context.Context, std.sys.Fs, std.sys.Clock, std.Log } {
+     fn call(action: str, mut request: laravel.http.Request) -> laravel.http.Response fails { laravel.Error } {
+         match action {
+-            "welcome.show" => show_welcome(request)?
+-            "version.show" => laravel.http.Response.json(Version { laravel: laravel.console.VERSION })
++            "json" => laravel.http.Response.json(Message { message: "Hello, World!" })
++            "user" => laravel.http.Response.json(User.find_or_fail(request.route_as<u64>("user")?)?)
++            "users" => laravel.http.Response.json(first_users()?)
++            "page" => request.view(laravel.view.View.page("users").with("users", first_users()?))?
+             "broadcasting.auth" => laravel.broadcast.authenticate(mut request)
+             "missing" => fail laravel.abort(404)
+             _ => fail laravel.Error.msg("no handler for the action `$action`")
+@@ -14,4 +17,6 @@ pub layer Handlers: laravel.http.Handlers needs { laravel.inertia.Middleware, la
+ }
+ 
+ @derive(std.Json)
+-priv struct Version { laravel: str }
++priv struct Message { message: str }
++
++priv fn first_users() -> Vec<User> needs { sql.Db } fails { laravel.Error } { User.query().order_by(User.c().id).limit(50).get()? }
+diff --git a/src/routes/api.blood b/src/routes/api.blood
+index dd477ef..f4687be 100644
+--- a/src/routes/api.blood
++++ b/src/routes/api.blood
+@@ -1,4 +1,8 @@
+ namespace app
+ 
+ /// Routes without a session, whose paths start with `/api`.
+-fn api(mut route: laravel.routing.Router) { route.get("/version", "version.show") }
++fn api(mut route: laravel.routing.Router) {
++    route.get("/json", "json")
++    route.get("/users/{user}", "user")
++    route.get("/users", "users")
++}
+diff --git a/src/routes/web.blood b/src/routes/web.blood
+index 1bccab7..8f7b3e9 100644
+--- a/src/routes/web.blood
++++ b/src/routes/web.blood
+@@ -2,7 +2,7 @@ namespace app
+ 
+ /// Routes with a session, cookies and protection against forged requests.
+ fn web(mut route: laravel.routing.Router) {
+-    route.get("/", "welcome.show")
++    route.get("/page", "page")
+ 
+     // Browsers ask here before they listen on a private channel: see `channels.blood`.
+     route.post("/broadcasting/auth", "broadcasting.auth")

@@ -1,0 +1,61 @@
+diff --git a/resources/views/users.html b/resources/views/users.html
+new file mode 100644
+index 0000000..0238ecb
+--- /dev/null
++++ b/resources/views/users.html
+@@ -0,0 +1,12 @@
++<!DOCTYPE html>
++<html lang="en">
++<head><meta charset="utf-8"><title>Users</title></head>
++<body>
++<table>
++{% for user in users -%}
++<tr><td>{{ user.id }}</td><td>{{ user.name }}</td><td>{{ user.email }}</td></tr>
++{% endfor -%}
++</table>
++<form method="post">{{ csrf_field() }}</form>
++</body>
++</html>
+diff --git a/src/routes/api.rs b/src/routes/api.rs
+index 621c202..3f76eae 100644
+--- a/src/routes/api.rs
++++ b/src/routes/api.rs
+@@ -1,6 +1,14 @@
+ use laravel::prelude::*;
+ use serde_json::json;
+ 
++use crate::models::User;
++
+ pub fn routes(route: &mut Router) {
+-    route.get("/version", async || Json(json!({ "laravel": laravel::VERSION })));
++    route.get("/json", async || Json(json!({ "message": "Hello, World!" })));
++    route.get("/users/{user}", async |user: User| Json(user));
++    route.get("/users", users);
++}
++
++async fn users() -> laravel::Result<Json<Vec<User>>> {
++    Ok(Json(User::query().order_by(User::id).limit(50).get().await?))
+ }
+diff --git a/src/routes/web.rs b/src/routes/web.rs
+index 872a8bd..070fe98 100644
+--- a/src/routes/web.rs
++++ b/src/routes/web.rs
+@@ -1,9 +1,16 @@
+ use laravel::prelude::*;
++use laravel::view::View;
+ 
+-use crate::http::handlers::welcome;
++use crate::models::User;
+ 
+ pub fn routes(route: &mut Router) {
+-    route.get("/", welcome::show);
++    route.get("/page", page);
+ 
+     route.fallback(async || laravel::abort(404));
+ }
++
++async fn page() -> laravel::Result<View> {
++    let users = User::query().order_by(User::id).limit(50).get().await?;
++
++    Ok(view("users", data! { users }))
++}

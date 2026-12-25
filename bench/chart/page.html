@@ -1,0 +1,39 @@
+<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Blood Laravel benchmarks</title>
+<style>
+@font-face{font-family:"OpenMono Kinky";src:url(fonts/openmono-kinky-400.woff2);font-weight:400}
+@font-face{font-family:"OpenMono Kinky";src:url(fonts/openmono-kinky-400i.woff2);font-weight:400;font-style:italic}
+@font-face{font-family:"OpenMono Kinky";src:url(fonts/openmono-brand-500.woff2);font-weight:500}
+@font-face{font-family:"OpenMono Kinky";src:url(fonts/openmono-brand-700.woff2);font-weight:700}
+@font-face{font-family:Anton;src:url(fonts/anton.woff2)}
+:root{--red:#dc1f3a;--ink-2:#8a8a8a;--ink-3:#686868;color-scheme:dark}
+body{margin:0;background:#0a0a0a;color:#fff;font:15.3px/1.65 "OpenMono Kinky",ui-monospace,Menlo,monospace;position:relative}
+main{box-sizing:border-box;max-width:1296px;margin:0 auto;padding:56px 48px 40px}
+.lockup{display:flex;align-items:flex-start;height:58px;color:var(--red);margin-bottom:34px}
+.lockup svg{display:block;overflow:visible;filter:url(#ink)}
+.lead{margin:0 0 40px;max-width:86ch}.lead span{color:var(--ink-2)}
+.bs-band{display:grid;grid-template-columns:260px minmax(0,1fr);gap:2em 52px;padding:22px 0}
+.bs-rail h2{margin:0 0 1em;font-size:1em;font-weight:500}.bs-rail p{margin:0 0 .8em;color:var(--ink-2);text-wrap:pretty}
+.bs-rail .note{font-size:.88em;font-style:italic;color:var(--ink-3)}
+.bs-stamp{position:relative;z-index:0;display:inline-block;padding:0 .5ch;min-width:5ch;text-align:center;color:#0a0a0a;font-weight:700;line-height:1.25}
+.bs-stamp::before{content:"";position:absolute;z-index:-1;inset:-1px 0;border-radius:2px;background:var(--red);filter:url(#stamp)}
+.bs-lead-stamp{text-transform:uppercase;letter-spacing:.04em}
+.bs-charts{font-variant-numeric:tabular-nums lining-nums}
+.bs-col-head,.bs-bar-anchor,.bs-row-text{display:grid;grid-template-columns:19ch minmax(0,1fr) 14ch 9ch 9ch;gap:0 20px}
+.bs-col-head{padding:0 0 .4em;color:var(--ink-3);white-space:nowrap}.red{color:var(--red)}
+.bs-stage{position:relative}.bs-bar-anchor{position:absolute;inset:0 0 auto}.bs-bar-anchor canvas{display:block;width:100%;image-rendering:pixelated}
+.bs-row-text{position:absolute;left:0;right:0;height:46px;align-items:center;white-space:nowrap}
+.r{text-align:right}.bs-lbl{color:#e6e6e6}.gain{color:var(--red)}.muted{color:#777}.val-blood{color:#e2e2e2}.val-rival{color:#a3a3a3}
+footer{margin-top:28px;color:var(--ink-3);font-size:.88em}
+.grain{position:absolute;inset:0;z-index:4;pointer-events:none;mix-blend-mode:multiply;opacity:.24;background:url("data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' width='260' height='260'><filter id='g'><feTurbulence type='fractalNoise' baseFrequency='0.85' numOctaves='2' seed='4'/><feColorMatrix type='saturate' values='0'/><feComponentTransfer><feFuncR type='linear' slope='4' intercept='-1.1'/><feFuncG type='linear' slope='4' intercept='-1.1'/><feFuncB type='linear' slope='4' intercept='-1.1'/></feComponentTransfer></filter><rect width='100%' height='100%' filter='url(%23g)'/></svg>") 0 0/260px 260px}
+@media(max-width:900px){main{padding:32px 16px}.bs-band{grid-template-columns:minmax(0,1fr)}.bs-col-head,.bs-bar-anchor,.bs-row-text{grid-template-columns:15ch minmax(0,1fr) 13ch;gap:0 10px}.bs-col-head>:nth-child(n+4),.bs-row-text>:nth-child(n+4){display:none}.bs-lbl{overflow:hidden;text-overflow:ellipsis}.lockup{height:38px}}
+.bs-stamp.lost::before{background:#777}
+</style></head><body><div class="grain"></div>
+<svg width="0" height="0" style="position:absolute"><filter id="ink" x="-6%" y="-6%" width="112%" height="112%" color-interpolation-filters="sRGB"><feTurbulence type="fractalNoise" baseFrequency="0.025 0.0325" numOctaves="2" seed="3" result="n"/><feDisplacementMap in="SourceGraphic" in2="n" scale="1.9" xChannelSelector="R" yChannelSelector="G"/></filter><filter id="stamp" x="-12%" y="-25%" width="124%" height="150%" color-interpolation-filters="sRGB"><feTurbulence type="fractalNoise" baseFrequency="0.055 0.085" numOctaves="2" seed="7" result="n"/><feDisplacementMap in="SourceGraphic" in2="n" scale="3.4" xChannelSelector="R" yChannelSelector="G"/></filter></svg>
+<main><div class="lockup" role="img" aria-label="Blood Laravel">
+<svg viewBox="354 297.48 316 450.54" height="100%" fill="currentColor"><path d="M 494.75 307.36 A 20 20 0 0 1 529.25 307.36 L 648.24 510 A 158 158 0 1 1 375.76 510 Z"/></svg>
+<svg viewBox="16.27 0 970 347.19" height="100%" style="margin-left:12px"><text x="0" y="347.19" textLength="1000" lengthAdjust="spacingAndGlyphs" font-family="Anton" font-size="404" fill="currentColor">BLOOD</text></svg>
+<svg viewBox="0 0 1452 415.19" height="119.586%" style="margin:-5.7px 0 0 14px"><mask id="k"><rect width="1452" height="415.19" fill="#fff"/><text x="38" y="381.19" textLength="1376" lengthAdjust="spacingAndGlyphs" font-family="Anton" font-size="404" fill="#000">LARAVEL</text></mask><rect width="1452" height="415.19" rx="4" fill="currentColor" mask="url(#k)"/></svg></div>
+<p class="lead">the same four requests on the same Postgres data, each on <b class="bs-stamp bs-lead-stamp">{{cores}}</b> of the same machine. <span>bars show how long Blood takes next to its rival, so shorter is faster.</span></p>
+{{body}}
+<footer>Laravel 13.49 on PHP 8.3 with OPcache, nginx and 8 workers. Octane 2.28 on FrankenPHP 1.14 (PHP 8.6), 8 workers. Laravel for Rust 0.5, one process with 2 threads. Blood 0.0.22, 4 processes behind nginx.<br>Throughput: median of three 8-second wrk runs with 32 connections. Database and load generator on the other two cores. Intel Xeon, 2.1 GHz. 25 December 2026. Program sizes are without debug symbols. Build times are from one run each.</footer>
+</main><script type="module" src="shader.js"></script></body></html>
