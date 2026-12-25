@@ -1,0 +1,76 @@
+/// Dispatching events.
+namespace laravel.event
+
+/// Which part of a dispatch to do.
+@derive(Copy, Eq, Show)
+pub enum Stage {
+    /// The broadcast, and then every listener.
+    All
+    /// The listeners that run while the event is dispatched, before a transaction commits.
+    AtDispatch
+    /// The broadcast and the other listeners, once it has committed.
+    AfterCommit
+}
+
+/// Delivers events. Provide [[Events.Live]], with [[Events.Transactional]] around it for an
+/// application that dispatches events in database transactions.
+pub service Events {
+    /// Does one stage. After `AtDispatch` it returns the events that listeners dispatched, which
+    /// the caller has yet to deliver.
+    fn deliver(event: Dispatched, stage: Stage) -> Vec<Dispatched> fails { laravel.Error }
+}
+
+/// Broadcasts an event, runs its listeners in the order they're registered in, and pushes a job for
+/// each queued one.
+pub layer Events.Live: Events needs {
+    Listeners, laravel.broadcast.Broadcaster, laravel.queue.Queue, laravel.context.Context, std.sys.Random, std.sys.Clock
+} {
+    fn deliver(event: Dispatched, stage: Stage) -> Vec<Dispatched> fails { laravel.Error } { deliver_now(event, stage)? }
+}
+
+priv fn deliver_now(event: Dispatched, stage: Stage) -> Vec<Dispatched>
+    needs { Listeners, laravel.broadcast.Broadcaster, laravel.queue.Queue, laravel.context.Context, std.sys.Random, std.sys.Clock }
+    fails { laravel.Error }
+{
+    if stage != .AtDispatch && event.broadcast is .Some(delivery) { laravel.broadcast.deliver(delivery)? }
+    let follow: Vec<Dispatched> = []
+    for listener in Listeners.registered() {
+        if listener.event != event.event || !listener.runs_in(stage, event.at_dispatch) { continue }
+        let call = Call { listener: listener.name.clone(), event_name: event.event.clone(), data: event.data.clone() }
+        if listener.queue is .Some(how) {
+            if Listeners.should_queue(call)? { push_listener(call, how)? }
+            continue
+        }
+        Listeners.handle(mut call)?
+        for next in call.follow { if stage == .AtDispatch { follow.push(next.clone()) } else { let _ = deliver_now(next, .All)? } }
+    }
+    follow
+}
+
+/// A queued listener waits for the commit, since a worker may be faster than the transaction.
+priv fn Listener.runs_in(l: Listener, stage: Stage, whole_event: bool) -> bool {
+    let early = l.queue is .None && (l.at_dispatch || whole_event)
+    match stage {
+        .All => true
+        .AtDispatch => early
+        .AfterCommit => !early
+    }
+}
+
+priv fn push_listener(call: Call, how: QueuedOptions) needs { laravel.queue.Queue, laravel.context.Context, std.sys.Random, std.sys.Clock } fails { laravel.Error } {
+    internal.push(call.listener, call.data, internal.Destination {
+        connection: how.connection.clone(), queue: how.options.queue.clone(), delay: how.delay,
+    })?
+}
+
+/// Dispatches an event: broadcasts it, and runs its listeners in order.
+///
+/// The first listener that fails stops the dispatch with its error, and what earlier ones did stays
+/// done. In a transaction only the listeners that run at dispatch run now. The broadcast and the
+/// others wait until it commits, and a rollback discards them.
+pub fn dispatch<E: Event + std.Json>(event: E) needs { Events } fails { laravel.Error } { dispatch_with(event, laravel.broadcast.Options {})? }
+
+/// [[dispatch]], with options for its broadcast.
+pub fn dispatch_with<E: Event + std.Json>(event: E, options: laravel.broadcast.Options) needs { Events } fails { laravel.Error } {
+    let _ = Events.deliver(Dispatched.new(event, options)?, .All)?
+}

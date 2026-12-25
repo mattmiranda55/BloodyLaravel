@@ -1,0 +1,97 @@
+/// Checking what a test broadcast.
+namespace laravel.broadcast
+
+/// A broadcast that [[Broadcaster.Fake]] recorded.
+@derive(Eq, Show)
+pub struct Broadcasted {
+    /// The name of the event it's from, or the broadcast's own name.
+    pub event: str
+    /// What subscribers listen for.
+    pub name: str
+    pub channels: Vec<str>
+    pub payload: std.json.Value
+    pub socket: Option<str>
+    /// The broadcast connection.
+    pub connection: str
+    /// Whether the queue would have published it.
+    pub queued: bool
+}
+
+/// The broadcasts that [[Broadcaster.Fake]] recorded.
+pub service Broadcasts {
+    fn all() -> Vec<Broadcasted>
+}
+
+/// Records broadcasts instead of publishing them. Listeners still run.
+pub layer Broadcaster.Fake: Broadcaster, Broadcasts {
+    let state: Shared<Mutex<Vec<Broadcasted>>> = Shared.new_mutex<Vec<Broadcasted>>([])
+
+    fn all() -> Vec<Broadcasted> { Shared.with_mutex(state) { mut sent => sent.clone() } }
+    fn connection(name: Option<str>) -> str { name.clone() ?? "fake" }
+    fn publish(connection: str, message: Message) {}
+    fn keep(delivery: Delivery, connection: str) -> bool {
+        let message = delivery.message
+        let kept = Broadcasted {
+            event: delivery.label.clone()
+            name: message.name.clone()
+            channels: message.channels.clone()
+            payload: std.json.Value.parse(message.data) ?? .Null
+            socket: message.socket.clone()
+            connection: connection.clone()
+            queued: !delivery.immediately
+        }
+        Shared.with_mutex(state) { mut sent => sent.push(kept.clone()) }
+        true
+    }
+}
+
+/// The broadcasts of the event `E`, in order.
+pub fn broadcasted<E: laravel.event.Event>() -> Vec<Broadcasted> needs { Broadcasts } {
+    let found: Vec<Broadcasted> = []
+    for one in Broadcasts.all() { if one.event == laravel.event.name<E>() { found.push(one.clone()) } }
+    found
+}
+
+/// The broadcasts that subscribers hear under `name`, in order.
+pub fn broadcast_named(name: str) -> Vec<Broadcasted> needs { Broadcasts } {
+    let found: Vec<Broadcasted> = []
+    for one in Broadcasts.all() { if one.name == name { found.push(one.clone()) } }
+    found
+}
+
+priv fn recorded() -> Vec<str> needs { Broadcasts } {
+    let lines: Vec<str> = []
+    for one in Broadcasts.all() { lines.push("${one.name} on ${std.text.join(one.channels, ", ")}") }
+    lines
+}
+
+/// Checks that `E` was broadcast.
+pub fn assert_broadcasted<E: laravel.event.Event>() needs { Broadcasts, std.test.Asserts } {
+    std.test.assert_msg(!broadcasted<E>().is_empty(), "event `${laravel.event.name<E>()}` wasn't broadcast; recorded broadcasts: ${recorded()}")
+}
+
+/// Checks that a broadcast of `E` matches: `assert_broadcasted_where<OrderShipped> { b => b.channels == ["private-orders.42"] }`.
+pub fn assert_broadcasted_where<E: laravel.event.Event>(matches: |Broadcasted| -> bool) needs { Broadcasts, std.test.Asserts } {
+    let found = false
+    let payloads: Vec<str> = []
+    for one in broadcasted<E>() {
+        payloads.push(one.payload.encode())
+        if matches(one) { found = true }
+    }
+    std.test.assert_msg(found, "no matching broadcast of `${laravel.event.name<E>()}`; recorded payloads of this type: $payloads")
+}
+
+/// Checks how many times `E` was broadcast.
+pub fn assert_broadcasted_times<E: laravel.event.Event>(expected: u64) needs { Broadcasts, std.test.Asserts } {
+    let actual = broadcasted<E>().len()
+    std.test.assert_msg(actual == expected, "expected $expected broadcast(s) of `${laravel.event.name<E>()}`, but recorded $actual; recorded broadcasts: ${recorded()}")
+}
+
+/// Checks that `E` wasn't broadcast.
+pub fn assert_not_broadcasted<E: laravel.event.Event>() needs { Broadcasts, std.test.Asserts } { assert_broadcasted_times<E>(0) }
+
+/// Checks that nothing was broadcast.
+pub fn assert_nothing_broadcasted() needs { Broadcasts, std.test.Asserts } {
+    let lines = recorded()
+    std.test.assert_msg(lines.is_empty(), "unexpected broadcasts were recorded: $lines")
+}

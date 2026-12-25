@@ -1,0 +1,147 @@
+/// Listeners, which the application names in a table and runs by name.
+namespace laravel.event
+
+/// How a listener's job is queued.
+@derive(Eq, Show)
+pub struct QueuedOptions {
+    /// The job's queue, tries, backoff and timeout.
+    pub options: laravel.queue.JobOptions = laravel.queue.JobOptions {}
+    /// The connection to push the job to, instead of the default one.
+    pub connection: Option<str> = .None
+    /// How long the job waits before a worker may run it.
+    pub delay: laravel.time.ExactDuration = laravel.queue.NO_DELAY
+}
+
+/// A listener of an event, from [[listen]].
+@derive(Eq, Show)
+pub struct Listener {
+    /// What [[Listeners.handle]] matches on. A queued listener's job has this name too, so its jobs
+    /// lose their handler if you rename it while some are queued.
+    pub name: str
+    /// The name of the event.
+    pub event: str
+    /// Whether it runs while the event is dispatched, inside an open transaction.
+    pub at_dispatch: bool = false
+    /// How it's queued, for a listener that a worker runs.
+    pub queue: Option<QueuedOptions> = .None
+}
+
+/// Registers the listener `name` for the event `E`.
+pub fn listen<E: Event>(name: str) -> Listener { Listener { name: name.clone(), event: Event.event_name<E>() } }
+
+/// Runs the listener while the event is dispatched, even in a transaction, so that its writes commit
+/// or roll back with it.
+pub fn Listener.at_dispatch(move l: Listener) -> Listener {
+    l.at_dispatch = true
+    l
+}
+
+/// Has a queue worker run the listener.
+pub fn Listener.queued(move l: Listener, options: QueuedOptions = QueuedOptions {}) -> Listener {
+    l.queue = .Some(options.clone())
+    l
+}
+
+/// One run of a listener.
+@derive(Eq, Show)
+pub struct Call {
+    /// The listener's name.
+    pub listener: str
+    /// The event's name.
+    pub event_name: str
+    /// The event's fields as JSON. [[Call.event]] reads them.
+    pub data: std.json.Value
+    /// The job's attempt, for a queued listener: to release it, delete it or fail it.
+    pub attempt: Option<laravel.queue.Attempt> = .None
+    priv follow: Vec<Dispatched> = []
+}
+
+/// The event itself.
+pub fn Call.event<E: std.Json>(call: Call) -> E fails { laravel.Error } {
+    laravel.queue.decode_data<E>(call.data, "the event of the listener `${call.listener}`")?
+}
+
+/// Dispatches another event once this listener has returned without an error, before the next
+/// listener runs. A layer of [[Listeners]] can't need [[Events]], which itself needs the listeners.
+pub fn Call.dispatch<E: Event + std.Json>(mut call: Call, event: E) fails { laravel.Error } {
+    call.follow.push(Dispatched.new(event, laravel.broadcast.Options {})?)
+}
+
+/// Puts a queued listener's job back, to run again after `delay`.
+pub fn Call.release(mut call: Call, delay: laravel.time.Span) needs { std.sys.Clock } fails { laravel.Error } {
+    let .Some(attempt) = call.attempt.take() else { fail laravel.Error.msg("the listener `${call.listener}` isn't queued, so it can't be released") }
+    attempt.release(delay)
+    call.attempt = .Some(attempt)
+}
+
+/// The error for a listener that no arm of [[Listeners.handle]] matches.
+pub fn Call.unknown(call: Call) -> laravel.Error { laravel.Error.msg("no listener named `${call.listener}` is registered") }
+
+/// Your application's listeners:
+///
+/// ```
+/// pub layer Listeners.App: laravel.event.Listeners needs { laravel.mail.Mailer } {
+///     fn registered() -> Vec<laravel.event.Listener> {
+///         [
+///             laravel.event.listen<OrderPlaced>("reserve_stock").at_dispatch(),
+///             laravel.event.listen<OrderPlaced>("send_receipt").queued(),
+///         ]
+///     }
+///
+///     fn handle(mut call: laravel.event.Call) fails { laravel.Error } {
+///         match call.listener {
+///             "reserve_stock" => reserve_stock(call.event<OrderPlaced>()?)?
+///             "send_receipt" => send_receipt(call.event<OrderPlaced>()?)?
+///             _ => fail call.unknown()
+///         }
+///     }
+/// }
+/// ```
+pub service Listeners {
+    /// Every listener. An event's listeners run in this order, and one that's here twice runs twice.
+    fn registered() -> Vec<Listener>
+
+    /// Runs a listener. An error skips the listeners after it.
+    fn handle(mut call: Call) fails { laravel.Error }
+
+    /// Whether to queue a queued listener for this event.
+    fn should_queue(call: Call) -> bool fails { laravel.Error } { true }
+
+    /// Cleans up after a queued listener that failed for good.
+    fn failed(call: Call, error: laravel.Error) fails { laravel.Error } {}
+}
+
+/// For an application without listeners.
+pub layer Listeners.None: Listeners {
+    fn registered() -> Vec<Listener> { [] }
+    fn handle(mut call: Call) fails { laravel.Error } { fail call.unknown() }
+}
+
+/// Whether an event has listeners.
+pub fn has_listeners<E: Event>() -> bool needs { Listeners } {
+    let name = Event.event_name<E>()
+    for one in Listeners.registered() { if one.event == name { return true } }
+    false
+}
+
+/// A listener as the `event:list` command shows it.
+@derive(Eq, Show, std.Json)
+pub struct Listed {
+    pub event: str
+    pub listener: str
+    pub at_dispatch: bool
+    pub queued: bool
+}
+
+/// The listeners by event, for `event:list`: in order of the events' names, and each event's in the
+/// order they run. `containing` keeps the events whose name has that text.
+pub fn listing(containing: str = "") -> Vec<Listed> needs { Listeners } {
+    let listed: Vec<Listed> = []
+    for one in Listeners.registered() {
+        if one.event.contains(containing) {
+            listed.push(Listed { event: one.event.clone(), listener: one.name.clone(), at_dispatch: one.at_dispatch, queued: one.queue is .Some(_) })
+        }
+    }
+    listed.sort_by { a, b => a.event.cmp(b.event) }
+    listed
+}

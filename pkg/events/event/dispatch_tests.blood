@@ -1,0 +1,246 @@
+namespace laravel.event
+
+@derive(std.Json, Eq, Copy, laravel.event.Event)
+priv struct OrderPlaced { order_id: i64, total: i64 = 0 }
+
+@derive(std.Json, Eq, Copy, laravel.event.Event)
+@laravel.event.Event(at_dispatch: true)
+priv struct StockMoved { id: i64 }
+
+@derive(std.Json, Eq, laravel.event.Event)
+@laravel.event.Event(
+    private: "orders.{order_id} users.{user}", public: "shipping", presence: "rooms.{order_id}",
+    broadcast_as: "order.shipped",
+)
+priv struct OrderShipped {
+    order_id: i64
+    user: str
+    tracking: str = "TRACK-123"
+    @laravel.event.Event(skip: true)
+    warehouse: str = "B"
+    priv note: str = "fragile"
+}
+
+@derive(std.Json, Eq, Copy, laravel.event.Event)
+@laravel.event.Event(public: "orders", immediately: true)
+priv struct OrderPaid { id: i64 }
+
+/// Picks its channel and payload as it's dispatched.
+@derive(std.Json, Eq, Copy)
+priv struct OrderUpdated { id: i64, notify: bool }
+
+impl Event for OrderUpdated {
+    fn event_name() -> str { "order-updated" }
+    fn broadcast(event: OrderUpdated) -> Option<laravel.broadcast.Broadcast> fails { laravel.Error } {
+        if !event.notify { return .None }
+        .Some(laravel.broadcast.Broadcast { name: "OrderUpdated", channels: [laravel.broadcast.Channel.private("orders.${event.id}")?], payload: laravel.broadcast.payload(event)? })
+    }
+}
+
+/// What the listeners of a test did.
+priv service Notes {
+    fn add(line: str)
+    fn take() -> Vec<str>
+}
+
+priv layer Notes.Kept: Notes {
+    let lines: Shared<Mutex<Vec<str>>> = Shared.new_mutex<Vec<str>>([])
+    fn add(line: str) { Shared.with_mutex(lines) { mut all => all.push(line.clone()) } }
+    fn take() -> Vec<str> {
+        Shared.with_mutex(lines) { mut all =>
+            let taken = all.clone()
+            all = []
+            taken
+        }
+    }
+}
+
+priv layer Listeners.Test: Listeners needs { Notes, std.sys.Clock } {
+    fn registered() -> Vec<Listener> {
+        let emails = laravel.queue.JobOptions { queue: .Some("emails"), tries: .Some(3) }
+        [
+            listen<OrderPlaced>("audit"),
+            listen<OrderPlaced>("reserve_stock").at_dispatch(),
+            listen<OrderPlaced>("send_receipt").queued(QueuedOptions { options: emails, delay: laravel.time.ExactDuration.from_seconds(60) }),
+            listen<OrderPlaced>("notify_warehouse"),
+            listen<StockMoved>("count_stock"),
+            listen<OrderShipped>("log_shipment"),
+        ]
+    }
+
+    fn handle(mut call: Call) fails { laravel.Error } {
+        match call.listener {
+            "audit" => {
+                let order = call.event<OrderPlaced>()?
+                Notes.add("audit ${order.order_id}")
+                if order.total < 0 { fail laravel.Error.msg("the total is negative") }
+            }
+            "reserve_stock" => {
+                Notes.add("reserve ${call.event<OrderPlaced>()?.order_id}")
+                call.dispatch(StockMoved { id: 9 })?
+            }
+            "send_receipt" => {
+                let order = call.event<OrderPlaced>()?
+                Notes.add("receipt ${order.order_id}")
+                if order.total == 1 { call.release(laravel.time.seconds(30))? }
+                if order.total == 2 { fail laravel.Error.msg("the mail server is down") }
+                call.dispatch(StockMoved { id: 10 })?
+            }
+            "count_stock" => Notes.add("count ${call.event<StockMoved>()?.id}")
+            "notify_warehouse" | "log_shipment" => Notes.add(call.listener)
+            _ => fail call.unknown()
+        }
+    }
+
+    fn should_queue(call: Call) -> bool fails { laravel.Error } { call.event<OrderPlaced>()?.total < 5000 }
+
+    fn failed(call: Call, error: laravel.Error) fails { laravel.Error } { Notes.add("${call.listener} failed: ${error.message}") }
+}
+
+priv layer Jobs.None: laravel.queue.Jobs {
+    fn registered() -> Vec<laravel.queue.Registered> { [] }
+    fn run(mut attempt: laravel.queue.Attempt) fails { laravel.Error } { fail attempt.unknown() }
+}
+
+/// Runs the queue's next job as a worker does, and returns what it asked for.
+priv fn work(queue: str) -> Option<laravel.queue.Requested> needs { laravel.queue.Queue, laravel.queue.Jobs } fails { laravel.Error } {
+    let connection = laravel.queue.Queue.connection(.None)?
+    let .Some(job) = laravel.queue.Queue.reserve(connection.name, [queue.clone()])? else { fail laravel.Error.msg("the queue is empty") }
+    let attempt = laravel.queue.Attempt.new(laravel.queue.Payload.decode(job.payload)?, job.connection, job.queue, job.attempts)
+    laravel.queue.Jobs.run(mut attempt)?
+    attempt.requested.clone()
+}
+
+priv bundle Around = { std.sys.Clock.Test, std.sys.Random.Live, laravel.queue.Queue.Memory, Notes.Kept, Listeners.Test, Jobs.None }
+
+priv fn no_values() -> laravel.context.Values { laravel.context.Values {} }
+
+test "listeners run in order, queued ones wait for a worker, and an error stops the rest" {
+    provide { Around, laravel.context.Context.Scoped(no_values()), laravel.broadcast.Broadcaster.Discard, Events.Live, EventJobs } {
+        dispatch(OrderPlaced { order_id: 7 })?
+        assert Notes.take() == ["audit 7", "reserve 7", "count 9", "notify_warehouse"]
+        assert laravel.queue.Queue.sizes("memory", "emails")?.delayed == 1
+        std.time.sleep(std.time.seconds(60))
+        assert work("emails")? is .None
+        assert Notes.take() == ["receipt 7", "count 10"]
+
+        // An event that a listener refuses isn't queued.
+        dispatch(OrderPlaced { order_id: 8, total: 5000 })?
+        let _ = Notes.take()
+        assert laravel.queue.Queue.sizes("memory", "emails")?.delayed == 0
+
+        let failed = try dispatch(OrderPlaced { order_id: 9, total: -1 })
+        assert failed is .Err(e) && e.message == "the total is negative"
+        assert Notes.take() == ["audit 9"]
+        dispatch(OrderUpdated { id: 1, notify: false })?
+        assert Notes.take().is_empty()
+    }
+}
+
+test "a queued listener asks its attempt, fails like a job and keeps its options" {
+    provide { Around, laravel.context.Context.Scoped(no_values()), laravel.broadcast.Broadcaster.Discard, Events.Live, EventJobs } {
+        dispatch(OrderPlaced { order_id: 1, total: 1 })?
+        dispatch(OrderPlaced { order_id: 2, total: 2 })?
+        std.time.sleep(std.time.seconds(60))
+        assert work("emails")? == .Some(.Release(laravel.time.ExactDuration.from_seconds(30)))
+        assert (try work("emails")) is .Err(e) && e.message == "the mail server is down"
+        assert laravel.queue.find_registered("send_receipt")?.options.tries == .Some(3)
+        assert laravel.queue.find_registered(laravel.broadcast.DELIVER)?.options.tries == .Some(3)
+        let job = laravel.queue.EncodedJob { id: laravel.queue.JobId.generate()?, job: "send_receipt", data: .Null }
+        let lost = laravel.queue.Attempt.new(laravel.queue.Payload.new(job, no_values()), "memory", "emails", 3)
+        let _ = Notes.take()
+        laravel.queue.Jobs.failed(lost, laravel.Error.msg("gone"))?
+        assert Notes.take() == ["send_receipt failed: gone"]
+        let call = Call { listener: "audit", event_name: "x", data: .Null }
+        assert (try call.release(laravel.time.seconds(1))) is .Err(e) && e.message.starts_with("the listener `audit` isn't queued")
+    }
+}
+
+test "listeners are listed by event" {
+    provide { Notes.Kept, std.sys.Clock.Test, Listeners.Test } {
+        assert has_listeners<OrderPlaced>() && !has_listeners<OrderPaid>()
+        let names: Vec<str> = []
+        for one in listing() { names.push("${one.event} ${one.listener}") }
+        assert names == [
+            "laravel.event.OrderPlaced audit", "laravel.event.OrderPlaced reserve_stock", "laravel.event.OrderPlaced send_receipt",
+            "laravel.event.OrderPlaced notify_warehouse", "laravel.event.OrderShipped log_shipment", "laravel.event.StockMoved count_stock",
+        ]
+        assert listing("Placed").len() == 4
+        assert std.json.encode(listing("Placed")[1]) == r#"{"event":"laravel.event.OrderPlaced","listener":"reserve_stock","at_dispatch":true,"queued":false}"#
+    }
+}
+
+test "an event is broadcast to its channels without its hidden fields, and then its listeners run" {
+    provide { Around, laravel.context.Context.Scoped(no_values()), laravel.broadcast.Broadcaster.Fake, Events.Live } {
+        dispatch(OrderShipped { order_id: 42, user: "taylor" })?
+        assert Notes.take() == ["log_shipment"]
+        laravel.broadcast.assert_broadcasted_where<OrderShipped> { b =>
+            b.name == "order.shipped" && b.queued && b.socket is .None
+                && b.channels == ["shipping", "private-orders.42", "private-users.taylor", "presence-rooms.42"]
+                && b.payload.encode() == r#"{"order_id":42,"user":"taylor","tracking":"TRACK-123"}"#
+        }
+        let invalid = try dispatch(OrderShipped { order_id: 42, user: "a b" })
+        assert invalid is .Err(e) && e.message.starts_with("the broadcast channel `private-users.a b` must contain")
+        assert Notes.take().is_empty()
+
+        let request = laravel.http.Request.new(.Post, "/orders").with_header("X-Socket-ID", "123.456")
+        dispatch_with(OrderPaid { id: 1 }, laravel.broadcast.Options.to_others(request)?)?
+        assert laravel.broadcast.broadcasted<OrderPaid>()[0].socket == .Some("123.456") && !laravel.broadcast.broadcasted<OrderPaid>()[0].queued
+        dispatch(OrderUpdated { id: 1, notify: false })?
+        laravel.broadcast.assert_not_broadcasted<OrderUpdated>()
+        dispatch(OrderUpdated { id: 1, notify: true })?
+        laravel.broadcast.assert_broadcasted_times<OrderUpdated>(1)
+        assert (try laravel.broadcast.Options.to_others(request.with_header("X-Socket-ID", "1"))) is .Err(e) && e.status == 400
+
+        let progress = Map.new<str, i64>()
+        progress.insert("percent", 75)
+        laravel.broadcast.send(laravel.broadcast.Channel.private("exports.42")?, "export.progress", progress, laravel.broadcast.Options { via: .Some("reverb") })?
+        let sent = laravel.broadcast.broadcast_named("export.progress")
+        assert sent.len() == 1 && sent[0].connection == "reverb" && sent[0].payload.encode() == r#"{"percent":75}"#
+    }
+}
+
+/// Publishes to memory, and fails on request.
+priv layer Broadcaster.Flaky: laravel.broadcast.Broadcaster needs { Notes } {
+    fn connection(name: Option<str>) -> str { name.clone() ?? "flaky" }
+    fn placement() -> laravel.broadcast.Placement { laravel.broadcast.Placement { queue: .Some("broadcasts") } }
+    fn publish(connection: str, message: laravel.broadcast.Message) fails { laravel.Error } {
+        if message.data.contains("refuse") { fail laravel.Error.msg("no such application").with_kind(laravel.broadcast.REFUSED) }
+        if message.data.contains("down") { fail laravel.Error.msg("unreachable") }
+        Notes.add("published ${message.name} on $connection: ${message.data}")
+    }
+}
+
+test "a queue delivers broadcasts, and doesn't retry what the server refuses" {
+    provide { Around, laravel.context.Context.Scoped(no_values()), Broadcaster.Flaky, Events.Live, EventJobs } {
+        dispatch(OrderPaid { id: 5 })?
+        assert Notes.take() == [r#"published OrderPaid on flaky: {"id":5}"#]
+        dispatch(OrderUpdated { id: 5, notify: true })?
+        assert Notes.take().is_empty()
+        assert work("broadcasts")? is .None
+        assert Notes.take() == [r#"published OrderUpdated on flaky: {"id":5,"notify":true}"#]
+        dispatch(OrderShipped { order_id: 1, user: "u", tracking: "refuse" })?
+        assert work("broadcasts")? is .Some(.Fail(e)) && e.message == "no such application"
+        dispatch_with(OrderShipped { order_id: 1, user: "u", tracking: "down" }, laravel.broadcast.Options { queue: .Some("other") })?
+        assert (try work("other")) is .Err(e) && e.message == "unreachable"
+    }
+}
+
+test "a fake records events instead of running their listeners" {
+    provide { Events.Fake } {
+        assert_nothing_dispatched()
+        dispatch(OrderPlaced { order_id: 7, total: 2500 })?
+        assert_dispatched<OrderPlaced>()
+        assert_dispatched_times<OrderPlaced>(1)
+        assert_dispatched_where<OrderPlaced> { e => e.order_id == 7 && e.total == 2500 }?
+        assert_not_dispatched<OrderShipped>()
+        assert dispatched<OrderPlaced>()? == [OrderPlaced { order_id: 7, total: 2500 }]
+    }
+    provide { Around, laravel.context.Context.Scoped(no_values()), laravel.broadcast.Broadcaster.Discard, Events.Live, Events.FakeOnly([name<OrderPlaced>()]) } {
+        dispatch(OrderPlaced { order_id: 7 })?
+        dispatch(StockMoved { id: 1 })?
+        assert Notes.take() == ["count 1"]
+        assert_dispatched<OrderPlaced>()
+        assert_not_dispatched<StockMoved>()
+    }
+}

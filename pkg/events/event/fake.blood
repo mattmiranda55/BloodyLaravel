@@ -1,0 +1,83 @@
+/// Checking what a test dispatched.
+namespace laravel.event
+
+/// The events that a fake recorded.
+pub service Dispatches {
+    fn all() -> Vec<Dispatched>
+}
+
+/// Records events instead of broadcasting them and running their listeners:
+/// `provide { laravel.event.Events.Fake } { .. }`.
+pub layer Events.Fake: Events, Dispatches {
+    let state: Shared<Mutex<Vec<Dispatched>>> = Shared.new_mutex<Vec<Dispatched>>([])
+
+    fn all() -> Vec<Dispatched> { Shared.with_mutex(state) { mut events => events.clone() } }
+    fn deliver(event: Dispatched, stage: Stage) -> Vec<Dispatched> {
+        // An event in a transaction counts once it commits.
+        if stage != .AtDispatch && !event.event.is_empty() { Shared.with_mutex(state) { mut events => events.push(event.clone()) } }
+        []
+    }
+}
+
+/// Records only the events with these names, and delivers the others through the layer before it:
+/// `provide { .., laravel.event.Events.Live, laravel.event.Events.FakeOnly([laravel.event.name<OrderPlaced>()]) }`.
+pub layer Events.FakeOnly(move names: Vec<str>): Events, Dispatches needs { Events } {
+    let state: Shared<Mutex<Vec<Dispatched>>> = Shared.new_mutex<Vec<Dispatched>>([])
+
+    fn all() -> Vec<Dispatched> { Shared.with_mutex(state) { mut events => events.clone() } }
+    fn deliver(event: Dispatched, stage: Stage) -> Vec<Dispatched> fails { laravel.Error } {
+        if !names.contains(event.event) { return Events.deliver(event, stage)? }
+        if stage != .AtDispatch { Shared.with_mutex(state) { mut events => events.push(event.clone()) } }
+        []
+    }
+}
+
+/// The name of an event.
+pub fn name<E: Event>() -> str { Event.event_name<E>() }
+
+/// The dispatches of `E`, in order.
+pub fn dispatched<E: Event + std.Json>() -> Vec<E> needs { Dispatches } fails { laravel.Error } {
+    let found: Vec<E> = []
+    for one in Dispatches.all() { if one.event == name<E>() { found.push(laravel.queue.decode_data<E>(one.data, "the event `${one.event}`")?) } }
+    found
+}
+
+priv fn recorded_names() -> Vec<str> needs { Dispatches } {
+    let names: Vec<str> = []
+    for one in Dispatches.all() { names.push(one.event.clone()) }
+    names
+}
+
+priv fn times_dispatched<E: Event>() -> u64 needs { Dispatches } {
+    let times: u64 = 0
+    for one in recorded_names() { if one == name<E>() { times += 1 } }
+    times
+}
+
+/// Checks that `E` was dispatched.
+pub fn assert_dispatched<E: Event>() needs { Dispatches, std.test.Asserts } {
+    std.test.assert_msg(times_dispatched<E>() > 0, "expected event `${name<E>()}` to be dispatched at least once; recorded events: ${recorded_names()}")
+}
+
+/// Checks that `E` was dispatched exactly this many times.
+pub fn assert_dispatched_times<E: Event>(expected: u64) needs { Dispatches, std.test.Asserts } {
+    let actual = times_dispatched<E>()
+    std.test.assert_msg(actual == expected, "expected event `${name<E>()}` to be dispatched $expected time(s), but recorded $actual")
+}
+
+/// Checks that a dispatch of `E` matches: `assert_dispatched_where<OrderPlaced> { e => e.order_id == 7 }?`.
+pub fn assert_dispatched_where<E: Event + std.Json>(matches: |E| -> bool) needs { Dispatches, std.test.Asserts } fails { laravel.Error } {
+    let events = dispatched<E>()?
+    let found = false
+    for one in events { if matches(one) { found = true } }
+    std.test.assert_msg(found, "expected event `${name<E>()}` matching the predicate; recorded ${events.len()} event(s) of this type")
+}
+
+/// Checks that `E` wasn't dispatched.
+pub fn assert_not_dispatched<E: Event>() needs { Dispatches, std.test.Asserts } { assert_dispatched_times<E>(0) }
+
+/// Checks that no event was dispatched.
+pub fn assert_nothing_dispatched() needs { Dispatches, std.test.Asserts } {
+    let names = recorded_names()
+    std.test.assert_msg(names.is_empty(), "expected no events to be dispatched; recorded events: $names")
+}

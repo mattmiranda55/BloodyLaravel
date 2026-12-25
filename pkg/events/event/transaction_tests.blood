@@ -1,0 +1,35 @@
+namespace laravel.event
+
+test "events in a transaction wait for its commit, apart from listeners that run at dispatch" {
+    provide {
+        Around, sql.sqlite.Memory, laravel.context.Context.Scoped(no_values()), laravel.broadcast.Broadcaster.Fake,
+        Events.Live, laravel.db.AfterCommit.None, AfterCommitEvents,
+    } {
+        provide { laravel.db.Connection, Events.Transactional } {
+            laravel.db.transaction(|| {
+                dispatch(OrderPlaced { order_id: 1 })?
+                dispatch(OrderPaid { id: 1 })?
+                // What a listener dispatches runs at dispatch too, if its event does.
+                assert Notes.take() == ["reserve 1", "count 9"]
+                laravel.broadcast.assert_nothing_broadcasted()
+                assert laravel.queue.Queue.sizes("memory", "emails")?.total() == 0
+            })?
+            assert Notes.take() == ["audit 1", "notify_warehouse"]
+            assert laravel.queue.Queue.sizes("memory", "emails")?.total() == 1
+            laravel.broadcast.assert_broadcasted<OrderPaid>()
+
+            let undone = try laravel.db.transaction(|| {
+                dispatch(OrderPlaced { order_id: 2 })?
+                fail laravel.Error.msg("rolled back")
+            })
+            assert undone is .Err(_) && Notes.take() == ["reserve 2", "count 9"]
+            assert laravel.queue.Queue.sizes("memory", "emails")?.total() == 1
+
+            let failed = try laravel.db.transaction(|| { dispatch(OrderPlaced { order_id: 3, total: -1 })? })
+            assert failed is .Err(e) && laravel.db.is_after_commit_error(e) && e.causes == ["the total is negative"]
+            let _ = Notes.take()
+            dispatch(OrderPlaced { order_id: 4 })?
+            assert Notes.take() == ["audit 4", "reserve 4", "count 9", "notify_warehouse"]
+        }
+    }
+}

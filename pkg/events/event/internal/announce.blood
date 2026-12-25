@@ -1,0 +1,67 @@
+/// What `@derive(laravel.event.Event)` calls.
+namespace laravel.event.internal
+
+/// The broadcast of an event without channels.
+pub fn silent() -> Option<laravel.broadcast.Broadcast> { .None }
+
+/// The broadcast of an event: its channels, such as `private:orders.{order_id}`, filled in, and its
+/// fields without the `hidden` ones. Spaces separate both.
+pub fn announce<E: std.Json>(event: E, name: str, channels: str, hidden: str, immediately: bool) -> Option<laravel.broadcast.Broadcast> fails { laravel.Error } {
+    let data = laravel.broadcast.payload(event)?
+    let filled_in: Vec<laravel.broadcast.Channel> = []
+    for one in words(channels) {
+        let split = std.text.find_byte_in(one, 0, one.len(), ':')
+        let filled_name = filled(one[split + 1..].clone(), data)?
+        filled_in.push(match one[0..split] {
+            "public" => laravel.broadcast.Channel.public(filled_name)?
+            "private" => laravel.broadcast.Channel.private(filled_name)?
+            _ => laravel.broadcast.Channel.presence(filled_name)?
+        })
+    }
+    .Some(laravel.broadcast.Broadcast { name: name.clone(), channels: filled_in, payload: without(data, words(hidden)), immediately })
+}
+
+/// The words of a text, which spaces separate.
+pub fn words(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for word in text.split(" ") { if !word.is_empty() { out.push(word.clone()) } }
+    out
+}
+
+priv fn without(data: std.json.Value, hidden: Vec<str>) -> std.json.Value {
+    let .Object { keys, values } = data else { return data.clone() }
+    let kept = std.json.object()
+    for i in 0..keys.len() { if !hidden.contains(keys.get(i)) { kept.push(keys.get(i), values.get(i)) } }
+    kept.finish()
+}
+
+/// The names between the braces of some patterns.
+pub fn placeholders(patterns: str) -> Vec<str> {
+    let names: Vec<str> = []
+    let parts = patterns.split("{")
+    for i in 1..parts.len() {
+        let close = std.text.find_byte_in(parts[i], 0, parts[i].len(), '}')
+        names.push(parts[i][0..close].clone())
+    }
+    names
+}
+
+priv fn filled(pattern: str, data: std.json.Value) -> str fails { laravel.Error } {
+    let out = pattern.clone()
+    for name in placeholders(pattern) {
+        let .Some(found) = data.get_view(name) else { fail unfilled(pattern, name) }
+        let text = match found {
+            .Str { value } => value.clone()
+            .Number { .. } => found.encode()
+            .Bool { value } => "$value"
+            _ => fail unfilled(pattern, name)
+        }
+        if text.is_empty() { fail unfilled(pattern, name) }
+        out = out.replace("{$name}", text)
+    }
+    out
+}
+
+priv fn unfilled(pattern: str, name: str) -> laravel.Error {
+    laravel.Error.msg("the broadcast channel `$pattern` needs text or a number for `{$name}`")
+}

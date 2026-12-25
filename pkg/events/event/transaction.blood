@@ -1,0 +1,39 @@
+/// Events in database transactions.
+namespace laravel.event
+
+/// The name of the work that waits for a commit.
+priv const COMMITTED: str = "laravel.event"
+
+/// Holds the events that are dispatched in a transaction until it commits. [[AfterCommitEvents]] then
+/// delivers them.
+///
+/// It needs the connection that the transaction is on, and delivers through the events around it:
+///
+/// ```
+/// provide { Database, Listeners.App, laravel.event.Events.Live, laravel.db.AfterCommit.None, laravel.event.AfterCommitEvents, .. } {
+///     provide { laravel.db.Connection, laravel.event.Events.Transactional } { .. }
+/// }
+/// ```
+pub layer Events.Transactional: Events needs { Events, laravel.db.Transactions } {
+    fn deliver(event: Dispatched, stage: Stage) -> Vec<Dispatched> fails { laravel.Error } {
+        if stage != .All || !laravel.db.in_transaction() { return Events.deliver(event, stage)? }
+        // What a listener dispatches takes its turn after the event it reacted to.
+        let waiting: Vec<Dispatched> = [event.clone()]
+        let next: u64 = 0
+        while next < waiting.len() {
+            let held = waiting[next].clone()
+            next += 1
+            for follow in Events.deliver(held, .AtDispatch)? { waiting.push(follow.clone()) }
+            laravel.db.after_commit(COMMITTED, held)?
+        }
+        []
+    }
+}
+
+/// Delivers the events that waited for a commit, and hands other work to the layer before it.
+pub layer AfterCommitEvents: laravel.db.AfterCommit needs { laravel.db.AfterCommit, Events } {
+    fn run(work: laravel.db.Work) fails { laravel.Error } {
+        if work.name != COMMITTED { return laravel.db.AfterCommit.run(work)? }
+        let _ = Events.deliver(work.decode<Dispatched>()?, .AfterCommit)?
+    }
+}

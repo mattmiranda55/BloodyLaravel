@@ -1,0 +1,58 @@
+/// The deriver behind `@derive(laravel.event.Event)`.
+namespace laravel.event
+
+priv fn refused(field: str, reason: str) -> std.meta.Refused { std.meta.Refused { field: field.clone(), reason: reason.clone() } }
+
+/// Refuses a channel pattern that names a field the event can't fill it with.
+priv fn check_pattern(s: std.meta.Schema, fields: Vec<std.meta.Field>, pattern: str) fails { std.meta.Refused } {
+    for name in internal.placeholders(pattern) {
+        let found = false
+        for f in fields {
+            if f.name != name { continue }
+            found = true
+            if std.meta.instance_item(s, f.ty, "std.Option") is .Some(_) { fail refused(name, "an optional field can't fill a channel's name") }
+        }
+        if !found { fail refused("", "a channel names `{$name}`, which isn't a field") }
+    }
+}
+
+/// The deriver behind [[Event]].
+@budget(max_steps: 4000000)
+pub fn derive_event(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Refused } {
+    let info = std.meta.def_info(s, s.target)
+    let fields = match info.shape {
+        std.meta.DefShape.Struct { linear: false, fields } => fields
+        _ => fail refused("", "an event is a struct")
+    }
+    let attrs = std.meta.def_attrs(s, s.target)
+    let at_dispatch = std.meta.attr_bool(attrs, "at_dispatch")?
+    let immediately = std.meta.attr_bool(attrs, "immediately")?
+    let name = std.meta.attr_str(attrs, "broadcast_as", info.name)?
+    let patterns: Vec<str> = []
+    for kind in ["public", "private", "presence"] {
+        for pattern in internal.words(std.meta.attr_str(attrs, kind, "")?) {
+            check_pattern(s, fields, pattern)?
+            patterns.push("$kind:$pattern")
+        }
+    }
+    let channels = std.text.join(patterns, " ")
+    let hidden = ""
+    for f in fields { if f.private || std.meta.attr_bool(f.attrs, "skip")? { hidden.push("${f.name} ") } }
+
+    let b = std.meta.builder(s)
+    let event = std.meta.param(mut b, 0)
+    let broadcast: std.meta.Expr = if patterns.is_empty() {
+        let silent = std.meta.declared_use(s, "laravel.event.internal.silent")?
+        quote { $silent() }
+    } else {
+        let announce = std.meta.declared_use(s, "laravel.event.internal.announce")?
+        quote { $announce($event, $name, $channels, $hidden, $immediately)? }
+    }
+    let path = std.meta.str_lit(mut b, info.path)
+    let inline = std.meta.bool_lit(mut b, at_dispatch)
+    std.meta.emit(b, [
+        std.meta.ImplFn { name: "event_name", overflow: .Default, body: path },
+        std.meta.ImplFn { name: "at_dispatch", overflow: .Default, body: inline },
+        std.meta.ImplFn { name: "broadcast", overflow: .Default, body: broadcast },
+    ])
+}

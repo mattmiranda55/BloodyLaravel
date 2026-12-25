@@ -1,0 +1,70 @@
+/// Events, and the listeners that react to them.
+namespace laravel.event
+
+/// What `@Event(..)` accepts on a struct, and `skip` on one of its fields.
+///
+/// The channels are patterns such as `orders.{order_id}`, with spaces between several of them, and
+/// each `{field}` stands for the value of that field.
+pub struct Attrs {
+    /// Run every listener while the event is dispatched, inside an open transaction.
+    pub at_dispatch: bool = false
+    /// Channels that anyone may subscribe to.
+    pub public: str = ""
+    /// Channels that need authorization, without their `private-` prefix.
+    pub private: str = ""
+    /// Channels whose subscribers see each other, without their `presence-` prefix.
+    pub presence: str = ""
+    /// What subscribers listen for, instead of the struct's name.
+    pub broadcast_as: str = ""
+    /// Publish while the event is dispatched, instead of from the queue.
+    pub immediately: bool = false
+    /// Leaves a field out of what's broadcast, as a `priv` field is.
+    pub skip: bool = false
+}
+
+/// Something that happened, for listeners to react to and browsers to hear about.
+///
+/// ```
+/// @derive(std.Json, laravel.event.Event)
+/// @laravel.event.Event(private: "orders.{order_id} users.{user_id}")
+/// pub struct OrderShipped { pub order_id: i64, pub user_id: i64, priv note: str }
+///
+/// laravel.event.dispatch(OrderShipped { .. })?
+/// ```
+///
+/// Write the `impl` by hand to choose the channels, the name or the payload as the event is
+/// dispatched.
+@deriver(
+    laravel.event.derive_event,
+    attrs: laravel.event.Attrs,
+    uses: [laravel.event.internal.announce, laravel.event.internal.silent],
+)
+pub trait Event {
+    /// The event's name, which its listeners are registered under.
+    fn event_name() -> str from {}
+    /// Whether every listener runs while the event is dispatched, inside an open transaction.
+    fn at_dispatch() -> bool { false }
+    /// What to broadcast. `.None` broadcasts nothing, and the listeners run either way.
+    fn broadcast(event: Self) -> Option<laravel.broadcast.Broadcast> from {} fails { laravel.Error } { .None }
+}
+
+/// An event on its way to its listeners.
+@derive(Eq, Show, std.Json)
+pub struct Dispatched {
+    /// The event's name.
+    pub event: str
+    pub data: std.json.Value
+    pub at_dispatch: bool = false
+    pub broadcast: Option<laravel.broadcast.Delivery> = .None
+}
+
+/// Prepares an event, and what it broadcasts, for [[Events.deliver]].
+pub fn Dispatched.new<E: Event + std.Json>(event: E, options: laravel.broadcast.Options) -> Dispatched fails { laravel.Error } {
+    let name = Event.event_name<E>()
+    let data = std.json.Value.parse(std.json.encode(event)) catch { e => fail laravel.Error.msg("the event `$name` couldn't be encoded: ${e.format()}") }
+    let broadcast: Option<laravel.broadcast.Delivery> = match event.broadcast()? {
+        .Some(found) => laravel.broadcast.Delivery.new(found, options, name)?
+        .None => .None
+    }
+    Dispatched { event: name, data, at_dispatch: Event.at_dispatch<E>(), broadcast }
+}

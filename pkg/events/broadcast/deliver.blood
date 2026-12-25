@@ -1,0 +1,59 @@
+/// Sending broadcasts, through the queue or at once.
+namespace laravel.broadcast
+
+/// The name of the job that publishes a broadcast.
+pub const DELIVER: str = "laravel.broadcast.deliver.v1"
+
+@derive(std.Json)
+priv struct DeliverJob { connection: str, message: Message }
+
+/// The job's name and retries.
+pub fn delivery_job() -> laravel.queue.Registered {
+    let options = laravel.queue.JobOptions {
+        tries: .Some(3)
+        backoff: [laravel.time.ExactDuration.from_seconds(1), laravel.time.ExactDuration.from_seconds(5)]
+    }
+    laravel.queue.Registered { name: DELIVER, options }
+}
+
+/// Publishes a broadcast that waited on a queue. What the server refuses isn't tried again.
+pub fn run_delivery(mut attempt: laravel.queue.Attempt) needs { Broadcaster } fails { laravel.Error } {
+    let job = attempt.job<DeliverJob>()?
+    Broadcaster.publish(job.connection, job.message) catch { e => if e.kind == REFUSED { attempt.fail_with(e) } else { fail e } }
+}
+
+/// Queues a broadcast, or publishes it now when it's sent immediately.
+pub fn deliver(delivery: Delivery) needs { Broadcaster, laravel.queue.Queue, laravel.context.Context, std.sys.Random, std.sys.Clock } fails { laravel.Error } {
+    let connection = Broadcaster.connection(delivery.options.via)?
+    if Broadcaster.keep(delivery, connection) { return }
+    if delivery.immediately { return Broadcaster.publish(connection, delivery.message)? }
+    let usual = Broadcaster.placement()
+    let data = payload(DeliverJob { connection, message: delivery.message.clone() })?
+    laravel.event.internal.push(DELIVER, data, laravel.event.internal.Destination {
+        connection: if delivery.options.connection is .Some(_) { delivery.options.connection.clone() } else { usual.connection }
+        queue: if delivery.options.queue is .Some(_) { delivery.options.queue.clone() } else { usual.queue }
+        label: .Some(delivery.label.clone())
+    })?
+}
+
+/// Sends a message that isn't an event, such as an export's progress, so no listener runs.
+///
+/// ```
+/// let channel = laravel.broadcast.Channel.private("exports.${export_id}")?
+/// laravel.broadcast.send(channel, "export.progress", Progress { percent: 75 })?
+/// ```
+///
+/// It waits for the queue, and in a transaction for the commit, as an event's broadcast does.
+pub fn send<T: std.Json>(channel: Channel, name: str, body: T, options: Options = Options {}) needs { laravel.event.Events } fails { laravel.Error } {
+    let broadcast = Broadcast { name: name.clone(), channels: [channel.clone()], payload: payload(body)? }
+    let _ = laravel.event.Events.deliver(laravel.event.Dispatched { event: "", data: .Null, broadcast: Delivery.new(broadcast, options, name)? }, .All)?
+}
+
+/// [[send]] without the queue. It doesn't wait for a transaction, and fails when publishing does.
+pub fn send_now<T: std.Json>(channel: Channel, name: str, body: T, options: Options = Options {})
+    needs { Broadcaster, laravel.queue.Queue, laravel.context.Context, std.sys.Random, std.sys.Clock }
+    fails { laravel.Error }
+{
+    let broadcast = Broadcast { name: name.clone(), channels: [channel.clone()], payload: payload(body)?, immediately: true }
+    if Delivery.new(broadcast, options, name)? is .Some(delivery) { deliver(delivery)? }
+}

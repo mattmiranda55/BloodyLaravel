@@ -1,0 +1,40 @@
+/// The jobs of queued listeners and broadcasts.
+namespace laravel.event
+
+/// Runs queued listeners and broadcasts, and hands other jobs to the application's own layer. Name it
+/// after that layer, where the queue worker runs: `provide { Jobs.App, laravel.event.EventJobs, .. }`.
+pub layer EventJobs: laravel.queue.Jobs needs { laravel.queue.Jobs, Listeners, Events, laravel.broadcast.Broadcaster } {
+    fn registered() -> Vec<laravel.queue.Registered> {
+        let all = laravel.queue.Jobs.registered()
+        for one in Listeners.registered() {
+            if one.queue is .Some(how) { all.push(laravel.queue.Registered { name: one.name.clone(), options: how.options.clone() }) }
+        }
+        all.push(laravel.broadcast.delivery_job())
+        all
+    }
+
+    fn run(mut attempt: laravel.queue.Attempt) fails { laravel.Error } {
+        if attempt.name == laravel.broadcast.DELIVER { return laravel.broadcast.run_delivery(mut attempt)? }
+        let .Some(listener) = queued_listener(attempt.name) else { return laravel.queue.Jobs.run(mut attempt)? }
+        let call = queued_call(listener, attempt)
+        Listeners.handle(mut call)?
+        if call.attempt is .Some(after) { attempt = after.clone() }
+        for next in call.follow { let _ = Events.deliver(next, .All)? }
+    }
+
+    fn failed(attempt: laravel.queue.Attempt, error: laravel.Error) fails { laravel.Error } {
+        if attempt.name == laravel.broadcast.DELIVER { return }
+        let .Some(listener) = queued_listener(attempt.name) else { return laravel.queue.Jobs.failed(attempt, error)? }
+        Listeners.failed(queued_call(listener, attempt), error)?
+    }
+    ..
+}
+
+priv fn queued_listener(name: str) -> Option<Listener> needs { Listeners } {
+    for one in Listeners.registered() { if one.name == name && one.queue is .Some(_) { return .Some(one.clone()) } }
+    .None
+}
+
+priv fn queued_call(listener: Listener, attempt: laravel.queue.Attempt) -> Call {
+    Call { listener: listener.name.clone(), event_name: listener.event.clone(), data: attempt.data.clone(), attempt: .Some(attempt.clone()) }
+}

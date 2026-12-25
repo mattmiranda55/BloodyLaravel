@@ -1,0 +1,20 @@
+/// Pushing the jobs of listeners and broadcasts.
+namespace laravel.event.internal
+
+/// Where a job goes. `.None` is the default connection, and its default queue.
+pub struct Destination {
+    pub connection: Option<str> = .None
+    pub queue: Option<str> = .None
+    pub delay: laravel.time.ExactDuration = laravel.queue.NO_DELAY
+    /// What `queue:work` calls the job.
+    pub label: Option<str> = .None
+}
+
+/// Pushes a job by its name, with the values of the current context.
+pub fn push(job: str, data: std.json.Value, to: Destination) needs { laravel.queue.Queue, laravel.context.Context, std.sys.Random, std.sys.Clock } fails { laravel.Error } {
+    let connection = laravel.queue.Queue.connection(to.connection)?
+    let encoded = laravel.queue.EncodedJob { id: laravel.queue.JobId.generate()?, job: job.clone(), data: data.clone() }
+    let payload = laravel.queue.Payload.new(encoded, laravel.context.values())
+    payload.display_name = to.label.clone()
+    laravel.queue.Queue.push(connection.name, to.queue ?? connection.queue, [laravel.queue.PendingJob { payload, delay: to.delay }])?
+}
