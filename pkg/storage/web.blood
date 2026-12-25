@@ -1,0 +1,102 @@
+/// Sending stored files.
+namespace laravel.storage
+
+/// Sends a file as a download, named `name` or as it is on the disk. A file that doesn't exist, or
+/// a path that can't name one, is a 404.
+pub fn Disk.download(d: Disk, path: str, name: str = "") -> laravel.http.Response needs { Disks } fails { laravel.Error } {
+    d.send(path, "attachment", name)?
+}
+
+/// Shows a file in the browser instead of saving it. Scripts in it don't run, whoever uploaded it.
+pub fn Disk.response(d: Disk, path: str, name: str = "") -> laravel.http.Response needs { Disks } fails { laravel.Error } {
+    d.send(path, "inline", name)?
+}
+
+priv fn Disk.send(d: Disk, path: str, disposition: str, name: str) -> laravel.http.Response needs { Disks } fails { laravel.Error } {
+    let file = clean_path(path) catch { e => fail or_404(e) }
+    let metadata = Disks.metadata(d.name, file) catch { e => fail or_404(e) }
+    let response = match Disks.real_path(d.name, file)? {
+        .Some(real) => laravel.http.Response.file(real)
+        .None => laravel.http.Response.bytes("", Disks.read(d.name, file, std.u64.MAX)?)
+    }
+    response
+        .with_header("content-type", metadata.content_type ?? "application/octet-stream")
+        .with_header("x-content-type-options", "nosniff")
+        .with_header("content-security-policy", "sandbox; default-src 'none'")
+        .with_header("content-disposition", laravel.http.content_disposition(disposition, if name.len() == 0 { name_of(file) } else { name.clone() }))
+}
+
+/// [[Disk.download]] on the default disk.
+pub fn download(path: str, name: str = "") -> laravel.http.Response needs { Disks } fails { laravel.Error } { Disk {}.download(path, name)? }
+
+/// [[Disk.response]] on the default disk.
+pub fn response(path: str, name: str = "") -> laravel.http.Response needs { Disks } fails { laravel.Error } { Disk {}.response(path, name)? }
+
+/// Serves the files of disks that have a mount, such as `/storage` for the `public` disk, to requests
+/// that no route answers. Files on disks that aren't public need a URL from [[Disk.temporary_url]],
+/// and uploads one from [[Disk.temporary_upload_url]].
+///
+/// Provide it after `Kernel.Routing`, so that it runs before a route is looked for.
+pub layer ServeStorage: laravel.http.Kernel needs { laravel.http.Kernel, laravel.routing.RouteTable, laravel.url.Urls, Disks, std.sys.Clock } {
+    fn handle(mut request: laravel.http.Request) -> laravel.http.Response {
+        let .Some(path) = plain_path(request.path) else { return laravel.http.Kernel.handle(mut request) }
+        let .Some(found) = mounted(Disks.config(), path) else { return laravel.http.Kernel.handle(mut request) }
+        if !(laravel.routing.RouteTable.find(request.method, laravel.http.host_of(request.host()), request.path) is .NotFound) {
+            return laravel.http.Kernel.handle(mut request)
+        }
+        serve(request, found) catch { e => laravel.http.Response.failed(e) }
+    }
+}
+
+// The decoded path without empty and `.` segments. `None` when it isn't encoded right.
+priv fn plain_path(path: str) -> Option<str> {
+    let .Some(decoded) = laravel.url.decode(path) else { return .None }
+    let plain = ""
+    for part in decoded.split("/") {
+        if part.len() > 0 && part != "." {
+            plain.push("/")
+            plain.push(part)
+        }
+    }
+    .Some(plain)
+}
+
+priv fn serve(request: laravel.http.Request, found: Mounted) -> laravel.http.Response needs { Disks, laravel.url.Urls, std.sys.Clock } fails { laravel.Error } {
+    let upload = request.method is .Put
+    if !upload && !(request.method is .Get | .Head) { return laravel.http.Response.failed(laravel.abort(405)).with_header("allow", "GET, HEAD, PUT") }
+
+    let query = http.Form.parse(request.query_string)
+    let operations = [pair.1.clone() for pair in query if pair.0 == "operation"]
+    if !found.public || upload || !operations.is_empty() {
+        let expiries = [pair.1.clone() for pair in query if pair.0 == "expires"]
+        if operations != [if upload { "upload" } else { "download" }] || expiries.len() != 1 { fail laravel.abort(404) }
+        // A query parameter that others may change must not change what the URL allows.
+        let app = laravel.url.Urls.app()
+        app.signed_url_ignore = []
+        laravel.url.check_signature(app, request.origin(), request.path, request.query_string, [], std.time.wall_ns() / 1_000_000_000) catch {
+            _ => fail laravel.abort(404)
+        }
+    }
+
+    let d = disk(found.disk)
+    if upload { return receive(request, d, found.path, query)? }
+    let response = d.response(found.path)?
+    if !operations.is_empty() {
+        for (name, value) in query {
+            if name == "response-content-disposition" { response.set_header("content-disposition", value) }
+            if name == "response-content-type" { response.set_header("content-type", value) }
+        }
+    }
+    if !found.public { response.set_header("cache-control", "private, no-store") }
+    response
+}
+
+priv fn receive(request: laravel.http.Request, d: Disk, path: str, query: Vec<(str, str)>) -> laravel.http.Response needs { Disks } fails { laravel.Error } {
+    let file = clean_path(path) catch { e => fail or_404(e) }
+    let sent = [header.1.clone() for header in request.headers if header.0 == "content-type"]
+    for (name, value) in query { if name == "upload-content-type" && sent != [value.clone()] { fail laravel.abort(403) } }
+    let limits = laravel.http.Limits {}
+    if request.content.len() > limits.upload { fail laravel.abort(413) }
+    d.put(file, request.content)?
+    laravel.http.Response.no_content()
+}

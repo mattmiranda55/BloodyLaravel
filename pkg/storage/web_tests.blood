@@ -1,0 +1,176 @@
+namespace laravel.storage
+
+const KEY: str = "base64:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
+
+fn app() -> laravel.config.App { laravel.config.App { key: .Some(KEY), signed_url_ignore: ["operation"] } }
+
+fn mounts() -> laravel.config.Filesystems {
+    let config = usual_disks()
+    config.add_disk("public", .Local(laravel.config.Filesystems.LocalDisk { root: "/public-files", mount: .Some("/media"), public: true }))
+    config.add_disk("local", .Local(laravel.config.Filesystems.LocalDisk { root: "/private-files", mount: .Some("/media/private") }))
+    config.add_disk("shared", .Local(laravel.config.Filesystems.LocalDisk { root: "/shared-files", mount: .Some("/media/a b") }))
+    config.add_disk("hidden", .Local(laravel.config.Filesystems.LocalDisk { root: "/hidden-files" }))
+    config
+}
+
+layer FileRoutes: laravel.http.Routes {
+    fn map(mut route: laravel.routing.Router) {
+        route.get("/download", "download")
+        route.post("/avatar", "avatar")
+        route.get("/media/routed", "routed")
+    }
+}
+
+layer FilePages: laravel.http.Handlers needs { Disks, std.sys.Random } {
+    fn call(action: str, mut request: laravel.http.Request) -> laravel.http.Response fails { laravel.Error } {
+        match action {
+            "download" => download("invoice.txt", "Invoice.txt")?
+            "avatar" => {
+                let .Some(avatar) = request.file("avatar") else { fail laravel.abort(422) }
+                let _ = disk("public").put_file_as("avatars", avatar, "chosen.png")?
+                laravel.http.Response.text(disk("public").put_file("avatars", avatar)?)
+            }
+            "routed" => laravel.http.Response.text("the route's")
+            _ => fail laravel.Error.msg("no handler for `$action`")
+        }
+    }
+}
+
+bundle FileServices = {
+    std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live, FileRoutes, FilePages, laravel.http.Views.None, laravel.http.Streams.None,
+    laravel.routing.RouteTable.Live, laravel.errors.Reporter.Fake, laravel.http.App,
+}
+
+fn minute() -> laravel.time.Moment { .After(laravel.time.seconds(60)) }
+
+fn visit(url: str) -> http.TestReq { http.TestReq.get(url.replace("http://localhost", "")).header("host", "localhost") }
+
+fn upload_to(url: str, body: str) -> http.TestReq { http.TestReq.put(url.replace("http://localhost", "")).header("host", "localhost").body_text(body) }
+
+fn refused(result: Result<str, laravel.Error>) -> bool { result is .Err(_) }
+
+test "mounts serve public files and protect nested private files" {
+    provide { Disks.Local(mounts()), FileServices, laravel.url.Urls.Live(app()), laravel.errors.Errors.Live(app()),
+        laravel.http.Kernel.Dispatch, laravel.http.Kernel.Routing, ServeStorage } {
+        disk("public").put("hello world.txt", "public contents")?
+        disk("public").put("private/invoice.txt", "public shadow")?
+        disk("").put("invoice.txt", "private contents")?
+        let url = disk("public").url("hello world.txt")?
+        assert url == "http://localhost/media/hello%20world.txt"
+        let page = http.call_req(visit(url))
+        assert page.status == 200 && page.body_text()? == "public contents"
+        assert (page.header("content-type") ?? "").starts_with("text/plain")
+        assert (page.header("x-content-type-options") ?? "") == "nosniff"
+        assert (page.header("content-security-policy") ?? "") == "sandbox; default-src 'none'"
+        assert (http.call_req(visit("$url?response-content-disposition=attachment")).header("content-disposition") ?? "") == "inline; filename=\"hello world.txt\""
+
+        for path in ["/media/private/invoice.txt", "/media/%70rivate/invoice.txt", "/media/private%2Finvoice.txt", "/media/%2E/private/invoice.txt", "/media/missing.txt", "/media", "/elsewhere/a.txt"] {
+            assert http.call_req(visit(path)).status == 404
+        }
+        // Blood's server refuses some of these with 400 before the kernel sees them.
+        for path in ["/media/%2E%2E/private-files/invoice.txt", "/media/x%2F..%2F..%2Fprivate-files%2Finvoice.txt", "/media/..%2Fprivate-files%2Finvoice.txt", "/media/%zz"] {
+            assert http.call_req(visit(path)).status is 400 | 404
+            let direct = laravel.http.Request.new(.Get, path)
+            assert laravel.http.Kernel.handle(mut direct).status == 404
+        }
+        assert http.call_req(visit("/media/routed")).body_text()? == "the route's"
+        let deleted = http.call_req(http.TestReq.delete("/media/hello%20world.txt"))
+        assert deleted.status == 405 && (deleted.header("allow") ?? "") == "GET, HEAD, PUT"
+
+        let signed = disk("").temporary_url("invoice.txt", minute())?
+        let invoice = http.call_req(visit(signed))
+        assert invoice.status == 200 && invoice.body_text()? == "private contents"
+        assert (invoice.header("cache-control") ?? "") == "private, no-store"
+        assert http.call_req(visit(signed.replace("invoice.txt", "other.txt"))).status == 404
+        std.sys.Clock.Test.advance(std.time.seconds(61))
+        assert http.call_req(visit(signed)).status == 404
+        assert http.call_req(visit(url)).status == 200
+    }
+}
+
+test "a disk can't issue URLs that another disk answers" {
+    provide { Disks.Local(mounts()), FileServices, laravel.url.Urls.Live(app()), laravel.errors.Errors.Live(app()),
+        laravel.http.Kernel.Dispatch, laravel.http.Kernel.Routing, ServeStorage } {
+        let public = disk("public")
+        assert refused(try public.temporary_url("private/invoice.txt", minute()))
+        assert refused(try { public.temporary_upload_url("private/invoice.txt", minute())?.url })
+        assert refused(try public.url("private/invoice.txt"))
+        assert refused(try public.url("a b/invoice.txt"))
+        assert refused(try public.url("../private/invoice.txt"))
+        assert public.url("private-other/invoice.txt")? == "http://localhost/media/private-other/invoice.txt"
+        assert refused(try disk("").url("invoice.txt"))
+        assert refused(try disk("hidden").temporary_url("a.txt", minute()))
+        assert refused(try disk("nope").url("a.txt"))
+    }
+}
+
+test "temporary URLs bind the name, the type and what they're for" {
+    provide { Disks.Local(mounts()), FileServices, laravel.url.Urls.Live(app()), laravel.errors.Errors.Live(app()),
+        laravel.http.Kernel.Dispatch, laravel.http.Kernel.Routing, ServeStorage } {
+        let upload = disk("").temporary_upload_url("report", minute(), "application/json")?
+        let show = disk("").temporary_download_url("report", minute(), "Q1 & Q2.json", "application/json")?
+        assert upload.method == "PUT" && upload.headers == [("content-type", "application/json")]
+        assert http.call_req(upload_to(upload.url, "[1]")).status == 403
+        assert http.call_req(upload_to(upload.url, "[1]").header("content-type", "text/plain")).status == 403
+        assert http.call_req(visit(show)).status == 404
+        for forged in [show.clone(), upload.url.replace("operation=upload", "operation=download"), upload.url.replace("report", "other"), "/media/private/report"] {
+            assert http.call_req(upload_to(forged, "[1]").header("content-type", "application/json")).status == 404
+        }
+        assert http.call_req(upload_to(upload.url, "[42]").header("content-type", "application/json")).status == 204
+        assert http.call_req(visit(upload.url)).status == 404
+        let shown = http.call_req(visit(show))
+        assert shown.status == 200 && shown.body_text()? == "[42]"
+        assert (shown.header("content-type") ?? "") == "application/json"
+        assert (shown.header("content-disposition") ?? "") == "attachment; filename=\"Q1 & Q2.json\""
+        assert http.call_req(visit(show.replace("Q1", "Q3"))).status == 404
+        std.sys.Clock.Test.advance(std.time.seconds(61))
+        assert http.call_req(upload_to(upload.url, "[7]").header("content-type", "application/json")).status == 404
+        assert disk("").get_text("report")? == "[42]"
+    }
+}
+
+test "downloads have a name, ranges and a 404" {
+    provide { Disks.Local(mounts()), FileServices, laravel.url.Urls.Live(app()), laravel.errors.Errors.Live(app()),
+        laravel.http.Kernel.Dispatch, laravel.http.Kernel.Routing, ServeStorage } {
+        assert http.call_req(visit("/download")).status == 404
+        put("invoice.txt", "0123456789")?
+        let whole = http.call_req(visit("/download"))
+        assert whole.status == 200 && whole.body_text()? == "0123456789"
+        assert (whole.header("content-disposition") ?? "") == "attachment; filename=\"Invoice.txt\""
+        let part = http.call_req(visit("/download").header("range", "bytes=2-5"))
+        assert part.status == 206 && part.body_text()? == "2345"
+        assert (part.header("content-range") ?? "") == "bytes 2-5/10"
+        assert http.call_req(visit("/download").header("range", "bytes=10-")).status == 416
+        let head = http.call_req(http.TestReq.head("/download"))
+        assert head.status == 200 && head.body_text()? == ""
+    }
+}
+
+test "uploads are stored under a random name" {
+    provide { Disks.Local(mounts()), FileServices, laravel.url.Urls.Live(app()), laravel.errors.Errors.Live(app()),
+        laravel.http.Kernel.Dispatch, laravel.http.Kernel.Routing, ServeStorage } {
+        let body = "--x\r\nContent-Disposition: form-data; name=\"avatar\"; filename=\"../evil.html\"\r\nContent-Type: text/html\r\n\r\nGIF89a..\r\n--x--\r\n"
+        let stored = http.call_req(http.TestReq.post("/avatar").header("content-type", "multipart/form-data; boundary=x").body_text(body))
+        assert stored.status == 200
+        let path = stored.body_text()?
+        assert path.starts_with("avatars/") && path.ends_with(".gif") && path.len() == 52
+        assert disk("public").get_text(path)? == "GIF89a.."
+        assert disk("public").get_text("avatars/chosen.png")? == "GIF89a.."
+        let file = laravel.http.UploadedFile { field: "a", client_name: "a.txt", bytes: [1, 2] }
+        assert refused(try disk("public").put_file("../outside", file))
+        assert refused(try disk("public").put_file_as("avatars", file, "../../a"))
+    }
+}
+
+test "fakes have URLs and downloads too" {
+    provide { Disks.Fake, FileServices, laravel.url.Urls.Live(app()), laravel.errors.Errors.Live(app()),
+        laravel.http.Kernel.Dispatch, laravel.http.Kernel.Routing, ServeStorage } {
+        disk("public").put("a b.txt", "x")?
+        assert disk("public").url("a b.txt")? == "http://localhost/storage/a%20b.txt"
+        assert http.call_req(visit("/storage/a%20b.txt")).body_text()? == "x"
+        put("invoice.txt", "secret")?
+        assert http.call_req(visit("/storage/private/local/invoice.txt")).status == 404
+        assert http.call_req(visit(disk("").temporary_url("invoice.txt", minute())?)).body_text()? == "secret"
+        assert http.call_req(visit("/download")).body_text()? == "secret"
+    }
+}

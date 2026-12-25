@@ -1,0 +1,109 @@
+/// URLs of stored files.
+///
+/// Public disks have plain URLs under their mount. Others hand out URLs that `APP_KEY` signs, which
+/// stop working after a while. [[ServeStorage]] answers both.
+namespace laravel.storage
+
+/// What a client has to send, unchanged, to upload a file.
+@derive(Eq, Show)
+pub struct SignedRequest {
+    pub url: str
+    pub method: str
+    pub headers: Vec<(str, str)> = []
+}
+
+/// The URL of a file on a public disk. The file doesn't have to exist.
+pub fn Disk.url(d: Disk, path: str) -> str needs { Disks, laravel.url.Urls } fails { laravel.Error } {
+    let file = clean_path(path)?
+    let local = local_config(d)?
+    if local is .Some(l) { if !l.public || l.mount is .None { fail unsupported("this disk has no public URL") } }
+    laravel.url.to("${base_path(d, file)?}/${laravel.url.encode_path(file)}")
+}
+
+/// A URL that shows a file until `expires`, such as `laravel.time.Moment.After(5.minutes())`.
+pub fn Disk.temporary_url(d: Disk, path: str, expires: laravel.time.Moment) -> str needs { Disks, laravel.url.Urls, std.sys.Clock } fails { laravel.Error } {
+    d.sign(path, expires, [("operation", "download")])?
+}
+
+/// A URL that downloads a file as `name` until `expires`. `content_type` takes the place of the type
+/// that the file's name suggests.
+pub fn Disk.temporary_download_url(
+    d: Disk, path: str, expires: laravel.time.Moment, name: str, content_type: str = "",
+) -> str needs { Disks, laravel.url.Urls, std.sys.Clock } fails { laravel.Error } {
+    let query: Vec<(str, str)> = [("operation", "download"), ("response-content-disposition", laravel.http.content_disposition("attachment", name))]
+    if content_type.len() > 0 { query.push(("response-content-type", checked_type(content_type)?)) }
+    d.sign(path, expires, query)?
+}
+
+/// A request that uploads a file to `path` until `expires`, straight from a browser or another
+/// client. With a `content_type`, the client has to send it. That doesn't check the file's contents.
+pub fn Disk.temporary_upload_url(
+    d: Disk, path: str, expires: laravel.time.Moment, content_type: str = "",
+) -> SignedRequest needs { Disks, laravel.url.Urls, std.sys.Clock } fails { laravel.Error } {
+    let query: Vec<(str, str)> = [("operation", "upload")]
+    let headers: Vec<(str, str)> = []
+    if content_type.len() > 0 {
+        query.push(("upload-content-type", checked_type(content_type)?))
+        headers.push(("content-type", content_type.clone()))
+    }
+    SignedRequest { url: d.sign(path, expires, query)?, method: "PUT", headers }
+}
+
+priv fn Disk.sign(d: Disk, path: str, expires: laravel.time.Moment, query: Vec<(str, str)>) -> str needs { Disks, laravel.url.Urls, std.sys.Clock } fails { laravel.Error } {
+    let file = clean_path(path)?
+    let pairs: Vec<(str, str)> = [("expires", "${expires.time().seconds()}")]
+    for pair in query { pairs.push(pair.clone()) }
+    let app = laravel.url.Urls.app()
+    let target = "${base_path(d, file)?}/${laravel.url.encode_path(file)}?${laravel.url.encode_query(pairs)}"
+    // Fakes of disks that aren't served have no URL to sign.
+    if local_config(d)? is .None { return laravel.url.to(target) }
+    laravel.url.sign_path(app, laravel.url.Destination { origin: app.url.clone(), path: target })?
+}
+
+// The configuration of a disk in a directory. `None` for the others, which only a fake can stand for.
+priv fn local_config(d: Disk) -> Option<laravel.config.Filesystems.LocalDisk> needs { Disks } fails { laravel.Error } {
+    match configured(Disks.config(), d.name)? {
+        .Local(local) => .Some(local)
+        _ => .None
+    }
+}
+
+// The path that a disk's URLs start with.
+priv fn base_path(d: Disk, file: str) -> str needs { Disks } fails { laravel.Error } {
+    let config = Disks.config()
+    let name = full_name(config, d.name)
+    let mount = match configured(config, name)? {
+        .Local(local) => local.mount.clone() ?? fail unsupported("this disk isn't served from a URL")
+        _ => return "/${laravel.url.encode_segment(name)}"
+    }
+    // Another disk may be mounted below this one, and would answer in its place.
+    if mounted(config, "$mount/$file") is .Some(found) { if found.disk == name { return mount } }
+    fail unsupported("another disk serves the requested path")
+}
+
+priv struct Mounted { disk: str, path: str, public: bool }
+
+// The disk that serves a decoded URL path, which is the one with the longest mount, and the path of
+// the file on it.
+priv fn mounted(config: laravel.config.Filesystems, path: str) -> Option<Mounted> {
+    let longest: u64 = 1
+    let found: Option<Mounted> = .None
+    for name in config.disks.keys() {
+        if config.disk(name) is .Some(.Local(local)) {
+            let mount = local.mount.clone() ?? continue
+            if mount.len() <= longest || !path.starts_with("$mount/") { continue }
+            longest = mount.len()
+            found = .Some(Mounted { disk: name.clone(), path: path[mount.len() + 1..].clone(), public: local.public })
+        }
+    }
+    found
+}
+
+priv fn checked_type(content_type: str) -> str fails { laravel.Error } {
+    if content_type.trim() != content_type || !laravel.http.is_header_value(content_type) {
+        fail unsupported("Content-Type must be nonempty with no surrounding whitespace")
+    }
+    content_type.clone()
+}
+
+priv fn unsupported(what: str) -> laravel.Error { laravel.Error.msg("unsupported storage operation: $what") }

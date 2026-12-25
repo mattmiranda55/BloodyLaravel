@@ -1,0 +1,48 @@
+/// Keeping uploaded files.
+namespace laravel.storage
+
+/// Stores an upload in `directory` under a random name, and returns its path. The name's extension
+/// is that of the file's contents, not the one the client claims. `""` is the disk's root:
+/// `storage.disk("public").put_file("avatars", avatar)`.
+pub fn Disk.put_file(d: Disk, directory: str, file: laravel.http.UploadedFile) -> str needs { Disks, std.sys.Random } fails { laravel.Error } {
+    let name = laravel.str.random(40)?
+    if extension_of(file.content_type()) is .Some(extension) { name.push(".$extension") }
+    d.put_file_as(directory, file, name)?
+}
+
+/// Stores an upload as `directory/name`, and returns its path.
+pub fn Disk.put_file_as(d: Disk, directory: str, file: laravel.http.UploadedFile, name: str) -> str needs { Disks } fails { laravel.Error } {
+    let path = join_path(clean_directory(directory)?, clean_path(name)?)
+    Disks.write(d.name, path, file.bytes)?
+    path
+}
+
+// The usual extension of a type that `std.mime.sniff` detects.
+priv fn extension_of(content_type: str) -> Option<str> {
+    let extension = match content_type {
+        "image/png" => "png"
+        "image/jpeg" => "jpg"
+        "image/gif" => "gif"
+        "image/webp" => "webp"
+        "image/avif" => "avif"
+        "image/heic" => "heic"
+        "image/heif" => "heif"
+        "image/bmp" => "bmp"
+        "image/tiff" => "tif"
+        "image/x-icon" => "ico"
+        "image/jxl" => "jxl"
+        "application/pdf" => "pdf"
+        "application/zip" => "zip"
+        "application/gzip" => "gz"
+        "audio/mpeg" => "mp3"
+        "audio/wav" => "wav"
+        "audio/flac" => "flac"
+        "audio/ogg" => "ogg"
+        "video/mp4" => "mp4"
+        "video/webm" => "webm"
+        "video/quicktime" => "mov"
+        "video/x-msvideo" => "avi"
+        _ => return .None
+    }
+    .Some(extension)
+}
