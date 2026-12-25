@@ -1,0 +1,194 @@
+namespace laravel.auth.tests
+
+layer SiteRoutes: laravel.http.Routes {
+    fn map(mut route: laravel.routing.Router) {
+        route.web { route =>
+            route.add(laravel.routing.Route.get("/login", "show-login").with_name("login").with_middleware("guest"))
+            route.post("/login", "login")
+            route.post("/logout", "logout")
+            route.add(laravel.routing.Route.get("/dashboard", "dashboard").with_name("dashboard").with_middleware("auth"))
+            route.post("/settings", "refused-in-handler")
+            route.get("/settings", "refused-in-handler")
+            route.post("/password", "update-password")
+            route.post("/logout-others", "logout-others")
+            route.add(laravel.routing.Route.get("/email/verify", "notice").with_name("verification.notice").with_middleware("auth"))
+            route.add(laravel.routing.Route.get("/billing", "billing").with_middleware("verified"))
+            route.add(laravel.routing.Route.get("/confirm-password", "show-confirm").with_name("password.confirm").with_middleware("auth"))
+            route.post("/confirm-password", "confirm")
+            route.add(laravel.routing.Route.get("/security", "security").with_middleware("password.confirm"))
+            route.add(laravel.routing.Route.post("/security", "security").with_middleware("password.confirm"))
+            route.add(laravel.routing.Route.get("/delete-account", "security").with_middleware("password.confirm:900"))
+        }
+    }
+}
+
+layer SitePages: laravel.http.Handlers needs { laravel.auth.Guard } {
+    fn call(action: str, mut request: laravel.http.Request) -> laravel.http.Response fails { laravel.Error } {
+        let password = laravel.hash.Password.new(request.text("password") ?? "")
+        match action {
+            "show-login" => laravel.http.Response.text("Log in")
+            "login" => {
+                let _user = laravel.auth.attempt(mut request, request.text("email") ?? "", password, request.text("remember") is .Some(_))?
+                laravel.auth.intended(mut request, "/dashboard")
+            }
+            "logout" => {
+                laravel.auth.logout(mut request)?
+                laravel.http.Redirect.to("/")
+            }
+            "update-password" => {
+                if !laravel.auth.check_password(mut request, laravel.hash.Password.new(request.text("current") ?? ""))? { fail laravel.abort(403) }
+                laravel.auth.update_password(mut request, password)?
+                laravel.http.Response.text(greeting(mut request)?)
+            }
+            "logout-others" => {
+                laravel.auth.logout_other_devices(mut request, password)?
+                laravel.http.Response.text(greeting(mut request)?)
+            }
+            "confirm" => {
+                laravel.auth.confirm_password(mut request, password)?
+                laravel.auth.intended(mut request, "/dashboard")
+            }
+            _ => laravel.http.Response.text("$action for ${laravel.auth.user_or_fail<User>(mut request)?.name}")
+        }
+    }
+}
+
+const JSON: str = "application/json"
+
+fn guests_are_sent_to_log_in() needs { http.App } fails { std.Malformed } {
+    let browser = Browser {}
+    let sent = browser.send(http.TestReq.get("/dashboard?tab=1"))
+    assert sent.status == 302 && location(sent) == "http://localhost/login"
+    assert browser.see("/login")? == "Log in"
+    let wrong = browser.send(login_form("taylor@example.com", "wrong"))
+    assert wrong.status == 302 && location(wrong) == "http://localhost/login"
+    assert location(browser.send(login_form("taylor@example.com", "secret-password"))) == "http://localhost/dashboard?tab=1"
+    assert browser.see("/dashboard")? == "dashboard for Taylor"
+    // The page is remembered once.
+    assert location(browser.send(login_form("taylor@example.com", "secret-password"))) == "/dashboard"
+    assert location(browser.send(http.TestReq.get("/login"))) == "http://localhost/dashboard"
+
+    // A handler that needs a user sends guests there too, and a form isn't a page to return to.
+    let other = Browser {}
+    assert location(other.send(form("/settings"))) == "http://localhost/login"
+    assert location(other.send(login_form("taylor@example.com", "secret-password"))) == "/dashboard"
+    let another = Browser {}
+    assert location(another.send(http.TestReq.get("/settings"))) == "http://localhost/login"
+    assert location(another.send(login_form("taylor@example.com", "secret-password"))) == "http://localhost/settings"
+
+    for path in ["/dashboard", "/settings", "/billing", "/security"] {
+        let refused = http.call_req(http.TestReq.get(path).header("accept", JSON))
+        assert refused.status == 401
+        assert refused.body_text()? == "{\"message\":\"Unauthenticated.\"}"
+        assert refused.header("www-authenticate") is .None
+        assert location(http.call_req(http.TestReq.get(path))) == "http://localhost/login"
+    }
+}
+
+fn only_verified_users_pass() needs { http.App, sql.Db } fails { std.Malformed, laravel.Error } {
+    let browser = signed_in()
+    assert location(browser.send(http.TestReq.get("/billing"))) == "http://localhost/email/verify"
+    let refused = browser.send(http.TestReq.get("/billing").header("accept", JSON))
+    assert refused.status == 403
+    assert refused.body_text()? == "{\"message\":\"Your email address is not verified.\"}"
+    let _rows = laravel.db.table("users").filter(laravel.db.col("id").eq(1i64)).update(laravel.db.values().set("email_verified_at", "2026-01-01 00:00:00"))?
+    assert browser.see("/billing")? == "billing for Taylor"
+}
+
+fn sensitive_pages_ask_for_the_password() needs { http.App, std.sys.Clock.TestControl } fails { std.Malformed } {
+    let browser = signed_in()
+    assert location(browser.send(http.TestReq.get("/security?tab=devices"))) == "http://localhost/confirm-password"
+    let refused = browser.send(http.TestReq.get("/security").header("accept", JSON))
+    assert refused.status == 423
+    assert refused.body_text()? == "{\"message\":\"Password confirmation required.\"}"
+
+    let wrong = browser.send(form("/confirm-password", "password=wrong").header("accept", JSON))
+    assert wrong.status == 422
+    assert wrong.body_text()?.contains("\"errors\":{\"password\":[\"The provided password is incorrect.\"]}")
+    assert browser.send(http.TestReq.get("/security").header("accept", JSON)).status == 423
+    // A guest's password isn't checked at all.
+    assert http.call_req(form("/confirm-password", "password=secret-password").header("accept", JSON)).status == 401
+
+    let _page = browser.see("/security?tab=devices")?
+    assert location(browser.send(form("/confirm-password", "password=secret-password"))) == "http://localhost/security?tab=devices"
+    assert browser.see("/security")? == "security for Taylor"
+    std.sys.Clock.Test.advance(std.time.seconds(900))
+    assert location(browser.send(http.TestReq.get("/delete-account"))) == "http://localhost/confirm-password"
+    assert browser.see("/security")? == "security for Taylor"
+    std.sys.Clock.Test.advance(std.time.seconds(100 * 60))
+    assert browser.see("/security")? == "security for Taylor"
+    std.sys.Clock.Test.advance(std.time.seconds(66 * 60))
+    assert location(browser.send(http.TestReq.get("/security"))) == "http://localhost/confirm-password"
+
+    // Signing in again forgets the confirmation.
+    let _confirmed = browser.send(form("/confirm-password", "password=secret-password"))
+    assert browser.see("/security")? == "security for Taylor"
+    let _again = browser.send(login_form("taylor@example.com", "secret-password"))
+    assert location(browser.send(http.TestReq.get("/security"))) == "http://localhost/confirm-password"
+}
+
+fn a_blocked_form_comes_back() needs { http.App } {
+    for (referer, expected) in [("http://localhost/security?tab=devices", "http://localhost/security?tab=devices"), ("https://example.org/security", "/dashboard")] {
+        let browser = signed_in()
+        assert location(browser.send(form("/security").header("referer", referer))) == "http://localhost/confirm-password"
+        assert location(browser.send(form("/confirm-password", "password=secret-password"))) == expected
+    }
+}
+
+fn new_passwords_sign_other_devices_out() needs { http.App, sql.Db } fails { std.Malformed, laravel.Error } {
+    let laptop = signed_in("&remember=on")
+    let old = laptop.restarted()
+    let phone = signed_in()
+    assert laptop.send(form("/logout-others", "password=wrong").header("accept", JSON)).status == 422
+    assert phone.see("/dashboard")? == "dashboard for Taylor"
+    assert laptop.send(form("/logout-others", "password=secret-password")).body_text()? == "Hello, taylor@example.com"
+    assert laptop.see("/dashboard")? == "dashboard for Taylor"
+    let restarted = laptop.restarted()
+    assert restarted.see("/dashboard")? == "dashboard for Taylor"
+    assert phone.send(http.TestReq.get("/dashboard")).status == 302
+    assert old.send(http.TestReq.get("/dashboard")).status == 302
+
+    // A session that didn't ask to be remembered isn't from now on.
+    let phone = signed_in()
+    assert phone.send(form("/password", "current=wrong&password=new-password")).status == 403
+    assert phone.send(form("/password", "current=secret-password&password=new-password")).body_text()? == "Hello, taylor@example.com"
+    assert phone.see("/dashboard")? == "dashboard for Taylor"
+    assert phone.cookie("remember_web") is .None
+    assert laptop.send(http.TestReq.get("/dashboard")).status == 302
+    assert http.call_req(login_form("taylor@example.com", "secret-password").header("accept", JSON)).status == 422
+    assert http.call_req(login_form("taylor@example.com", "new-password")).status == 302
+}
+
+test "middleware sends people where they need to go first" {
+    let pages = laravel.auth.Pages { login: .Some("login"), home: .Some("dashboard"), verification_notice: .Some("verification.notice"), confirm_password: .Some("password.confirm") }
+    provide {
+        Testing, AppUsers, laravel.hash.Hasher.Bcrypt(4), laravel.cache.Store.Memory, laravel.crypt.Crypt.Live(key()?), laravel.auth.Guard.Session(laravel.auth.SessionGuard {}),
+        SiteRoutes, SitePages, laravel.session.Store.Memory, laravel.errors.Errors.Live(testing()), laravel.http.Kernel.Dispatch,
+        laravel.auth.Middleware(testing(), laravel.config.Session {}, pages), laravel.session.StartSession(testing(), laravel.config.Session {}),
+        laravel.http.EncryptCookies([]), laravel.http.Kernel.Routing
+    } {
+        seed()?
+        guests_are_sent_to_log_in()?
+        only_verified_users_pass()?
+        sensitive_pages_ask_for_the_password()?
+        a_blocked_form_comes_back()
+        new_passwords_sign_other_devices_out()?
+        laravel.errors.assert_nothing_reported()
+    }
+}
+
+test "without those pages the middleware answers with an error" {
+    provide {
+        Testing, AppUsers, laravel.hash.Hasher.Bcrypt(4), laravel.cache.Store.Memory, laravel.crypt.Crypt.Live(key()?), laravel.auth.Guard.Session(laravel.auth.SessionGuard {}),
+        SiteRoutes, SitePages, laravel.session.Store.Memory, laravel.errors.Errors.Live(testing()), laravel.http.Kernel.Dispatch,
+        laravel.auth.Middleware(testing(), laravel.config.Session {}, laravel.auth.Pages {}), laravel.session.StartSession(testing(), laravel.config.Session {}),
+        laravel.http.EncryptCookies([]), laravel.http.Kernel.Routing
+    } {
+        seed()?
+        assert http.call_req(http.TestReq.get("/dashboard")).status == 401
+        let browser = signed_in()
+        assert browser.send(http.TestReq.get("/billing")).status == 403
+        assert browser.send(http.TestReq.get("/security")).status == 423
+        assert location(browser.send(http.TestReq.get("/login"))) == "/"
+    }
+}

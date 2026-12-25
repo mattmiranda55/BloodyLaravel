@@ -1,0 +1,134 @@
+/// Deciding what a user may do.
+namespace laravel.auth
+
+/// A policy's answer.
+@derive(Eq, Show)
+pub enum Access {
+    Allow
+    /// Refused with a 403 that shows the message.
+    Deny(str)
+    /// Refused with another status and its usual reason.
+    DenyWithStatus(u16)
+}
+
+/// What a refusal without a message of its own says.
+const UNAUTHORIZED: str = "This action is unauthorized."
+
+/// Allows the action when `allowed`, and otherwise refuses it with a 403.
+pub fn Access.when(allowed: bool) -> Access { if allowed { .Allow } else { .Deny(UNAUTHORIZED) } }
+
+/// Refuses as if the thing didn't exist, so that the refusal doesn't say that it does.
+pub fn Access.deny_as_not_found() -> Access { .DenyWithStatus(404) }
+
+pub fn Access.allowed(access: Access) -> bool { access is .Allow }
+
+/// Fails with the refusal's status and message unless the action is allowed.
+pub fn Access.authorize(access: Access) fails { laravel.Error } {
+    match access {
+        .Allow => {}
+        .Deny(message) => fail laravel.abort_with(403, message)
+        .DenyWithStatus(status) => fail laravel.abort(status)
+    }
+}
+
+/// The application's abilities. It writes one layer, which matches on the ability's name:
+///
+///     layer Abilities: laravel.auth.Gate needs { sql.Db } {
+///         fn before(user: laravel.auth.Account, ability: str) -> Option<bool> { if user.to<User>()?.is_admin { .Some(true) } else { .None } }
+///         fn accepts_guests(ability: str) -> bool { ability == "posts.view" }
+///         fn check(ability: str, user: Option<laravel.auth.Account>, args: Vec<str>) -> laravel.auth.Access {
+///             match ability {
+///                 "posts.update" => PostPolicy.update(laravel.auth.actor<User>(user)?, Post.find_or_fail(args.first() ?? "")?)
+///                 _ => fail laravel.auth.unknown_ability(ability)
+///             }
+///         }
+///     }
+///
+/// A failure is an error, not a refusal: the request fails with it.
+pub service Gate {
+    /// Answers for every ability before [[Gate.check]] does, such as `.Some(true)` for an
+    /// administrator. It isn't asked about guests.
+    fn before(_user: Account, _ability: str) -> Option<bool> fails { laravel.Error } { .None }
+    /// Whether [[Gate.check]] wants to decide for guests. They're refused otherwise.
+    fn accepts_guests(_ability: str) -> bool { false }
+    /// `args` are what the ability is about, such as a record's key.
+    fn check(ability: str, user: Option<Account>, args: Vec<str>) -> Access fails { laravel.Error }
+}
+
+/// The error for an ability that [[Gate]]'s layer doesn't know.
+pub fn unknown_ability(ability: str) -> laravel.Error { laravel.Error.msg("the ability `$ability` isn't in the application's `laravel.auth.Gate` layer") }
+
+/// The user that an ability is about, as the application's model. Only an ability that accepts guests
+/// has none.
+pub fn actor<U: Authenticatable + laravel.model.Model>(user: Option<Account>) -> U fails { laravel.Error } {
+    match user {
+        .Some(account) => account.to<U>()?
+        .None => fail laravel.abort_with(403, UNAUTHORIZED)
+    }
+}
+
+/// What the gate answers for a user, or for a guest, with the refusal's reason.
+pub fn inspect(user: Option<Account>, ability: str, args: Vec<str> = []) -> Access needs { Gate } fails { laravel.Error } {
+    match user {
+        .Some(account) => if Gate.before(account, ability)? is .Some(answer) { return Access.when(answer) }
+        .None => if !Gate.accepts_guests(ability) { return Access.when(false) }
+    }
+    Gate.check(ability, user, args)?
+}
+
+/// Whether the signed-in user may do this.
+pub fn allows(mut request: laravel.http.Request, ability: str, args: Vec<str> = []) -> bool needs { Guard, Gate } fails { laravel.Error } {
+    inspect(Guard.account(mut request)?, ability, args)?.allowed()
+}
+
+/// Whether the signed-in user may not do this.
+pub fn denies(mut request: laravel.http.Request, ability: str, args: Vec<str> = []) -> bool needs { Guard, Gate } fails { laravel.Error } {
+    !allows(mut request, ability, args)?
+}
+
+/// Fails unless the signed-in user may do this, with a 403 or whatever the policy answers.
+pub fn authorize(mut request: laravel.http.Request, ability: str, args: Vec<str> = []) needs { Guard, Gate } fails { laravel.Error } {
+    inspect(Guard.account(mut request)?, ability, args)?.authorize()?
+}
+
+/// Refuses requests to routes with the `can` middleware unless the user has the ability, such as
+/// `can:posts.update,post`. Each argument after the ability that names a route parameter stands for
+/// its value, and any other is passed as it's written.
+///
+/// List it before [[Middleware]], so that `auth` sends guests to sign in first.
+pub layer Authorize: laravel.http.Kernel needs { laravel.http.Kernel, Guard, Gate } {
+    fn handle(mut request: laravel.http.Request) -> laravel.http.Response {
+        check_abilities(mut request) catch { e => return laravel.http.Response.failed(e) }
+        laravel.http.Kernel.handle(mut request)
+    }
+}
+
+priv fn check_abilities(mut request: laravel.http.Request) needs { Guard, Gate } fails { laravel.Error } {
+    for given in middleware_uses(request, "can") {
+        if given.len() == 0 { fail laravel.Error.msg("the `can` middleware needs an ability, such as `can:posts.update,post`") }
+        let args: Vec<str> = [route_argument(request, name) for name in given[1..]]
+        authorize(mut request, given[0], args)?
+    }
+}
+
+priv fn route_argument(request: laravel.http.Request, name: str) -> str {
+    if request.route(name) is .Some(value) { return value.to_owned() }
+    // An optional parameter that the URL leaves out has no value.
+    let is_optional = match request.current_route() {
+        .Some(route) => route.uri.contains("{$name?}")
+        .None => false
+    }
+    if is_optional { "" } else { name.clone() }
+}
+
+/// The arguments of every use of a middleware on the request's route: a group and its route may both
+/// name one.
+fn middleware_uses(request: laravel.http.Request, name: str) -> Vec<Vec<str>> {
+    let uses: Vec<Vec<str>> = []
+    let .Some(route) = request.current_route() else { return uses }
+    for entry in route.middleware {
+        if entry == name { uses.push([]) }
+        if entry.starts_with("$name:") { uses.push([arg.trim().clone() for arg in entry[name.len() + 1..].clone().split(",")]) }
+    }
+    uses
+}

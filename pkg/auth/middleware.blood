@@ -1,15 +1,46 @@
 /// The middleware that signed-in pages use.
 namespace laravel.auth
 
-/// Sends the remember cookies that signing in and out set.
+/// Where the session keeps the page to return to after signing in.
+const INTENDED: str = "url.intended"
+/// How long a confirmed password counts, in seconds.
+const CONFIRMED_FOR: i64 = 10_800
+
+/// The names of the routes that [[Middleware]] sends people to. A page that isn't set gets an error
+/// response in place of a redirect.
+@derive(Eq, Show)
+pub struct Pages {
+    /// Where guests sign in.
+    pub login: Option<str> = .None
+    /// Where signed-in users go instead of a page for guests. The site's root when it isn't set.
+    pub home: Option<str> = .None
+    /// The page that asks users to verify their email address.
+    pub verification_notice: Option<str> = .None
+    /// The page that asks for the password again.
+    pub confirm_password: Option<str> = .None
+}
+
+/// Adds route middleware for who may see a page:
+///
+/// - `auth`: signed-in users. Guests are sent to sign in, and come back afterwards.
+/// - `guest`: guests. Users are sent home.
+/// - `verified`: users who have verified their email address.
+/// - `password.confirm`: users who gave their password in the last three hours, or in as many
+///   seconds as its argument says.
+///
+/// Clients that expect JSON get a 401, 403 or 423 instead of a redirect. It also redirects guests
+/// when a handler fails with [[unauthenticated]], and sends the cookies that remember users.
 ///
 /// List it before `StartSession`, which has to wrap it.
-pub layer Middleware(move app: laravel.config.App, move config: laravel.config.Session): laravel.http.Kernel needs { laravel.http.Kernel } {
+pub layer Middleware(move app: laravel.config.App, move config: laravel.config.Session, move pages: Pages): laravel.http.Kernel needs {
+    laravel.http.Kernel, Guard, std.sys.Clock
+} {
     fn handle(mut request: laravel.http.Request) -> laravel.http.Response {
         let state = auth_state(request)
         state.sends_cookies = true
         set_auth_state(mut request, state)
-        let response = laravel.http.Kernel.handle(mut request)
+        let response = guarded(pages, mut request) catch { e => laravel.http.Response.failed(e) }
+        response = send_to_login(pages, mut request, move response)
         let state = auth_state(request)
         if state.cookie is .Some(value) {
             let cookie = if value.len() == 0 { laravel.cookie.Cookie.removal(REMEMBER_COOKIE) } else { laravel.cookie.Cookie.new(REMEMBER_COOKIE, value) }
@@ -18,4 +49,69 @@ pub layer Middleware(move app: laravel.config.App, move config: laravel.config.S
         }
         response
     }
+}
+
+priv fn guarded(pages: Pages, mut request: laravel.http.Request) -> laravel.http.Response needs { laravel.http.Kernel, Guard, std.sys.Clock } fails { laravel.Error } {
+    if request.route_middleware("guest") is .Some(_) {
+        if Guard.account(mut request)? is .Some(_) {
+            return match pages.home {
+                .Some(name) => laravel.http.Redirect.route(name)
+                .None => laravel.http.Redirect.to("/")
+            }
+        }
+    }
+    if request.route_middleware("auth") is .Some(_) { let _user = Guard.account(mut request)? ?? fail refuse_guest(request) }
+    if request.route_middleware("verified") is .Some(_) {
+        let user = Guard.account(mut request)? ?? fail refuse_guest(request)
+        if !user.email_verified {
+            let .Some(name) = page_for(pages.verification_notice, request) else { fail laravel.abort_with(403, "Your email address is not verified.") }
+            remember_page(mut request)
+            return laravel.http.Redirect.route(name)
+        }
+    }
+    for args in middleware_uses(request, "password.confirm") {
+        let _user = Guard.account(mut request)? ?? fail refuse_guest(request)
+        if !request.session.is_started() { fail laravel.session.missing_session() }
+        if !recently_confirmed(request, args)? {
+            let .Some(name) = page_for(pages.confirm_password, request) else { fail laravel.abort_with(423, "Password confirmation required.") }
+            // After a form, go back to the page it was on, unless another site sent it.
+            let page = if request.method is .Get { request.full_url() } else { laravel.http.previous_url(request, .Some("")) }
+            if page.len() > 0 { request.session.put(INTENDED, page) } else { request.session.forget(INTENDED) }
+            return laravel.http.Redirect.route(name)
+        }
+    }
+    laravel.http.Kernel.handle(mut request)
+}
+
+// A page to show in place of an error, for people.
+priv fn page_for(page: Option<str>, request: laravel.http.Request) -> Option<str> { if request.expects_json() { .None } else { page.clone() } }
+
+priv fn remember_page(mut request: laravel.http.Request) {
+    if request.method is .Get && request.session.is_started() { request.session.put(INTENDED, request.full_url()) }
+}
+
+priv fn recently_confirmed(request: laravel.http.Request, args: Vec<str>) -> bool needs { std.sys.Clock } fails { laravel.Error } {
+    let within = if args.len() == 0 { CONFIRMED_FOR } else {
+        std.num.parse_i64(args[0]) ?? fail laravel.Error.msg("`password.confirm:${args[0]}` needs a number of seconds, such as `password.confirm:600`")
+    }
+    let .Some(at) = request.session.get<i64>(CONFIRMED_AT) else { return false }
+    let now = laravel.now().seconds()
+    at <= now && std.i64.saturating_sub(now, at) < within
+}
+
+/// The error for a guest, which tells API clients to send a token.
+fn refuse_guest(request: laravel.http.Request) -> laravel.Error {
+    if request.session.is_started() { return unauthenticated() }
+    let challenge = if request.bearer_token() is .Some(_) { "Bearer error=\"invalid_token\"" } else { "Bearer" }
+    unauthenticated().with_header("WWW-Authenticate", challenge)
+}
+
+// Sends a guest whom middleware or a handler refused to sign in, and remembers where they were going.
+priv fn send_to_login(pages: Pages, mut request: laravel.http.Request, move response: laravel.http.Response) -> laravel.http.Response {
+    let .Some(error) = response.error.clone() else { return response }
+    if error.kind != UNAUTHENTICATED || request.expects_json() { return response }
+    for (name, _) in error.headers { if name.eq_ignore_ascii_case("www-authenticate") { return response } }
+    let .Some(login) = pages.login else { return response }
+    remember_page(mut request)
+    laravel.http.Redirect.route(login)
 }

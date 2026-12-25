@@ -1,0 +1,133 @@
+namespace laravel.auth.tests
+
+/// The remember cookie with one of its fields changed, encrypted as the application would.
+fn altered(cookie: str, from: str, to: str) -> str needs { std.sys.Random } fails { laravel.Error } {
+    let encrypter = key() catch { e => fail laravel.Error.from_show(e) }
+    let plain = laravel.http.decrypt_cookie(encrypter, "remember_web", laravel.url.decode(cookie) ?? "") ?? ""
+    if !plain.contains(from) { fail laravel.Error.msg("the cookie has no `$from`") }
+    laravel.url.encode_text(laravel.http.encrypt_cookie(encrypter, "remember_web", plain.replace(from, to))?)
+}
+
+fn remembered_until_logout() needs { http.App, sql.Db } fails { std.Malformed, laravel.Error } {
+    assert find("taylor@example.com")?.remember_token is .None
+    let browser = signed_in("&remember=on")
+    assert browser.see("/me")? == "taylor@example.com false 1"
+    let token = find("taylor@example.com")?.remember_token
+    assert match token { .Some(t) => t.text.len() == 60, .None => false }
+
+    // The cookie signs the user in again, and starts a session that the next request uses.
+    let restarted = browser.restarted()
+    assert restarted.see("/me")? == "taylor@example.com true 1"
+    assert restarted.see("/me")? == "taylor@example.com false 1"
+    // Another login reuses the token, so that the first browser stays remembered.
+    let phone = signed_in("&remember=on")
+    assert find("taylor@example.com")?.remember_token == token
+    assert phone.send(form("/logout-here")).body_text()? == "Hello, guest"
+    assert phone.cookie("remember_web") is .None
+    assert find("taylor@example.com")?.remember_token == token
+    let again = browser.restarted()
+    assert again.see("/greeting")? == "Hello, taylor@example.com"
+
+    // Signing out anywhere ends it everywhere.
+    let stolen = browser.restarted()
+    let desk = signed_in()
+    let _bye = desk.send(form("/logout"))
+    assert stolen.see("/greeting")? == "Hello, guest"
+    assert stolen.cookie("remember_web") is .None
+}
+
+fn only_real_cookies_count() needs { http.App, std.sys.Random, sql.Db } fails { std.Malformed, laravel.Error } {
+    let cookie = signed_in("&remember=on").cookie("remember_web") ?? ""
+    let token = match find("taylor@example.com")?.remember_token { .Some(t) => t.text.clone(), .None => "" }
+    // Unchanged, it works, so that the changes are what makes the rest fail.
+    let same = Browser { cookies: [("remember_web", altered(cookie, token, token)?)] }
+    assert same.see("/greeting")? == "Hello, taylor@example.com"
+
+    for (from, to) in [(token.clone(), "x${token[1..]}"), (token.clone(), ""), ("\"id\":1", "\"id\":2"), ("\"id\":1", "\"id\":99"), ("\"fingerprint\":\"", "\"fingerprint\":\"0"), ("\"expires\":", "\"expired\":"), ("\"expires\":", "\"expires\":1,\"was\":")] {
+        let browser = Browser { cookies: [("remember_web", altered(cookie, from, to)?)] }
+        assert browser.see("/greeting")? == "Hello, guest"
+        assert browser.cookie("remember_web") is .None
+    }
+    // One that EncryptCookies didn't encrypt never gets that far.
+    let plain = Browser { cookies: [("remember_web", "{\"id\":1,\"token\":\"$token\",\"fingerprint\":\"\",\"expires\":99999999999}")] }
+    assert plain.see("/greeting")? == "Hello, guest"
+    // A user whose token is empty isn't remembered by an empty one.
+    let _rows = laravel.db.table("users").filter(laravel.db.col("id").eq(1i64)).update(laravel.db.values().set("remember_token", ""))?
+    let empty = Browser { cookies: [("remember_web", altered(cookie, token, "")?)] }
+    assert empty.see("/greeting")? == "Hello, guest"
+}
+
+fn passwords_end_sessions() needs { http.App, sql.Db, laravel.hash.Hasher } fails { std.Malformed, laravel.Error } {
+    // The same password, hashed again.
+    let browser = signed_in("&remember=on")
+    let remembered = browser.restarted()
+    let hash = laravel.hash.make("secret-password")?
+    let _rows = laravel.db.table("users").filter(laravel.db.col("id").eq(1i64)).update(laravel.db.values().set("password", hash.text))?
+    assert browser.see("/greeting")? == "Hello, guest"
+    assert remembered.see("/greeting")? == "Hello, guest"
+
+    let browser = signed_in("&remember=on")
+    let _rows = laravel.db.table("users").filter(laravel.db.col("id").eq(1i64)).delete()?
+    let remembered = browser.restarted()
+    assert browser.see("/greeting")? == "Hello, guest"
+    assert browser.cookie("remember_web") is .None
+    assert remembered.see("/greeting")? == "Hello, guest"
+}
+
+fn sessions_and_cookies_expire() needs { http.App, std.sys.Clock.TestControl } fails { std.Malformed } {
+    let forgotten = signed_in()
+    let remembered = signed_in("&remember=on")
+    std.sys.Clock.Test.advance(std.time.seconds(3 * 3600))
+    assert forgotten.see("/greeting")? == "Hello, guest"
+    let later = remembered.restarted()
+    assert remembered.see("/greeting")? == "Hello, taylor@example.com"
+    std.sys.Clock.Test.advance(std.time.seconds(400 * 86400))
+    assert later.see("/greeting")? == "Hello, guest"
+    assert later.cookie("remember_web") is .None
+}
+
+fn logging_in_as_someone() needs { http.App } fails { std.Malformed } {
+    let browser = signed_in()
+    assert browser.send(form("/login-as", "email=abigail@example.com&remember=on")).body_text()? == "Hello, abigail@example.com"
+    assert browser.see("/me")? == "abigail@example.com false 2"
+    let restarted = browser.restarted()
+    assert restarted.see("/me")? == "abigail@example.com true 2"
+}
+
+test "remember cookies sign users in until they expire, change or are revoked" {
+    provide {
+        Testing, AppUsers, laravel.hash.Hasher.Bcrypt(4), laravel.cache.Store.Memory, laravel.crypt.Crypt.Live(key()?), laravel.auth.Guard.Session(laravel.auth.SessionGuard {}),
+        GuardRoutes, GuardPages, laravel.session.Store.Memory, laravel.errors.Errors.Live(testing()), laravel.http.Kernel.Dispatch,
+        laravel.auth.Middleware(testing(), laravel.config.Session {}, laravel.auth.Pages {}), laravel.session.StartSession(testing(), laravel.config.Session {}),
+        laravel.http.EncryptCookies([]), laravel.http.Kernel.Routing
+    } {
+        seed()?
+        remembered_until_logout()?
+        logging_in_as_someone()?
+        sessions_and_cookies_expire()?
+        only_real_cookies_count()?
+        passwords_end_sessions()?
+        laravel.errors.assert_nothing_reported()
+    }
+}
+
+test "remember cookies follow the session's configuration" {
+    let app = laravel.config.App { url: "https://shop.test", ..testing() }
+    let config = laravel.config.Session { domain: .Some("shop.test"), same_site: .Strict }
+    provide {
+        Testing, AppUsers, laravel.hash.Hasher.Bcrypt(4), laravel.cache.Store.Memory, laravel.crypt.Crypt.Live(key()?),
+        laravel.auth.Guard.Session(laravel.auth.SessionGuard { remember_for: laravel.time.days(30) }),
+        GuardRoutes, GuardPages, laravel.session.Store.Memory, laravel.errors.Errors.Live(testing()), laravel.http.Kernel.Dispatch,
+        laravel.auth.Middleware(app.clone(), config.clone(), laravel.auth.Pages {}), laravel.session.StartSession(app, config),
+        laravel.http.EncryptCookies([]), laravel.http.Kernel.Routing
+    } {
+        seed()?
+        let found = false
+        for line in http.call_req(login_form("taylor@example.com", "secret-password", "&remember=on")).headers_all("set-cookie") {
+            if !line.starts_with("remember_web=") { continue }
+            found = true
+            for part in ["; Secure", "HttpOnly", "SameSite=Strict", "Domain=shop.test", "Max-Age=2592000"] { assert line.contains(part) }
+        }
+        assert found
+    }
+}

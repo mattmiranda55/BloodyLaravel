@@ -53,3 +53,10 @@ fn become_guest(mut request: laravel.http.Request) {
     let State { cookie, cookie_seconds, sends_cookies, .. } = auth_state(request)
     set_auth_state(mut request, State { resolved: true, cookie, cookie_seconds, sends_cookies })
 }
+
+/// Updates what the request knows about its user, and keeps how they signed in.
+fn replace_account(mut request: laravel.http.Request, account: Account) {
+    let state = auth_state(request)
+    state.account = .Some(account.clone())
+    set_auth_state(mut request, state)
+}

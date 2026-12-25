@@ -65,6 +65,14 @@ fn queue_remember_cookie(config: SessionGuard, mut request: laravel.http.Request
     set_auth_state(mut request, state)
 }
 
+/// The remember token this browser holds, when it's still the user's.
+fn held_remember_token(mut request: laravel.http.Request, account: Account) -> Option<str> needs { std.sys.Clock } {
+    if auth_state(request).remember_token is .Some(token) { return .Some(token.clone()) }
+    let .Some(cookie) = remember_cookie(mut request) else { return .None }
+    let is_users = cookie.id.encode() == account.id.encode() && account.remember_token.len() > 0
+    if is_users && cookie.expires > now_seconds() && std.crypto.ct_eq(account.remember_token, cookie.token) { .Some(cookie.token.clone()) } else { .None }
+}
+
 /// Removes the cookie from a browser that has one.
 fn forget_remember_cookie(mut request: laravel.http.Request) {
     if request.cookie(REMEMBER_COOKIE) is .Some(_) || auth_state(request).remember_token is .Some(_) { queue_cookie(mut request, "") }

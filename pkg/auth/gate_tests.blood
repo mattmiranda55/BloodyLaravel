@@ -1,0 +1,118 @@
+namespace laravel.auth.tests
+
+/// Posts 1 and 2 belong to the users with those keys, and only post 2 is published.
+fn post_owner(key: str) -> Option<u64> { match key { "1" => .Some(1), "2" => .Some(2), _ => .None } }
+
+layer Abilities: laravel.auth.Gate {
+    fn before(user: laravel.auth.Account, ability: str) -> Option<bool> fails { laravel.Error } {
+        if ability == "posts.broken" { return .None }
+        match user.to<User>()?.name { "Admin" => .Some(true), "Banned" => .Some(false), _ => .None }
+    }
+    fn accepts_guests(ability: str) -> bool { ability == "posts.view" }
+    fn check(ability: str, user: Option<laravel.auth.Account>, args: Vec<str>) -> laravel.auth.Access fails { laravel.Error } {
+        let owner = post_owner(if args.len() > 0 { args[0].clone() } else { "" }) ?? fail laravel.abort(404)
+        match ability {
+            "posts.view" => laravel.auth.Access.when(owner == 2 || match user { .Some(account) => account.key() == "$owner", .None => false })
+            "posts.update" => if laravel.auth.actor<User>(user)?.id == owner { .Allow } else { .Deny("You do not own this post.") }
+            "posts.delete" => if laravel.auth.actor<User>(user)?.id == owner { .Allow } else { laravel.auth.Access.deny_as_not_found() }
+            "posts.move" => laravel.auth.Access.when(laravel.auth.actor<User>(user)?.id == owner && args.len() > 1 && args[1] != "news")
+            "posts.broken" => fail laravel.Error.msg("the policy broke")
+            _ => fail laravel.auth.unknown_ability(ability)
+        }
+    }
+}
+
+fn person(id: u64, name: str) -> Option<laravel.auth.Account> fails { laravel.Error } {
+    .Some(laravel.auth.Account.of<User>(User {
+        id, name: name.clone(), email: "$id@example.com", email_verified_at: .None, password: .Some(laravel.hash.PasswordHash.new("a-hash"))
+        remember_token: .None, created_at: laravel.time.UNIX_EPOCH, updated_at: laravel.time.UNIX_EPOCH
+    })?)
+}
+
+fn refusal(user: Option<laravel.auth.Account>, ability: str, args: Vec<str>) -> (u16, str) needs { laravel.auth.Gate } {
+    try {
+        laravel.auth.inspect(user, ability, args)?.authorize()?
+        (200, "")
+    } catch { e => (e.status, e.message.clone()) }
+}
+
+test "the gate answers with the policy's reason, and refuses guests unless the ability takes them" {
+    provide { Abilities } {
+        let owner = person(1, "Taylor")?
+        let other = person(2, "Abigail")?
+        assert refusal(owner, "posts.update", ["1"]) == (200, "")
+        assert refusal(other, "posts.update", ["1"]) == (403, "You do not own this post.")
+        assert refusal(other, "posts.delete", ["1"]).0 == 404
+        assert refusal(other, "posts.view", ["1"]) == (403, "This action is unauthorized.")
+        assert refusal(owner, "posts.view", ["1"]) == (200, "")
+        assert refusal(.None, "posts.view", ["2"]) == (200, "")
+        assert refusal(.None, "posts.view", ["1"]) == (403, "This action is unauthorized.")
+        assert refusal(.None, "posts.update", ["1"]) == (403, "This action is unauthorized.")
+
+        // `before` decides first, both ways.
+        assert refusal(person(9, "Admin")?, "posts.update", ["1"]) == (200, "")
+        assert refusal(person(1, "Banned")?, "posts.update", ["1"]) == (403, "This action is unauthorized.")
+        // An error is never an answer.
+        assert refusal(owner, "posts.broken", ["1"]) == (500, "the policy broke")
+        assert refusal(owner, "posts.typo", ["1"]).0 == 500
+        assert !laravel.auth.inspect(other, "posts.update", ["1"])?.allowed()
+    }
+}
+
+layer PostRoutes: laravel.http.Routes {
+    fn map(mut route: laravel.routing.Router) {
+        route.web { route =>
+            route.post("/login", "login")
+            route.add(laravel.routing.Route.get("/posts/{post}", "show").with_middleware("can:posts.view,post"))
+            route.add(laravel.routing.Route.post("/posts/{post}", "update").with_middleware("auth").with_middleware("can:posts.update,post"))
+            route.add(laravel.routing.Route.post("/posts/{post}/{category}", "move").with_middleware("can:posts.update,post").with_middleware("can:posts.move,post,category"))
+            route.add(laravel.routing.Route.post("/archive/{post}", "archive").with_middleware("can:posts.move,post,news"))
+            route.get("/check/{post}", "check")
+            route.add(laravel.routing.Route.get("/bare/{post}", "show").with_middleware("can"))
+        }
+    }
+}
+
+layer PostPages: laravel.http.Handlers needs { laravel.auth.Guard, laravel.auth.Gate } {
+    fn call(action: str, mut request: laravel.http.Request) -> laravel.http.Response fails { laravel.Error } {
+        if action == "login" {
+            let _user = laravel.auth.attempt(mut request, request.text("email") ?? "", laravel.hash.Password.new(request.text("password") ?? ""))?
+            return laravel.http.Redirect.to("/")
+        }
+        if action == "check" {
+            let post = request.route_as<str>("post")?
+            return laravel.http.Response.text("${laravel.auth.allows(mut request, "posts.update", [post.clone()])?} ${laravel.auth.denies(mut request, "posts.update", [post])?}")
+        }
+        laravel.http.Response.text(action)
+    }
+}
+
+test "the can middleware checks route parameters" {
+    provide {
+        Testing, AppUsers, laravel.hash.Hasher.Bcrypt(4), laravel.cache.Store.Memory, laravel.crypt.Crypt.Live(key()?), laravel.auth.Guard.Session(laravel.auth.SessionGuard {}), Abilities,
+        PostRoutes, PostPages, laravel.session.Store.Memory, laravel.errors.Errors.Live(testing()), laravel.http.Kernel.Dispatch, laravel.auth.Authorize,
+        laravel.auth.Middleware(testing(), laravel.config.Session {}, laravel.auth.Pages {}), laravel.session.StartSession(testing(), laravel.config.Session {}),
+        laravel.http.EncryptCookies([]), laravel.http.Kernel.Routing
+    } {
+        seed()?
+        let taylor = signed_in()
+        assert http.call_req(http.TestReq.get("/posts/2")).body_text()? == "show"
+        let refused = http.call_req(http.TestReq.get("/posts/1").header("accept", "application/json"))
+        assert refused.status == 403
+        assert refused.body_text()? == "{\"message\":\"This action is unauthorized.\"}"
+        assert taylor.see("/posts/1")? == "show"
+        assert taylor.send(http.TestReq.get("/posts/3")).status == 404
+
+        // `auth` comes first, whatever the ability would say.
+        assert http.call_req(form("/posts/1")).status == 401
+        assert taylor.send(form("/posts/1")).body_text()? == "update"
+        assert taylor.send(form("/posts/2")).status == 403
+        // Every `can` has to allow it.
+        assert taylor.send(form("/posts/1/rust")).body_text()? == "move"
+        assert taylor.send(form("/posts/1/news")).status == 403
+        assert taylor.send(form("/archive/1")).status == 403
+        assert taylor.see("/check/1")? == "true false"
+        assert taylor.see("/check/2")? == "false true"
+        assert taylor.send(http.TestReq.get("/bare/1")).status == 500
+    }
+}

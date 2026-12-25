@@ -19,7 +19,7 @@ pub fn user<U: Authenticatable + laravel.model.Model>(mut request: laravel.http.
 
 /// The user who's signed in. A guest fails with `401 Unauthenticated.`
 pub fn user_or_fail<U: Authenticatable + laravel.model.Model>(mut request: laravel.http.Request) -> U needs { Guard } fails { laravel.Error } {
-    user<U>(mut request)? ?? fail unauthenticated()
+    user<U>(mut request)? ?? fail refuse_guest(request)
 }
 
 /// The signed-in user as every guard sees them, whatever their model.
@@ -74,6 +74,11 @@ pub fn login<U: Authenticatable + laravel.model.Model>(mut request: laravel.http
     Guard.login(mut request, Account.of<U>(user)?, remember)?
 }
 
+/// [[login]] for a user as guards see them, such as the one that [[Passwords.reset]] returns.
+pub fn login_account(mut request: laravel.http.Request, account: Account, remember: bool = false) needs { Guard } fails { laravel.Error } {
+    Guard.login(mut request, account, remember)?
+}
+
 /// Signs the user out and ends their session. Their remember cookies on other devices stop working
 /// too, though the sessions there go on.
 pub fn logout(mut request: laravel.http.Request) needs { Guard } fails { laravel.Error } { Guard.logout(mut request, true)? }
@@ -87,5 +92,39 @@ pub fn via_remember(mut request: laravel.http.Request) -> bool needs { Guard } f
     auth_state(request).via_remember
 }
 
+/// Whether this is the signed-in user's password. It never is for a guest.
+pub fn check_password(mut request: laravel.http.Request, password: laravel.hash.Password) -> bool needs { Guard } fails { laravel.Error } {
+    Guard.check_password(mut request, password)?
+}
+
+/// Records that the user has just given their password, for pages with the `password.confirm`
+/// middleware. A wrong password fails with a 422 on `password`. Limit how often this can be tried,
+/// such as with the `throttle` middleware.
+pub fn confirm_password(mut request: laravel.http.Request, password: laravel.hash.Password) needs { Guard } fails { laravel.Error } {
+    Guard.confirm_password(mut request, password)?
+}
+
+/// Signs the user out everywhere but here, given their password. A wrong one fails with a 422 on
+/// `password`.
+pub fn logout_other_devices(mut request: laravel.http.Request, password: laravel.hash.Password) needs { Guard } fails { laravel.Error } {
+    let _user = Guard.account(mut request)? ?? fail unauthenticated()
+    if !Guard.check_password(mut request, password)? { fail laravel.Error.invalid_field("password", "The provided password is incorrect.") }
+    // Hashing the same password again changes what every session and cookie has to match.
+    Guard.replace_password(mut request, password)?
+}
+
+/// Changes the user's password and signs their other devices out. Check the current one first, with
+/// [[check_password]].
+pub fn update_password(mut request: laravel.http.Request, password: laravel.hash.Password) needs { Guard } fails { laravel.Error } {
+    Guard.replace_password(mut request, password)?
+}
+
+/// Redirects to the page that a guest wanted before they were sent to sign in, or to `fallback`.
+pub fn intended(mut request: laravel.http.Request, fallback: str) -> laravel.http.Response {
+    laravel.http.Redirect.to(request.session.pull<str>(INTENDED) ?? fallback)
+}
+
+const UNAUTHENTICATED: str = "Unauthenticated"
+
 /// The error for a guest where only users may go.
-pub fn unauthenticated() -> laravel.Error { laravel.abort_with(401, "Unauthenticated.").with_kind("Unauthenticated") }
+pub fn unauthenticated() -> laravel.Error { laravel.abort_with(401, "Unauthenticated.").with_kind(UNAUTHENTICATED) }

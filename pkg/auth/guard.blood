@@ -20,6 +20,11 @@ pub service Guard {
     fn validate(mut request: laravel.http.Request, login: str, password: laravel.hash.Password, limit: laravel.rate_limit.Limit) -> Option<Account> fails { laravel.Error }
     fn login(mut request: laravel.http.Request, account: Account, remember: bool) fails { laravel.Error }
     fn logout(mut request: laravel.http.Request, everywhere: bool) fails { laravel.Error }
+    /// Whether this is the signed-in user's password.
+    fn check_password(mut request: laravel.http.Request, password: laravel.hash.Password) -> bool fails { laravel.Error }
+    fn confirm_password(mut request: laravel.http.Request, password: laravel.hash.Password) fails { laravel.Error }
+    /// Gives the signed-in user a new password and signs their other devices out.
+    fn replace_password(mut request: laravel.http.Request, password: laravel.hash.Password) fails { laravel.Error }
 }
 
 /// Keeps users signed in with the session, and with an encrypted cookie when they ask to be
@@ -54,11 +59,32 @@ pub layer Guard.Session(move config: SessionGuard): Guard needs {
 
     fn logout(mut request: laravel.http.Request, everywhere: bool) fails { laravel.Error } {
         stateful(request, "logout")?
-        let user = session_user(mut request)?
-        if everywhere { if user is .Some(account) { Users.update_remember_token(account, laravel.str.random(TOKEN_LENGTH)?)? } }
-        forget_remember_cookie(mut request)
-        request.session.invalidate()?
-        become_guest(mut request)
+        sign_out(mut request, everywhere)?
+    }
+
+    fn check_password(mut request: laravel.http.Request, password: laravel.hash.Password) -> bool fails { laravel.Error } {
+        has_password(session_user(mut request)?, password)
+    }
+
+    fn confirm_password(mut request: laravel.http.Request, password: laravel.hash.Password) fails { laravel.Error } {
+        stateful(request, "confirm_password")?
+        verify_password(session_user(mut request)?, password)?
+        request.session.put(CONFIRMED_AT, laravel.now().seconds())
+    }
+
+    fn replace_password(mut request: laravel.http.Request, password: laravel.hash.Password) fails { laravel.Error } {
+        stateful(request, "update_password")?
+        let user = session_user(mut request)? ?? fail unauthenticated()
+        Users.update_password(user, laravel.hash.make(password.text)?)?
+        let .Some(updated) = Users.find(user.id)? else {
+            sign_out(mut request, true)?
+            return
+        }
+        let held = held_remember_token(mut request, updated)
+        start_session(mut request, updated)?
+        request.session.destroy_others(updated.id.clone())
+        if held is .Some(token) { queue_remember_cookie(config, mut request, updated, token)? }
+        replace_account(mut request, updated)
     }
 }
 
@@ -131,6 +157,27 @@ priv fn sign_in(config: SessionGuard, mut request: laravel.http.Request, user: A
     act_as(mut request, account)
 }
 
+priv fn sign_out(mut request: laravel.http.Request, everywhere: bool) needs { Users, laravel.crypt.Crypt, std.sys.Clock, std.sys.Random } fails { laravel.Error } {
+    let user = session_user(mut request)?
+    if everywhere { if user is .Some(account) { Users.update_remember_token(account, laravel.str.random(TOKEN_LENGTH)?)? } }
+    forget_remember_cookie(mut request)
+    request.session.invalidate()?
+    become_guest(mut request)
+}
+
+fn has_password(user: Option<Account>, password: laravel.hash.Password) -> bool needs { laravel.hash.Hasher } {
+    match user {
+        .Some(account) => laravel.hash.check(password.text, account.password)
+        .None => false
+    }
+}
+
+/// Fails with a 422 on `password` unless it's the user's.
+fn verify_password(user: Option<Account>, password: laravel.hash.Password) needs { laravel.hash.Hasher } fails { laravel.Error } {
+    if user is .None { fail unauthenticated() }
+    if !has_password(user, password) { fail laravel.Error.invalid_field("password", "The provided password is incorrect.") }
+}
+
 /// The user whose login and password these are. Counts the try before looking at it.
 priv fn validated(request: laravel.http.Request, login: str, password: laravel.hash.Password, limit: laravel.rate_limit.Limit) -> Option<Account> needs {
     Users, laravel.hash.Hasher, laravel.cache.Store, std.sys.Clock
@@ -171,10 +218,11 @@ fn fingerprint(account: Account) -> str needs { laravel.crypt.Crypt } {
     laravel.crypt.hmac.sign(laravel.crypt.Crypt.encrypter().key(), account.password)
 }
 
-fn fingerprint_matches(account: Account, fingerprint: str) -> bool needs { laravel.crypt.Crypt } {
+fn fingerprint_matches(account: Account, fingerprint: str) -> bool needs { laravel.crypt.Crypt } { is_signed(account.password, fingerprint) }
+
+/// Whether the application's key, or one of its previous keys, signed this.
+fn is_signed(message: str, signature: str) -> bool needs { laravel.crypt.Crypt } {
     let encrypter = laravel.crypt.Crypt.encrypter()
-    for i in 0..encrypter.key_count() {
-        if laravel.crypt.hmac.verify(encrypter.key_at(i), account.password, fingerprint) { return true }
-    }
+    for i in 0..encrypter.key_count() { if laravel.crypt.hmac.verify(encrypter.key_at(i), message, signature) { return true } }
     false
 }

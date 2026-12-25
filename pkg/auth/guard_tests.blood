@@ -128,7 +128,7 @@ layer CountChecks: laravel.hash.Hasher, Checks needs { laravel.hash.Hasher } {
     fn count() -> i64 { Shared.with_mutex(checks) { mut n => n } }
 }
 
-fn failures_do_the_same_work() needs { http.App, Checks, sql.Db } fails { std.Malformed, laravel.Error } {
+fn failures_do_the_same_work() needs { http.App, Checks, sql.Db } fails { laravel.Error } {
     laravel.db.table("users").insert([laravel.db.values().set("name", "Jess").set("email", "jess@example.com").set("created_at", "2026-01-01 00:00:00").set("updated_at", "2026-01-01 00:00:00")])?
     for email in ["taylor@example.com", "nobody@example.com", "jess@example.com"] {
         let before = Checks.count()
@@ -139,7 +139,7 @@ fn failures_do_the_same_work() needs { http.App, Checks, sql.Db } fails { std.Ma
     assert http.call_req(login_form("jess@example.com", "").header("accept", "application/json")).status == 422
 }
 
-fn old_hashes_are_replaced() needs { http.App, sql.Db, std.sys.Random, laravel.hash.Hasher } fails { std.Malformed, laravel.Error } {
+fn old_hashes_are_replaced() needs { http.App, sql.Db, std.sys.Random } fails { std.Malformed, laravel.Error } {
     // `secret-password` with 5 rounds, where the application uses 4.
     let older = provide { laravel.hash.Hasher.Bcrypt(5) } { laravel.hash.make("secret-password")? }
     let _rows = laravel.db.table("users").filter(laravel.db.col("id").eq(1i64)).update(laravel.db.values().set("password", older.text))?
@@ -175,7 +175,7 @@ test "users log in with a new session and log out of it" {
     provide {
         Testing, AppUsers, laravel.hash.Hasher.Bcrypt(4), CountChecks, laravel.cache.Store.Memory, laravel.crypt.Crypt.Live(key()?), laravel.auth.Guard.Session(laravel.auth.SessionGuard {}),
         GuardRoutes, GuardPages, laravel.session.Store.Memory, laravel.errors.Errors.Live(testing()), laravel.http.Kernel.Dispatch,
-        laravel.auth.Middleware(testing(), laravel.config.Session {}), laravel.session.StartSession(testing(), laravel.config.Session {}),
+        laravel.auth.Middleware(testing(), laravel.config.Session {}, laravel.auth.Pages {}), laravel.session.StartSession(testing(), laravel.config.Session {}),
         laravel.http.EncryptCookies([]), laravel.http.Kernel.Routing
     } {
         seed()?
