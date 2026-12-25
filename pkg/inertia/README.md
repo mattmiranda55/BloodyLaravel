@@ -15,7 +15,7 @@ layer Pages: laravel.http.Handlers needs { laravel.inertia.Middleware, laravel.u
         match action {
             "show" => laravel.inertia.render(request, "Posts/Show")?
                 .with("title", "Hello")
-                .defer("reviews", { => "Great" })?
+                .defer("reviews", { => "Great" })
                 .response()?
             "store" => {
                 laravel.inertia.flash(mut request, "toast", "Saved!")?
@@ -44,7 +44,7 @@ A prop's callback runs while the page is built, and only when the response has t
 
 ## Not ported
 
-- Server-side rendering, DevTools, and live, once and scroll props, big integers: left out of the proof of concept.
+- Server-side rendering, DevTools, live, once and scroll props, and big integers: left out of the proof of concept.
 - `append_at` and `prepend_at`, which merge a list inside a prop: left out of the proof of concept.
 - `props!`: Blood has no macros. Chain `with`, or pass a struct to `with_all`.
 - `defer(..).rescue()`: the callback has already run by then, so it's `defer_rescued(key, { => try .. })`.

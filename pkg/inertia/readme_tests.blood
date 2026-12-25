@@ -1,0 +1,43 @@
+/// The README's example.
+namespace laravel.inertia
+
+priv layer AppInertia: laravel.inertia.Middleware {
+    fn share(request: laravel.http.Request, move page: laravel.inertia.Page) -> laravel.inertia.Page fails { laravel.Error } {
+        page.with("name", "Acme").with("status", request.session.get<str>("status"))
+    }
+    fn error_page() -> Option<str> { .Some("Error") }
+}
+
+priv layer ReadmePages: laravel.http.Handlers needs { laravel.inertia.Middleware, laravel.url.Urls } {
+    fn call(action: str, mut request: laravel.http.Request) -> laravel.http.Response fails { laravel.Error } {
+        match action {
+            "show" => laravel.inertia.render(request, "Posts/Show")?
+                .with("title", "Hello")
+                .defer("reviews", { => "Great" })
+                .response()?
+            "store" => {
+                laravel.inertia.flash(mut request, "toast", "Saved!")?
+                laravel.http.Redirect.to("/posts/1")
+            }
+            _ => fail laravel.abort(404)
+        }
+    }
+}
+
+priv layer ReadmeUrls: laravel.url.Urls {
+    fn app() -> laravel.config.App { laravel.config.App {} }
+    fn destination(name: str, params: Vec<(str, str)>, origin: str) -> laravel.url.Destination fails { laravel.Error } { fail laravel.abort(404) }
+}
+
+test "the README's handlers show and flash" {
+    provide { AppInertia, ReadmeUrls, ReadmePages } {
+        let request = laravel.http.Request.new(.Get, "/posts/1").with_header("x-inertia", "true")
+        request.set(VERSION, laravel.http.json_text(""))
+        let page = assert_inertia(laravel.http.Handlers.call("show", mut request)?.body_text() ?? "")
+        page.assert_component("Posts/Show")
+        page.assert_equals("name", "Acme")
+        page.assert_deferred("reviews")
+        assert laravel.http.Handlers.call("store", mut request)?.status == 302
+        assert request.get(FLASH) is .Some(kept) && kept.encode() == "{\"toast\":\"Saved!\"}"
+    }
+}
