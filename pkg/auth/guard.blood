@@ -1,0 +1,180 @@
+/// Who a request is from.
+namespace laravel.auth
+
+/// Where the session keeps the signed-in user, as `{ id, fingerprint }`.
+const SESSION_KEY: str = "_auth.web"
+/// When the user last confirmed their password, in seconds.
+const CONFIRMED_AT: str = "auth.password_confirmed_at"
+const REMEMBER_COOKIE: str = "remember_web"
+const TOKEN_LENGTH: u64 = 60
+
+/// How many logins one address may try for one account.
+pub const LOGIN_LIMIT: laravel.rate_limit.Limit = laravel.rate_limit.Limit { max: 5, millis: 60_000 }
+
+/// Signs users in and out, and says who a request is from. The functions in `laravel.auth`, such as
+/// [[attempt]] and [[user]], are easier to call.
+pub service Guard {
+    /// The request's user, looked up once per request.
+    fn account(mut request: laravel.http.Request) -> Option<Account> fails { laravel.Error }
+    fn attempt(mut request: laravel.http.Request, login: str, password: laravel.hash.Password, remember: bool, limit: laravel.rate_limit.Limit) -> Account fails { laravel.Error }
+    fn validate(mut request: laravel.http.Request, login: str, password: laravel.hash.Password, limit: laravel.rate_limit.Limit) -> Option<Account> fails { laravel.Error }
+    fn login(mut request: laravel.http.Request, account: Account, remember: bool) fails { laravel.Error }
+    fn logout(mut request: laravel.http.Request, everywhere: bool) fails { laravel.Error }
+}
+
+/// Keeps users signed in with the session, and with an encrypted cookie when they ask to be
+/// remembered.
+///
+/// `remember_for` is how long that cookie lasts: 400 days, the most browsers allow, unless you say
+/// otherwise.
+pub layer Guard.Session(move config: SessionGuard): Guard needs {
+    Users, laravel.hash.Hasher, laravel.crypt.Crypt, laravel.cache.Store, std.sys.Clock, std.sys.Random
+} {
+    fn account(mut request: laravel.http.Request) -> Option<Account> fails { laravel.Error } {
+        session_user(mut request)?
+    }
+
+    fn attempt(mut request: laravel.http.Request, login: str, password: laravel.hash.Password, remember: bool, limit: laravel.rate_limit.Limit) -> Account fails { laravel.Error } {
+        stateful(request, "attempt")?
+        let .Some(account) = validated(request, login, password, limit)? else {
+            fail laravel.Error.invalid_field(Users.login_field(), "These credentials do not match our records.")
+        }
+        sign_in(config, mut request, account, remember)?
+        auth_state(request).account ?? account
+    }
+
+    fn validate(mut request: laravel.http.Request, login: str, password: laravel.hash.Password, limit: laravel.rate_limit.Limit) -> Option<Account> fails { laravel.Error } {
+        validated(request, login, password, limit)?
+    }
+
+    fn login(mut request: laravel.http.Request, account: Account, remember: bool) fails { laravel.Error } {
+        stateful(request, "login")?
+        sign_in(config, mut request, account, remember)?
+    }
+
+    fn logout(mut request: laravel.http.Request, everywhere: bool) fails { laravel.Error } {
+        stateful(request, "logout")?
+        let user = session_user(mut request)?
+        if everywhere { if user is .Some(account) { Users.update_remember_token(account, laravel.str.random(TOKEN_LENGTH)?)? } }
+        forget_remember_cookie(mut request)
+        request.session.invalidate()?
+        become_guest(mut request)
+    }
+}
+
+/// How [[Guard.Session]] works.
+@derive(Copy, Eq, Show)
+pub struct SessionGuard {
+    /// How long a remember cookie lasts.
+    pub remember_for: laravel.time.Span = laravel.time.days(400)
+}
+
+/// What the session keeps about its user. The fingerprint changes with the password, so that a new
+/// password ends every other session.
+@derive(std.Json)
+struct Stored {
+    id: std.json.Value
+    fingerprint: str
+}
+
+priv fn stateful(request: laravel.http.Request, method: str) fails { laravel.Error } {
+    if !request.session.is_started() {
+        fail laravel.Error.msg("`laravel.auth.$method` needs a session, but this route has none; move it to the `web` group")
+    }
+}
+
+/// The user this request already has, or the one the session names.
+priv fn session_user(mut request: laravel.http.Request) -> Option<Account> needs { Users, laravel.crypt.Crypt, std.sys.Clock, std.sys.Random } fails { laravel.Error } {
+    let state = auth_state(request)
+    if state.resolved { return state.account.clone() }
+    if !request.session.is_started() {
+        fail laravel.Error.msg("can't authenticate the user: this route has no session; move it to the `web` group, or provide `laravel.auth.Guard.Tokens` for access tokens")
+    }
+    let account = load(mut request)?
+    if account is .None { become_guest(mut request) }
+    account
+}
+
+/// Finds the user that the session or the remember cookie names.
+priv fn load(mut request: laravel.http.Request) -> Option<Account> needs { Users, laravel.crypt.Crypt, std.sys.Clock, std.sys.Random } fails { laravel.Error } {
+    if request.session.get<Stored>(SESSION_KEY) is .Some(stored) {
+        if Users.find(stored.id)? is .Some(account) && fingerprint_matches(account, stored.fingerprint) {
+            act_as(mut request, account)
+            return .Some(account)
+        }
+        request.session.invalidate()?
+        forget_remember_cookie(mut request)
+        return .None
+    }
+    remembered_user(mut request)?
+}
+
+/// Gives the session a new ID, so that nobody who knew the old one shares it, and the user.
+priv fn start_session(mut request: laravel.http.Request, account: Account) needs { laravel.crypt.Crypt, std.sys.Random } fails { laravel.Error } {
+    request.session.regenerate()?
+    request.session.put(SESSION_KEY, Stored { id: account.id.clone(), fingerprint: fingerprint(account) })
+}
+
+priv fn sign_in(config: SessionGuard, mut request: laravel.http.Request, user: Account, remember: bool) needs {
+    Users, laravel.crypt.Crypt, std.sys.Clock, std.sys.Random
+} fails { laravel.Error } {
+    let account = user.clone()
+    request.session.forget(CONFIRMED_AT)
+    start_session(mut request, account)?
+    if remember {
+        if account.remember_token.len() == 0 {
+            account.remember_token = laravel.str.random(TOKEN_LENGTH)?
+            Users.update_remember_token(account, account.remember_token)?
+        }
+        queue_remember_cookie(config, mut request, account, account.remember_token)?
+    }
+    act_as(mut request, account)
+}
+
+/// The user whose login and password these are. Counts the try before looking at it.
+priv fn validated(request: laravel.http.Request, login: str, password: laravel.hash.Password, limit: laravel.rate_limit.Limit) -> Option<Account> needs {
+    Users, laravel.hash.Hasher, laravel.cache.Store, std.sys.Clock
+} fails { laravel.Error } {
+    let key = "login:${limit.max}:${limit.millis}:${laravel.str.ascii(login.trim()).ascii_lower_str()}|${request.ip_network()}"
+    if laravel.rate_limit.attempt(key, limit)? is .Err(too_many) { fail throttled(too_many.retry_after_seconds()) }
+    let account = matching_user(login, password)?
+    if account is .Some(_) { laravel.rate_limit.clear(key)? }
+    account
+}
+
+priv fn throttled(seconds: u64) -> laravel.Error needs { Users } {
+    let unit = if seconds == 1 { "second" } else { "seconds" }
+    let error = laravel.Error.invalid_field(Users.login_field(), "Too many login attempts. Please try again in $seconds $unit.")
+    error.status = 429
+    error
+}
+
+priv fn matching_user(login: str, password: laravel.hash.Password) -> Option<Account> needs { Users, laravel.hash.Hasher } fails { laravel.Error } {
+    let found = Users.find_for_login(login)?
+    let hash: Option<laravel.hash.PasswordHash> = match found {
+        .Some(account) => if account.password.len() == 0 { .None } else { .Some(laravel.hash.PasswordHash.new(account.password)) }
+        .None => .None
+    }
+    // It takes as long when there's no user, so that the time doesn't tell who has an account.
+    let matches = laravel.hash.check_login(password.text, hash)
+    let .Some(account) = found else { return .None }
+    if !matches { return .None }
+    if laravel.hash.needs_rehash(account.password) && password.text.len() <= laravel.hash.MAX_PASSWORD_BYTES {
+        Users.update_password(account, laravel.hash.make(password.text)?)?
+        return Users.find(account.id)?
+    }
+    .Some(account)
+}
+
+/// Proves that a session or cookie was made while the user had the password they have now.
+fn fingerprint(account: Account) -> str needs { laravel.crypt.Crypt } {
+    laravel.crypt.hmac.sign(laravel.crypt.Crypt.encrypter().key(), account.password)
+}
+
+fn fingerprint_matches(account: Account, fingerprint: str) -> bool needs { laravel.crypt.Crypt } {
+    let encrypter = laravel.crypt.Crypt.encrypter()
+    for i in 0..encrypter.key_count() {
+        if laravel.crypt.hmac.verify(encrypter.key_at(i), account.password, fingerprint) { return true }
+    }
+    false
+}

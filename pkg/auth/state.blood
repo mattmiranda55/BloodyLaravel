@@ -1,0 +1,55 @@
+/// What a request knows about its user, between middleware and the handler.
+namespace laravel.auth
+
+const STATE: str = "laravel.auth"
+
+@derive(std.Json)
+struct State {
+    /// Whether `account` is known, even when it's a guest's.
+    resolved: bool = false
+    account: Option<Account> = .None
+    /// The scopes of the access token that signed the user in. `.None` is every scope.
+    scopes: Option<Vec<str>> = .None
+    /// The access token's key.
+    token: Option<i64> = .None
+    via_remember: bool = false
+    /// The remember token that this browser holds.
+    remember_token: Option<str> = .None
+    /// The remember cookie to send, where an empty value removes it.
+    cookie: Option<str> = .None
+    /// How long the cookie lasts.
+    cookie_seconds: u64 = 0
+    /// Whether [[Middleware]] is there to send it.
+    sends_cookies: bool = false
+}
+
+fn auth_state(request: laravel.http.Request) -> State {
+    match request.get(STATE) {
+        .Some(value) => laravel.http.json_as<State>(value.to_owned()) ?? State {}
+        .None => State {}
+    }
+}
+
+fn set_auth_state(mut request: laravel.http.Request, state: State) {
+    request.user = match state.account {
+        .Some(account) => .Some(account.key())
+        .None => .None
+    }
+    request.set(STATE, std.json.Value.parse(std.json.encode<State>(state)) ?? .Null)
+}
+
+/// Makes `account` the request's user and leaves the session alone.
+fn act_as(mut request: laravel.http.Request, account: Account) {
+    let state = auth_state(request)
+    state.resolved = true
+    state.account = .Some(account.clone())
+    state.scopes = .None
+    state.token = .None
+    state.via_remember = false
+    set_auth_state(mut request, state)
+}
+
+fn become_guest(mut request: laravel.http.Request) {
+    let State { cookie, cookie_seconds, sends_cookies, .. } = auth_state(request)
+    set_auth_state(mut request, State { resolved: true, cookie, cookie_seconds, sends_cookies })
+}

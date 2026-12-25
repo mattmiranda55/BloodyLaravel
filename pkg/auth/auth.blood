@@ -1,2 +1,91 @@
-/// Session and token authentication, authorization, passwords, two-factor and social login.
+/// Signing users in, and deciding what they may do.
+///
+/// ```blood
+/// let _user = laravel.auth.attempt(mut request, email, password, true)?
+/// let user = laravel.auth.user<User>(mut request)?
+/// ```
+///
+/// An application implements [[Authenticatable]] for its user model, writes a [[Users]] layer that
+/// finds them, and provides [[Guard.Session]].
 namespace laravel.auth
+
+/// The user who's signed in, or `.None` for a guest. The user is looked up once per request.
+pub fn user<U: Authenticatable + laravel.model.Model>(mut request: laravel.http.Request) -> Option<U> needs { Guard } fails { laravel.Error } {
+    match Guard.account(mut request)? {
+        .Some(account) => .Some(account.to<U>()?)
+        .None => .None
+    }
+}
+
+/// The user who's signed in. A guest fails with `401 Unauthenticated.`
+pub fn user_or_fail<U: Authenticatable + laravel.model.Model>(mut request: laravel.http.Request) -> U needs { Guard } fails { laravel.Error } {
+    user<U>(mut request)? ?? fail unauthenticated()
+}
+
+/// The signed-in user as every guard sees them, whatever their model.
+pub fn account(mut request: laravel.http.Request) -> Option<Account> needs { Guard } fails { laravel.Error } { Guard.account(mut request)? }
+
+/// The key of the signed-in user.
+pub fn id(mut request: laravel.http.Request) -> Option<std.json.Value> needs { Guard } fails { laravel.Error } {
+    match Guard.account(mut request)? {
+        .Some(account) => .Some(account.id.clone())
+        .None => .None
+    }
+}
+
+/// Whether someone is signed in.
+pub fn check(mut request: laravel.http.Request) -> bool needs { Guard } fails { laravel.Error } { Guard.account(mut request)?.is_some() }
+
+/// Whether nobody is signed in.
+pub fn guest(mut request: laravel.http.Request) -> bool needs { Guard } fails { laravel.Error } { Guard.account(mut request)?.is_none() }
+
+/// Signs in the user with this login, usually an email, and password, and returns them.
+///
+/// Wrong credentials fail with a 422 on the login field, in the same time and with the same words
+/// whether or not the account exists. More than `limit` failures from one address, 5 a minute unless
+/// you say otherwise, fail with a 429 on it. `remember` keeps the user signed in once the session
+/// ends.
+pub fn attempt(
+    mut request: laravel.http.Request, login: str, password: laravel.hash.Password,
+    remember: bool = false, limit: laravel.rate_limit.Limit = LOGIN_LIMIT
+) -> Account needs { Guard } fails { laravel.Error } {
+    Guard.attempt(mut request, login, password, remember, limit)?
+}
+
+/// Checks a login and password without signing the user in. It shares its limit with [[attempt]].
+pub fn validate(
+    mut request: laravel.http.Request, login: str, password: laravel.hash.Password, limit: laravel.rate_limit.Limit = LOGIN_LIMIT
+) -> Option<Account> needs { Guard } fails { laravel.Error } {
+    Guard.validate(mut request, login, password, limit)?
+}
+
+/// Signs in the user with this login and password for this request only, without a session or
+/// cookies. Says whether it did.
+pub fn once(
+    mut request: laravel.http.Request, login: str, password: laravel.hash.Password, limit: laravel.rate_limit.Limit = LOGIN_LIMIT
+) -> bool needs { Guard } fails { laravel.Error } {
+    let .Some(account) = Guard.validate(mut request, login, password, limit)? else { return false }
+    act_as(mut request, account)
+    true
+}
+
+/// Signs a user in without a password, such as right after they register.
+pub fn login<U: Authenticatable + laravel.model.Model>(mut request: laravel.http.Request, user: U, remember: bool = false) needs { Guard } fails { laravel.Error } {
+    Guard.login(mut request, Account.of<U>(user)?, remember)?
+}
+
+/// Signs the user out and ends their session. Their remember cookies on other devices stop working
+/// too, though the sessions there go on.
+pub fn logout(mut request: laravel.http.Request) needs { Guard } fails { laravel.Error } { Guard.logout(mut request, true)? }
+
+/// Signs the user out here, and leaves their other devices alone.
+pub fn logout_current_device(mut request: laravel.http.Request) needs { Guard } fails { laravel.Error } { Guard.logout(mut request, false)? }
+
+/// Whether a remember cookie, rather than the session, signed the user in on this request.
+pub fn via_remember(mut request: laravel.http.Request) -> bool needs { Guard } fails { laravel.Error } {
+    let _user = Guard.account(mut request)?
+    auth_state(request).via_remember
+}
+
+/// The error for a guest where only users may go.
+pub fn unauthenticated() -> laravel.Error { laravel.abort_with(401, "Unauthenticated.").with_kind("Unauthenticated") }

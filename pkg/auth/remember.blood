@@ -1,0 +1,76 @@
+/// The cookie that signs a user in again once their session has ended.
+namespace laravel.auth
+
+/// What the cookie holds. `EncryptCookies` keeps it from being read or changed.
+@derive(std.Json)
+struct Remembered {
+    id: std.json.Value
+    token: str
+    fingerprint: str
+    /// In seconds.
+    expires: u64
+}
+
+/// The request's remember cookie, unless it can't be trusted.
+fn remember_cookie(mut request: laravel.http.Request) -> Option<Remembered> {
+    if request.decrypted is .None || request.unencrypted.contains(REMEMBER_COOKIE) { return .None }
+    let .Some(text) = request.cookie(REMEMBER_COOKIE) else { return .None }
+    let remembered = std.json.decode<Remembered>(text) ?? {
+        queue_cookie(mut request, "")
+        return .None
+    }
+    .Some(remembered)
+}
+
+fn queue_cookie(mut request: laravel.http.Request, value: str) {
+    let state = auth_state(request)
+    state.cookie = .Some(value.clone())
+    set_auth_state(mut request, state)
+}
+
+/// Signs in the user that the remember cookie names.
+fn remembered_user(mut request: laravel.http.Request) -> Option<Account> needs { Users, laravel.crypt.Crypt, std.sys.Clock, std.sys.Random } fails { laravel.Error } {
+    let .Some(cookie) = remember_cookie(mut request) else { return .None }
+    let account: Option<Account> = if cookie.expires <= now_seconds() { .None } else { Users.find(cookie.id)? }
+    if account is .Some(user) {
+        let is_token = user.remember_token.len() > 0 && std.crypto.ct_eq(user.remember_token, cookie.token)
+        if is_token && fingerprint_matches(user, cookie.fingerprint) {
+            start_session(mut request, user)?
+            act_as(mut request, user)
+            let state = auth_state(request)
+            state.remember_token = .Some(cookie.token.clone())
+            state.via_remember = true
+            set_auth_state(mut request, state)
+            return .Some(user)
+        }
+    }
+    queue_cookie(mut request, "")
+    .None
+}
+
+fn queue_remember_cookie(config: SessionGuard, mut request: laravel.http.Request, account: Account, token: str) needs { laravel.crypt.Crypt, std.sys.Clock } fails { laravel.Error } {
+    if request.decrypted is .None { fail laravel.Error.msg("remember cookies need the EncryptCookies middleware, as in the `web` group") }
+    let state = auth_state(request)
+    if !state.sends_cookies { fail laravel.Error.msg("remember cookies need the `laravel.auth.Middleware` layer, which sends them") }
+    let lifetime = config.remember_for.exact().as_seconds()
+    let cookie = Remembered {
+        id: account.id.clone()
+        token: token.clone()
+        fingerprint: fingerprint(account)
+        expires: std.u64.saturating_add(now_seconds(), lifetime)
+    }
+    state.cookie = .Some(std.json.encode<Remembered>(cookie))
+    state.cookie_seconds = lifetime
+    state.remember_token = .Some(token.clone())
+    set_auth_state(mut request, state)
+}
+
+/// Removes the cookie from a browser that has one.
+fn forget_remember_cookie(mut request: laravel.http.Request) {
+    if request.cookie(REMEMBER_COOKIE) is .Some(_) || auth_state(request).remember_token is .Some(_) { queue_cookie(mut request, "") }
+}
+
+fn now_seconds() -> u64 needs { std.sys.Clock } {
+    let seconds = laravel.now().seconds()
+    if seconds > 0 { seconds.to_u64() } else { 0 }
+}

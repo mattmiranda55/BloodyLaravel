@@ -1,0 +1,102 @@
+/// The application that the tests sign in to.
+namespace laravel.auth.tests
+
+const KEY: str = "base64:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
+
+pub const SCHEMA: str = """
+create table users (
+    id integer primary key autoincrement, name text not null, email text not null unique, email_verified_at text,
+    password text, remember_token text, created_at text not null, updated_at text not null
+);
+"""
+
+@derive(Eq, Show, laravel.model.Model)
+pub struct User {
+    pub id: u64
+    pub name: str
+    pub email: str
+    pub email_verified_at: Option<laravel.time.Timestamp>
+    @laravel.model.Model(hidden: true) pub password: Option<laravel.hash.PasswordHash>
+    @laravel.model.Model(hidden: true) pub remember_token: Option<laravel.auth.RememberToken>
+    pub created_at: laravel.time.Timestamp
+    pub updated_at: laravel.time.Timestamp
+}
+
+impl laravel.auth.Authenticatable for User {}
+
+pub layer AppUsers: laravel.auth.Users needs { sql.Db, laravel.model.Events, std.sys.Clock } {
+    fn find(id: std.json.Value) -> Option<laravel.auth.Account> fails { laravel.Error } { laravel.auth.model.find<User>(id)? }
+    fn find_for_login(login: str) -> Option<laravel.auth.Account> fails { laravel.Error } { laravel.auth.model.find_for_login<User>(login)? }
+    fn find_by_email(email: str) -> Option<laravel.auth.Account> fails { laravel.Error } { laravel.auth.model.find_by_email<User>(email)? }
+    fn update_password(user: laravel.auth.Account, password: laravel.hash.PasswordHash) fails { laravel.Error } { laravel.auth.model.update_password<User>(user, password)? }
+    fn update_remember_token(user: laravel.auth.Account, token: str) fails { laravel.Error } { laravel.auth.model.update_remember_token<User>(user, token)? }
+    fn mark_email_as_verified(user: laravel.auth.Account) fails { laravel.Error } { laravel.auth.model.mark_email_as_verified<User>(user)? }
+}
+
+pub fn testing() -> laravel.config.App { laravel.config.App { env: .Testing, key: .Some(KEY) } }
+
+pub fn key() -> laravel.crypt.Encrypter fails { laravel.crypt.KeyError } { laravel.crypt.Encrypter.new(KEY, .Aes256Cbc)? }
+
+/// What every test of an application needs besides its layers for users, routes and pages.
+pub bundle Testing = {
+    laravel.http.Views.None, laravel.http.Streams.None, laravel.routing.RouteTable.Live, std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live,
+    laravel.errors.Reporter.Fake, laravel.lottery.Draws.Random, laravel.http.App, laravel.model.Events.None, sql.sqlite.Memory,
+}
+
+/// Adds Taylor and Abigail, whose passwords are `secret-password` and `other-password`.
+pub fn seed() needs { sql.Db, laravel.model.Events, laravel.hash.Hasher, std.sys.Clock, std.sys.Random } fails { laravel.Error } {
+    laravel.db.unprepared(SCHEMA)?
+    for (name, password) in [("Taylor", "secret-password"), ("Abigail", "other-password")] {
+        let _user = User.create(User.New { name: name.clone(), email: "${name.ascii_lower_str()}@example.com", password: .Some(laravel.hash.make(password)?) })?
+    }
+}
+
+pub fn find(email: str) -> User needs { sql.Db } fails { laravel.Error } { User.query().filter(User.c().email.eq(email.clone())).first_or_fail()? }
+
+pub struct Browser { pub cookies: Vec<(str, str)> = [] }
+
+pub fn Browser.send(mut browser: Browser, move request: http.TestReq) -> http.TestRes needs { http.App } {
+    let sent: Vec<str> = ["$name=$value" for (name, value) in browser.cookies]
+    let response = http.call_req(request.header("cookie", std.text.join(sent, "; ")))
+    for line in response.headers_all("set-cookie") {
+        let pair = line[0..std.text.find_byte_in(line, 0, line.len(), ';')].clone()
+        let mark = std.text.find_byte_in(pair, 0, pair.len(), '=')
+        let name = pair[0..mark].clone()
+        let value = pair[mark + 1..].clone()
+        browser.cookies.retain { cookie => cookie.0 != name }
+        if !line.contains("Max-Age=0") { browser.cookies.push((name, value)) }
+    }
+    response
+}
+
+pub fn Browser.see(mut browser: Browser, path: str) -> str needs { http.App } fails { std.Malformed } {
+    browser.send(http.TestReq.get(path)).body_text()?
+}
+
+pub fn Browser.cookie(browser: Browser, name: str) -> Option<str> {
+    for (own, value) in browser.cookies { if own == name { return .Some(value.clone()) } }
+    .None
+}
+
+/// A browser that only kept the remember cookie, as when its session has ended.
+pub fn Browser.restarted(browser: Browser) -> Browser {
+    let kept: Vec<(str, str)> = []
+    for (name, value) in browser.cookies { if name == "remember_web" { kept.push((name.clone(), value.clone())) } }
+    Browser { cookies: kept }
+}
+
+pub fn form(path: str, body: str = "") -> http.TestReq {
+    http.TestReq.post(path).header("content-type", "application/x-www-form-urlencoded").header("sec-fetch-site", "same-origin").body_text(body)
+}
+
+pub fn login_form(email: str, password: str, more: str = "") -> http.TestReq { form("/login", "email=$email&password=$password$more") }
+
+pub fn location(response: http.TestRes) -> str { (response.header("location") ?? "-").to_owned() }
+
+/// A browser that's signed in as Taylor.
+pub fn signed_in(more: str = "") -> Browser needs { http.App } {
+    let browser = Browser {}
+    let response = browser.send(login_form("taylor@example.com", "secret-password", more))
+    assert response.status == 302
+    browser
+}

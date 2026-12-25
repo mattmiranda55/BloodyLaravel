@@ -1,0 +1,189 @@
+namespace laravel.auth.tests
+
+layer GuardRoutes: laravel.http.Routes {
+    fn map(mut route: laravel.routing.Router) {
+        route.web { route =>
+            route.post("/login", "login")
+            route.post("/two-tries", "two-tries")
+            route.post("/validate", "validate")
+            route.post("/once", "once")
+            route.post("/login-as", "login-as")
+            route.post("/logout", "logout")
+            route.post("/logout-here", "logout-here")
+            route.get("/me", "me")
+            route.get("/greeting", "greeting")
+            route.get("/session-id", "session-id")
+        }
+        route.api { route =>
+            route.post("/login", "login")
+            route.post("/once", "once")
+            route.get("/me", "me")
+        }
+    }
+}
+
+layer GuardPages: laravel.http.Handlers needs { laravel.auth.Guard, sql.Db } {
+    fn call(action: str, mut request: laravel.http.Request) -> laravel.http.Response fails { laravel.Error } {
+        let email = request.text("email") ?? ""
+        let password = laravel.hash.Password.new(request.text("password") ?? "")
+        let remember = request.text("remember") is .Some(_)
+        match action {
+            "login" => {
+                let _user = laravel.auth.attempt(mut request, email, password, remember)?
+                laravel.http.Redirect.to("/me")
+            }
+            "two-tries" => {
+                let _user = laravel.auth.attempt(mut request, email, password, false, laravel.rate_limit.per_minute(2))?
+                laravel.http.Redirect.to("/me")
+            }
+            "validate" => laravel.http.Response.text("${laravel.auth.validate(mut request, email, password)? is .Some(_)} ${laravel.auth.check(mut request)?}")
+            "once" => laravel.http.Response.text("${laravel.auth.once(mut request, email, password)?} ${greeting(mut request)?}")
+            "login-as" => {
+                let user = find(email)?
+                laravel.auth.login<User>(mut request, user, remember)?
+                laravel.http.Response.text(greeting(mut request)?)
+            }
+            "logout" => {
+                let before = greeting(mut request)?
+                laravel.auth.logout(mut request)?
+                laravel.http.Response.text("$before, then ${greeting(mut request)?}")
+            }
+            "logout-here" => {
+                laravel.auth.logout_current_device(mut request)?
+                laravel.http.Response.text(greeting(mut request)?)
+            }
+            "me" => laravel.http.Response.text("${laravel.auth.user_or_fail<User>(mut request)?.email} ${laravel.auth.via_remember(mut request)?} ${request.user ?? "-"}")
+            "greeting" => laravel.http.Response.text(greeting(mut request)?)
+            "session-id" => laravel.http.Response.text(request.session.id())
+            _ => fail laravel.Error.msg("no handler for `$action`")
+        }
+    }
+}
+
+fn greeting(mut request: laravel.http.Request) -> str needs { laravel.auth.Guard } fails { laravel.Error } {
+    match laravel.auth.user<User>(mut request)? {
+        .Some(user) => "Hello, ${user.email}"
+        .None => "Hello, guest"
+    }
+}
+
+fn logging_in_and_out() needs { http.App } fails { std.Malformed } {
+    let browser = Browser {}
+    assert browser.see("/greeting")? == "Hello, guest"
+    assert browser.send(http.TestReq.get("/me").header("accept", "application/json")).status == 401
+    let before = browser.see("/session-id")?
+    let planted = Browser { cookies: browser.cookies.clone() }
+
+    let response = browser.send(login_form("taylor@example.com", "secret-password"))
+    assert response.status == 302
+    assert browser.see("/me")? == "taylor@example.com false 1"
+    // Whoever planted the session ID before the login doesn't share the session.
+    assert browser.see("/session-id")? != before
+    assert planted.see("/greeting")? == "Hello, guest"
+
+    let stolen = Browser { cookies: browser.cookies.clone() }
+    assert browser.send(form("/logout")).body_text()? == "Hello, taylor@example.com, then Hello, guest"
+    assert browser.see("/greeting")? == "Hello, guest"
+    assert stolen.see("/greeting")? == "Hello, guest"
+}
+
+fn wrong_credentials() needs { http.App } fails { std.Malformed } {
+    let expected = "{\"message\":\"These credentials do not match our records.\",\"errors\":{\"email\":[\"These credentials do not match our records.\"]}}"
+    for (email, password) in [("taylor@example.com", "other-password"), ("nobody@example.com", "secret-password"), ("taylor@example.com", ""), ("", "")] {
+        let browser = Browser {}
+        let response = browser.send(login_form(email, password).header("accept", "application/json"))
+        assert response.status == 422
+        assert response.body_text()? == expected
+        assert browser.see("/greeting")? == "Hello, guest"
+    }
+}
+
+fn checking_without_logging_in() needs { http.App, laravel.errors.Reported } fails { std.Malformed } {
+    let browser = Browser {}
+    assert browser.send(form("/validate", "email=abigail@example.com&password=other-password")).body_text()? == "true false"
+    assert browser.send(form("/validate", "email=abigail@example.com&password=wrong")).body_text()? == "false false"
+    assert browser.send(form("/once", "email=abigail@example.com&password=other-password")).body_text()? == "true Hello, abigail@example.com"
+    assert browser.see("/greeting")? == "Hello, guest"
+    // Neither needs a session, but signing in does.
+    assert http.call_req(form("/api/once", "email=abigail@example.com&password=other-password")).body_text()? == "true Hello, abigail@example.com"
+    assert http.call_req(form("/api/login", "email=abigail@example.com&password=other-password")).status == 500
+    assert http.call_req(http.TestReq.get("/api/me")).status == 500
+    let said = std.text.join(["${error.message}" for error in laravel.errors.reported()], "\n")
+    assert said.contains("`laravel.auth.attempt` needs a session, but this route has none; move it to the `web` group")
+    assert said.contains("can't authenticate the user: this route has no session")
+}
+
+/// Counts how often a login's password was checked, whether or not there was a hash.
+service Checks { fn count() -> i64 }
+
+layer CountChecks: laravel.hash.Hasher, Checks needs { laravel.hash.Hasher } {
+    let checks: Shared<Mutex<i64>> = Shared.new_mutex<i64>(0)
+    fn check_login(password: str, hash: Option<laravel.hash.PasswordHash>) -> bool {
+        Shared.with_mutex(checks) { mut n => n += 1 }
+        laravel.hash.Hasher.check_login(password, hash)
+    }
+    fn make(password: str) -> laravel.hash.PasswordHash fails { laravel.Error } { laravel.hash.Hasher.make(password)? }
+    fn check(password: str, hash: str) -> bool { laravel.hash.Hasher.check(password, hash) }
+    fn needs_rehash(hash: str) -> bool { laravel.hash.Hasher.needs_rehash(hash) }
+    fn count() -> i64 { Shared.with_mutex(checks) { mut n => n } }
+}
+
+fn failures_do_the_same_work() needs { http.App, Checks, sql.Db } fails { std.Malformed, laravel.Error } {
+    laravel.db.table("users").insert([laravel.db.values().set("name", "Jess").set("email", "jess@example.com").set("created_at", "2026-01-01 00:00:00").set("updated_at", "2026-01-01 00:00:00")])?
+    for email in ["taylor@example.com", "nobody@example.com", "jess@example.com"] {
+        let before = Checks.count()
+        assert http.call_req(login_form(email, "wrong").header("accept", "application/json")).status == 422
+        assert Checks.count() == before + 1
+    }
+    // An account without a password has none that works.
+    assert http.call_req(login_form("jess@example.com", "").header("accept", "application/json")).status == 422
+}
+
+fn old_hashes_are_replaced() needs { http.App, sql.Db, std.sys.Random, laravel.hash.Hasher } fails { std.Malformed, laravel.Error } {
+    // `secret-password` with 5 rounds, where the application uses 4.
+    let older = provide { laravel.hash.Hasher.Bcrypt(5) } { laravel.hash.make("secret-password")? }
+    let _rows = laravel.db.table("users").filter(laravel.db.col("id").eq(1i64)).update(laravel.db.values().set("password", older.text))?
+    assert http.call_req(login_form("taylor@example.com", "wrong").header("accept", "application/json")).status == 422
+    assert stored_password()?.starts_with("$$2y$$05$$")
+    let browser = signed_in()
+    assert stored_password()?.starts_with("$$2y$$04$$")
+    // The session belongs to the new hash.
+    assert browser.see("/greeting")? == "Hello, taylor@example.com"
+}
+
+fn stored_password() -> str needs { sql.Db } fails { laravel.Error } {
+    match find("taylor@example.com")?.password { .Some(hash) => hash.text.clone(), .None => "" }
+}
+
+fn too_many_tries() needs { http.App, std.sys.Clock.TestControl } fails { std.Malformed } {
+    std.sys.Clock.Test.advance(std.time.seconds(3600))
+    for _ in 0..5 { assert http.call_req(form("/validate", "email=abigail@example.com&password=wrong")).body_text()? == "false false" }
+    // The limit counts checks and logins together, and the right password doesn't help.
+    let refused = http.call_req(login_form(" ABIGAIL@example.com", "other-password").header("accept", "application/json"))
+    assert refused.status == 429
+    assert refused.body_text()?.contains("\"errors\":{\"email\":[\"Too many login attempts. Please try again in 12 seconds.\"]}")
+    assert http.call_req(login_form("taylor@example.com", "secret-password")).status == 302
+    std.sys.Clock.Test.advance(std.time.seconds(12))
+    // A login clears the count.
+    for _ in 0..7 { assert http.call_req(login_form("abigail@example.com", "other-password")).status == 302 }
+
+    for _ in 0..2 { assert http.call_req(form("/two-tries", "email=abigail@example.com&password=wrong").header("accept", "application/json")).status == 422 }
+    assert http.call_req(form("/two-tries", "email=abigail@example.com&password=wrong").header("accept", "application/json")).status == 429
+}
+
+test "users log in with a new session and log out of it" {
+    provide {
+        Testing, AppUsers, laravel.hash.Hasher.Bcrypt(4), CountChecks, laravel.cache.Store.Memory, laravel.crypt.Crypt.Live(key()?), laravel.auth.Guard.Session(laravel.auth.SessionGuard {}),
+        GuardRoutes, GuardPages, laravel.session.Store.Memory, laravel.errors.Errors.Live(testing()), laravel.http.Kernel.Dispatch,
+        laravel.auth.Middleware(testing(), laravel.config.Session {}), laravel.session.StartSession(testing(), laravel.config.Session {}),
+        laravel.http.EncryptCookies([]), laravel.http.Kernel.Routing
+    } {
+        seed()?
+        logging_in_and_out()?
+        wrong_credentials()?
+        checking_without_logging_in()?
+        failures_do_the_same_work()?
+        old_hashes_are_replaced()?
+        too_many_tries()?
+    }
+}

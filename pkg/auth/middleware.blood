@@ -1,0 +1,21 @@
+/// The middleware that signed-in pages use.
+namespace laravel.auth
+
+/// Sends the remember cookies that signing in and out set.
+///
+/// List it before `StartSession`, which has to wrap it.
+pub layer Middleware(move app: laravel.config.App, move config: laravel.config.Session): laravel.http.Kernel needs { laravel.http.Kernel } {
+    fn handle(mut request: laravel.http.Request) -> laravel.http.Response {
+        let state = auth_state(request)
+        state.sends_cookies = true
+        set_auth_state(mut request, state)
+        let response = laravel.http.Kernel.handle(mut request)
+        let state = auth_state(request)
+        if state.cookie is .Some(value) {
+            let cookie = if value.len() == 0 { laravel.cookie.Cookie.removal(REMEMBER_COOKIE) } else { laravel.cookie.Cookie.new(REMEMBER_COOKIE, value) }
+            if value.len() > 0 { cookie.max_age = .Some(state.cookie_seconds) }
+            response.set_cookie(cookie.with_defaults(laravel.session.cookie_defaults(app, config)))
+        }
+        response
+    }
+}

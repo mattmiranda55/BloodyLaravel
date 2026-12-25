@@ -1,0 +1,157 @@
+/// A user as guards see them.
+namespace laravel.auth
+
+/// A model whose rows can sign in. Its functions name the columns that hold what guards need, and
+/// the defaults suit Laravel's `users` table:
+///
+///     impl laravel.auth.Authenticatable for User {}
+///
+/// A model that signs in with something else names its column:
+///
+///     impl laravel.auth.Authenticatable for Member {
+///         fn login_column() -> str { "username" }
+///     }
+pub trait Authenticatable {
+    /// What users type to sign in. Errors about a failed login are on the field of this name.
+    fn login_column() -> str { "email" }
+    fn password_column() -> str { "password" }
+    fn remember_token_column() -> str { "remember_token" }
+    /// Where password resets and verification links are sent.
+    fn email_column() -> str { "email" }
+    fn email_verified_at_column() -> str { "email_verified_at" }
+}
+
+/// The value of a `remember_token` column, which signs in whoever has it. `Show` writes
+/// `RememberToken([redacted])`, and it has no `std.Json`, so a response can't include it by accident.
+@derive(Eq)
+pub struct RememberToken { pub text: str }
+
+pub fn RememberToken.new(text: str) -> RememberToken { RememberToken { text: text.clone() } }
+
+impl std.Show for RememberToken {
+    fn show(x: Self, mut s: str) { s.push("RememberToken([redacted])") }
+}
+
+impl laravel.db.Decode for RememberToken {
+    fn decode(cell: sql.Val) -> RememberToken fails { laravel.Error } { RememberToken { text: laravel.db.Decode.decode<str>(cell)? } }
+}
+
+impl laravel.db.IntoExpr for RememberToken {
+    fn into_expr(v: RememberToken) -> laravel.db.Expr { laravel.db.IntoExpr.into_expr<str>(v.text) }
+}
+
+/// A user of any model: what guards, gates and middleware need to know, and the model's own columns,
+/// which [[Account.to]] reads back.
+@derive(std.Json)
+pub struct Account {
+    /// The model's key as JSON: a number or a string.
+    pub id: std.json.Value
+    /// The password's hash, or empty for a user who has none.
+    pub password: str = ""
+    /// Empty until the user asks to be remembered.
+    pub remember_token: str = ""
+    pub email: str = ""
+    pub email_verified: bool = false
+    priv model: str = ""
+    priv columns: Vec<Cell> = []
+}
+
+/// Leaves out everything secret.
+impl std.Show for Account {
+    fn show(x: Self, mut s: str) { s.push("Account { id: ${x.id.encode()}, model: ${x.model}, .. }") }
+}
+
+impl std.Eq for Account {
+    fn eq(a: Self, b: Self) -> bool { std.json.encode<Account>(a) == std.json.encode<Account>(b) }
+}
+
+/// A column and its value, in a form that a request's attributes can hold.
+@derive(std.Json)
+priv struct Cell {
+    name: str
+    value: CellValue
+}
+
+@derive(std.Json)
+priv enum CellValue { Null, Bool(bool), Int(str), Real(f64), Text(str), Bytes(str) }
+
+/// The user as an account.
+pub fn Account.of<U: Authenticatable + laravel.model.Model>(user: U) -> Account fails { laravel.Error } {
+    let snapshot = laravel.model.snapshot<U>(user)
+    let key = laravel.model.Model.get<U>(user, laravel.model.Model.meta<U>().key)
+    let columns: Vec<Cell> = []
+    for (name, value) in snapshot.values.entries { columns.push(Cell { name: name.clone(), value: CellValue.of(value.to_val(.Sqlite)?) }) }
+    Account {
+        id: std.json.Value.parse(key.to_json()) ?? .Null
+        password: text_of<U>(user, Authenticatable.password_column<U>())
+        remember_token: text_of<U>(user, Authenticatable.remember_token_column<U>())
+        email: text_of<U>(user, Authenticatable.email_column<U>())
+        email_verified: verified<U>(user)
+        model: snapshot.model.clone()
+        columns
+    }
+}
+
+// A model without the column has nothing to verify.
+priv fn verified<U: Authenticatable + laravel.model.Model>(user: U) -> bool {
+    let column = Authenticatable.email_verified_at_column<U>()
+    !has_column<U>(column) || laravel.model.Model.get<U>(user, column) != .Null
+}
+
+priv fn text_of<U: laravel.model.Model>(user: U, column: str) -> str {
+    match laravel.model.Model.get<U>(user, column) {
+        .Text(text) => text
+        _ => ""
+    }
+}
+
+/// Whether a model has a column.
+priv fn has_column<U: laravel.model.Model>(column: str) -> bool {
+    for field in laravel.model.Model.meta<U>().fields { if field.name == column { return true } }
+    false
+}
+
+/// The account as the application's own model.
+pub fn Account.to<U: Authenticatable + laravel.model.Model>(account: Account) -> U fails { laravel.Error } {
+    let name = laravel.model.Model.meta<U>().name
+    if account.model != name { fail laravel.Error.msg("the signed-in user is a `${account.model}`, not a `$name`") }
+    let names: Vec<str> = []
+    let cells: Vec<sql.Val> = []
+    for cell in account.columns {
+        names.push(cell.name.clone())
+        cells.push(cell.value.to_val()?)
+    }
+    laravel.model.Model.read<U>(names, cells)?
+}
+
+/// The key as text, for messages and cache keys.
+pub fn Account.key(account: Account) -> str {
+    match account.id {
+        .Str { value } => value.clone()
+        _ => account.id.encode()
+    }
+}
+
+priv fn CellValue.of(value: sql.Val) -> CellValue {
+    match value {
+        .Null => .Null
+        .Bool(b) => .Bool(b)
+        // JSON numbers lose digits past 2^53.
+        .Int(n) => .Int("$n")
+        .Real(n) => .Real(n)
+        .Text(s) => .Text(s.clone())
+        .Bytes(b) => .Bytes(std.enc.hex_str(b))
+        .Ext { bytes, .. } => .Text(std.text.from_utf8_lossy(bytes))
+    }
+}
+
+priv fn CellValue.to_val(value: CellValue) -> sql.Val fails { laravel.Error } {
+    match value {
+        .Null => .Null
+        .Bool(b) => .Bool(b)
+        .Int(n) => .Int(std.num.parse_i64(n) ?? fail laravel.Error.msg("the account's integer `$n` can't be read"))
+        .Real(n) => .Real(n)
+        .Text(s) => .Text(s.clone())
+        .Bytes(b) => .Bytes(std.enc.hex_decode_vec(b) ?? fail laravel.Error.msg("the account's bytes can't be read"))
+    }
+}

@@ -1,0 +1,121 @@
+/// Where guards find users.
+namespace laravel.auth
+
+/// Finds and changes the application's users. An application writes one layer, usually with the
+/// functions of [[laravel.auth.model]], which work on any model:
+///
+///     pub layer AppUsers: laravel.auth.Users needs { sql.Db, laravel.model.Events, std.sys.Clock } {
+///         fn login_field() -> str { laravel.auth.model.login_field<User>() }
+///         fn find(id: std.json.Value) -> Option<laravel.auth.Account> { laravel.auth.model.find<User>(id)? }
+///         fn find_for_login(login: str) -> Option<laravel.auth.Account> { laravel.auth.model.find_for_login<User>(login)? }
+///         fn find_by_email(email: str) -> Option<laravel.auth.Account> { laravel.auth.model.find_by_email<User>(email)? }
+///         fn update_password(user: laravel.auth.Account, password: laravel.hash.PasswordHash) { laravel.auth.model.update_password<User>(user, password)? }
+///         fn update_remember_token(user: laravel.auth.Account, token: str) { laravel.auth.model.update_remember_token<User>(user, token)? }
+///         fn mark_email_as_verified(user: laravel.auth.Account) { laravel.auth.model.mark_email_as_verified<User>(user)? }
+///     }
+///
+/// To keep some users out, such as suspended ones, return `.None` for them from every `find`.
+pub service Users {
+    /// The form field that errors about a failed login are on.
+    fn login_field() -> str { "email" }
+    fn find(id: std.json.Value) -> Option<Account> fails { laravel.Error }
+    /// The user with this login, whatever password was typed.
+    fn find_for_login(login: str) -> Option<Account> fails { laravel.Error }
+    /// The user to send a password reset to.
+    fn find_by_email(email: str) -> Option<Account> fails { laravel.Error }
+    fn update_password(user: Account, password: laravel.hash.PasswordHash) fails { laravel.Error }
+    /// Stores a new token, unless another request replaced the one `user` holds first.
+    fn update_remember_token(user: Account, token: str) fails { laravel.Error }
+    fn mark_email_as_verified(user: Account) fails { laravel.Error }
+}
+
+pub fn laravel.auth.model.login_field<U: Authenticatable>() -> str { Authenticatable.login_column<U>() }
+
+/// The user with this key.
+pub fn laravel.auth.model.find<U: Authenticatable + laravel.model.Model>(id: std.json.Value) -> Option<Account> needs { sql.Db } fails { laravel.Error } {
+    let .Some(key) = key_value<U>(id) else { return .None }
+    account_of<U>(laravel.model.query<U>().find(key)?)?
+}
+
+pub fn laravel.auth.model.find_for_login<U: Authenticatable + laravel.model.Model>(login: str) -> Option<Account> needs { sql.Db } fails { laravel.Error } {
+    find_by<U>(Authenticatable.login_column<U>(), login)?
+}
+
+pub fn laravel.auth.model.find_by_email<U: Authenticatable + laravel.model.Model>(email: str) -> Option<Account> needs { sql.Db } fails { laravel.Error } {
+    find_by<U>(Authenticatable.email_column<U>(), email)?
+}
+
+/// Stores a new password like any other update of the model, with its events and `updated_at`.
+pub fn laravel.auth.model.update_password<U: Authenticatable + laravel.model.Model + std.Clone>(
+    user: Account, password: laravel.hash.PasswordHash
+) needs { sql.Db, laravel.model.Events, std.sys.Clock } fails { laravel.Error } {
+    let model = user.to<U>()?
+    let values = laravel.model.Draft {}
+    values.put(own_column<U>(Authenticatable.password_column<U>())?, .Text(password.text.clone()))
+    let _changed = laravel.model.fill<U, Values>(mut model, Values { draft: values })?
+}
+
+/// Stores a new remember token, unless another request replaced the one `user` holds first. It runs
+/// no model events and leaves `updated_at` alone.
+pub fn laravel.auth.model.update_remember_token<U: Authenticatable + laravel.model.Model>(user: Account, token: str) needs { sql.Db } fails { laravel.Error } {
+    let model = user.to<U>()?
+    let meta = laravel.model.Model.meta<U>()
+    let column = own_column<U>(Authenticatable.remember_token_column<U>())?
+    let current = laravel.db.col(column)
+    let unchanged = match laravel.model.Model.get<U>(model, column) {
+        .Null => current.is_null()
+        value => current.eq(value)
+    }
+    let _count = laravel.db.table(meta.table)
+        .filter(laravel.db.col(meta.key).eq(laravel.model.Model.get<U>(model, meta.key)))
+        .filter(unchanged)
+        .update(laravel.db.values().set(column, token))?
+}
+
+/// Records now as when the user verified their email.
+pub fn laravel.auth.model.mark_email_as_verified<U: Authenticatable + laravel.model.Model + std.Clone>(
+    user: Account
+) needs { sql.Db, laravel.model.Events, std.sys.Clock } fails { laravel.Error } {
+    let model = user.to<U>()?
+    let values = laravel.model.Draft {}
+    values.put(own_column<U>(Authenticatable.email_verified_at_column<U>())?, .Timestamp(laravel.now()))
+    let _changed = laravel.model.fill<U, Values>(mut model, Values { draft: values })?
+}
+
+priv struct Values { draft: laravel.model.Draft }
+
+impl laravel.model.Fill for Values {
+    fn fill(values: Values) -> laravel.model.Draft { values.draft.clone() }
+}
+
+priv fn find_by<U: Authenticatable + laravel.model.Model>(column: str, value: str) -> Option<Account> needs { sql.Db } fails { laravel.Error } {
+    let table = laravel.model.Model.meta<U>().table
+    account_of<U>(laravel.model.query<U>().filter(laravel.db.column_of(table, own_column<U>(column)?).eq(value)).first()?)?
+}
+
+priv fn account_of<U: Authenticatable + laravel.model.Model>(found: Option<U>) -> Option<Account> fails { laravel.Error } {
+    match found {
+        .Some(user) => .Some(Account.of<U>(user)?)
+        .None => .None
+    }
+}
+
+/// `column` when the model has it.
+priv fn own_column<U: laravel.model.Model>(column: str) -> str fails { laravel.Error } {
+    if !has_column<U>(column) { fail laravel.Error.msg("`${laravel.model.Model.meta<U>().name}` needs a `$column` column, or its `Authenticatable` implementation has to name another") }
+    column.clone()
+}
+
+/// A key from a session or cookie, as the model's own kind of key.
+priv fn key_value<U: laravel.model.Model>(id: std.json.Value) -> Option<laravel.db.Value> {
+    match id {
+        .Number { .. } => match laravel.http.json_as<i64>(id) {
+            .Some(n) => .Some(.Integer(n))
+            .None => .None
+        }
+        .Str { value } => if laravel.model.Model.meta<U>().key_source is .Uuid {
+            .Some(.Uuid(std.Uuid.parse(value) ?? return .None))
+        } else { .Some(.Text(value.clone())) }
+        _ => .None
+    }
+}
