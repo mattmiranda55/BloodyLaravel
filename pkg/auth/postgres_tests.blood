@@ -1,0 +1,56 @@
+/// Runs users and access tokens on a real PostgreSQL server when `LARAVEL_TEST_POSTGRES_URL` names a
+/// disposable database. It drops the tables `users` and `personal_access_tokens` there.
+namespace laravel.auth.tests
+
+test "an unreachable server is an error, and access tokens work on the server of LARAVEL_TEST_POSTGRES_URL" {
+    provide { std.sys.Host } {
+        let unreachable = sql.pg.PoolConfig.from_pg(pg.Config.from_url("postgres://postgres@127.0.0.1:1/none?sslmode=disable")?)
+        let reached: Option<User> = try { provide { sql.pg.Open(unreachable) } { find("taylor@example.com")? } }
+        assert reached is .None
+
+        let .Some(url) = std.sys.Env.var("LARAVEL_TEST_POSTGRES_URL") else { return }
+        provide { sql.pg.Open(sql.pg.PoolConfig.from_pg(pg.Config.from_url(url)?)), laravel.model.Events.None, laravel.errors.Reporter.Fake, AppUsers } {
+            create_users()?
+            provide { laravel.auth.AccessTokens.Database("acme_") } { check_tokens()? }
+        }
+    }
+}
+
+priv fn create_users() needs { sql.Db, laravel.model.Events, std.sys.Clock, std.sys.Random } fails { laravel.Error } {
+    laravel.db.schema.drop_if_exists("personal_access_tokens")?
+    laravel.db.schema.drop_if_exists("users")?
+    laravel.db.schema.create("users", |table| [
+        table.id()
+        table.string("name")
+        table.string("email").unique()
+        table.timestamp("email_verified_at").nullable()
+        table.string("password").nullable()
+        table.remember_token()
+        table.timestamps()
+    ])?
+    laravel.auth.create_tokens_table()?
+    for name in ["Taylor", "Abigail"] { let _ = User.create(User.New { name: name.clone(), email: "${name.ascii_lower_str()}@example.com" })? }
+}
+
+priv fn check_tokens() needs { sql.Db, laravel.auth.Users, laravel.auth.AccessTokens, std.sys.Clock } fails { laravel.Error } {
+    let taylor = laravel.auth.Users.find_by_email("taylor@example.com")? ?? fail laravel.Error.msg("no user")
+    let abigail = laravel.auth.Users.find_by_email("abigail@example.com")? ?? fail laravel.Error.msg("no user")
+    let issued = laravel.auth.AccessTokens.create(taylor, "phone", ["orders:read"], .Some(laravel.time.hours(1)))?
+    let expired = laravel.auth.AccessTokens.create(taylor, "old", ["*"], .Some(laravel.time.hours(-2)))?
+
+    let .Some((user, token)) = laravel.auth.AccessTokens.authenticate(issued.plain_text)? else { fail laravel.Error.msg("the token was refused") }
+    assert user.key() == taylor.key() && user.email == "taylor@example.com"
+    assert token.can("orders:read") && !token.can("orders:write")
+    assert laravel.auth.AccessTokens.find(taylor, issued.token.id)? is .Some(found) && found.last_used_at is .Some(_)
+    assert laravel.auth.AccessTokens.find(abigail, issued.token.id)? is .None
+    assert laravel.auth.AccessTokens.authenticate(expired.plain_text)? is .None
+    assert laravel.auth.AccessTokens.authenticate("${issued.plain_text}x")? is .None
+
+    assert laravel.auth.AccessTokens.prune(1)? == 1
+    assert laravel.auth.AccessTokens.of(taylor)?.len() == 1
+    laravel.auth.Users.update_remember_token(taylor, "remembered")?
+    laravel.auth.Users.mark_email_as_verified(laravel.auth.Users.find(taylor.id)? ?? fail laravel.Error.msg("no user"))?
+    assert laravel.auth.Users.find(taylor.id)? is .Some(verified) && verified.email_verified && verified.remember_token == "remembered"
+    assert laravel.auth.AccessTokens.revoke_all(taylor)? == 1
+    assert laravel.auth.AccessTokens.authenticate(issued.plain_text)? is .None
+}
