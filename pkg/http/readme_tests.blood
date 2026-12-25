@@ -1,0 +1,61 @@
+/// The example of the README.
+namespace laravel.http
+
+@derive(std.Json)
+priv struct Status { status: str }
+
+priv layer AppRoutes: Routes {
+    fn map(mut route: laravel.routing.Router) {
+        route.health = "/up"
+        route.web { route =>
+            route.get("/", "home")
+            route.get("/users/{user}", "users.show")
+        }
+        route.api { route => route.add(laravel.routing.Route.get("/status", "status").with_middleware("throttle:1,1")) }
+    }
+}
+
+priv layer AppHandlers: Handlers {
+    fn call(action: str, mut request: Request) -> Response fails { laravel.Error } {
+        match action {
+            "home" => {
+                request.session.put("visits", (request.session.get<i64>("visits") ?? 0).saturating_add(1))
+                Response.text("visit ${request.session.get<i64>("visits") ?? 0}")
+            }
+            "users.show" => Response.text("user ${request.param_id("user")?}")
+            "status" => Response.json(Status { status: "ok" })
+            _ => fail laravel.Error.msg("no handler for `$action`")
+        }
+    }
+}
+
+test "the README's application runs" {
+    let app = laravel.config.App { env: .Testing }
+    let session = laravel.config.Session {}
+    provide {
+        // In an application: std.sys.Host.
+        std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live,
+        laravel.errors.Reporter.Fake, laravel.lottery.Draws.Random, laravel.cache.Store.Memory,
+        laravel.crypt.Crypt.Live(laravel.crypt.Encrypter.new("base64:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=", .Aes256Cbc)?),
+        AppRoutes, laravel.routing.RouteTable.Live, laravel.url.Urls.Live(app.clone()), AppHandlers, Views.None, Streams.None,
+        laravel.errors.Errors.Live(app.clone()), laravel.session.Store.Memory, App,
+        // Middleware, from the handler outwards.
+        Kernel.Dispatch, CacheHeaders, ThrottleRequests, ValidateSignature,
+        laravel.session.PreventRequestForgery(app.clone(), session.clone(), laravel.session.Forgery {}),
+        laravel.session.StartSession(app.clone(), session.clone()), EncryptCookies([]),
+        Kernel.Routing,
+        SpoofMethods, ConvertEmptyStringsToNull([]), TrimStrings([]), HandleCors(laravel.config.Cors {}), SecurityHeaders,
+        laravel.session.CookieDefaults(app.clone(), session), TrustHosts(app, []), AssignRequestId
+    } {
+        let first = http.call_req(http.TestReq.get("/"))
+        assert first.body_text()? == "visit 1"
+        let line = first.headers_all("set-cookie")
+        let cookies = std.text.join([cookie[0..std.text.find_byte_in(cookie, 0, cookie.len(), ';')].clone() for cookie in line], "; ")
+        assert http.call_req(http.TestReq.get("/").header("cookie", cookies)).body_text()? == "visit 2"
+        assert http.call_req(http.TestReq.get("/users/x")).status == 404
+        assert http.call_req(http.TestReq.get("/up")).status == 200
+        assert http.call_req(http.TestReq.get("/api/status")).status == 200
+        assert http.call_req(http.TestReq.get("/api/status")).status == 429
+        assert http.call_req(http.TestReq.post("/")).status == 405
+    }
+}
