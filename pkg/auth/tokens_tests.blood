@@ -1,0 +1,214 @@
+namespace laravel.auth.tests
+
+layer ApiRoutes: laravel.http.Routes {
+    fn map(mut route: laravel.routing.Router) {
+        route.web { route =>
+            route.post("/login", "login")
+            route.get("/web/me", "me")
+            route.get("/web/scopes", "scopes")
+        }
+        route.api { route =>
+            route.post("/tokens", "issue")
+            route.add(laravel.routing.Route.get("/me", "me").with_middleware("auth"))
+            route.get("/handler-me", "me")
+            route.get("/scopes", "scopes")
+            route.add(laravel.routing.Route.get("/both", "me").with_middleware("scopes:orders:read,orders:write"))
+            route.add(laravel.routing.Route.get("/either", "me").with_middleware("scope:orders:read,orders:write"))
+            route.post("/revoke", "revoke")
+            route.post("/logout", "logout")
+            route.post("/password", "password")
+        }
+    }
+}
+
+layer ApiPages: laravel.http.Handlers needs { laravel.auth.Guard, laravel.auth.AccessTokens } {
+    fn call(action: str, mut request: laravel.http.Request) -> laravel.http.Response fails { laravel.Error } {
+        let password = laravel.hash.Password.new(request.text("password") ?? "")
+        match action {
+            "login" => {
+                let _user = laravel.auth.attempt(mut request, request.text("email") ?? "", password)?
+                laravel.http.Redirect.to("/")
+            }
+            "issue" => {
+                let .Some(user) = laravel.auth.validate(mut request, request.text("email") ?? "", password)? else { fail laravel.abort(403) }
+                laravel.http.Response.text(laravel.auth.AccessTokens.create(user, request.text("device") ?? "phone", ["*"], .None)?.plain_text)
+            }
+            "me" => laravel.http.Response.text(laravel.auth.user_or_fail<User>(mut request)?.email)
+            "scopes" => laravel.http.Response.text("${laravel.auth.token_can(mut request, "orders:read")?} ${laravel.auth.token_can(mut request, "orders:write")?}")
+            "revoke" => {
+                let token = laravel.auth.access_token(mut request)? ?? fail laravel.abort(403)
+                laravel.auth.AccessTokens.revoke(token.id)?
+                laravel.http.Response.text("revoked ${token.name}")
+            }
+            "logout" => {
+                laravel.auth.logout(mut request)?
+                laravel.http.Response.text("bye")
+            }
+            "password" => {
+                laravel.auth.update_password(mut request, password)?
+                laravel.http.Response.text("${laravel.auth.check_password(mut request, password)?}")
+            }
+            _ => fail laravel.Error.msg("no handler for `$action`")
+        }
+    }
+}
+
+fn with_token(move request: http.TestReq, token: str) -> http.TestReq { request.header("authorization", "Bearer $token") }
+
+fn answers(path: str, token: str) -> (u16, str, str) needs { http.App } fails { std.Malformed } {
+    let response = http.call_req(with_token(http.TestReq.get(path), token))
+    (response.status, response.body_text()?, (response.header("www-authenticate") ?? "-").to_owned())
+}
+
+fn account(email: str) -> laravel.auth.Account needs { sql.Db } fails { laravel.Error } { laravel.auth.Account.of<User>(find(email)?)? }
+
+fn issue(email: str, scopes: Vec<str>, expires_in: Option<laravel.time.Span>) -> str needs { sql.Db, laravel.auth.AccessTokens } fails { laravel.Error } {
+    laravel.auth.AccessTokens.create(account(email)?, "phone", scopes, expires_in)?.plain_text
+}
+
+const UNAUTHENTICATED: str = "{\"message\":\"Unauthenticated.\"}"
+
+fn clients_sign_in_with_a_token() needs { http.App, sql.Db } fails { std.Malformed, laravel.Error } {
+    let refused = http.call_req(http.TestReq.get("/api/me"))
+    assert refused.status == 401 && refused.header("www-authenticate") == .Some("Bearer")
+    assert http.call_req(form("/api/tokens", "email=taylor@example.com&password=wrong")).status == 403
+    let token = http.call_req(form("/api/tokens", "email=taylor@example.com&password=secret-password&device=iPhone")).body_text()?
+    assert token.starts_with("acme_") && token.len() == 64
+    assert answers("/api/me", token)? == (200, "taylor@example.com", "-")
+    assert answers("/api/handler-me", token)?.0 == 200
+
+    // Only the hash of the secret part is stored.
+    let (hash, scopes) = laravel.db.table("personal_access_tokens").select(["token", "scopes"]).first<(str, str)>()? ?? ("", "")
+    assert hash == std.enc.hex_32(std.crypto.sha256(std.bytes.of_str("acme_${token[16..56]}")))
+    assert scopes == "[\"*\"]"
+
+    let invalid = (401u16, UNAUTHENTICATED, "Bearer error=\"invalid_token\"")
+    for wrong in [token[5..].clone(), token.replace("acme_", "fake_"), "nonsense", hash.clone(), "${token}0"] {
+        assert answers("/api/me", wrong)? == invalid
+        assert answers("/api/handler-me", wrong)? == invalid
+    }
+
+    // A session doesn't sign in to the API, nor a token to the web pages.
+    let browser = signed_in()
+    assert browser.see("/web/me")? == "taylor@example.com"
+    assert browser.send(http.TestReq.get("/api/me")).status == 401
+    assert answers("/web/me", token)?.0 == 302
+
+    let logout = http.call_req(with_token(form("/api/logout"), token))
+    assert logout.status == 500
+    assert http.call_req(with_token(form("/api/revoke"), token)).body_text()? == "revoked iPhone"
+    assert answers("/api/me", token)? == invalid
+}
+
+fn scopes_limit_tokens() needs { http.App, sql.Db, laravel.auth.AccessTokens } fails { std.Malformed, laravel.Error } {
+    let reader = issue("taylor@example.com", ["orders:read", "orders:read"], .None)?
+    let writer = issue("taylor@example.com", ["orders:write", "orders:read"], .None)?
+    let other = issue("taylor@example.com", ["orders"], .None)?
+    let nothing = issue("taylor@example.com", [], .None)?
+    let everything = issue("taylor@example.com", ["orders:read", "*"], .None)?
+    assert answers("/api/scopes", reader)?.1 == "true false"
+    assert answers("/api/scopes", everything)?.1 == "true true"
+    assert answers("/api/scopes", nothing)?.1 == "false false"
+    assert http.call_req(http.TestReq.get("/api/scopes")).body_text()? == "false false"
+    let browser = signed_in()
+    assert browser.see("/web/scopes")? == "true true"
+
+    let missing = "Bearer error=\"insufficient_scope\", scope=\"orders:read orders:write\""
+    assert answers("/api/both", reader)? == (403, "{\"message\":\"Invalid scope provided.\"}", missing.clone())
+    assert answers("/api/both", writer)?.0 == 200
+    assert answers("/api/both", everything)?.0 == 200
+    assert answers("/api/either", reader)?.0 == 200
+    assert answers("/api/either", other)? == (403, "{\"message\":\"Invalid scope provided.\"}", missing.clone())
+    assert answers("/api/either", nothing)?.0 == 403
+    assert answers("/api/either", "nonsense")? == (401, UNAUTHENTICATED, "Bearer error=\"invalid_token\", scope=\"orders:read orders:write\"")
+}
+
+fn tokens_expire_and_are_pruned() needs {
+    http.App, sql.Db, laravel.auth.AccessTokens, laravel.cache.Store, laravel.errors.Reporter, std.sys.Random, std.sys.Clock.TestControl, std.test.Asserts
+} fails { std.Malformed, laravel.Error } {
+    let _count = laravel.auth.AccessTokens.revoke_all(account("taylor@example.com")?)?
+    let token = issue("taylor@example.com", ["*"], .Some(laravel.time.hours(1)))?
+    let lasting = issue("taylor@example.com", ["*"], .None)?
+    std.sys.Clock.Test.advance(std.time.seconds(3599))
+    assert answers("/api/me", token)?.0 == 200
+    std.sys.Clock.Test.advance(std.time.seconds(1))
+    assert answers("/api/me", token)?.0 == 401
+    assert prune().contains("No expired personal access tokens found.")
+    std.sys.Clock.Test.advance(std.time.seconds(24 * 3600 + 1))
+    assert prune().contains("1 expired personal access token deleted.")
+    assert laravel.auth.AccessTokens.of(account("taylor@example.com")?)?.len() == 1
+    assert answers("/api/me", lasting)?.0 == 200
+}
+
+fn prune() -> str needs { laravel.auth.AccessTokens, laravel.cache.Store, laravel.errors.Reporter, std.sys.Random, std.test.Asserts } {
+    provide { laravel.console.Console.Fake([]), laravel.console.Commands.None, laravel.auth.Commands.Auth } {
+        let result = laravel.console.call("auth:prune-tokens")
+        "${result.stdout}${result.stderr}"
+    }
+}
+
+fn owners_manage_only_their_tokens() needs { http.App, sql.Db, laravel.auth.AccessTokens, std.sys.Clock.TestControl, std.sys.Clock } fails { std.Malformed, laravel.Error } {
+    let taylor = account("taylor@example.com")?
+    let abigail = account("abigail@example.com")?
+    let created = laravel.auth.AccessTokens.create(abigail, "laptop", ["orders:read"], .Some(laravel.time.days(2)))?
+    assert laravel.auth.AccessTokens.of(abigail)? == [created.token.clone()]
+    assert laravel.auth.AccessTokens.find(taylor, created.token.id)? is .None
+    assert laravel.auth.AccessTokens.find(abigail, created.token.id)? == .Some(created.token.clone())
+    assert !"$created".contains(created.plain_text)
+
+    // Its use is recorded to the minute.
+    let first = laravel.now()
+    assert answers("/api/handler-me", created.plain_text)?.1 == "abigail@example.com"
+    std.sys.Clock.Test.advance(std.time.seconds(59))
+    assert answers("/api/handler-me", created.plain_text)?.0 == 200
+    assert last_used(abigail)? == .Some(first)
+    std.sys.Clock.Test.advance(std.time.seconds(1))
+    assert answers("/api/handler-me", created.plain_text)?.0 == 200
+    assert last_used(abigail)? == .Some(laravel.now())
+
+    // A new password from the phone keeps the token.
+    let browser = Browser {}
+    let _in = browser.send(login_form("abigail@example.com", "other-password"))
+    assert browser.see("/web/me")? == "abigail@example.com"
+    assert http.call_req(with_token(form("/api/password", "password=new-password"), created.plain_text)).body_text()? == "true"
+    assert answers("/api/handler-me", created.plain_text)?.0 == 200
+    assert browser.send(http.TestReq.get("/web/me")).status == 302
+
+    assert laravel.auth.AccessTokens.revoke_all(abigail)? == 1
+    assert answers("/api/handler-me", created.plain_text)?.0 == 401
+    let orphan = issue("abigail@example.com", ["*"], .None)?
+    laravel.db.unprepared("pragma foreign_keys = off; delete from users where email = 'abigail@example.com'")?
+    assert answers("/api/handler-me", orphan)?.0 == 401
+}
+
+fn last_used(user: laravel.auth.Account) -> Option<laravel.time.Timestamp> needs { laravel.auth.AccessTokens } fails { laravel.Error } {
+    laravel.auth.AccessTokens.of(user)?[0].last_used_at
+}
+
+test "access tokens let API clients in" {
+    provide {
+        Testing, AppUsers, laravel.hash.Hasher.Bcrypt(4), laravel.cache.Store.Memory, laravel.crypt.Crypt.Live(key()?), laravel.auth.AccessTokens.Database("acme_"),
+        laravel.auth.Guard.Session(laravel.auth.SessionGuard {}), laravel.auth.Guard.Tokens,
+        ApiRoutes, ApiPages, laravel.session.Store.Memory, laravel.errors.Errors.Live(testing()), laravel.http.Kernel.Dispatch,
+        laravel.auth.Middleware(testing(), laravel.config.Session {}, laravel.auth.Pages { login: .Some("login") }), laravel.session.StartSession(testing(), laravel.config.Session {}),
+        laravel.http.EncryptCookies([]), laravel.http.Kernel.Routing
+    } {
+        seed()?
+        laravel.auth.create_tokens_table()?
+        clients_sign_in_with_a_token()?
+        scopes_limit_tokens()?
+        tokens_expire_and_are_pruned()?
+        owners_manage_only_their_tokens()?
+    }
+}
+
+test "a token prefix can't hold what a header can't" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, laravel.errors.Reporter.Fake, laravel.model.Events.None, sql.sqlite.Memory, AppUsers } {
+        for (prefix, works) in [("", true), ("acme-._~+/1", true), ("acme token", false), ("acm\u{e9}", false), ("a\"", false)] {
+            let made = try {
+                provide { laravel.auth.AccessTokens.Database(prefix.clone()) } { true }
+            } catch { laravel.Error { .. } => false }
+            assert made == works
+        }
+    }
+}

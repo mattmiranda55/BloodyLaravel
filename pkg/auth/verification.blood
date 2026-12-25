@@ -1,0 +1,55 @@
+/// Links that prove users own their email address.
+namespace laravel.auth
+
+const VERIFY_MINUTES: i64 = 60
+
+/// Sends links that verify an email address, and checks them.
+pub service EmailVerification {
+    /// Emails the user a link, unless their address is verified already.
+    fn send_link(user: Account) fails { laravel.Error }
+    /// The user's link, which works for an hour and only while they're signed in.
+    fn url(user: Account) -> str fails { laravel.Error }
+    /// Marks the signed-in user's address as verified when the request's URL is their link. A guest
+    /// fails with a 401, so `Middleware` sends them to sign in and back. A link that was changed, has
+    /// expired, or is for another user or address fails with a 403.
+    fn verify(mut request: laravel.http.Request) -> Account fails { laravel.Error }
+}
+
+/// Makes the links signed URLs.
+///
+/// `route` names the route that calls [[EmailVerification.verify]]. Its URI has an `{id}` and a
+/// `{hash}`: `/email/verify/{id}/{hash}`.
+pub layer EmailVerification.Signed(move route: str): EmailVerification needs { Users, Guard, Mailer, laravel.url.Urls, std.sys.Clock } {
+    fn send_link(user: Account) fails { laravel.Error } {
+        if user.email_verified { return }
+        Mailer.send(Mail {
+            to: user.email.clone(), subject: "Verify your email address", view: "laravel::auth.verify-email"
+            url: verification_url(route, user)?, minutes: VERIFY_MINUTES.to_u64()
+        })?
+    }
+
+    fn url(user: Account) -> str fails { laravel.Error } { verification_url(route, user)? }
+
+    fn verify(mut request: laravel.http.Request) -> Account fails { laravel.Error } {
+        let user = Guard.account(mut request)? ?? fail refuse_guest(request, [])
+        request.check_signature()?
+        let is_user = std.crypto.ct_eq(given(request, "id"), user.key())
+        let is_address = std.crypto.ct_eq(given(request, "hash"), email_hash(user.email))
+        if !is_user || !is_address { fail laravel.abort_with(403, "This verification link is invalid.") }
+        if user.email_verified { return user }
+        Users.mark_email_as_verified(user)?
+        let verified = Users.find(user.id)? ?? fail unauthenticated()
+        replace_account(mut request, verified)
+        verified
+    }
+}
+
+priv fn verification_url(route: str, user: Account) -> str needs { laravel.url.Urls, std.sys.Clock } fails { laravel.Error } {
+    laravel.url.temporary_signed_route(route, .After(laravel.time.minutes(VERIFY_MINUTES)), [("id", user.key()), ("hash", email_hash(user.email))])?
+}
+
+priv fn given(request: laravel.http.Request, name: str) -> str {
+    match request.route(name) { .Some(value) => value.to_owned(), .None => "" }
+}
+
+priv fn email_hash(email: str) -> str { std.enc.hex_str(std.crypto.sha1(std.bytes.of_str(email))) }

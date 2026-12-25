@@ -1,0 +1,49 @@
+namespace laravel.auth.tests
+
+layer ActingRoutes: laravel.http.Routes {
+    fn map(mut route: laravel.routing.Router) {
+        route.web { route =>
+            route.get("/me", "me")
+            route.add(laravel.routing.Route.get("/danger", "me").with_middleware("password.confirm"))
+        }
+        route.api { route =>
+            route.add(laravel.routing.Route.get("/orders", "me").with_middleware("scopes:orders:read"))
+        }
+    }
+}
+
+layer ActingPages: laravel.http.Handlers needs { laravel.auth.Guard } {
+    fn call(action: str, mut request: laravel.http.Request) -> laravel.http.Response fails { laravel.Error } {
+        laravel.http.Response.text("${laravel.auth.user_or_fail<User>(mut request)?.name} ${laravel.auth.token_can(mut request, "orders:write")?}")
+    }
+}
+
+test "requests act as a user, with every scope or only some" {
+    provide {
+        std.sys.Clock.Test, std.sys.Random.Live, laravel.errors.Reporter.Fake, laravel.model.Events.None, sql.sqlite.Memory, laravel.hash.Hasher.Bcrypt(4), AppUsers
+    } {
+        seed()?
+        let taylor = laravel.auth.acting_as<User>(find("taylor@example.com")?)?
+        let reader = taylor.clone().with_scopes(["orders:read"])
+        for (acting, path, status, page) in [
+            (taylor.clone(), "/me", 200u16, "Taylor true")
+            (taylor.clone(), "/api/orders", 200, "Taylor true")
+            (taylor.clone(), "/danger", 423, "")
+            (taylor.clone().with_confirmed_password(), "/danger", 200, "Taylor true")
+            (reader.clone(), "/api/orders", 200, "Taylor false")
+            (taylor.with_scopes(["orders"]), "/api/orders", 403, "")
+        ] {
+            provide {
+                laravel.http.Views.None, laravel.http.Streams.None, ActingRoutes, laravel.routing.RouteTable.Live, std.sys.MemFs, laravel.lottery.Draws.Random,
+                laravel.cache.Store.Memory, laravel.crypt.Crypt.Live(key()?), laravel.auth.AccessTokens.Database(""), laravel.auth.Guard.Session(laravel.auth.SessionGuard {}),
+                laravel.auth.Guard.Tokens, ActingPages, laravel.session.Store.Memory, laravel.errors.Errors.Live(testing()), laravel.http.Kernel.Dispatch,
+                laravel.auth.Middleware(testing(), laravel.config.Session {}, laravel.auth.Pages {}), laravel.session.StartSession(testing(), laravel.config.Session {}),
+                laravel.auth.ActingAs(acting.clone()), laravel.http.Kernel.Routing, laravel.http.App
+            } {
+                let response = http.call_req(http.TestReq.get(path).header("authorization", "Bearer nonsense"))
+                assert response.status == status
+                if status == 200 { assert response.body_text()? == page }
+            }
+        }
+    }
+}

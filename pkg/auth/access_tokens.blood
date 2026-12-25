@@ -1,0 +1,185 @@
+/// Personal access tokens, which let API clients in without a session.
+namespace laravel.auth
+
+const TOKENS_TABLE: str = "personal_access_tokens"
+
+/// A token as its owner sees it. Its text isn't here: only a hash of it is stored.
+@derive(Eq, Show, std.Json)
+pub struct AccessToken {
+    pub id: i64
+    pub name: str
+    /// What the token may do, in words the application chooses, such as `orders:read`. `*` is
+    /// everything.
+    pub scopes: Vec<str>
+    /// To the minute.
+    pub last_used_at: Option<laravel.time.Timestamp>
+    pub expires_at: Option<laravel.time.Timestamp>
+    pub created_at: laravel.time.Timestamp
+}
+
+/// Whether the token has a scope.
+pub fn AccessToken.can(token: AccessToken, scope: str) -> bool { covers(token.scopes, scope) }
+
+fn covers(scopes: Vec<str>, scope: str) -> bool { scopes.contains("*") || scopes.contains(scope) }
+
+/// A token that was just created.
+pub struct NewAccessToken {
+    pub token: AccessToken
+    /// What the client sends as `Authorization: Bearer ..`. Show it once: it can't be found again.
+    pub plain_text: str
+}
+
+impl std.Show for NewAccessToken {
+    fn show(x: Self, mut s: str) { s.push("NewAccessToken { token: ${x.token}, .. }") }
+}
+
+/// Issues, checks and revokes access tokens.
+pub service AccessTokens {
+    /// Issues a token. `expires_in` of `.None` keeps it until it's revoked.
+    fn create(user: Account, name: str, scopes: Vec<str>, expires_in: Option<laravel.time.Span>) -> NewAccessToken fails { laravel.Error }
+    /// The user's tokens, the oldest first.
+    fn of(user: Account) -> Vec<AccessToken> fails { laravel.Error }
+    /// One of the user's own tokens.
+    fn find(user: Account, id: i64) -> Option<AccessToken> fails { laravel.Error }
+    fn revoke(id: i64) fails { laravel.Error }
+    /// Revokes all of the user's tokens, and says how many there were.
+    fn revoke_all(user: Account) -> u64 fails { laravel.Error }
+    /// The user and token that a client's text stands for, unless it's wrong, revoked or expired.
+    fn authenticate(text: str) -> Option<(Account, AccessToken)> fails { laravel.Error }
+    /// Deletes tokens that expired more than `hours` ago, and says how many.
+    fn prune(hours: u32) -> u64 fails { laravel.Error }
+}
+
+/// Keeps tokens in the `personal_access_tokens` table, which [[create_tokens_table]] creates.
+///
+/// Every token starts with `prefix`, such as `acme_`, by which tools that look for leaked secrets
+/// recognize it. It may have ASCII letters, digits and `-._~+/`.
+pub layer AccessTokens.Database(move prefix: str): AccessTokens needs { Users, sql.Db, laravel.errors.Reporter, std.sys.Clock, std.sys.Random } fails { laravel.Error } {
+    let start: str = valid_prefix(prefix)?
+
+    fn create(user: Account, name: str, scopes: Vec<str>, expires_in: Option<laravel.time.Span>) -> NewAccessToken fails { laravel.Error } {
+        let now = laravel.now()
+        let expires_at: Option<laravel.time.Timestamp> = match expires_in {
+            .Some(span) => .Some(now.checked_add(span)?)
+            .None => .None
+        }
+        let entropy = laravel.str.random(ENTROPY)?
+        let kept: Vec<str> = if scopes.contains("*") { ["*"] } else { distinct(scopes) }
+        let row = laravel.db.values()
+            .set("user_id", owner_value(user.id)?)
+            .set("name", name)
+            .set("token", token_hash(start, entropy))
+            .set("scopes", std.json.encode<Vec<str>>(kept))
+            .set("expires_at", expires_at)
+            .set("created_at", now)
+        let id = laravel.db.table(TOKENS_TABLE).insert_get_id(row)?
+        if id <= 0 { fail laravel.Error.msg("the database has to give access tokens positive keys, not `$id`") }
+        let token = AccessToken { id, name: name.clone(), scopes: kept, last_used_at: .None, expires_at, created_at: now }
+        NewAccessToken { token, plain_text: token_text(start, id, entropy) }
+    }
+
+    fn of(user: Account) -> Vec<AccessToken> fails { laravel.Error } {
+        let rows = owned(user)?.order_by("id").get<TokenRow>()?
+        [row.token() for row in rows]
+    }
+
+    fn find(user: Account, id: i64) -> Option<AccessToken> fails { laravel.Error } {
+        match owned(user)?.filter(laravel.db.col("id").eq(id)).first<TokenRow>()? {
+            .Some(row) => .Some(row.token())
+            .None => .None
+        }
+    }
+
+    fn revoke(id: i64) fails { laravel.Error } { let _count = with_id(id).delete()? }
+
+    fn revoke_all(user: Account) -> u64 fails { laravel.Error } { owned(user)?.delete()? }
+
+    fn authenticate(text: str) -> Option<(Account, AccessToken)> fails { laravel.Error } {
+        let .Some(bearer) = Bearer.parse(text) else { return .None }
+        let .Some(row) = with_id(bearer.id).first<TokenRow>()? else { return .None }
+        if !std.crypto.ct_eq(bearer.hash, row.hash) { return .None }
+        let now = laravel.now()
+        if row.expires_at is .Some(at) { if at.micros_until(now) >= 0 { return .None } }
+        let .Some(user) = Users.find(std.json.Value.parse(row.user_id.to_json()) ?? .Null)? else { return .None }
+        let token = row.token()
+        let is_stale = match row.last_used_at { .Some(at) => at.micros_until(now) >= 60_000_000, .None => true }
+        if is_stale {
+            // Not worth refusing the client for.
+            let touched = try with_id(bearer.id).update(laravel.db.values().set("last_used_at", now))
+            match touched {
+                .Ok(_) => token.last_used_at = .Some(now)
+                .Err(e) => laravel.errors.Reporter.record(e.context("recording an access token's use failed"))
+            }
+        }
+        .Some((user, token))
+    }
+
+    fn prune(hours: u32) -> u64 fails { laravel.Error } {
+        let before = laravel.now().minus(laravel.time.hours(hours.to_i64()))
+        laravel.db.table(TOKENS_TABLE).filter(laravel.db.col("expires_at").lt(before)).delete()?
+    }
+}
+
+@derive(laravel.db.FromRow)
+priv struct TokenRow {
+    id: i64
+    user_id: laravel.db.Value
+    name: str
+    @laravel.db.FromRow(rename: "token") hash: str
+    @laravel.db.FromRow(json: true) scopes: Vec<str>
+    last_used_at: Option<laravel.time.Timestamp>
+    expires_at: Option<laravel.time.Timestamp>
+    created_at: laravel.time.Timestamp
+}
+
+priv fn TokenRow.token(row: TokenRow) -> AccessToken {
+    AccessToken { id: row.id, name: row.name.clone(), scopes: row.scopes.clone(), last_used_at: row.last_used_at, expires_at: row.expires_at, created_at: row.created_at }
+}
+
+priv fn with_id(id: i64) -> laravel.db.Query { laravel.db.table(TOKENS_TABLE).filter(laravel.db.col("id").eq(id)) }
+
+priv fn owned(user: Account) -> laravel.db.Query fails { laravel.Error } {
+    laravel.db.table(TOKENS_TABLE).filter(laravel.db.col("user_id").eq(owner_value(user.id)?))
+}
+
+priv fn owner_value(id: std.json.Value) -> laravel.db.Value fails { laravel.Error } {
+    match id {
+        .Number { .. } => .Integer(laravel.http.json_as<i64>(id) ?? fail laravel.Error.msg("the user's key is out of range"))
+        .Str { value } => match (try std.Uuid.parse(value)) {
+            .Ok(uuid) => .Uuid(uuid)
+            .Err(_) => .Text(value.clone())
+        }
+        _ => fail laravel.Error.msg("an access token needs a user who's in the database")
+    }
+}
+
+priv fn distinct(scopes: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for scope in scopes { if !out.contains(scope) { out.push(scope.clone()) } }
+    out
+}
+
+priv fn valid_prefix(prefix: str) -> str fails { laravel.Error } {
+    for i in 0..prefix.len() {
+        let byte = prefix.byte(i)
+        if !std.text.is_ascii_alnum(byte) && !(byte is '-' | '.' | '_' | '~' | '+' | '/') {
+            fail laravel.Error.msg("a token prefix may contain only ASCII letters, digits, and -._~+/")
+        }
+    }
+    prefix.clone()
+}
+
+/// Creates the `personal_access_tokens` table, for a migration that runs after the one for `users`,
+/// whose key is a number.
+pub fn create_tokens_table() needs { sql.Db } fails { laravel.Error } {
+    laravel.db.schema.create(TOKENS_TABLE, |table| [
+        table.id()
+        table.foreign_id("user_id").index().constrained().cascade_on_delete()
+        table.string("name")
+        table.string("token").length(64)
+        table.text("scopes")
+        table.timestamp("last_used_at").nullable()
+        table.timestamp("expires_at").nullable().index()
+        table.timestamp("created_at")
+    ])?
+}

@@ -1,0 +1,45 @@
+/// The emails that authentication sends.
+namespace laravel.auth
+
+/// An email for the application to send: the data of one of Laravel's two views.
+@derive(Eq)
+pub struct Mail {
+    pub to: str
+    pub subject: str
+    /// `laravel::auth.reset-password` or `laravel::auth.verify-email`, which show `url` and
+    /// `minutes`.
+    pub view: str
+    /// The link. Whoever has it can use it, so don't log it.
+    pub url: str
+    /// How long the link works.
+    pub minutes: u64
+}
+
+impl std.Show for Mail {
+    fn show(x: Self, mut s: str) { s.push("Mail { to: ${x.to}, subject: ${x.subject}, .. }") }
+}
+
+/// Sends the emails. The application writes a layer that hands them to its mailer. Queue them: sending
+/// takes time, and a slow response to a password reset says that the account exists.
+pub service Mailer {
+    fn send(mail: Mail) fails { laravel.Error }
+}
+
+/// The emails that [[Mailer.Fake]] kept.
+pub service SentMail {
+    fn sent() -> Vec<Mail>
+}
+
+/// Keeps emails instead of sending them, for tests.
+pub layer Mailer.Fake: Mailer, SentMail {
+    let kept: Shared<Mutex<Vec<Mail>>> = Shared.new_mutex<Vec<Mail>>([])
+    fn send(mail: Mail) { Shared.with_mutex(kept) { mut mails => mails.push(mail.clone()) } }
+    fn sent() -> Vec<Mail> { Shared.with_mutex(kept) { mut mails => mails.clone() } }
+}
+
+/// The emails sent to an address, in order.
+pub fn mail_to(address: str) -> Vec<Mail> needs { SentMail } {
+    let mails = SentMail.sent()
+    mails.retain { mail => mail.to == address }
+    mails
+}

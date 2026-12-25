@@ -1,0 +1,45 @@
+/// Signing in without a password, for tests.
+namespace laravel.auth
+
+/// The user that [[ActingAs]] sends every request as.
+@derive(Show)
+pub struct Acting {
+    pub account: Account
+    /// The scopes the user is limited to. `.None` is every scope.
+    pub scopes: Option<Vec<str>> = .None
+    /// Whether the user has just confirmed their password.
+    pub password_confirmed: bool = false
+}
+
+/// Sends every request as one user, whatever cookies and tokens it has:
+///
+///     provide { .., laravel.auth.ActingAs(laravel.auth.acting_as<User>(taylor)?), laravel.http.Kernel.Routing } { .. }
+///
+/// List it right before `Kernel.Routing`, outside `StartSession`.
+pub layer ActingAs(move acting: Acting): laravel.http.Kernel needs { laravel.http.Kernel, std.sys.Clock } {
+    fn handle(mut request: laravel.http.Request) -> laravel.http.Response {
+        act_as(mut request, acting.account)
+        let state = auth_state(request)
+        state.scopes = acting.scopes.clone()
+        set_auth_state(mut request, state)
+        // `StartSession` keeps what's put in the session before it.
+        if acting.password_confirmed && request.route_middleware("session") is .Some(_) {
+            request.session.put(CONFIRMED_AT, laravel.now().seconds())
+        }
+        laravel.http.Kernel.handle(mut request)
+    }
+}
+
+/// What [[ActingAs]] takes, for a user.
+pub fn acting_as<U: Authenticatable + laravel.model.Model>(user: U) -> Acting fails { laravel.Error } { Acting { account: Account.of<U>(user)? } }
+
+/// Limits the user to these scopes, as an access token does.
+pub fn Acting.with_scopes(move acting: Acting, scopes: Vec<str>) -> Acting { Acting { scopes: .Some(scopes.clone()), ..acting } }
+
+/// Lets the user past the `password.confirm` middleware.
+pub fn Acting.with_confirmed_password(move acting: Acting) -> Acting { Acting { password_confirmed: true, ..acting } }
+
+/// Makes `user` the user of one request that a test hands to a handler itself.
+pub fn set_user<U: Authenticatable + laravel.model.Model>(mut request: laravel.http.Request, user: U) fails { laravel.Error } {
+    act_as(mut request, Account.of<U>(user)?)
+}

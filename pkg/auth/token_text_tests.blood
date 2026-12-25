@@ -1,0 +1,28 @@
+namespace laravel.auth
+
+test "token text round-trips any key and shows when it was changed" {
+    let entropy = std.text.repeat("a", 40)
+    for id in [1i64, 61, 62, 1_000_000, std.i64.MAX] {
+        let text = token_text("acme_", id, entropy)
+        assert text.len() == 5 + 11 + 40 + 8
+        assert Bearer.parse(text) == .Some(Bearer { id, hash: token_hash("acme_", entropy) })
+        assert Bearer.parse(text.replace(entropy, std.text.repeat("b", 40))) is .None
+    }
+    // The Rust framework writes the same digits.
+    assert token_text("acme_", 1, entropy).starts_with("acme_FTwEii7YqQm")
+}
+
+test "text that isn't a token is refused" {
+    let text = token_text("", 7, std.text.repeat("Z", 40))
+    assert Bearer.parse(text) is .Some(_)
+    // Another prefix parses, but its hash is another.
+    assert Bearer.parse("other_$text") != Bearer.parse(text)
+    for wrong in ["", "a", text[1..].clone(), text[..58].clone(), "$text ", "${text[..30]}\u{e9}${text[32..]}", "${text[..30]}-${text[31..]}", std.text.repeat("\u{e9}", 40), std.text.repeat("z", 59)] {
+        assert Bearer.parse(wrong) is .None
+    }
+    // A checksum that's right doesn't make digits past 64 bits a key.
+    let body = "zzzzzzzzzzz${std.text.repeat("a", 40)}"
+    let sum = ""
+    sum.push_hex_u64(std.hash.crc32(std.bytes.of_str(body)).to_u64(), 8)
+    assert Bearer.parse("$body$sum") is .None
+}

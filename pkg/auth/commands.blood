@@ -1,0 +1,29 @@
+/// Console commands for authentication.
+namespace laravel.auth
+
+/// Delete expired personal access tokens.
+@derive(cli.Command, Copy)
+priv struct PruneArgs {
+    /// How many hours a token must have been expired.
+    @cli.Command(value_name: "HOURS", default: "24")
+    hours: u32
+}
+
+/// Adds `auth:prune-tokens` to the commands of the layer it wraps.
+pub layer Commands.Auth: laravel.console.Commands needs { laravel.console.Commands, laravel.console.Console, AccessTokens } {
+    fn all() -> Vec<laravel.console.Definition> {
+        let all = laravel.console.Commands.all()
+        all.push(laravel.console.command<PruneArgs>("auth:prune-tokens"))
+        all
+    }
+
+    fn run(input: laravel.console.Input) -> u8 fails { laravel.Error } {
+        if input.command != "auth:prune-tokens" { return laravel.console.Commands.run(input)? }
+        match AccessTokens.prune(input.decode<PruneArgs>()?.hours)? {
+            0 => laravel.console.info("No expired personal access tokens found.")
+            1 => laravel.console.success("1 expired personal access token deleted.")
+            count => laravel.console.success("$count expired personal access tokens deleted.")
+        }
+        0
+    }
+}

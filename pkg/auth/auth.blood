@@ -19,7 +19,7 @@ pub fn user<U: Authenticatable + laravel.model.Model>(mut request: laravel.http.
 
 /// The user who's signed in. A guest fails with `401 Unauthenticated.`
 pub fn user_or_fail<U: Authenticatable + laravel.model.Model>(mut request: laravel.http.Request) -> U needs { Guard } fails { laravel.Error } {
-    user<U>(mut request)? ?? fail refuse_guest(request)
+    user<U>(mut request)? ?? fail refuse_guest(request, [])
 }
 
 /// The signed-in user as every guard sees them, whatever their model.

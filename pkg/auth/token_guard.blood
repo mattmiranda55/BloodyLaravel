@@ -1,0 +1,102 @@
+/// Letting API clients in with access tokens.
+namespace laravel.auth
+
+/// Adds access tokens to the guard it wraps. A route with a session, such as those of the `web`
+/// group, still takes only the session, and one without, such as those of the `api` group, takes only
+/// the token in `Authorization: Bearer ..`.
+pub layer Guard.Tokens: Guard needs { Guard, AccessTokens, Users, laravel.hash.Hasher } {
+    fn account(mut request: laravel.http.Request) -> Option<Account> fails { laravel.Error } {
+        take_token(mut request)?
+        Guard.account(mut request)?
+    }
+
+    fn check_password(mut request: laravel.http.Request, password: laravel.hash.Password) -> bool fails { laravel.Error } {
+        take_token(mut request)?
+        Guard.check_password(mut request, password)?
+    }
+
+    fn logout(mut request: laravel.http.Request, everywhere: bool) fails { laravel.Error } {
+        if !request.session.is_started() { fail laravel.Error.msg("`laravel.auth.logout` needs a session. To log out an API client, revoke the token instead.") }
+        Guard.logout(mut request, everywhere)?
+    }
+
+    fn replace_password(mut request: laravel.http.Request, password: laravel.hash.Password) fails { laravel.Error } {
+        if request.session.is_started() { return Guard.replace_password(mut request, password)? }
+        take_token(mut request)?
+        let user = auth_state(request).account ?? fail unauthenticated()
+        Users.update_password(user, laravel.hash.make(password.text)?)?
+        match Users.find(user.id)? {
+            .Some(updated) => replace_account(mut request, updated)
+            .None => become_guest(mut request)
+        }
+    }
+
+    ..
+}
+
+/// Finds the token's user once per request, when the request has no session.
+priv fn take_token(mut request: laravel.http.Request) needs { AccessTokens } fails { laravel.Error } {
+    if request.session.is_started() || auth_state(request).resolved { return }
+    become_guest(mut request)
+    let .Some(text) = request.bearer_token() else { return }
+    let .Some((user, token)) = AccessTokens.authenticate(text)? else { return }
+    act_as(mut request, user)
+    let state = auth_state(request)
+    state.token = .Some(token.id)
+    if !token.can("*") { state.scopes = .Some(token.scopes.clone()) }
+    set_auth_state(mut request, state)
+}
+
+/// The access token that the request came with.
+pub fn access_token(mut request: laravel.http.Request) -> Option<AccessToken> needs { Guard, AccessTokens } fails { laravel.Error } {
+    let .Some(user) = Guard.account(mut request)? else { return .None }
+    let .Some(id) = auth_state(request).token else { return .None }
+    AccessTokens.find(user, id)?
+}
+
+/// Whether the request may do what `scope` allows. A user who signed in with the session may do
+/// everything, and a guest nothing.
+pub fn token_can(mut request: laravel.http.Request, scope: str) -> bool needs { Guard } fails { laravel.Error } {
+    if Guard.account(mut request)? is .None { return false }
+    match auth_state(request).scopes {
+        .Some(scopes) => covers(scopes, scope)
+        .None => true
+    }
+}
+
+/// Fails unless the request has the scopes its route asks for: every one of `scopes:a,b`, and one of
+/// `scope:a,b`.
+fn check_scopes(mut request: laravel.http.Request) needs { Guard } fails { laravel.Error } {
+    for (name, needs_all) in [("scopes", true), ("scope", false)] {
+        for wanted in middleware_uses(request, name) {
+            if wanted.len() == 0 { fail laravel.Error.msg("the `$name` middleware needs scopes, such as `$name:orders:read`") }
+            if Guard.account(mut request)? is .None { fail refuse_guest(request, wanted) }
+            let held = 0u64
+            for scope in wanted { if token_can(mut request, scope)? { held += 1 } }
+            if held == wanted.len() || (!needs_all && held > 0) { continue }
+            let error = laravel.abort_with(403, "Invalid scope provided.")
+            if !request.session.is_started() { error = error.with_header("WWW-Authenticate", challenge("insufficient_scope", wanted)) }
+            fail error
+        }
+    }
+}
+
+/// A `Bearer` challenge with an error code and the scopes that the route needs. It leaves out scopes
+/// that can't be written in a quoted string.
+fn challenge(error: str, scopes: Vec<str>) -> str {
+    let parts: Vec<str> = []
+    if error.len() > 0 { parts.push("error=\"$error\"") }
+    if scopes.len() > 0 && names_only(scopes) { parts.push("scope=\"${std.text.join(scopes, " ")}\"") }
+    if parts.len() == 0 { "Bearer" } else { "Bearer ${std.text.join(parts, ", ")}" }
+}
+
+priv fn names_only(scopes: Vec<str>) -> bool {
+    for scope in scopes {
+        if scope.len() == 0 { return false }
+        for i in 0..scope.len() {
+            let byte = scope.byte(i)
+            if byte <= ' ' || byte > '~' || byte == '"' || byte == '\\' { return false }
+        }
+    }
+    true
+}

@@ -27,6 +27,8 @@ pub struct Pages {
 /// - `verified`: users who have verified their email address.
 /// - `password.confirm`: users who gave their password in the last three hours, or in as many
 ///   seconds as its argument says.
+/// - `scopes:orders:read,orders:write`: requests whose access token has all of these scopes, and
+///   `scope:..` those that have one of them. Users who signed in with the session have every scope.
 ///
 /// Clients that expect JSON get a 401, 403 or 423 instead of a redirect. It also redirects guests
 /// when a handler fails with [[unauthenticated]], and sends the cookies that remember users.
@@ -60,9 +62,10 @@ priv fn guarded(pages: Pages, mut request: laravel.http.Request) -> laravel.http
             }
         }
     }
-    if request.route_middleware("auth") is .Some(_) { let _user = Guard.account(mut request)? ?? fail refuse_guest(request) }
+    if request.route_middleware("auth") is .Some(_) { let _user = Guard.account(mut request)? ?? fail refuse_guest(request, []) }
+    check_scopes(mut request)?
     if request.route_middleware("verified") is .Some(_) {
-        let user = Guard.account(mut request)? ?? fail refuse_guest(request)
+        let user = Guard.account(mut request)? ?? fail refuse_guest(request, [])
         if !user.email_verified {
             let .Some(name) = page_for(pages.verification_notice, request) else { fail laravel.abort_with(403, "Your email address is not verified.") }
             remember_page(mut request)
@@ -70,7 +73,7 @@ priv fn guarded(pages: Pages, mut request: laravel.http.Request) -> laravel.http
         }
     }
     for args in middleware_uses(request, "password.confirm") {
-        let _user = Guard.account(mut request)? ?? fail refuse_guest(request)
+        let _user = Guard.account(mut request)? ?? fail refuse_guest(request, [])
         if !request.session.is_started() { fail laravel.session.missing_session() }
         if !recently_confirmed(request, args)? {
             let .Some(name) = page_for(pages.confirm_password, request) else { fail laravel.abort_with(423, "Password confirmation required.") }
@@ -99,11 +102,11 @@ priv fn recently_confirmed(request: laravel.http.Request, args: Vec<str>) -> boo
     at <= now && std.i64.saturating_sub(now, at) < within
 }
 
-/// The error for a guest, which tells API clients to send a token.
-fn refuse_guest(request: laravel.http.Request) -> laravel.Error {
+/// The error for a guest, which tells API clients to send a token, with the scopes the route needs.
+fn refuse_guest(request: laravel.http.Request, scopes: Vec<str>) -> laravel.Error {
     if request.session.is_started() { return unauthenticated() }
-    let challenge = if request.bearer_token() is .Some(_) { "Bearer error=\"invalid_token\"" } else { "Bearer" }
-    unauthenticated().with_header("WWW-Authenticate", challenge)
+    let code = if request.bearer_token() is .Some(_) { "invalid_token" } else { "" }
+    unauthenticated().with_header("WWW-Authenticate", challenge(code, scopes))
 }
 
 // Sends a guest whom middleware or a handler refused to sign in, and remembers where they were going.

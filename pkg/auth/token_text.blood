@@ -1,0 +1,86 @@
+/// The text of an access token, which is made to be told apart from other secrets and checked without
+/// the database.
+///
+/// After the application's prefix come 11 digits of the token's scrambled key, 40 random characters
+/// and a checksum. The key finds the row, and only a hash of the prefix and the random part is stored.
+namespace laravel.auth
+
+const ID_LENGTH: u64 = 11
+const ENTROPY: u64 = 40
+const CHECKSUM: u64 = 8
+const BASE62: str = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
+
+/// What a token that a client sent says, before the database is asked about it.
+@derive(Eq)
+struct Bearer {
+    id: i64
+    hash: str
+}
+
+/// The token's text. `id` is positive.
+fn token_text(prefix: str, id: i64, entropy: str) -> str {
+    let rest = scramble(id.to_u64())
+    let digits = ""
+    for _ in 0..ID_LENGTH {
+        let at = rest % 62
+        digits = "${BASE62[at..at + 1]}$digits"
+        rest = rest / 62
+    }
+    "$prefix$digits$entropy${checksum("$digits$entropy")}"
+}
+
+/// Reads a token. It's counted from the end, so one with another prefix gets as far as its hash.
+fn Bearer.parse(value: str) -> Option<Bearer> {
+    let bytes: [u8] = value
+    let length = ID_LENGTH + ENTROPY + CHECKSUM
+    if bytes.len < length { return .None }
+    let start = bytes.len - length
+    for i in start..bytes.len { if !std.text.is_ascii_alnum(bytes[i]) { return .None } }
+    let split = bytes.len - CHECKSUM
+    let digits_end = start + ID_LENGTH
+    if value[split..] != checksum(value[start..split]) { return .None }
+    let scrambled = 0u64
+    for i in start..digits_end {
+        scrambled = std.u64.checked_mul(scrambled, 62) ?? return .None
+        scrambled = std.u64.checked_add(scrambled, digit(bytes[i])) ?? return .None
+    }
+    let id = unscramble(scrambled)
+    if id == 0 || id > std.i64.MAX.to_u64() { return .None }
+    .Some(Bearer { id: id.to_i64(), hash: token_hash(value[..start], value[digits_end..split]) })
+}
+
+fn token_hash(prefix: str, entropy: str) -> str { std.enc.hex_32(std.crypto.sha256(std.bytes.of_str("$prefix$entropy"))) }
+
+/// The value of a base62 digit, which is known to be a letter or a digit.
+priv fn digit(byte: u8) -> u64 {
+    if byte >= 'a' { return (byte - 'a').to_u64() + 36 }
+    if byte >= 'A' { return (byte - 'A').to_u64() + 10 }
+    (byte - '0').to_u64()
+}
+
+priv fn checksum(body: str) -> str {
+    let text = ""
+    text.push_hex_u64(std.hash.crc32(std.bytes.of_str(body)).to_u64(), CHECKSUM)
+    text
+}
+
+/// Spreads keys out, so that a token doesn't show how many there are.
+@overflow(wrap)
+priv fn scramble(id: u64) -> u64 {
+    let x = id
+    x = x ^ (x >> 33)
+    x = x * 0xFF51_AFD7_ED55_8CCD
+    x = x ^ (x >> 33)
+    x = x * 0xC4CE_B9FE_1A85_EC53
+    x ^ (x >> 33)
+}
+
+@overflow(wrap)
+priv fn unscramble(scrambled: u64) -> u64 {
+    let x = scrambled
+    x = x ^ (x >> 33)
+    x = x * 0x9CB4_B2F8_1293_37DB
+    x = x ^ (x >> 33)
+    x = x * 0x4F74_430C_22A5_4005
+    x ^ (x >> 33)
+}

@@ -135,7 +135,7 @@ fn a_blocked_form_comes_back() needs { http.App } {
     }
 }
 
-fn new_passwords_sign_other_devices_out() needs { http.App, sql.Db } fails { std.Malformed, laravel.Error } {
+fn new_passwords_sign_other_devices_out() needs { http.App } fails { std.Malformed } {
     let laptop = signed_in("&remember=on")
     let old = laptop.restarted()
     let phone = signed_in()
