@@ -1,0 +1,209 @@
+/// Signing in, through every layer that a request of a real application passes.
+namespace laravel.foundation
+
+layer AccountRoutes: laravel.http.Routes {
+    fn map(mut route: laravel.routing.Router) {
+        route.web { route =>
+            route.get("/", "home")
+            route.add(laravel.routing.Route.get("/login", "login").with_name("login").with_middleware("guest"))
+            route.add(laravel.routing.Route.post("/login", "login.store").with_middleware("guest"))
+            route.add(laravel.routing.Route.post("/logout", "logout").with_middleware("auth"))
+            route.add(laravel.routing.Route.get("/dashboard", "dashboard").with_name("dashboard").with_middleware("auth").with_middleware("throttle:5,1"))
+            route.add(laravel.routing.Route.get("/reports/{report}", "report").with_middleware("auth").with_middleware("can:reports.view,report"))
+            route.post("/forgot-password", "forgot")
+            route.add(laravel.routing.Route.get("/reset-password/{token}", "home").with_name("password.reset"))
+        }
+        route.api { route => route.add(laravel.routing.Route.get("/me", "me").with_middleware("auth").with_middleware("throttle:2,1")) }
+    }
+}
+
+layer Reports: laravel.auth.Gate {
+    fn check(ability: str, user: Option<laravel.auth.Account>, args: Vec<str>) -> laravel.auth.Access fails { laravel.Error } {
+        match ability {
+            "reports.view" => laravel.auth.Access.when(args.len() == 1 && args[0] == "mine")
+            _ => fail laravel.auth.unknown_ability(ability)
+        }
+    }
+}
+
+layer AccountPages: laravel.http.Handlers needs { laravel.auth.Guard, laravel.auth.Passwords } {
+    fn call(action: str, mut request: laravel.http.Request) -> laravel.http.Response fails { laravel.Error } {
+        match action {
+            "home" | "login" => laravel.http.Response.html("$action${request.session.csrf_field()}")
+            "login.store" => {
+                let password = laravel.hash.Password.new(request.text("password") ?? "")
+                let _user = laravel.auth.attempt(mut request, request.text("email") ?? "", password, request.text("remember") is .Some(_))?
+                laravel.auth.intended(mut request, "/dashboard")
+            }
+            "logout" => {
+                laravel.auth.logout(mut request)?
+                laravel.http.Redirect.to("/")
+            }
+            "dashboard" | "me" => laravel.http.Response.text("Hi, ${laravel.auth.user_or_fail<User>(mut request)?.name}")
+            "report" => laravel.http.Response.text("The report")
+            "forgot" => {
+                laravel.auth.Passwords.send_reset_link(request.text("email") ?? "")?
+                laravel.http.Redirect.back()
+            }
+            _ => fail laravel.Error.msg("no handler for `$action`")
+        }
+    }
+}
+
+layer AccountHttp: http.App needs { Services } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } { laravel.http.accept_paths(mut b)? }
+    fn handle(mut req: http.Request) -> http.Response {
+        let arrival = Arrival.of(req)
+        try { provide {
+            laravel.context.Context.Scoped(laravel.context.Values {}), laravel.logging.Logger.In(arrival.work()), Defaults,
+            laravel.db.AfterCommit.None, laravel.db.Connection, laravel.model.Events.None, laravel.queue.Batches.None,
+            laravel.head.Document.Scoped(laravel.head.Config {}, laravel.head.Page {}), laravel.view.Site.Detached, laravel.view.Renderer.Scoped,
+            NoJobs, laravel.mail.MailJobs, laravel.event.Listeners.None, Dispatching, AuthMail,
+            AppUsers, laravel.auth.AccessTokens.Database("app_"), laravel.auth.Guard.Session(laravel.auth.SessionGuard {}), laravel.auth.Guard.Tokens, Reports,
+            laravel.auth.Passwords.Cached("password.reset"), AccountPages, laravel.http.Views.None, laravel.http.Kernel.Dispatch,
+            WebMiddleware(laravel.auth.Pages { login: .Some("login"), home: .Some("dashboard") }),
+            laravel.http.Kernel.Routing, PublicFiles, GlobalMiddleware(arrival, []), laravel.http.App, RequestLog(arrival)
+        } { http.App.handle(mut req) } } catch { laravel.Error { message, .. } => http.Response.text(500, message) }
+    }
+}
+
+struct Browser { cookies: Vec<(str, str)> = [] }
+
+fn Browser.send(mut browser: Browser, move request: http.TestReq) -> http.TestRes needs { http.App } {
+    let sent: Vec<str> = ["$name=$value" for (name, value) in browser.cookies]
+    let response = http.call_req(request.header("cookie", std.text.join(sent, "; ")))
+    for line in response.headers_all("set-cookie") {
+        let .Some(cookie) = laravel.cookie.parse_set_cookie(line) else { continue }
+        browser.cookies.retain { kept => kept.0 != cookie.name }
+        if !cookie.value.is_empty() { browser.cookies.push((cookie.name.clone(), laravel.url.encode_segment(cookie.value))) }
+    }
+    response
+}
+
+fn form_to(path: str, fields: [(str, str)]) -> http.TestReq {
+    let pairs: Vec<(str, str)> = []
+    for (name, value) in fields { pairs.push((name.clone(), value.clone())) }
+    http.TestReq.post(path).header("content-type", "application/x-www-form-urlencoded").body_text(laravel.url.encode_query(pairs))
+}
+
+/// The token in a page's form.
+fn token_in(page: str) -> str { laravel.str.before(laravel.str.after(page, "value=\""), "\"") }
+
+fn location(response: http.TestRes) -> str { response.header("location") ?? "" }
+
+/// Opens the login page and sends its form.
+fn log_in(mut browser: Browser, password: str, remember: bool = false) -> http.TestRes needs { http.App } fails { std.Malformed } {
+    let token = token_in(browser.send(http.TestReq.get("/login")).body_text()?)
+    let fields: Vec<(str, str)> = [("_token", token), ("email", "taylor@example.com"), ("password", password.clone())]
+    if remember { fields.push(("remember", "on")) }
+    browser.send(form_to("/login", fields))
+}
+
+fn see(mut browser: Browser, path: str) -> str needs { http.App } fails { std.Malformed } { browser.send(http.TestReq.get(path)).body_text()? }
+
+fn guests_log_in_and_out() needs { http.App } fails { std.Malformed } {
+    let browser = Browser {}
+    let refused = browser.send(http.TestReq.get("/dashboard?tab=1"))
+    assert refused.status == 302 && location(refused) == "http://localhost/login"
+
+    // The form needs the page's token, in the session that the page started.
+    let forged = browser.send(form_to("/login", [("email", "taylor@example.com"), ("password", "secret-password")]))
+    assert forged.status == 403
+    assert log_in(mut browser, "wrong-password")?.status == 302
+    assert browser.send(http.TestReq.get("/dashboard?tab=1")).status == 302
+
+    assert location(log_in(mut browser, "secret-password")?) == "http://localhost/dashboard?tab=1"
+    assert see(mut browser, "/dashboard")? == "Hi, Taylor"
+    assert location(browser.send(http.TestReq.get("/login"))) == "http://localhost/dashboard"
+    assert browser.cookies.all { cookie => cookie.0 != "remember_web" }
+
+    assert browser.send(form_to("/logout", [])).status == 403
+    assert see(mut browser, "/dashboard")? == "Hi, Taylor"
+    let token = token_in(see(mut browser, "/")?)
+    assert location(browser.send(form_to("/logout", [("_token", token)]))) == "/"
+    assert browser.send(http.TestReq.get("/dashboard")).status == 302
+}
+
+fn a_remembered_browser_stays_signed_in() needs { http.App } fails { std.Malformed } {
+    let browser = Browser {}
+    let _ = log_in(mut browser, "secret-password", true)?
+    browser.cookies.retain { cookie => cookie.0 == "remember_web" }
+    assert browser.cookies.len() == 1
+    assert see(mut browser, "/dashboard")? == "Hi, Taylor"
+    assert browser.cookies.any { cookie => cookie.0 == "laravel_session" }
+    browser.cookies.retain { cookie => cookie.0 == "laravel_session" }
+    assert see(mut browser, "/dashboard")? == "Hi, Taylor"
+}
+
+fn abilities_and_limits_count_the_user() needs { http.App } fails { std.Malformed } {
+    assert http.call_req(http.TestReq.get("/reports/mine")).status == 302
+    let browser = Browser {}
+    let _ = log_in(mut browser, "secret-password")?
+    assert see(mut browser, "/reports/mine")? == "The report"
+    assert browser.send(http.TestReq.get("/reports/theirs")).status == 403
+}
+
+fn tokens_open_the_api(token: str) needs { http.App } fails { std.Malformed } {
+    let guest = http.call_req(http.TestReq.get("/api/me").header("accept", "application/json"))
+    assert guest.status == 401 && guest.body_text()? == "{\"message\":\"Unauthenticated.\"}"
+    assert http.call_req(http.TestReq.get("/api/me").bearer("app_wrong").header("accept", "application/json")).status == 401
+    let first = http.call_req(http.TestReq.get("/api/me").bearer(token))
+    assert first.body_text()? == "Hi, Taylor" && first.header("x-ratelimit-remaining") == .Some("1")
+    assert http.call_req(http.TestReq.get("/api/me").bearer(token)).status == 200
+    assert http.call_req(http.TestReq.get("/api/me").bearer(token)).status == 429
+    // Guests were refused before they counted, and a session doesn't open the API.
+    let browser = Browser {}
+    let _ = log_in(mut browser, "secret-password")?
+    assert browser.send(http.TestReq.get("/api/me").header("accept", "application/json")).status == 401
+}
+
+fn reset_links_stay_secret(config: laravel.config.Config)
+    needs {
+        http.App, sql.Db, laravel.queue.Queue, laravel.queue.Jobs, laravel.queue.Batches, laravel.queue.FailedJobs, laravel.cache.Store,
+        laravel.errors.Reporter, std.Log, std.tasks.Tasks, std.sys.Random, std.sys.Clock, std.sys.Stdio.CaptureControl
+    }
+    fails { std.Malformed, laravel.Error }
+{
+    let browser = Browser {}
+    let token = token_in(see(mut browser, "/")?)
+    for email in ["taylor@example.com", "nobody@example.com"] {
+        assert browser.send(form_to("/forgot-password", [("_token", token.clone()), ("email", email.clone())])).status == 302
+    }
+    let queued = laravel.db.table("jobs").pluck<str>("payload")?
+    assert queued.len() == 1 && queued[0].contains("laravel.mail.deliver.v1") && !queued[0].contains("reset-password/") && !queued[0].contains("taylor@")
+    assert !(std.sys.Stdio.Capture.stderr_text() ?? "").contains("reset-password/")
+
+    // The `log` mailer writes the whole email, with the link.
+    let worked = laravel.queue.work_once("database", ["default"])?
+    assert match worked { .Some(done) => done.error is .None, .None => false }
+    let log = std.sys.Stdio.Capture.stderr_text() ?? ""
+    assert log.contains("Reset your password") && log.contains("http://localhost/reset-password/") && log.contains("This link expires in 60 minutes.")
+}
+
+test "an application's users sign in, stay signed in and reset their passwords" {
+    let config = settings([("CACHE_STORE", "memory"), ("SESSION_DRIVER", "memory"), ("QUEUE_CONNECTION", "database"), ("MAIL_MAILER", "log")])?
+    let views = laravel.view.Config.for_app(config)
+    add_views(mut views)
+    provide {
+        laravel.config.Settings.Of(config.clone()), laravel.logging.Logger.Channels(laravel.logging.Settings { logging: config.logging.clone() }),
+        laravel.crypt.Crypt.Live(laravel.crypt.Encrypter.new(KEY, .Aes256Cbc)?), laravel.hash.Hasher.Bcrypt(4),
+        laravel.url.Urls.Live(config.app.clone()), laravel.errors.Errors.Live(config.app.clone()), AccountRoutes, AccountHttp,
+        Fakes, laravel.mail.Mailer.Configured(config.mail.clone()), laravel.view.Views.Files(views),
+        laravel.view.vite.Assets.Files(laravel.view.vite.Options.for_app(config.app)),
+        laravel.model.Events.None, laravel.queue.Batches.None, laravel.queue.FailedJobs.Database(laravel.config.Queue.FailedTable {}), NoJobs, laravel.mail.MailJobs,
+        QueueConnections, laravel.errors.Reporter.Log, std.tasks.PoolTasks
+    } {
+        create_users()?
+        laravel.auth.create_tokens_table()?
+        laravel.queue.create_tables(config.queue)?
+        guests_log_in_and_out()?
+        a_remembered_browser_stays_signed_in()?
+        abilities_and_limits_count_the_user()?
+        let phone = provide { AppUsers, laravel.auth.AccessTokens.Database("app_") } {
+            let taylor = laravel.auth.Account.of<User>(User.query().first_or_fail()?)?
+            laravel.auth.AccessTokens.create(taylor, "phone", ["*"], .None)?
+        }
+        tokens_open_the_api(phone.plain_text)?
+        reset_links_stay_secret(config)?
+    }
+}

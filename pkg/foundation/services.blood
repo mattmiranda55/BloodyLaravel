@@ -11,9 +11,11 @@ pub bundle Configured = {
 /// What the process shares: write `needs { laravel.foundation.Services }` on the layers that give each request, command
 /// and job a scope of its own.
 pub bundle Services = {
-    std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live, laravel.config.Settings.Of, laravel.logging.Logger.Channels, NoDatabase, laravel.cache.Store.Memory,
-    laravel.session.Store.Memory, laravel.lottery.Draws.Random, laravel.routing.RouteTable.Live, laravel.crypt.Crypt.Live,
-    laravel.hash.Hasher.Bcrypt, laravel.url.Urls.Live, laravel.errors.Errors.Live, laravel.redis.Manager.Connect,
+    std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live, laravel.config.Settings.Of, laravel.logging.Logger.Channels, NoDatabase,
+    laravel.cache.Store.Memory, laravel.session.Store.Memory, laravel.lottery.Draws.Random, laravel.routing.RouteTable.Live, laravel.crypt.Crypt.Live,
+    laravel.hash.Hasher.Bcrypt, laravel.url.Urls.Live, laravel.errors.Errors.Live, laravel.redis.Manager.Connect, laravel.client.Http.Live,
+    laravel.mail.Mailer.Configured, laravel.broadcast.Broadcaster.Configured, laravel.view.Views.Files, laravel.view.Engine.Plain,
+    laravel.view.vite.Assets.Files, laravel.lang.Translator.Files,
 }
 
 /// For each request, command or job of an application without finish callbacks or streams of its own. To add some, provide

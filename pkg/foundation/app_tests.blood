@@ -44,8 +44,9 @@ layer Http: http.App needs { Services } {
         let arrival = Arrival.of(req)
         provide {
             laravel.context.Context.Scoped(laravel.context.Values {}), laravel.logging.Logger.In(arrival.work()), Defaults,
-            laravel.db.AfterCommit.None, laravel.db.Connection, Pages, laravel.http.Views.None,
-            laravel.http.Kernel.Dispatch, WebMiddleware, laravel.http.Kernel.Routing, PublicFiles, GlobalMiddleware(arrival, []), laravel.http.App, RequestLog(arrival)
+            laravel.db.AfterCommit.None, laravel.db.Connection, Pages, laravel.http.Views.None, laravel.model.Events.None,
+            AppUsers, laravel.auth.Guard.Session(laravel.auth.SessionGuard {}), laravel.auth.Gate.None,
+            laravel.http.Kernel.Dispatch, WebMiddleware(laravel.auth.Pages {}), laravel.http.Kernel.Routing, PublicFiles, GlobalMiddleware(arrival, []), laravel.http.App, RequestLog(arrival)
         } { http.App.handle(mut req) }
     }
 }
@@ -59,7 +60,8 @@ fn settings(vars: [(str, str)]) -> laravel.config.Config fails { laravel.config.
 }
 
 bundle Fakes = {
-    std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live, std.sys.Stdio.Capture, laravel.redis.Manager.Fake, sql.sqlite.Memory, Configured, Web, Http,
+    std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live, std.sys.Stdio.Capture, laravel.redis.Manager.Fake, sql.sqlite.Memory, Configured, laravel.client.Http.Fake,
+    laravel.broadcast.Broadcaster.Discard, laravel.view.Engine.Plain, laravel.lang.Translator.English,
 }
 
 fn cookies(response: http.TestRes) -> str {
@@ -77,9 +79,11 @@ fn visit_twice() -> str needs { http.App } fails { std.Malformed } {
 test "a request passes the middleware, its handler and the error pages" {
     let config = settings([])?
     provide {
-        laravel.config.Settings.Of(config), laravel.logging.Logger.Channels(laravel.logging.Settings { logging: config.logging.clone(), local: true }),
+        laravel.config.Settings.Of(config.clone()), laravel.logging.Logger.Channels(laravel.logging.Settings { logging: config.logging.clone(), local: true }),
         laravel.crypt.Crypt.Live(laravel.crypt.Encrypter.new(KEY, .Aes256Cbc)?), laravel.hash.Hasher.Bcrypt(4),
-        laravel.url.Urls.Live(config.app.clone()), laravel.errors.Errors.Live(config.app.clone()), Fakes,
+        laravel.url.Urls.Live(config.app.clone()), laravel.errors.Errors.Live(config.app.clone()), Fakes, Web, Http,
+        laravel.mail.Mailer.Configured(config.mail.clone()), laravel.view.Views.Files(laravel.view.Config.for_app(config)),
+        laravel.view.vite.Assets.Files(laravel.view.vite.Options.for_app(config.app)),
     } {
         let home = http.call_req(http.TestReq.get("/").header("x-request-id", "abc-1"))
         assert home.status == 200 && home.body_text()? == "<h1>Hello</h1>"
@@ -112,9 +116,11 @@ test "the configuration chooses the cache store and the session driver" {
     for (session, cache) in [("cookie", "memory"), ("memory", "database"), ("file", "memory"), ("database", "database")] {
         let config = settings([("SESSION_DRIVER", session.clone()), ("CACHE_STORE", cache.clone())])?
         provide {
-            laravel.config.Settings.Of(config), laravel.logging.Logger.Channels(laravel.logging.Settings { logging: config.logging.clone() }),
+            laravel.config.Settings.Of(config.clone()), laravel.logging.Logger.Channels(laravel.logging.Settings { logging: config.logging.clone() }),
             laravel.crypt.Crypt.Live(laravel.crypt.Encrypter.new(KEY, .Aes256Cbc)?), laravel.hash.Hasher.Bcrypt(4),
-            laravel.url.Urls.Live(config.app.clone()), laravel.errors.Errors.Live(config.app.clone()), Fakes,
+            laravel.url.Urls.Live(config.app.clone()), laravel.errors.Errors.Live(config.app.clone()), Fakes, Web, Http,
+        laravel.mail.Mailer.Configured(config.mail.clone()), laravel.view.Views.Files(laravel.view.Config.for_app(config)),
+        laravel.view.vite.Assets.Files(laravel.view.vite.Options.for_app(config.app)),
         } {
             laravel.session.create_table()?
             laravel.cache.create_tables(laravel.config.Cache.DatabaseStore {})?

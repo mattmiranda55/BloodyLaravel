@@ -89,9 +89,8 @@ test "requests carry forms, JSON, files, cookies and a session" {
     let config = settings()?
     provide {
         Under, laravel.config.Settings.Of(config.clone()), laravel.hash.Hasher.Bcrypt(4), laravel.crypt.Crypt.Live(laravel.crypt.Encrypter.new(KEY, .Aes256Cbc)?),
-        laravel.auth.Guard.Session(laravel.auth.SessionGuard {}), laravel.errors.Errors.Live(config.app.clone()), laravel.http.Kernel.Dispatch,
-        laravel.auth.Middleware(config.app.clone(), config.session.clone(), laravel.auth.Pages {}),
-        laravel.foundation.WebMiddleware, laravel.http.Kernel.Routing
+        laravel.auth.Guard.Session(laravel.auth.SessionGuard {}), laravel.auth.Gate.None, laravel.url.Urls.Live(config.app.clone()), laravel.errors.Errors.Live(config.app.clone()), laravel.http.Kernel.Dispatch,
+        laravel.foundation.WebMiddleware(laravel.auth.Pages {}), laravel.http.Kernel.Routing
     } {
         let home = get("/").with_session("status", "Welcome").send()?
         home.assert_ok()
@@ -135,9 +134,8 @@ test "JSON responses are checked whole, in part and by path" {
     let config = settings()?
     provide {
         Under, laravel.config.Settings.Of(config.clone()), laravel.hash.Hasher.Bcrypt(4), laravel.crypt.Crypt.Live(laravel.crypt.Encrypter.new(KEY, .Aes256Cbc)?),
-        laravel.auth.Guard.Session(laravel.auth.SessionGuard {}), laravel.errors.Errors.Live(config.app.clone()), laravel.http.Kernel.Dispatch,
-        laravel.auth.Middleware(config.app.clone(), config.session.clone(), laravel.auth.Pages {}),
-        laravel.foundation.WebMiddleware, laravel.http.Kernel.Routing
+        laravel.auth.Guard.Session(laravel.auth.SessionGuard {}), laravel.auth.Gate.None, laravel.url.Urls.Live(config.app.clone()), laravel.errors.Errors.Live(config.app.clone()), laravel.http.Kernel.Dispatch,
+        laravel.foundation.WebMiddleware(laravel.auth.Pages {}), laravel.http.Kernel.Routing
     } {
         let users = get("/api/users").accept_json().send()?
         users.assert_ok()
@@ -200,9 +198,8 @@ test "requests act as a user, and the database is checked" {
     let config = settings()?
     provide {
         Under, laravel.config.Settings.Of(config.clone()), laravel.hash.Hasher.Bcrypt(4), laravel.crypt.Crypt.Live(laravel.crypt.Encrypter.new(KEY, .Aes256Cbc)?),
-        laravel.auth.Guard.Session(laravel.auth.SessionGuard {}), laravel.errors.Errors.Live(config.app.clone()), laravel.http.Kernel.Dispatch,
-        laravel.auth.Middleware(config.app.clone(), config.session.clone(), laravel.auth.Pages {}),
-        laravel.foundation.WebMiddleware, laravel.http.Kernel.Routing
+        laravel.auth.Guard.Session(laravel.auth.SessionGuard {}), laravel.auth.Gate.None, laravel.url.Urls.Live(config.app.clone()), laravel.errors.Errors.Live(config.app.clone()), laravel.http.Kernel.Dispatch,
+        laravel.foundation.WebMiddleware(laravel.auth.Pages {}), laravel.http.Kernel.Routing
     } {
         laravel.db.schema.create("users", |table| [
             table.id(), table.string("name"), table.string("email"), table.timestamp("email_verified_at").nullable()

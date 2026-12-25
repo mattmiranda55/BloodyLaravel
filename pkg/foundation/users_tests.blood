@@ -1,0 +1,31 @@
+/// The users of the applications that the tests compose.
+namespace laravel.foundation
+
+@derive(laravel.model.Model)
+struct User {
+    id: u64
+    name: str
+    email: str
+    email_verified_at: Option<laravel.time.Timestamp>
+    @laravel.model.Model(hidden: true) password: Option<laravel.hash.PasswordHash>
+    @laravel.model.Model(hidden: true) remember_token: Option<laravel.auth.RememberToken>
+}
+
+impl laravel.auth.Authenticatable for User {}
+
+layer AppUsers: laravel.auth.Users needs { sql.Db, laravel.model.Events, std.sys.Clock } {
+    fn find(id: std.json.Value) -> Option<laravel.auth.Account> fails { laravel.Error } { laravel.auth.model.find<User>(id)? }
+    fn find_for_login(login: str) -> Option<laravel.auth.Account> fails { laravel.Error } { laravel.auth.model.find_for_login<User>(login)? }
+    fn find_by_email(email: str) -> Option<laravel.auth.Account> fails { laravel.Error } { laravel.auth.model.find_by_email<User>(email)? }
+    fn update_password(user: laravel.auth.Account, password: laravel.hash.PasswordHash) fails { laravel.Error } { laravel.auth.model.update_password<User>(user, password)? }
+    fn update_remember_token(user: laravel.auth.Account, token: str) fails { laravel.Error } { laravel.auth.model.update_remember_token<User>(user, token)? }
+    fn mark_email_as_verified(user: laravel.auth.Account) fails { laravel.Error } { laravel.auth.model.mark_email_as_verified<User>(user)? }
+}
+
+fn create_users() needs { sql.Db, laravel.model.Events, laravel.hash.Hasher, std.sys.Clock, std.sys.Random } fails { laravel.Error } {
+    laravel.db.schema.create("users", |table| [
+        table.id(), table.string("name"), table.string("email").unique(), table.timestamp("email_verified_at").nullable()
+        table.string("password").nullable(), table.string("remember_token").nullable()
+    ])?
+    let _ = User.create(User.New { name: "Taylor", email: "taylor@example.com", password: .Some(laravel.hash.make("secret-password")?) })?
+}

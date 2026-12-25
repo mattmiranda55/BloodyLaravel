@@ -1,0 +1,125 @@
+/// Jobs and events, over the queue connections that the `queue` configuration names.
+namespace laravel.foundation
+
+/// Sends each job to the connection it names, or to the one `QUEUE_CONNECTION` names. The drivers are `database`,
+/// `sync` and `discard`: jobs for a connection with another driver fail.
+///
+/// ```blood
+/// provide { AppJobs, laravel.foundation.QueueConnections, .. } { laravel.queue.dispatch(ProcessPodcast { podcast: 7 })? }
+/// ```
+pub layer QueueConnections: laravel.queue.Queue
+    needs {
+        laravel.config.Settings, laravel.queue.Jobs, laravel.queue.Batches, laravel.cache.Store, laravel.errors.Reporter, sql.Db, std.sys.Random,
+        std.sys.Clock
+    }
+{
+    let config: laravel.config.Queue = queue_section()
+
+    fn connection(name: Option<str>) -> laravel.queue.Connection fails { laravel.Error } {
+        let chosen = name.clone() ?? config.default.clone()
+        let found = config.connection(chosen) ?? fail laravel.queue.undefined_connection(chosen)
+        laravel.queue.Connection { name: chosen, driver: found.driver(), queue: found.queue() }
+    }
+
+    fn push(connection: str, queue: str, jobs: Vec<laravel.queue.PendingJob>) fails { laravel.Error } {
+        if is_sync(config, connection) { return provide { laravel.queue.Queue.Sync } { laravel.queue.Queue.push(connection, queue, jobs)? } }
+        provide { laravel.queue.Queue.Database(config.clone()) } { laravel.queue.Queue.push(connection, queue, jobs)? }
+    }
+
+    fn reserve(connection: str, queues: Vec<str>) -> Option<laravel.queue.Reserved> fails { laravel.Error } {
+        if is_sync(config, connection) { return provide { laravel.queue.Queue.Sync } { laravel.queue.Queue.reserve(connection, queues)? } }
+        provide { laravel.queue.Queue.Database(config.clone()) } { laravel.queue.Queue.reserve(connection, queues)? }
+    }
+
+    fn renew(job: laravel.queue.Reserved, lasting: laravel.time.ExactDuration) -> bool fails { laravel.Error } {
+        if is_sync(config, job.connection) { return provide { laravel.queue.Queue.Sync } { laravel.queue.Queue.renew(job, lasting)? } }
+        provide { laravel.queue.Queue.Database(config.clone()) } { laravel.queue.Queue.renew(job, lasting)? }
+    }
+
+    fn delete(job: laravel.queue.Reserved) -> bool fails { laravel.Error } {
+        if is_sync(config, job.connection) { return provide { laravel.queue.Queue.Sync } { laravel.queue.Queue.delete(job)? } }
+        provide { laravel.queue.Queue.Database(config.clone()) } { laravel.queue.Queue.delete(job)? }
+    }
+
+    fn release(job: laravel.queue.Reserved, delay: laravel.time.ExactDuration) -> bool fails { laravel.Error } {
+        if is_sync(config, job.connection) { return provide { laravel.queue.Queue.Sync } { laravel.queue.Queue.release(job, delay)? } }
+        provide { laravel.queue.Queue.Database(config.clone()) } { laravel.queue.Queue.release(job, delay)? }
+    }
+
+    fn clear(connection: str, queue: str) -> u64 fails { laravel.Error } {
+        if is_sync(config, connection) { return provide { laravel.queue.Queue.Sync } { laravel.queue.Queue.clear(connection, queue)? } }
+        provide { laravel.queue.Queue.Database(config.clone()) } { laravel.queue.Queue.clear(connection, queue)? }
+    }
+
+    fn sizes(connection: str, queue: str) -> laravel.queue.Sizes fails { laravel.Error } {
+        if is_sync(config, connection) { return provide { laravel.queue.Queue.Sync } { laravel.queue.Queue.sizes(connection, queue)? } }
+        provide { laravel.queue.Queue.Database(config.clone()) } { laravel.queue.Queue.sizes(connection, queue)? }
+    }
+}
+
+priv fn queue_section() -> laravel.config.Queue needs { laravel.config.Settings } { laravel.config.current().queue }
+
+priv fn is_sync(config: laravel.config.Queue, connection: str) -> bool { config.connection(connection) is .Some(.Sync) }
+
+/// For an application without jobs of its own.
+pub layer NoJobs: laravel.queue.Jobs {
+    fn registered() -> Vec<laravel.queue.Registered> { [] }
+    fn run(mut attempt: laravel.queue.Attempt) fails { laravel.Error } { fail attempt.unknown() }
+}
+
+/// The queue and the events of a request, command or job, where each reaches the other: an event queues its listeners, and
+/// a queue that runs jobs at once, as the `sync` driver does, runs those listeners.
+///
+/// Provide the application's jobs and listeners before it. They can't need it themselves, so what they dispatch goes
+/// through a [[QueueConnections]] around them, whose `sync` jobs are the ones that are provided to it:
+///
+/// ```blood
+/// provide { laravel.foundation.NoJobs, laravel.mail.MailJobs, laravel.foundation.QueueConnections } {
+///     provide { AppJobs, laravel.mail.MailJobs, AppListeners, laravel.foundation.Dispatching } { .. }
+/// }
+/// ```
+///
+/// Where `queue:work` runs, add `laravel.event.EventJobs` in a `provide` inside this one.
+pub layer Dispatching: laravel.queue.Queue, laravel.event.Events
+    needs {
+        laravel.config.Settings, laravel.queue.Jobs, laravel.event.Listeners, laravel.broadcast.Broadcaster, laravel.queue.Batches,
+        laravel.context.Context, laravel.cache.Store, laravel.errors.Reporter, sql.Db, std.sys.Random, std.sys.Clock
+    }
+{
+    let config: laravel.config.Queue = queue_section()
+
+    fn connection(name: Option<str>) -> laravel.queue.Connection fails { laravel.Error } { provide { QueueConnections } { laravel.queue.Queue.connection(name)? } }
+
+    fn push(connection: str, queue: str, jobs: Vec<laravel.queue.PendingJob>) fails { laravel.Error } {
+        if !is_sync(config, connection) { return provide { QueueConnections } { laravel.queue.Queue.push(connection, queue, jobs)? } }
+        provide { Dispatching } { provide { laravel.event.EventJobs } { provide { laravel.queue.Queue.Sync } { laravel.queue.Queue.push(connection, queue, jobs)? } } }
+    }
+
+    fn reserve(connection: str, queues: Vec<str>) -> Option<laravel.queue.Reserved> fails { laravel.Error } {
+        provide { QueueConnections } { laravel.queue.Queue.reserve(connection, queues)? }
+    }
+
+    fn renew(job: laravel.queue.Reserved, lasting: laravel.time.ExactDuration) -> bool fails { laravel.Error } {
+        provide { QueueConnections } { laravel.queue.Queue.renew(job, lasting)? }
+    }
+
+    fn delete(job: laravel.queue.Reserved) -> bool fails { laravel.Error } {
+        provide { QueueConnections } { laravel.queue.Queue.delete(job)? }
+    }
+
+    fn release(job: laravel.queue.Reserved, delay: laravel.time.ExactDuration) -> bool fails { laravel.Error } {
+        provide { QueueConnections } { laravel.queue.Queue.release(job, delay)? }
+    }
+
+    fn clear(connection: str, queue: str) -> u64 fails { laravel.Error } {
+        provide { QueueConnections } { laravel.queue.Queue.clear(connection, queue)? }
+    }
+
+    fn sizes(connection: str, queue: str) -> laravel.queue.Sizes fails { laravel.Error } {
+        provide { QueueConnections } { laravel.queue.Queue.sizes(connection, queue)? }
+    }
+
+    fn deliver(event: laravel.event.Dispatched, stage: laravel.event.Stage) -> Vec<laravel.event.Dispatched> fails { laravel.Error } {
+        provide { Dispatching } { provide { laravel.event.Events.Live } { laravel.event.Events.deliver(event, stage)? } }
+    }
+}

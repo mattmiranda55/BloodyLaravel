@@ -1,0 +1,75 @@
+/// The emails that authentication sends, through the application's mailer.
+namespace laravel.foundation
+
+/// Queues the emails of `laravel.auth.Passwords` and `laravel.auth.EmailVerification`, so that a response doesn't wait
+/// for the mail provider, which would tell whether an address has an account.
+///
+/// Their links sign people in, so the queue keeps the email encrypted, and only the `log` mailer writes them to the log.
+/// The views come from [[add_views]].
+pub layer AuthMail: laravel.auth.Mailer
+    needs {
+        laravel.mail.Mailer, laravel.view.Renderer, laravel.queue.Queue, laravel.crypt.Crypt, laravel.context.Context, std.sys.Random, std.sys.Clock
+    }
+{
+    fn send(mail: laravel.auth.Mail) fails { laravel.Error } { laravel.mail.to(mail.to).queue(LinkEmail { mail: mail.clone() })? }
+}
+
+/// An email with a link. Its fields aren't given to a fake mailer, as the link is a secret.
+priv struct LinkEmail { mail: laravel.auth.Mail }
+
+impl laravel.mail.Mailable for LinkEmail {
+    fn mailable_name() -> str { "laravel.auth.LinkEmail" }
+    fn build(email: LinkEmail) -> laravel.mail.Message fails { laravel.Error } {
+        let mail = email.mail
+        let view = laravel.view.View.page(mail.view).with("url", mail.url).with("minutes", mail.minutes)
+        laravel.mail.Message.new().subject(mail.subject).view(view)
+    }
+}
+
+/// Adds the framework's views for emails to the application's: those of `laravel.mail.add_views`, and
+/// `laravel::auth.reset-password` and `laravel::auth.verify-email`.
+///
+/// An application's own `resources/views/vendor/laravel/auth/reset-password.html` takes the place of the framework's.
+pub fn add_views(mut config: laravel.view.Config) {
+    laravel.mail.add_views(mut config)
+    let files: Map<str, str> = if config.finder.namespaces.get_cloned("laravel") is .Some(.Embedded(others)) { others.clone() } else { Map.new() }
+    files.insert("auth/reset-password.html", RESET_PASSWORD.clone())
+    files.insert("auth/verify-email.html", VERIFY_EMAIL.clone())
+    config.add_package("laravel", .Embedded(files))
+}
+
+priv const RESET_PASSWORD: str = r##"{#- The email that `laravel.auth.Passwords.send_reset_link` queues, with the reset link in `url`. -#}
+{% extends "laravel::mail.message" %}
+{% import "laravel::mail.components" as mail %}
+
+{% block content %}
+    <h1>{{ __("Reset your password") }}</h1>
+    <p>{{ __("We received a request to reset the password for your :app account. Use the button below to choose a new password.", app=app_name) }}</p>
+
+    {{ mail.button(__("Reset password"), url) }}
+
+    <p>{{ __("This link expires in :minutes minutes. If you didn't ask to reset your password, you can ignore this email.", minutes=minutes) }}</p>
+{% endblock %}
+
+{% block subcopy %}
+    {% call mail.subcopy() %}{{ __("If the button doesn't work, paste this URL into your browser:") }} <a href="{{ url }}">{{ url }}</a>{% endcall %}
+{% endblock %}
+"##
+
+priv const VERIFY_EMAIL: str = r##"{#- The email that `laravel.auth.EmailVerification.send_link` queues, with the verification link in `url`. -#}
+{% extends "laravel::mail.message" %}
+{% import "laravel::mail.components" as mail %}
+
+{% block content %}
+    <h1>{{ __("Verify your email address") }}</h1>
+    <p>{{ __("Use the button below to verify the email address for your :app account.", app=app_name) }}</p>
+
+    {{ mail.button(__("Verify email address"), url) }}
+
+    <p>{{ __("This link expires in :minutes minutes. If you didn't create an account, you can ignore this email.", minutes=minutes) }}</p>
+{% endblock %}
+
+{% block subcopy %}
+    {% call mail.subcopy() %}{{ __("If the button doesn't work, paste this URL into your browser:") }} <a href="{{ url }}">{{ url }}</a>{% endcall %}
+{% endblock %}
+"##

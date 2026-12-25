@@ -1,0 +1,77 @@
+/// Jobs and events over the configured connection.
+namespace laravel.foundation
+
+@derive(Copy, std.Json, laravel.queue.Job)
+@laravel.queue.Job(name: "note")
+struct Note { number: i64 }
+
+@derive(Copy, std.Json, laravel.event.Event)
+struct Ordered { number: i64 }
+
+@derive(Copy, std.Json, laravel.event.Event)
+struct Shipped { number: i64 }
+
+layer NoteJobs: laravel.queue.Jobs needs { laravel.cache.Store } {
+    fn registered() -> Vec<laravel.queue.Registered> { [laravel.queue.registered<Note>()] }
+    fn run(mut attempt: laravel.queue.Attempt) fails { laravel.Error } {
+        if attempt.name != "note" { fail attempt.unknown() }
+        note("note ${attempt.job<Note>()?.number}")?
+    }
+}
+
+layer OrderListeners: laravel.event.Listeners needs { laravel.cache.Store } {
+    fn registered() -> Vec<laravel.event.Listener> {
+        [laravel.event.listen<Ordered>("ship").queued(), laravel.event.listen<Shipped>("thank").queued()]
+    }
+    fn handle(mut call: laravel.event.Call) fails { laravel.Error } {
+        match call.listener {
+            "ship" => {
+                let number = call.event<Ordered>()?.number
+                note("shipped $number")?
+                call.dispatch(Shipped { number })?
+            }
+            "thank" => note("thanked ${call.event<Shipped>()?.number}")?
+            _ => fail call.unknown()
+        }
+    }
+}
+
+fn note(text: str) needs { laravel.cache.Store } fails { laravel.Error } { laravel.cache.put("notes", "${noted()?}$text;", std.time.seconds(60))? }
+
+fn noted() -> str needs { laravel.cache.Store } fails { laravel.Error } { laravel.cache.get<str>("notes")? ?? "" }
+
+/// Dispatches a job and an event, and returns what had run by then and what a worker ran afterwards.
+fn dispatched(connection: str) -> (str, str)
+    needs {
+        laravel.queue.Queue, laravel.event.Events, laravel.queue.Jobs, laravel.event.Listeners, laravel.broadcast.Broadcaster, laravel.queue.Batches,
+        laravel.queue.FailedJobs, laravel.context.Context, laravel.cache.Store, laravel.errors.Reporter, sql.Db, std.Log, std.tasks.Tasks, std.sys.Random,
+        std.sys.Clock
+    }
+    fails { laravel.Error }
+{
+    laravel.queue.create_tables(std.Default.default<laravel.config.Queue>())?
+    let _ = laravel.cache.forget("notes")?
+    laravel.queue.dispatch(Note { number: 1 })?
+    laravel.event.dispatch(Ordered { number: 2 })?
+    let before = noted()?
+    provide { laravel.event.EventJobs } {
+        while laravel.db.table("jobs").count()? > 0 { let _ = laravel.queue.work_once(connection, ["default"])? }
+    }
+    (before, noted()?)
+}
+
+test "the configured connection runs jobs and listeners at once, or leaves them to a worker" {
+    let all = "note 1;shipped 2;thanked 2;"
+    for (connection, at_once, in_the_end) in [("sync", all.clone(), all.clone()), ("database", "", all.clone()), ("discard", "", "")] {
+        let config = settings([("QUEUE_CONNECTION", connection.clone())])?
+        provide {
+            laravel.config.Settings.Of(config), sql.sqlite.Memory, std.sys.Clock.Test, std.sys.Random.Live, std.Log.Null, std.tasks.PoolTasks,
+            laravel.cache.Store.Memory, laravel.errors.Reporter.Fake, laravel.queue.Batches.None, laravel.context.Context.Scoped(laravel.context.Values {}),
+            laravel.queue.FailedJobs.Database(laravel.config.Queue.FailedTable {}), laravel.broadcast.Broadcaster.Discard, NoteJobs, OrderListeners, Dispatching
+        } {
+            let (before, after) = dispatched(connection)?
+            assert before == at_once
+            assert after == in_the_end
+        }
+    }
+}

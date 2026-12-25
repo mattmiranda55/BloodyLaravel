@@ -55,6 +55,11 @@ pub service Gate {
     fn check(ability: str, user: Option<Account>, args: Vec<str>) -> Access fails { laravel.Error }
 }
 
+/// For applications without abilities.
+pub layer Gate.None: Gate {
+    fn check(ability: str, _user: Option<Account>, _args: Vec<str>) -> Access fails { laravel.Error } { fail unknown_ability(ability) }
+}
+
 /// The error for an ability that [[Gate]]'s layer doesn't know.
 pub fn unknown_ability(ability: str) -> laravel.Error { laravel.Error.msg("the ability `$ability` isn't in the application's `laravel.auth.Gate` layer") }
 

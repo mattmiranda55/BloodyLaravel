@@ -1,20 +1,28 @@
 /// The middleware every application starts with.
 namespace laravel.foundation
 
-/// The `web` group: cookie encryption, the session and the check for forged requests, for routes that
-/// `route.web(..)` maps.
+/// The middleware that routes choose: the `web` group's cookie encryption, session and check for forged requests, for
+/// routes that `route.web(..)` maps, and the middleware that routes name. From the outside in: `auth`, `guest`,
+/// `verified`, `password.confirm`, `scopes` and `scope`, then `signed`, `throttle`, `can` and `cache.headers`.
 ///
-/// Provide it before `laravel.http.Kernel.Routing`, after the application's own middleware for these routes.
-pub layer WebMiddleware: laravel.http.Kernel
+/// `throttle` counts requests by user on routes with `auth`. `pages` names the routes that people are sent to, such as
+/// the login page. Provide it before `laravel.http.Kernel.Routing`, after the application's own middleware.
+pub layer WebMiddleware(pages: laravel.auth.Pages): laravel.http.Kernel
     needs {
         laravel.http.Kernel, laravel.config.Settings, laravel.session.Store, laravel.crypt.Crypt, laravel.errors.Errors,
-        laravel.errors.Reporter, laravel.lottery.Draws, std.sys.Random, std.sys.Clock
+        laravel.errors.Reporter, laravel.auth.Guard, laravel.auth.Gate, laravel.cache.Store, laravel.url.Urls, laravel.lottery.Draws,
+        std.sys.Random, std.sys.Clock
     }
 {
     let config: laravel.config.Config = laravel.config.current()
 
     fn handle(mut request: laravel.http.Request) -> laravel.http.Response {
         provide {
+            laravel.http.CacheHeaders,
+            laravel.auth.Authorize,
+            laravel.http.ThrottleRequests,
+            laravel.http.ValidateSignature,
+            laravel.auth.Middleware(config.app.clone(), config.session.clone(), pages.clone()),
             laravel.session.PreventRequestForgery(config.app.clone(), config.session.clone(), laravel.session.Forgery {}),
             laravel.session.StartSession(config.app.clone(), config.session.clone()),
             laravel.http.EncryptCookies([]),
