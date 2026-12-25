@@ -1,0 +1,313 @@
+/// Inertia's protocol over HTTP, with the `web` group around it.
+namespace laravel.inertia
+
+layer InertiaApp: Middleware {
+    fn share(request: laravel.http.Request, move page: Page) -> Page fails { laravel.Error } {
+        if request.query_string == "broken" { fail laravel.Error.msg("The team is down") }
+        page.with("name", "Test").with("status", request.session.get<str>("status"))
+    }
+    fn version() -> Option<str> { .Some("1") }
+    fn error_page() -> Option<str> { .Some("Error") }
+    fn head(move config: laravel.head.Config) -> laravel.head.Config {
+        config.errors = laravel.head.Head.new().hidden_from_robots()
+        config
+    }
+}
+
+layer InertiaAppRoutes: laravel.http.Routes {
+    fn map(mut router: laravel.routing.Router) {
+        router.web { router =>
+            router.get("/", "home")
+            route(mut router, "/about", "About")
+            for path in ["posts", "admin", "invoice", "explode", "empty", "plain", "leave", "status", "home-again", "invalid-prop", "broken-view"] { router.get("/$path", path) }
+            for path in ["store", "profile", "comments", "drafts", "log-out", "teams", "broken"] { router.post("/$path", path) }
+            router.put("/profile", "profile")
+            router.put("/store", "store")
+            router.delete("/empty", "empty")
+        }
+        router.api { router =>
+            router.get("/page", "home")
+            router.get("/admin", "admin")
+        }
+    }
+}
+
+layer InertiaAppPages: laravel.http.Handlers needs { Middleware, laravel.url.Urls } {
+    fn call(action: str, mut request: laravel.http.Request) -> laravel.http.Response fails { laravel.Error } {
+        match action {
+            "home" => render(request, "Home")?.with("greeting", "Hello").with_head(laravel.head.Head.new().title("Home"))
+                .with_view_data("theme", "dark").with_header("x-page", "home").response()?.with_cookie(laravel.cookie.Cookie.new("seen", "yes"))
+            "posts" => render(request, "Posts/Show")?.with("title", "Hello").defer("reviews", { => "Great" }).response()?
+            "status" => render(request, "Status")?.response()?
+            "admin" => fail laravel.abort_with(403, "Admins only.")
+            "invoice" => fail laravel.abort(404).context("loading invoice 42 for tenant acme")
+            "explode" => fail laravel.Error.msg("the handler failed")
+            "broken" => fail laravel.Error.msg("the handler failed")
+            "invalid-prop" => render(request, "Home")?.with("head", 1u64).response()?
+            "broken-view" => render(request, "Home")?.with_view_data("fails", true).response()?
+            "empty" => laravel.http.Response.empty(200)
+            "plain" => laravel.http.Response.text("plain")
+            "leave" => location(request, "https://example.com/pay")
+            "home-again" => laravel.http.Redirect.to("/")
+            "store" => {
+                flash(mut request, "toast", "Saved!")?
+                fail laravel.Error.invalid_field("name", "Required.")
+            }
+            "profile" => laravel.http.Redirect.to("/status").with("status", "Profile saved!")
+            "comments" => laravel.http.Redirect.to("/status#comments").with("status", "Comment added!")
+            "teams" => laravel.http.Redirect.to("/status").with_fragment("team")
+            "drafts" => {
+                flash(mut request, "toast", "Draft not saved.")?
+                clear_history(mut request)?
+                laravel.http.Response.json(false).with_errors([("title", ["Required."])])
+            }
+            "log-out" => {
+                clear_history(mut request)?
+                preserve_fragment(mut request)?
+                laravel.http.Redirect.to("/")
+            }
+            _ => fail laravel.Error.msg("no handler for `$action`")
+        }
+    }
+}
+
+const ROOT_VIEW: str = "<title>{{ page.component }}</title>{{ inertia_head }}<body class=\"{{ theme or '' }}\">{% if fails is defined %}{{ nothing() }}{% endif %}{{ inertia }}</body>"
+
+struct Client {
+    cookies: Vec<(str, str)> = []
+    // Whether it's Inertia's client, after its first visit.
+    inertia: bool = true
+    version: str = "1"
+}
+
+fn Client.send(mut client: Client, move request: http.TestReq) -> http.TestRes needs { http.App } {
+    let sent: Vec<str> = ["$name=$value" for (name, value) in client.cookies]
+    request = request.header("cookie", std.text.join(sent, "; ")).header("sec-fetch-site", "same-origin")
+    if client.inertia { request = request.header("x-inertia", "true").header("x-requested-with", "XMLHttpRequest").header("x-inertia-version", client.version) }
+    let response = http.call_req(request)
+    for line in response.headers_all("set-cookie") {
+        let pair = laravel.str.before(line, ";")
+        let name = laravel.str.before(pair, "=")
+        client.cookies.retain { cookie => cookie.0 != name }
+        client.cookies.push((name, laravel.str.after(pair, "=")))
+    }
+    response
+}
+
+fn Client.visit(mut client: Client, path: str) -> AssertablePage needs { http.App, std.test.Asserts } fails { std.Malformed } {
+    assert_inertia(client.send(http.TestReq.get(path)).body_text()?)
+}
+
+fn sent_header(response: http.TestRes, name: str) -> str { (response.header(name) ?? "-").to_owned() }
+
+bundle InertiaWeb = {
+    InertiaApp, InertiaAppRoutes, laravel.routing.RouteTable.Live, laravel.http.Views.None, laravel.http.Streams.None, std.sys.MemFs, std.sys.Clock.Test,
+    std.sys.Random.Live, std.Log.Null, laravel.lang.Translator.English, laravel.view.Engine.Plain, laravel.errors.Reporter.Fake, laravel.lottery.Draws.Random,
+    laravel.session.Store.Memory, laravel.http.App,
+}
+
+fn first_visits_get_a_document() needs { http.App, std.test.Asserts } fails { std.Malformed } {
+    let browser = Client { inertia: false }
+    let first = browser.send(http.TestReq.get("/?tab=1"))
+    let html = first.body_text()?
+    assert first.status == 200 && sent_header(first, "content-type") == "text/html; charset=utf-8"
+    assert sent_header(first, "vary") == "X-Inertia" && sent_header(first, "x-inertia") == "-" && sent_header(first, "x-page") == "home"
+    assert html.starts_with("<title>Home</title><title data-inertia=\"") && html.contains("<body class=\"dark\"><script data-page=\"app\"")
+    let page = assert_inertia(html)
+    page.assert_component("Home")
+    page.assert_equals("greeting", "Hello")
+    page.assert_url("/?tab=1")
+
+    let client = Client {}
+    let visit = client.send(http.TestReq.get("/"))
+    assert sent_header(visit, "content-type") == "application/json" && sent_header(visit, "x-inertia") == "true" && sent_header(visit, "vary") == "X-Inertia"
+    assert sent_header(visit, "x-page") == "home"
+    let seen = false
+    for line in visit.headers_all("set-cookie") { if line.starts_with("seen=") { seen = true } }
+    assert seen
+
+    let about = client.visit("/about")?
+    about.assert_component("About")
+    about.assert_equals("name", "Test")
+    assert client.send(http.TestReq.get("/plain")).body_text()? == "plain"
+}
+
+fn partial_reloads_get_deferred_props() needs { http.App, std.test.Asserts } fails { std.Malformed } {
+    let client = Client {}
+    let page = client.visit("/posts")?
+    page.assert_deferred("reviews")
+    let reload = http.TestReq.get("/posts")
+    for (name, value) in page.reload_headers(["reviews"]) { if name.starts_with("x-inertia-partial") { reload = reload.header(name, value) } }
+    let loaded = assert_inertia(client.send(reload).body_text()?)
+    loaded.assert_equals("reviews", "Great")
+    loaded.assert_missing("title")
+}
+
+fn outdated_assets_reload_the_page() needs { http.App, std.test.Asserts } fails { std.Malformed } {
+    let client = Client {}
+    let _drafted = client.send(http.TestReq.post("/drafts"))
+    client.version = "old"
+    let reload = client.send(http.TestReq.get("/?tab=1"))
+    assert reload.status == 409 && sent_header(reload, "x-inertia-location") == "http://localhost/?tab=1" && sent_header(reload, "x-inertia-version") == "1"
+    // Only GET visits load the page again.
+    assert client.send(http.TestReq.post("/profile")).status == 302
+    let _reloaded = client.send(http.TestReq.get("/status"))
+    client.version = "1"
+    client.visit("/")?.assert_equals("status", "Profile saved!")
+}
+
+fn data_waits_for_the_next_page() needs { http.App, std.test.Asserts } fails { std.Malformed } {
+    let client = Client {}
+    assert client.send(http.TestReq.post("/drafts")).body_text()? == "false"
+    let page = client.visit("/")?
+    page.assert_flash("toast", "Draft not saved.")
+    page.assert_equals("errors.title", "Required.")
+    assert page.at("clearHistory") is .Some(_)
+    let next = client.visit("/")?
+    next.assert_missing_flash("toast")
+    next.assert_missing("errors.title")
+    assert next.at("clearHistory") is .None
+
+    // A redirect keeps the flash data but not the errors.
+    let _draft = client.send(http.TestReq.post("/drafts"))
+    assert sent_header(client.send(http.TestReq.get("/home-again")), "location") == "/"
+    let led = client.visit("/")?
+    led.assert_flash("toast", "Draft not saved.")
+    led.assert_missing("errors.title")
+
+    // Another response drops both, while the history flags wait for a page.
+    let _other = client.send(http.TestReq.post("/drafts"))
+    let _plain = client.send(http.TestReq.get("/plain"))
+    let late = client.visit("/")?
+    late.assert_missing_flash("toast")
+    late.assert_missing("errors.title")
+    assert late.at("clearHistory") is .Some(_)
+
+    let _out = client.send(http.TestReq.post("/log-out"))
+    assert client.visit("/")?.at("preserveFragment") is .Some(_)
+}
+
+fn invalid_forms_go_back() needs { http.App, std.test.Asserts } fails { std.Malformed } {
+    let client = Client {}
+    let _page = client.visit("/about")?
+    let refused = client.send(http.TestReq.post("/store").header("referer", "http://localhost/about"))
+    assert refused.status == 302 && sent_header(refused, "location") == "http://localhost/about"
+    let page = client.visit("/about")?
+    page.assert_equals("errors", json("{\"name\":\"Required.\"}"))
+    page.assert_flash("toast", "Saved!")
+    assert client.send(http.TestReq.put("/store").header("referer", "https://evil.example/phish")).status == 303
+}
+
+fn redirects_are_ones_the_client_can_follow() needs { http.App, std.test.Asserts } fails { std.Malformed } {
+    let client = Client {}
+    assert client.send(http.TestReq.post("/profile")).status == 302
+    client.visit("/status")?.assert_equals("status", "Profile saved!")
+    assert client.send(http.TestReq.put("/profile")).status == 303
+
+    let comments = client.send(http.TestReq.post("/comments"))
+    assert comments.status == 409 && sent_header(comments, "x-inertia-redirect") == "/status#comments" && sent_header(comments, "location") == "-"
+    client.visit("/status")?.assert_equals("status", "Comment added!")
+    assert sent_header(client.send(http.TestReq.post("/teams")), "x-inertia-redirect") == "/status#team"
+
+    let away = client.send(http.TestReq.get("/leave"))
+    assert away.status == 409 && sent_header(away, "x-inertia-location") == "https://example.com/pay"
+
+    // A handler without an answer sends the client back.
+    let empty = client.send(http.TestReq.get("/empty").header("referer", "http://localhost/about"))
+    assert empty.status == 302 && sent_header(empty, "location") == "http://localhost/about"
+    assert client.send(http.TestReq.delete("/empty")).status == 303
+
+    let browser = Client { inertia: false }
+    assert sent_header(browser.send(http.TestReq.get("/leave")), "location") == "https://example.com/pay"
+    assert sent_header(browser.send(http.TestReq.post("/comments")), "location") == "/status#comments"
+    assert browser.send(http.TestReq.put("/profile")).status == 302
+    assert browser.send(http.TestReq.get("/empty")).status == 200
+}
+
+fn errors_show_the_error_page() needs { http.App, laravel.errors.Reported, std.test.Asserts } fails { std.Malformed } {
+    let client = Client {}
+    let _saved = client.send(http.TestReq.post("/profile"))
+    let refused = client.send(http.TestReq.get("/admin"))
+    let page = assert_inertia(refused.body_text()?)
+    assert refused.status == 403
+    page.assert_component("Error")
+    page.assert_equals("error", json("{\"status\":403,\"message\":\"Admins only.\"}"))
+    page.assert_equals("status", "Profile saved!")
+
+    // What an error says for developers stays out of it.
+    let browser = Client { inertia: false }
+    let missing = browser.send(http.TestReq.get("/invoice"))
+    assert missing.status == 404 && missing.body_text()?.contains("Not Found · Laravel") && missing.body_text()?.contains("noindex, nofollow")
+    assert_inertia(missing.body_text()?).assert_equals("error.message", "Not Found")
+    for path in ["/explode", "/invalid-prop"] { assert client.send(http.TestReq.get(path)).status == 500 }
+    client.visit("/explode")?.assert_equals("error.message", "Server Error")
+    laravel.errors.assert_reported("the handler failed")
+
+    // Clients that want JSON get it.
+    let api = http.call_req(http.TestReq.get("/api/admin"))
+    assert api.status == 403 && api.body_text()? == "{\"message\":\"Admins only.\"}"
+    let script = browser.send(http.TestReq.get("/admin").header("accept", "application/json"))
+    assert script.body_text()? == "{\"message\":\"Admins only.\"}"
+    // Routes without the middleware have no page to show.
+    assert http.call_req(http.TestReq.get("/api/page")).status == 500
+    assert browser.send(http.TestReq.get("/broken-view")).status == 500
+}
+
+fn failing_shared_props_are_left_out() needs { http.App, laravel.errors.Reported, std.test.Asserts } fails { std.Malformed } {
+    let client = Client {}
+    let page = client.visit("/admin?broken")?
+    page.assert_equals("error.status", 403u64)
+    page.assert_missing("name")
+    let failed = client.send(http.TestReq.get("/?broken"))
+    assert failed.status == 500
+    assert_inertia(failed.body_text()?).assert_component("Error")
+    laravel.errors.assert_reported("The team is down")
+}
+
+fn developers_see_what_failed() needs { http.App, std.test.Asserts } fails { std.Malformed } {
+    let client = Client {}
+    let failed = client.send(http.TestReq.get("/explode"))
+    assert failed.status == 500 && failed.body_text()?.contains("the handler failed") && sent_header(failed, "x-inertia") == "-"
+    assert_inertia(client.send(http.TestReq.get("/admin")).body_text()?).assert_component("Error")
+}
+
+test "an application speaks Inertia's protocol" {
+    let app = laravel.config.App { env: .Testing, debug: false }
+    let session = laravel.config.Session {}
+    provide {
+        InertiaWeb, laravel.context.Context.Scoped(laravel.context.Values {}), laravel.view.Views.Files(laravel.view.Config { finder: laravel.view.Finder { directory: "/views" } }),
+        laravel.view.vite.Assets.Files(laravel.view.vite.Options {}), laravel.url.Urls.Live(app.clone()), laravel.errors.Errors.Live(app.clone()),
+        laravel.crypt.Crypt.Live(laravel.crypt.Encrypter.new("base64:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=", .Aes256Cbc)?),
+        InertiaAppPages, InertiaRoutes, laravel.http.Kernel.Dispatch, HandleInertiaRequests,
+        laravel.session.PreventRequestForgery(app.clone(), session.clone(), laravel.session.Forgery {}), laravel.session.StartSession(app.clone(), session.clone()),
+        laravel.http.EncryptCookies([]), laravel.http.Kernel.Routing
+    } {
+        std.sys.Fs.make_dir_all("/views")?
+        std.sys.Fs.write_atomic("/views/app.html", ROOT_VIEW)?
+        first_visits_get_a_document()?
+        partial_reloads_get_deferred_props()?
+        outdated_assets_reload_the_page()?
+        data_waits_for_the_next_page()?
+        invalid_forms_go_back()?
+        redirects_are_ones_the_client_can_follow()?
+        errors_show_the_error_page()?
+        failing_shared_props_are_left_out()?
+    }
+}
+
+test "developers see what failed instead of the error page" {
+    let app = laravel.config.App { env: .Testing, debug: true }
+    let session = laravel.config.Session {}
+    provide {
+        InertiaWeb, laravel.context.Context.Scoped(laravel.context.Values {}), laravel.view.Views.Files(laravel.view.Config { finder: laravel.view.Finder { directory: "/views" } }),
+        laravel.view.vite.Assets.Files(laravel.view.vite.Options {}), laravel.url.Urls.Live(app.clone()), laravel.errors.Errors.Live(app.clone()),
+        laravel.crypt.Crypt.Live(laravel.crypt.Encrypter.new("base64:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=", .Aes256Cbc)?),
+        InertiaAppPages, InertiaRoutes, laravel.http.Kernel.Dispatch, HandleInertiaRequests,
+        laravel.session.PreventRequestForgery(app.clone(), session.clone(), laravel.session.Forgery {}), laravel.session.StartSession(app.clone(), session.clone()),
+        laravel.http.EncryptCookies([]), laravel.http.Kernel.Routing
+    } {
+        std.sys.Fs.make_dir_all("/views")?
+        std.sys.Fs.write_atomic("/views/app.html", ROOT_VIEW)?
+        developers_see_what_failed()?
+    }
+}

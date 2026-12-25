@@ -1,0 +1,134 @@
+/// The middleware that speaks Inertia's protocol.
+namespace laravel.inertia
+
+/// Turns the pages of handlers into JSON for Inertia's client, and into the root view for a browser's
+/// first visit. It works for the routes that have a session, which those of the `web` group do.
+/// Provide it between the handlers and the session's middleware:
+///
+/// ```blood
+/// laravel.http.Kernel.Dispatch, laravel.inertia.HandleInertiaRequests,
+/// laravel.session.PreventRequestForgery(..), laravel.session.StartSession(..),
+/// ```
+///
+/// It also reloads clients with outdated assets, sends redirects the way the client follows them,
+/// keeps flash data for the next page, and shows errors with [[Middleware.error_page]].
+pub layer HandleInertiaRequests: laravel.http.Kernel needs {
+    laravel.http.Kernel, Middleware, laravel.errors.Errors, laravel.errors.Reporter, laravel.routing.RouteTable,
+    laravel.url.Urls, laravel.view.Views, laravel.view.Engine, laravel.view.vite.Assets, laravel.lang.Translator, laravel.context.Context,
+    std.sys.Fs, std.sys.Clock, std.Log
+} {
+    fn handle(mut request: laravel.http.Request) -> laravel.http.Response {
+        if request.route_middleware("session") is .None || !request.session.is_started() { return laravel.http.Kernel.handle(mut request) }
+        let version = Middleware.version() ?? laravel.view.vite.manifest_hash() ?? ""
+        request.set(VERSION, laravel.http.json_text(version))
+        if is_visit(request) && request.method is .Get && header(request, "x-inertia-version") != version {
+            // The browser loads the page again, which shows what this visit would have.
+            request.session.reflash()
+            let reload = laravel.http.Response.empty(409).with_header("x-inertia-location", request.full_url()).with_header("x-inertia-version", version)
+            reload.vary("X-Inertia")
+            return reload
+        }
+
+        let response = show_error(laravel.http.Kernel.handle(mut request), request)
+        // StartSession would do this too, but the client needs the redirect to have the right status.
+        response = laravel.session.redirect_invalid(move response, request)
+        let is_page = response.header("x-inertia") is .Some(_)
+        if response.header("x-inertia") == .Some(DOCUMENT) {
+            response = try { document(response, request)? } catch { e => laravel.http.Response.failed(e) }
+        }
+        if is_visit(request) { response = for_client(move response, request) }
+        keep_for_next_page(mut request, response, is_page)
+        response.vary("X-Inertia")
+        response
+    }
+}
+
+priv fn document(response: laravel.http.Response, request: laravel.http.Request) -> laravel.http.Response needs {
+    Middleware, laravel.url.Urls, laravel.view.Views, laravel.view.Engine, laravel.view.vite.Assets, laravel.lang.Translator,
+    laravel.context.Context, std.sys.Fs, std.sys.Clock, std.Log
+} fails { laravel.Error } {
+    let given = std.json.Value.parse(response.body_text() ?? "") catch { _ => fail laravel.Error.msg("the Inertia page can't be read") }
+    let root = RootPage { page: given.get("page") ?? .Null, head: "", data: [] }
+    if given.get_view("head") is .Some(tags) { root.head = std.text.join(laravel.http.json_as<Vec<str>>(tags) ?? [], "\n") }
+    if given.get_view("data") is .Some(.Object { keys, values }) {
+        for i in 0..keys.len() { root.data.push((keys.get(i).clone(), values.get(i).clone())) }
+    }
+    let shown = request.view(Middleware.root_view(root))?
+    shown.status = response.status
+    for (name, value) in response.headers {
+        if name != "content-type" && name != "x-inertia" { shown.set_header(name, value) }
+    }
+    shown.cookies = response.cookies.clone()
+    shown.flash = response.flash.clone()
+    shown
+}
+
+// Answers a failure with the application's page for it: what its `Errors` render, or its error
+// component. Otherwise the framework's own page or JSON is right, which `App` makes.
+priv fn show_error(move response: laravel.http.Response, request: laravel.http.Request) -> laravel.http.Response needs {
+    Middleware, laravel.errors.Errors, laravel.errors.Reporter, laravel.url.Urls
+} {
+    let .Some(error) = response.error.clone() else { return response }
+    if laravel.errors.Errors.render(error, request) is .Some(_) { return laravel.errors.finish(move response, request) }
+    let goes_back = error.errors.len() > 0 && error.status is 422 | 429
+    let debugs = laravel.errors.Errors.debug() && error.status >= 500
+    if goes_back || debugs || laravel.errors.wants_json(request) { return response }
+    let .Some(component) = Middleware.error_page() else { return response }
+    let message = laravel.errors.public_message(error, false)
+    let page = try { render_error(request, component, error.status, message)?.response()? } catch {
+        e => {
+            let _reported = laravel.errors.report(e.context("the Inertia error page `$component` can't be rendered"))
+            return response
+        }
+    }
+    provide { ErrorPage(page) } { laravel.errors.finish(move response, request) }
+}
+
+// The application's error handling, with the page already made.
+priv layer ErrorPage(page: laravel.http.Response): laravel.errors.Errors needs { laravel.errors.Errors } {
+    fn debug() -> bool { laravel.errors.Errors.debug() }
+    fn render(error: laravel.Error, request: laravel.http.Request) -> Option<laravel.http.Response> { .Some(page.clone()) }
+    fn respond(move response: laravel.http.Response, error: laravel.Error, request: laravel.http.Request) -> laravel.http.Response {
+        laravel.errors.Errors.respond(move response, error, request)
+    }
+    fn dont_flash() -> Vec<str> { laravel.errors.Errors.dont_flash() }
+}
+
+// What the client needs of a response besides its page.
+priv fn for_client(move response: laravel.http.Response, request: laravel.http.Request) -> laravel.http.Response needs { laravel.routing.RouteTable } {
+    if response.error is .Some(_) { return response }
+    // The client can't show an empty page, so a handler without an answer goes back.
+    if response.status == 200 && response.content is .Empty && response.location is .None {
+        response.status = 302
+        response.location = .Back
+    }
+    if response.location is .None { return response }
+    // The browser would repeat the method at the new URL after a 302.
+    if response.status == 302 && request.method is .Put | .Patch | .Delete { response.status = 303 }
+    if request.prefetch() { return response }
+    let has_fragment = response.location_fragment is .Some(_) || (response.location is .Url { url } && url.contains("#"))
+    if !has_fragment { return response }
+    // Scripts don't see the fragment of a redirect they follow, so the client visits it itself.
+    let resolved = laravel.http.resolve_location(move response, request)
+    let .Some(to) = resolved.header("location") else { return resolved }
+    let sent = resolved.clone().with_status(409).with_header("x-inertia-redirect", to.to_owned())
+    sent.remove_header("location")
+    sent
+}
+
+// Keeps what the handler left for a page until there's one to show it.
+priv fn keep_for_next_page(mut request: laravel.http.Request, response: laravel.http.Response, is_page: bool) {
+    if is_page && response.error is .None {
+        for key in [CLEAR, FRAGMENT] { if request.session.has(key) { request.session.forget(key) } }
+        return
+    }
+    let is_redirect = !(response.location is .None) || response.header("x-inertia-redirect") is .Some(_)
+    if is_redirect && request.session.has(FLASH) { request.session.keep([FLASH]) }
+    if request.get(FLASH) is .Some(.Object { keys, values }) {
+        let kept = laravel.http.json_empty()
+        if request.session.value(FLASH) is .Some(earlier) { kept = earlier.to_owned() }
+        for i in 0..keys.len() { kept = with_field(.Some(kept), keys.get(i), values.get(i).clone()) }
+        request.session.flash_value(FLASH, kept)
+    }
+    for key in [CLEAR, FRAGMENT] { if request.get(key) is .Some(_) { request.session.put(key, true) } }
+}
