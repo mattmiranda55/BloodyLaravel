@@ -1,0 +1,81 @@
+/// The `serve` command.
+namespace laravel.foundation
+
+/// Serve the application.
+@derive(cli.Command)
+priv struct ServeArgs {
+    /// The address to listen on, instead of the server configuration's.
+    @cli.Command(value_name: "ADDRESS")
+    host: Option<str>
+    /// The port to listen on, instead of the server configuration's.
+    @cli.Command(value_name: "PORT")
+    port: Option<u16>
+}
+
+/// Says that the server stops, when a signal asks it to.
+priv layer AnnouncedStop(grace: str): std.sys.Signals needs { std.sys.Signals, laravel.console.Console } {
+    fn open(signals: Vec<std.sys.Signal>) -> std.sys.SignalWatcher fails { std.sys.IoError } { std.sys.Signals.open(signals)? }
+    fn poll_fd(w: view std.sys.SignalWatcher) -> Option<std.os.BorrowedFd> { std.sys.Signals.poll_fd(w) }
+    fn try_recv(w: std.sys.SignalWatcher) -> Option<std.sys.Signal> fails { std.sys.IoError } {
+        let signal = std.sys.Signals.try_recv(w)?
+        if signal is .Some(_) { laravel.console.info("Stopping. Waiting up to $grace for the work in progress.") }
+        signal
+    }
+    fn wait(w: std.sys.SignalWatcher, timeout_ns: Option<u64>) -> Option<std.sys.Signal> fails { std.sys.IoError } { std.sys.Signals.wait(w, timeout_ns)? }
+    fn close(move w: std.sys.SignalWatcher) fails { std.sys.IoError } { std.sys.Signals.close(move w)? }
+}
+
+/// Serves the application's `http.App` until Ctrl+C or `SIGTERM`, then finishes the requests in progress.
+priv fn serve(args: ServeArgs) -> u8
+    needs {
+        laravel.console.Console, laravel.config.Settings, laravel.routing.RouteTable, http.App, std.sys.Net, std.sys.Poll, std.sys.Signals,
+        std.sys.Clock
+    }
+    fails { laravel.Error }
+{
+    let server = laravel.config.current().server
+    let host = args.host.clone() ?? server.host.clone()
+    let port = args.port ?? server.port
+    let grace: u64 = server.shutdown_timeout.as_millis()
+    let addr = address_of(host) catch { e => fail e.context("failed to serve on `$host:$port`") }
+    let limits = connection_settings(server)
+    try {
+        let signals = std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term])?
+        // The command ends here, so a watcher that doesn't close does no harm.
+        defer { let _ = try { std.sys.Signals.close(move signals)? } }
+        let (bound, handle) = http.BoundServer.bind(http.ServerConfig {
+            addr, port, drain_ms: grace, config: limits
+            max_conns: if server.max_connections == 0 { std.u64.MAX } else { server.max_connections }
+        })?
+        defer handle.release()
+        laravel.console.info("Server running at `http://$host:${bound.port()}`. Press Ctrl+C to stop.")
+        provide {
+            http.Exchange.FromApp, http.Ticker.None, http.SseHub.None, http.WorkerLane.None, http.PipeLane.None, AnnouncedStop("${grace / 1000}s")
+        } { bound.run_on_signals(signals)? }
+    } catch {
+        std.sys.IoError { kind, .. } => fail laravel.Error.msg("$kind").context("failed to serve on `$host:$port`")
+        _ => fail laravel.Error.msg("the server's routes conflict").context("failed to serve on `$host:$port`")
+    }
+    0
+}
+
+// Blood's server listens on IPv4 only, so `::`, every address of Laravel Cloud, is every IPv4 one.
+priv fn address_of(host: str) -> u32 fails { laravel.Error } {
+    match host {
+        "localhost" => std.sys.Ipv4Addr.LOCALHOST.bits()
+        "::" => std.sys.Ipv4Addr.UNSPECIFIED.bits()
+        _ => (std.sys.Ipv4Addr.parse(host) catch { std.Malformed { .. } => fail laravel.Error.msg("`$host` isn't an IPv4 address") }).bits()
+    }
+}
+
+/// The server's limits. It accepts what the most generous route does, and the kernel enforces each route's own limit.
+priv fn connection_settings(server: laravel.config.Server) -> http.Config needs { laravel.routing.RouteTable } {
+    let defaults = laravel.http.Limits {}
+    let largest = std.num.max(defaults.body, defaults.upload)
+    for index in 0..laravel.routing.RouteTable.list().len() {
+        let route = laravel.routing.RouteTable.route(index)
+        largest = std.num.max(largest, std.num.max(route.max_body ?? 0, route.max_upload ?? 0))
+    }
+    let idle: u64 = server.idle_timeout.as_millis()
+    http.Config { max_body: largest, idle_ms: if idle == 0 { std.u32.MAX.to_u64() } else { idle } }
+}

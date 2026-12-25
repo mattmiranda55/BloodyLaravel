@@ -1,0 +1,57 @@
+/// The commands that clear and prune a cache store.
+namespace laravel.foundation
+
+/// Clear the application cache.
+@derive(cli.Command)
+priv struct CacheClearArgs {
+    /// The cache store to clear.
+    @cli.Command(positional)
+    store: Option<str>
+}
+
+/// Prune expired cache entries.
+@derive(cli.Command)
+priv struct CachePruneArgs {
+    /// The cache store to prune.
+    @cli.Command(positional)
+    store: Option<str>
+}
+
+priv fn clear_cache(name: Option<str>) -> u8
+    needs { laravel.console.Console, laravel.cache.Store, laravel.config.Settings, laravel.redis.Manager, sql.Db, std.sys.Clock }
+    fails { laravel.Error }
+{
+    let config = laravel.config.current()
+    let wanted = name.clone() ?? config.cache.default.clone()
+    if wanted == config.cache.default {
+        laravel.cache.Store.flush() catch { e => fail laravel.Error.from_show(e) }
+    } else {
+        config.cache.default = wanted.clone()
+        provide { laravel.config.Settings.Of(config.clone()) } { provide { laravel.cache.Store.Memory, CacheStore } {
+            laravel.cache.Store.flush() catch { e => fail laravel.Error.from_show(e) }
+        } }
+    }
+    if config.cache.stores.lookup(wanted) is .Some(.Memory) {
+        laravel.console.warn("Cache store `$wanted` only reaches this process, so other processes keep their entries.")
+    }
+    laravel.console.success("Cache store `$wanted` cleared.")
+    0
+}
+
+priv fn prune_cache(name: Option<str>) -> u8
+    needs { laravel.console.Console, laravel.config.Settings, laravel.redis.Manager, sql.Db, std.sys.Clock }
+    fails { laravel.Error }
+{
+    let config = laravel.config.current()
+    let wanted = name.clone() ?? config.cache.default.clone()
+    config.cache.default = wanted.clone()
+    let pruned = provide { laravel.config.Settings.Of(config.clone()) } { provide { laravel.cache.Store.Memory, CacheStore } {
+        laravel.cache.Store.prune() catch { e => fail laravel.Error.from_show(e) }
+    } }
+    if pruned {
+        laravel.console.success("Expired entries pruned from cache store `$wanted`.")
+    } else {
+        laravel.console.info("Cache store `$wanted` expires its entries itself, so there's nothing to prune.")
+    }
+    0
+}

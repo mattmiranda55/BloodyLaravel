@@ -1,0 +1,77 @@
+/// The commands every application has.
+namespace laravel.foundation
+
+/// Add Laravel's messages to a language file to translate.
+@derive(cli.Command)
+priv struct LangPublishArgs {
+    /// The language to translate into, such as `es` or `pt_BR`.
+    @cli.Command(positional)
+    locale: str
+}
+
+/// Adds `serve`, `about`, `key:generate`, `route:list`, `event:list`, `migrate`, `migrate:fresh`, `migrate:status`,
+/// `db:seed`, `db:wipe`, `cache:clear`, `cache:prune` and `lang:publish` to the commands of the layer it wraps.
+///
+/// ```blood
+/// provide { laravel.console.Commands.None, AppCommands, laravel.foundation.Commands.BuiltIn, laravel.queue.Commands.Queue, .. } {
+///     laravel.console.run(std.os.args())
+/// }
+/// ```
+pub layer Commands.BuiltIn: laravel.console.Commands
+    needs {
+        laravel.console.Commands, laravel.console.Console, laravel.config.Settings, laravel.routing.RouteTable, laravel.event.Listeners, http.App, sql.Db,
+        laravel.db.Transactions, laravel.db.Migrations, laravel.db.Seeders, laravel.db.Seeding, laravel.cache.Store, laravel.redis.Manager, std.sys.Fs,
+        std.sys.Random, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Signals
+    }
+{
+    fn all() -> Vec<laravel.console.Definition> {
+        let all = laravel.console.Commands.all()
+        all.push(laravel.console.command<ServeArgs>("serve"))
+        all.push(laravel.console.plain_command("about", "Display basic information about your application."))
+        all.push(laravel.console.command<KeyArgs>("key:generate"))
+        all.push(laravel.console.command<RouteListArgs>("route:list"))
+        all.push(laravel.console.command<EventListArgs>("event:list"))
+        all.push(laravel.console.command<MigrateArgs>("migrate"))
+        all.push(laravel.console.command<FreshArgs>("migrate:fresh"))
+        all.push(laravel.console.plain_command("migrate:status", "List migrations and their status."))
+        all.push(laravel.console.command<SeedArgs>("db:seed"))
+        all.push(laravel.console.command<WipeArgs>("db:wipe"))
+        all.push(laravel.console.command<CacheClearArgs>("cache:clear"))
+        all.push(laravel.console.command<CachePruneArgs>("cache:prune"))
+        all.push(laravel.console.command<LangPublishArgs>("lang:publish"))
+        all
+    }
+
+    fn run(input: laravel.console.Input) -> u8 fails { laravel.Error } {
+        match input.command {
+            "serve" => serve(input.decode<ServeArgs>()?)?
+            "about" => about()
+            "key:generate" => generate_key(input.decode<KeyArgs>()?)?
+            "route:list" => list_routes(input.decode<RouteListArgs>()?)
+            "event:list" => list_events(input.decode<EventListArgs>()?)
+            "migrate" => migrate_database(input.decode<MigrateArgs>()?, false)?
+            "migrate:fresh" => {
+                let FreshArgs { force, seed, seeder } = input.decode<FreshArgs>()?
+                migrate_database(MigrateArgs { force, seed, seeder }, true)?
+            }
+            "migrate:status" => show_migrations()?
+            "db:seed" => run_seeder(input.decode<SeedArgs>()?)?
+            "db:wipe" => wipe_database(input.decode<WipeArgs>()?)?
+            "cache:clear" => clear_cache(input.decode<CacheClearArgs>()?.store)?
+            "cache:prune" => prune_cache(input.decode<CachePruneArgs>()?.store)?
+            "lang:publish" => publish_language(input.decode<LangPublishArgs>()?.locale)?
+            _ => laravel.console.Commands.run(input)?
+        }
+    }
+}
+
+priv fn publish_language(locale: str) -> u8 needs { laravel.console.Console, laravel.config.Settings, std.sys.Fs } fails { laravel.Error } {
+    let directory = std.path.join(laravel.config.current().app.base_path, "lang")
+    let laravel.lang.Published { file, added } = laravel.lang.publish(directory, locale, [])?
+    match added {
+        0 => laravel.console.info("No messages to add to `lang/$file`.")
+        1 => laravel.console.success("1 message added to `lang/$file`.")
+        _ => laravel.console.success("$added messages added to `lang/$file`.")
+    }
+    0
+}

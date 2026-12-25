@@ -1,0 +1,140 @@
+/// The commands that migrate, seed and wipe the database.
+namespace laravel.foundation
+
+/// Run the pending migrations.
+@derive(cli.Command)
+priv struct MigrateArgs {
+    /// Run without asking for confirmation in production.
+    force: bool
+    /// Run the default seeder after migrating.
+    seed: bool
+    /// Run this seeder after migrating, instead of the default.
+    @cli.Command(value_name: "SEEDER")
+    seeder: Option<str>
+}
+
+/// Drop all tables and run every migration.
+@derive(cli.Command)
+priv struct FreshArgs {
+    /// Run without asking for confirmation in production.
+    force: bool
+    /// Run the default seeder after migrating.
+    seed: bool
+    /// Run this seeder after migrating, instead of the default.
+    @cli.Command(value_name: "SEEDER")
+    seeder: Option<str>
+}
+
+/// Seed the database.
+@derive(cli.Command)
+priv struct SeedArgs {
+    /// The seeder to run instead of the default.
+    @cli.Command(positional)
+    seeder: Option<str>
+    /// Run without asking for confirmation in production.
+    force: bool
+}
+
+/// Drop all tables and views.
+@derive(cli.Command, Copy)
+priv struct WipeArgs {
+    /// Run without asking for confirmation in production.
+    force: bool
+}
+
+/// Says which migration runs.
+priv layer Migrations.Announced: laravel.db.Migrations needs { laravel.db.Migrations, laravel.console.Console } {
+    fn migrate(name: str) fails { laravel.Error } {
+        laravel.console.step("Migrating `$name`...")
+        laravel.db.Migrations.migrate(name)?
+    }
+    fn all() -> Vec<laravel.db.Migration> { laravel.db.Migrations.all() }
+}
+
+/// Says which seeders have run, and how long each took.
+priv layer Seeders.Announced: laravel.db.Seeders needs { laravel.db.Seeders, laravel.console.Console, std.sys.Clock } {
+    fn seed(name: str) fails { laravel.Error } {
+        let timer = std.time.Timer.start()
+        let ran = try laravel.db.Seeders.seed(name)
+        let took = laravel.console.muted(laravel.console.elapsed(std.time.Duration { ns: std.time.Timer.elapsed_ns(timer).to_i64() }))
+        if ran is .Err(e) {
+            laravel.console.error("$name failed  $took")
+            fail e.clone()
+        }
+        laravel.console.success("$name  $took")
+    }
+    fn names() -> Vec<str> { laravel.db.Seeders.names() }
+    fn default_seeder() -> Option<str> { laravel.db.Seeders.default_seeder() }
+}
+
+priv fn migrate_database(args: MigrateArgs, fresh: bool) -> u8
+    needs {
+        laravel.console.Console, laravel.config.Settings, sql.Db, laravel.db.Transactions, laravel.db.Migrations, laravel.db.Seeders,
+        laravel.db.Seeding, std.sys.Clock
+    }
+    fails { laravel.Error }
+{
+    // Looked up before anything connects, so that a misspelled name fails first.
+    let seeder: Option<str> = if args.seed || args.seeder is .Some(_) { .Some(laravel.db.find_seeder(args.seeder)?) } else { .None }
+    if !laravel.console.confirm_to_proceed(args.force)? { return 1 }
+    let ran = provide { Migrations.Announced } {
+        if fresh {
+            laravel.console.step("Dropping all tables...")
+            laravel.db.migrate_fresh()?
+        } else {
+            laravel.db.migrate()?
+        }
+    }
+    if ran.is_empty() {
+        laravel.console.info("No pending migrations found.")
+    } else {
+        laravel.console.success("${ran.len()} migration${if ran.len() == 1 { "" } else { "s" }} ran.")
+    }
+    if seeder is .Some(name) { seed_database(name)? }
+    0
+}
+
+priv fn seed_database(name: str)
+    needs {
+        laravel.console.Console, sql.Db, laravel.db.Transactions, laravel.db.Seeders, laravel.db.Seeding, std.sys.Clock
+    }
+    fails { laravel.Error }
+{
+    provide { Seeders.Announced } { laravel.db.seed(.Some(name.clone()))? }
+    laravel.console.success("Database seeded.")
+}
+
+priv fn run_seeder(args: SeedArgs) -> u8
+    needs {
+        laravel.console.Console, laravel.config.Settings, sql.Db, laravel.db.Transactions, laravel.db.Seeders, laravel.db.Seeding, std.sys.Clock
+    }
+    fails { laravel.Error }
+{
+    let name = laravel.db.find_seeder(args.seeder)?
+    if !laravel.console.confirm_to_proceed(args.force)? { return 1 }
+    seed_database(name)?
+    0
+}
+
+priv fn wipe_database(args: WipeArgs) -> u8 needs { laravel.console.Console, laravel.config.Settings, sql.Db } fails { laravel.Error } {
+    if !laravel.console.confirm_to_proceed(args.force)? { return 1 }
+    laravel.db.schema.drop_everything()?
+    laravel.console.success("Dropped all tables successfully.")
+    0
+}
+
+priv fn show_migrations() -> u8 needs { laravel.console.Console, sql.Db, laravel.db.Migrations } fails { laravel.Error } {
+    let rows: Vec<Vec<laravel.console.Cell>> = []
+    for one in laravel.db.migration_status()? {
+        let batch = match one.batch { .Some(number) => "$number", .None => "" }
+        let status = one.state.label()
+        let tone: laravel.console.Tone = if status == "ran" { .Success } else { .Warning }
+        rows.push([laravel.console.Cell.plain(one.name), laravel.console.Cell.plain(batch), laravel.console.Cell.toned(status, tone)])
+    }
+    if rows.is_empty() {
+        laravel.console.info("No migrations found.")
+        return 0
+    }
+    laravel.console.listing(["Migration", "Batch", "Status"], rows)
+    0
+}

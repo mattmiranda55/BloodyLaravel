@@ -1,0 +1,112 @@
+/// The commands that show what the application has.
+namespace laravel.foundation
+
+/// List registered routes.
+@derive(cli.Command)
+priv struct RouteListArgs {
+    /// Print the routes as JSON.
+    json: bool
+    /// Only include handlers containing this text.
+    @cli.Command(value_name: "TEXT")
+    handler: Option<str>
+    /// Only include URIs containing this text.
+    @cli.Command(value_name: "TEXT")
+    path: Option<str>
+    /// Only include routes that answer this method.
+    @cli.Command(value_name: "METHOD")
+    method: Option<str>
+    /// Show each route's middleware under its handler, as `-v` does.
+    middleware: bool
+}
+
+priv fn list_routes(args: RouteListArgs) -> u8 needs { laravel.console.Console, laravel.routing.RouteTable } {
+    let routes: Vec<laravel.routing.RouteInfo> = []
+    for route in laravel.routing.RouteTable.list() {
+        if !route.handler.contains(args.handler ?? "") || !route.uri.contains(args.path ?? "") { continue }
+        if args.method is .Some(wanted) && !(route.methods.any { method => method == "ANY" || method == wanted.ascii_upper_str() }) { continue }
+        routes.push(route.clone())
+    }
+    if args.json {
+        laravel.console.line(std.json.encode(routes))
+        return 0
+    }
+    if routes.is_empty() {
+        laravel.console.info("No routes found.")
+        return 0
+    }
+    let with_middleware = args.middleware || laravel.console.is_verbose()
+    let domains = routes.any { route => !route.domain.is_empty() }
+    let headers: Vec<str> = if domains { ["Method", "Domain", "URI", "Handler"] } else { ["Method", "URI", "Handler"] }
+    let rows: Vec<Vec<laravel.console.Cell>> = []
+    for route in routes {
+        let handler = route.handler.clone()
+        if with_middleware { for name in route.middleware { handler.push("\n⇂ $name") } }
+        let row: Vec<laravel.console.Cell> = [laravel.console.Cell.toned(std.text.join(route.methods, "|"), .Accent)]
+        if domains { row.push(laravel.console.Cell.plain(route.domain)) }
+        row.push(laravel.console.Cell.plain(route.uri))
+        row.push(laravel.console.Cell.plain(handler))
+        rows.push(row)
+    }
+    laravel.console.listing(headers, rows)
+    0
+}
+
+/// List the application's events and their listeners.
+@derive(cli.Command)
+priv struct EventListArgs {
+    /// Only include events whose name contains this text.
+    @cli.Command(value_name: "TEXT")
+    event: Option<str>
+    /// Print the listeners as JSON.
+    json: bool
+}
+
+@derive(std.Json)
+priv struct ListedJson { event: str, listener: str, at_dispatch: bool, queued: bool }
+
+priv fn list_events(args: EventListArgs) -> u8 needs { laravel.console.Console, laravel.event.Listeners } {
+    let listed = laravel.event.listing(args.event ?? "")
+    if args.json {
+        let all = [ListedJson { event: one.event.clone(), listener: one.listener.clone(), at_dispatch: one.at_dispatch, queued: one.queued } for one in listed]
+        laravel.console.line(std.json.encode(all))
+        return 0
+    }
+    if listed.is_empty() {
+        laravel.console.info("No listeners found.")
+        return 0
+    }
+    let previous = ""
+    let rows: Vec<Vec<laravel.console.Cell>> = []
+    for one in listed {
+        let how = match (one.at_dispatch, one.queued) {
+            (true, true) => " (at dispatch, queued)"
+            (true, false) => " (at dispatch)"
+            (false, true) => " (queued)"
+            (false, false) => ""
+        }
+        rows.push([laravel.console.Cell.plain(if one.event == previous { "" } else { one.event }), laravel.console.Cell.plain("${one.listener}$how")])
+        previous = one.event.clone()
+    }
+    laravel.console.listing(["Event", "Listener"], rows)
+    0
+}
+
+priv fn about() -> u8 needs { laravel.console.Console, laravel.config.Settings } {
+    let config = laravel.config.current()
+    let environment = [
+        ("Application Name", config.app.name.clone()), ("Laravel Version", laravel.console.VERSION), ("Environment", config.app.env.name())
+        ("Debug Mode", if config.app.debug { "ENABLED" } else { "OFF" }), ("URL", config.app.url.clone()), ("Locale", config.app.locale.clone())
+    ]
+    let drivers = [
+        ("Broadcasting", config.broadcasting.default.clone()), ("Cache", config.cache.default.clone()), ("Database", config.database.default.clone())
+        ("Mail", config.mail.default.clone()), ("Queue", config.queue.default.clone()), ("Session", "${config.session.driver}")
+    ]
+    about_section("Environment", environment)
+    laravel.console.new_line()
+    about_section("Drivers", drivers)
+    0
+}
+
+priv fn about_section(title: str, pairs: [(str, str)]) needs { laravel.console.Console } {
+    laravel.console.listing([title.clone(), ""], [[laravel.console.Cell.plain(pair.0), laravel.console.Cell.plain(pair.1)] for pair in pairs])
+}

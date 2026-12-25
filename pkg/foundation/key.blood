@@ -1,0 +1,73 @@
+/// The `key:generate` command.
+namespace laravel.foundation
+
+/// Generate an application key.
+@derive(cli.Command, Copy)
+priv struct KeyArgs {
+    /// Print the key without changing `.env`.
+    show: bool
+    /// Replace an existing key, making previously encrypted data unreadable.
+    force: bool
+}
+
+priv fn generate_key(args: KeyArgs) -> u8
+    needs { laravel.console.Console, laravel.config.Settings, std.sys.Fs, std.sys.Random }
+    fails { laravel.Error }
+{
+    let cipher = laravel.config.current().app.cipher
+    let key = laravel.crypt.Encrypter.generate_key(cipher) catch { e => fail laravel.Error.from_show(e) }
+    if args.show {
+        laravel.console.line(key)
+        return 0
+    }
+    let contents = read_env_file(".env", ".env.example") catch { e => fail e.context("failed to read `.env`") }
+    let changed = with_key(contents, key, args.force) catch {
+        e => {
+            laravel.console.error(e.message)
+            return 1
+        }
+    }
+    std.sys.Fs.write_atomic(".env", std.bytes.of_str(changed)) catch { e => fail laravel.Error.from_show(e).context("failed to write `.env`") }
+    laravel.console.success("Application key set.")
+    0
+}
+
+/// The file at `path`, or the example's text to start one from. Only a missing file is skipped.
+priv fn read_env_file(path: str, example: str) -> str needs { std.sys.Fs } fails { laravel.Error } {
+    for candidate in [path.clone(), example.clone()] {
+        let contents = try { std.sys.Fs.read_text(candidate)? } catch {
+            std.sys.IoError { kind: .NotFound, .. } => continue
+            std.sys.IoError { kind, .. } => fail laravel.Error.msg("$kind")
+            std.Malformed { .. } => fail laravel.Error.msg("`$candidate` isn't UTF-8 text")
+        }
+        return contents
+    }
+    ""
+}
+
+/// The text of a `.env` file with this key: in place of each line that sets one, or on a new first line.
+priv fn with_key(contents: str, key: str, force: bool) -> str fails { laravel.Error } {
+    let vars = laravel.config.dotenv.parse(contents) catch { e => fail laravel.Error.msg("failed to read `.env`: ${e.message}") }
+    if !(laravel.config.dotenv.value(vars, "APP_KEY") ?? "").is_empty() && !force {
+        fail laravel.Error.msg("an application key is already set; pass `--force` to replace it, which signs out every visitor and makes existing encrypted data unreadable unless the old key is in `APP_PREVIOUS_KEYS`")
+    }
+    let line = "APP_KEY=$key"
+    let text = std.text.strip_prefix(contents, "\u{feff}") ?? contents
+    let changed = ""
+    let found = false
+    for existing in (std.text.strip_suffix(text, "\n") ?? text).split("\n") {
+        if laravel.config.dotenv.assigns(existing, "APP_KEY") {
+            found = true
+            changed.push(line)
+        } else {
+            changed.push(std.text.strip_suffix(existing, "\r") ?? existing)
+        }
+        changed.push("\n")
+    }
+    if !found { changed = "$line\n$text" }
+    let reads = laravel.config.dotenv.parse(changed) ?? []
+    if laravel.config.dotenv.value(reads, "APP_KEY") != .Some(key.clone()) {
+        fail laravel.Error.msg("failed to set the key: write `APP_KEY=` on a line of its own in `.env`, and try again")
+    }
+    changed
+}

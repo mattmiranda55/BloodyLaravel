@@ -1,0 +1,37 @@
+namespace laravel.foundation
+
+test "keys are set where they're assigned" {
+    assert with_key("APP_NAME=Laravel\nAPP_KEY=\nAPP_ENV=local\n", "base64:new", false)? == "APP_NAME=Laravel\nAPP_KEY=base64:new\nAPP_ENV=local\n"
+    assert with_key("APP_KEY=", "base64:new", false)? == "APP_KEY=base64:new\n"
+}
+
+test "keys are added when missing" {
+    assert with_key("APP_NAME=Laravel\n", "base64:new", false)? == "APP_KEY=base64:new\nAPP_NAME=Laravel\n"
+    assert with_key("", "base64:new", false)? == "APP_KEY=base64:new\n"
+}
+
+test "existing keys are only replaced by force" {
+    for contents in [
+        "APP_KEY=base64:old\n", "export APP_KEY=base64:old\n", "  APP_KEY = base64:old\n", "APP_KEY=\"base64:old\"\n",
+        "\u{feff}APP_KEY=base64:old\n", "APP_KEY=base64:old\nAPP_KEY=\n",
+    ] {
+        assert (try with_key(contents, "base64:new", false)) is .Err(_)
+        let replaced = with_key(contents, "base64:new", true)?
+        assert laravel.config.dotenv.value(laravel.config.dotenv.parse(replaced)?, "APP_KEY") == .Some("base64:new")
+        assert !replaced.contains("old")
+    }
+}
+
+test "invalid .env files are left alone" {
+    assert (try with_key("APP NAME=Laravel\n", "base64:new", true)) is .Err(_)
+}
+
+test "a missing .env file starts from the example" {
+    provide { std.sys.MemFs } {
+        assert read_env_file(".env", ".env.example")? == ""
+        std.sys.Fs.write(".env.example", b"APP_NAME=Laravel\n")?
+        assert read_env_file(".env", ".env.example")? == "APP_NAME=Laravel\n"
+        std.sys.Fs.write(".env", b"DB_PASSWORD=secret\n# caf\xe9\n")?
+        assert (try read_env_file(".env", ".env.example")) is .Err(_)
+    }
+}
