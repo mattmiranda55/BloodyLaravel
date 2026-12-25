@@ -1,0 +1,85 @@
+/// The session store that `SESSION_DRIVER` names.
+namespace laravel.foundation
+
+priv struct ChosenSession {
+    driver: laravel.config.Session.Driver
+    files: str
+    table: str
+}
+
+/// The driver of the `session` section, over a base `laravel.session.Store.Memory` that keeps the sessions of the
+/// `memory` driver:
+///
+/// ```blood
+/// provide { laravel.session.Store.Memory, laravel.foundation.SessionStore, .. } { .. }
+/// ```
+///
+/// Fails for the `redis` driver, which isn't ported, and for the application's own ones, whose layer the
+/// application provides instead of this one.
+pub layer SessionStore: laravel.session.Store
+    needs { laravel.session.Store, laravel.config.Settings, sql.Db, std.sys.Fs, std.sys.Clock }
+    fails { laravel.Error }
+{
+    let config: laravel.config.Config = laravel.config.current()
+    let chosen: ChosenSession = choose_session(config)?
+
+    fn read(id: str, lifetime: std.time.Duration) -> Option<str> fails { laravel.Error } {
+        match chosen.driver {
+            .File => provide { laravel.session.Store.File(chosen.files.clone()) } { laravel.session.Store.read(id, lifetime)? }
+            .Database => provide { laravel.session.Store.Database(chosen.table.clone()) } { laravel.session.Store.read(id, lifetime)? }
+            .Memory => laravel.session.Store.read(id, lifetime)?
+            _ => .None
+        }
+    }
+
+    fn write(id: str, payload: str, lifetime: std.time.Duration, identity: laravel.session.Identity, fresh: bool) fails { laravel.Error } {
+        match chosen.driver {
+            .File => provide { laravel.session.Store.File(chosen.files.clone()) } { laravel.session.Store.write(id, payload, lifetime, identity, fresh)? }
+            .Database => provide { laravel.session.Store.Database(chosen.table.clone()) } { laravel.session.Store.write(id, payload, lifetime, identity, fresh)? }
+            .Memory => laravel.session.Store.write(id, payload, lifetime, identity, fresh)?
+            _ => {}
+        }
+    }
+
+    fn destroy(id: str) fails { laravel.Error } {
+        match chosen.driver {
+            .File => provide { laravel.session.Store.File(chosen.files.clone()) } { laravel.session.Store.destroy(id)? }
+            .Database => provide { laravel.session.Store.Database(chosen.table.clone()) } { laravel.session.Store.destroy(id)? }
+            .Memory => laravel.session.Store.destroy(id)?
+            _ => {}
+        }
+    }
+
+    fn destroy_others(user_id: std.json.Value, except: str) fails { laravel.Error } {
+        match chosen.driver {
+            .Database => provide { laravel.session.Store.Database(chosen.table.clone()) } { laravel.session.Store.destroy_others(user_id, except)? }
+            .Memory => laravel.session.Store.destroy_others(user_id, except)?
+            _ => {}
+        }
+    }
+
+    fn collect_garbage(lifetime: std.time.Duration) fails { laravel.Error } {
+        match chosen.driver {
+            .File => provide { laravel.session.Store.File(chosen.files.clone()) } { laravel.session.Store.collect_garbage(lifetime)? }
+            .Database => provide { laravel.session.Store.Database(chosen.table.clone()) } { laravel.session.Store.collect_garbage(lifetime)? }
+            .Memory => laravel.session.Store.collect_garbage(lifetime)?
+            _ => {}
+        }
+    }
+
+    fn in_cookie() -> bool { chosen.driver is .Cookie }
+}
+
+priv fn choose_session(config: laravel.config.Config) -> ChosenSession fails { laravel.Error } {
+    let session = config.session
+    match session.driver {
+        .Redis => fail laravel.Error.msg("the `redis` session driver isn't available; use `database`, `file` or `cookie`")
+        .Custom(driver) => fail laravel.Error.msg("session driver `$driver` needs a layer of the application in place of `SessionStore`")
+        _ => {}
+    }
+    ChosenSession {
+        driver: session.driver.clone()
+        files: std.path.join(config.app.base_path, session.files)
+        table: session.table.clone()
+    }
+}

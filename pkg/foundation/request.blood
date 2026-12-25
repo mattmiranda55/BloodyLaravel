@@ -1,0 +1,52 @@
+/// What surrounds one request: its ID, its log lines and its context.
+namespace laravel.foundation
+
+/// A request as it arrived, before any middleware.
+@derive(Eq, Show)
+pub struct Arrival {
+    /// The ID in the `X-Request-Id` header, or a new one.
+    pub id: str
+    pub method: str
+    pub path: str
+}
+
+/// Reads the arrival of a request. The ID that a client or a proxy sent is kept when it's a reasonable one.
+pub fn Arrival.of(request: http.Request) -> Arrival needs { std.sys.Random, std.sys.Clock } {
+    let path = std.text.from_utf8_lossy(request.path())
+    while path.len() > 1 && path.ends_with("/") { path = path[..path.len() - 1].clone() }
+    Arrival { id: laravel.http.request_id(request.header("x-request-id") ?? ""), method: request.method().name(), path }
+}
+
+/// What the request's log lines say about it, for [[laravel.logging.Logger.In]].
+pub fn Arrival.work(arrival: Arrival) -> laravel.logging.Work {
+    laravel.logging.Work.request(.Some(arrival.id.clone()), arrival.method, arrival.path, .None)
+}
+
+/// Runs a request's finish callbacks after it, gives its response the `X-Request-Id` header, and logs its line, such
+/// as `GET /users/7 200 12.0ms`. That's an `info` line in the `local` environment and a `debug` line elsewhere, and
+/// always for the health check.
+///
+/// Provide it last, so it's outside everything else.
+pub layer RequestLog(arrival: Arrival): http.App
+    needs {
+        http.App, laravel.config.Settings, laravel.routing.RouteTable, laravel.context.Context, laravel.context.FinishCallbacks,
+        laravel.errors.Reporter, std.Log, std.sys.Clock
+    }
+{
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } { http.App.routes(mut b)? }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        let timer = std.time.Timer.start()
+        let response = laravel.context.run(|| http.App.handle(mut req))
+        log_finished(arrival, response.status, std.time.Duration { ns: std.time.Timer.elapsed_ns(timer).to_i64() })
+        response.with_added_header("X-Request-Id", arrival.id)
+    }
+}
+
+priv fn log_finished(arrival: Arrival, status: u16, took: std.time.Duration) needs { std.Log, laravel.config.Settings, laravel.routing.RouteTable } {
+    let quiet = arrival.path == laravel.routing.RouteTable.health() || !laravel.config.current().app.env.is_local()
+    let level: std.log.Level = if quiet { .Debug } else { .Info }
+    let message = "${arrival.method} ${arrival.path} $status ${laravel.console.elapsed(took)}"
+    let millis = took.ns.to_f64() / 1_000_000.0
+    std.Log.log(level, "laravel::request", message, [.Uint("status", status.to_u64()), .Float("duration_ms", millis)])
+}

@@ -16,13 +16,18 @@ pub layer SecurityHeaders: Kernel needs { Kernel } {
 /// [[laravel.context]]. The ID a client or proxy sent is kept when it's reasonable.
 pub layer AssignRequestId: Kernel needs { Kernel, std.sys.Random, std.sys.Clock } {
     fn handle(mut request: Request) -> Response {
-        let given = request.header("x-request-id") ?? ""
-        let id = if is_reasonable_id(given) { given.to_owned() } else { new_request_id() }
+        let given = (request.header("x-request-id") ?? "").to_owned()
+        let id = request_id(given)
         request.id = .Some(id.clone())
         let response = Kernel.handle(mut request)
         if response.header("x-request-id") is .None { response.set_header("x-request-id", id) }
         response
     }
+}
+
+/// The ID of a request whose `X-Request-Id` header is `given`: that one when it's reasonable, or a new one.
+pub fn request_id(given: str) -> str needs { std.sys.Random, std.sys.Clock } {
+    if is_reasonable_id(given) { given.clone() } else { new_request_id() }
 }
 
 priv fn new_request_id() -> str needs { std.sys.Random, std.sys.Clock } {

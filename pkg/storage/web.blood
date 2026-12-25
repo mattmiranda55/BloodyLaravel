@@ -41,9 +41,7 @@ pub layer ServeStorage: laravel.http.Kernel needs { laravel.http.Kernel, laravel
     fn handle(mut request: laravel.http.Request) -> laravel.http.Response {
         let .Some(path) = plain_path(request.path) else { return laravel.http.Kernel.handle(mut request) }
         let .Some(found) = mounted(Disks.config(), path) else { return laravel.http.Kernel.handle(mut request) }
-        if !(laravel.routing.RouteTable.find(request.method, laravel.http.host_of(request.host()), request.path) is .NotFound) {
-            return laravel.http.Kernel.handle(mut request)
-        }
+        if !laravel.http.is_unrouted(request) { return laravel.http.Kernel.handle(mut request) }
         serve(request, found) catch { e => laravel.http.Response.failed(e) }
     }
 }

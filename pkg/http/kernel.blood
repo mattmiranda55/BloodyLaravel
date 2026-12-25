@@ -78,6 +78,15 @@ pub layer Kernel.Routing: Kernel needs { Kernel, laravel.routing.RouteTable } {
     }
 }
 
+/// Whether no route answers the request, other than a fallback. Layers that serve files leave the rest alone.
+pub fn is_unrouted(request: Request) -> bool needs { laravel.routing.RouteTable } {
+    match laravel.routing.RouteTable.find(request.method, host_of(request.host()), request.path) {
+        .Found { route, .. } => laravel.routing.RouteTable.route(route).fallback
+        .WrongMethod { route, .. } => laravel.routing.RouteTable.route(route).fallback
+        .NotFound => true
+    }
+}
+
 priv fn route_limits(route: laravel.routing.Route) -> Limits {
     let defaults = Limits {}
     Limits { body: route.max_body ?? defaults.body, upload: route.max_upload ?? defaults.upload, ..defaults }

@@ -1,0 +1,26 @@
+namespace laravel.foundation
+
+test "only files inside the public directory are found" {
+    provide { std.sys.MemFs } {
+        for directory in ["/app/public/build/assets", "/app/public/.git", "/app/storage"] { std.sys.Fs.make_dir_all(directory)? }
+        for file in ["/app/.env", "/app/storage/secret.txt", "/app/public/favicon.ico", "/app/public/build/assets/app.js", "/app/public/a b.txt", "/app/public/.htaccess", "/app/public/.git/config"] {
+            std.sys.Fs.write(file, b"x")?
+        }
+        std.sys.Fs.symlink("/app/storage/secret.txt", "/app/public/leak.txt")?
+        std.sys.Fs.symlink("/app/storage", "/app/public/storage")?
+        std.sys.Fs.symlink("/app/public/.htaccess", "/app/public/rules.txt")?
+        std.sys.Fs.symlink("/app/public/favicon.ico", "/app/public/icon.ico")?
+
+        assert public_file("/app/public", "/favicon.ico") == .Some("/app/public/favicon.ico")
+        assert public_file("/app/public", "/icon.ico") == .Some("/app/public/favicon.ico")
+        assert public_file("/app/public", "/build/assets/app.js") == .Some("/app/public/build/assets/app.js")
+        assert public_file("/app/public", "/a%20b.txt") == .Some("/app/public/a b.txt")
+        for path in [
+            "/", "/build", "/missing.txt", "/../.env", "/%2e%2e/.env", "/%2E%2E%2F.env", "/build/../../.env", "/build/%2e%2e/%2e%2e/.env",
+            "/..%5c.env", "//app/.env", "/%2Fapp/.env", "/favicon.ico%00.txt", "/%zz", "/.htaccess", "/%2ehtaccess", "/.git/config",
+            "/leak.txt", "/storage/secret.txt", "/rules.txt",
+        ] {
+            assert public_file("/app/public", path) is .None
+        }
+    }
+}

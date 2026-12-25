@@ -1,0 +1,54 @@
+/// The middleware every application starts with.
+namespace laravel.foundation
+
+/// The `web` group: cookie encryption, the session and the check for forged requests, for routes that
+/// `route.web(..)` maps.
+///
+/// Provide it before `laravel.http.Kernel.Routing`, after the application's own middleware for these routes.
+pub layer WebMiddleware: laravel.http.Kernel
+    needs {
+        laravel.http.Kernel, laravel.config.Settings, laravel.session.Store, laravel.crypt.Crypt, laravel.errors.Errors,
+        laravel.errors.Reporter, laravel.lottery.Draws, std.sys.Random, std.sys.Clock
+    }
+{
+    let config: laravel.config.Config = laravel.config.current()
+
+    fn handle(mut request: laravel.http.Request) -> laravel.http.Response {
+        provide {
+            laravel.session.PreventRequestForgery(config.app.clone(), config.session.clone(), laravel.session.Forgery {}),
+            laravel.session.StartSession(config.app.clone(), config.session.clone()),
+            laravel.http.EncryptCookies([]),
+        } { laravel.http.Kernel.handle(mut request) }
+    }
+}
+
+/// Gives the request its ID, and runs the middleware that every request passes. From the outside in, it adds the
+/// security headers, refuses unknown hosts, completes cookies, answers CORS, reads spoofed methods and trims input.
+///
+/// `proxies` are the addresses and networks whose `X-Forwarded-*` headers are believed, such as `10.0.0.0/8`, or `*`
+/// for any. When it's empty, that's any on Laravel Cloud and none elsewhere. Blood's server doesn't tell an
+/// application who connected, so only `*` has an effect, and it's only safe when clients can't reach the server
+/// directly.
+pub layer GlobalMiddleware(arrival: Arrival, proxies: Vec<str>): laravel.http.Kernel needs { laravel.http.Kernel, laravel.config.Settings } {
+    let config: laravel.config.Config = laravel.config.current()
+
+    fn handle(mut request: laravel.http.Request) -> laravel.http.Response {
+        request.id = .Some(arrival.id.clone())
+        let trusted = trusted_proxies(proxies, config) catch { e => return laravel.http.Response.failed(e) }
+        trusted.apply(mut request)
+        provide {
+            laravel.http.ConvertEmptyStringsToNull([]),
+            laravel.http.TrimStrings([]),
+            laravel.http.SpoofMethods,
+            laravel.http.HandleCors(config.cors.clone()),
+            laravel.session.CookieDefaults(config.app.clone(), config.session.clone()),
+            laravel.http.TrustHosts(config.app.clone(), []),
+            laravel.http.SecurityHeaders,
+        } { laravel.http.Kernel.handle(mut request) }
+    }
+}
+
+priv fn trusted_proxies(proxies: Vec<str>, config: laravel.config.Config) -> laravel.http.TrustedProxies fails { laravel.Error } {
+    let trusted: Vec<str> = if proxies.is_empty() && config.app.laravel_cloud { ["*"] } else { proxies.clone() }
+    laravel.http.TrustedProxies.new(trusted, laravel.http.all_forwarded_headers())?
+}

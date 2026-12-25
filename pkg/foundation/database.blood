@@ -1,0 +1,153 @@
+/// The database that the default connection of the `database` section names.
+namespace laravel.foundation
+
+/// Where the default connection leads. Blood picks a driver's layer when it compiles, so the application's
+/// `main` matches on this once:
+///
+/// ```blood
+/// match laravel.foundation.database(config)? {
+///     .Sqlite { path, options } => provide { sql.sqlite.Open(path, options) } { run() }
+///     .Postgres { pool } => provide { sql.pg.Open(pool) } { run() }
+///     .Unavailable { reason } => provide { laravel.foundation.NoDatabase(reason) } { run() }
+/// }
+/// ```
+@derive(Show)
+pub enum Database {
+    /// A SQLite file.
+    Sqlite { path: str, options: sql.sqlite.OpenOptions }
+    /// A PostgreSQL server. Its pool connects when a query first runs.
+    Postgres { pool: sql.pg.PoolConfig }
+    /// No database, and why. Work that doesn't query one still runs.
+    Unavailable { reason: str }
+}
+
+/// Reads the default connection. Fails when its settings can't be used.
+///
+/// A SQLite file that's missing is only created with `?mode=rwc` or `create_if_missing`.
+pub fn database(config: laravel.config.Config) -> Database needs { std.sys.Fs } fails { laravel.Error } {
+    let name = config.database.default.clone()
+    let .Some(connection) = config.database.connection("") else {
+        return .Unavailable { reason: "database connection `$name` isn't configured; set `DATABASE_URL`" }
+    }
+    if connection.read is .Some(_) || connection.write is .Some(_) {
+        fail laravel.Error.msg("database connection `$name` can't have hosts of its own for reads or writes")
+    }
+    if !connection.init_sql.is_empty() { fail laravel.Error.msg("database connection `$name` can't run `init_sql`") }
+    let opened: Database = match connection.source {
+        .Url(url) => if url.starts_with("sqlite:") { sqlite(sqlite_options(url)?, config)? } else { postgres(url, connection)? }
+        .Sqlite(options) => sqlite(options, config)?
+        .Postgres(options) => .Postgres { pool: sized(postgres_config(options)?, connection) }
+    }
+    opened
+}
+
+/// Refuses every query, and logs why.
+pub layer NoDatabase(move reason: str): sql.Db needs { std.Log } {
+    fn dialect() -> sql.Dialect { .Sqlite }
+    fn run(tx: sql.TxScope, kind: sql.BatchKind, s: str, params: [sql.Val], stmt_id: u64) -> sql.BatchOut fails { sql.Error } { fail refuse(reason) }
+    fn exec_script(s: str) fails { sql.Error } { fail refuse(reason) }
+    fn begin(mode: sql.TxMode) -> u64 fails { sql.Error } { fail refuse(reason) }
+    fn commit(tx_id: u64) fails { sql.Error } { fail refuse(reason) }
+    fn rollback(tx_id: u64) fails { sql.Error } { fail refuse(reason) }
+}
+
+priv fn refuse(reason: str) -> sql.Error needs { std.Log } {
+    std.Log.log(.Error, "laravel::database", reason, [])
+    .Connection
+}
+
+priv fn postgres(url: str, connection: laravel.config.Database.Connection) -> Database fails { laravel.Error } {
+    let parsed = pg.Config.from_url(url) catch { e => fail laravel.Error.from_show(e).context("`DATABASE_URL` can't be used") }
+    .Postgres { pool: sized(parsed, connection) }
+}
+
+priv fn postgres_config(options: laravel.config.Database.PostgresOptions) -> pg.Config fails { laravel.Error } {
+    if options.socket is .Some(_) { fail laravel.Error.msg("PostgreSQL connections over a Unix socket aren't available") }
+    if options.ssl_root_cert is .Some(_) || options.ssl_client_cert is .Some(_) || options.ssl_client_key is .Some(_) {
+        fail laravel.Error.msg("PostgreSQL connections can't use certificate files; the system's trusted certificates apply")
+    }
+    pg.Config {
+        host: options.host.clone()
+        port: options.port
+        user: options.username.clone()
+        password: options.password.clone() ?? ""
+        database: options.database.clone() ?? options.username.clone()
+        sslmode: match options.ssl_mode {
+            .Disable => .Disable
+            .Prefer => .Prefer
+            .Require => .Require
+            // The client has no mode that leaves the host unchecked.
+            .VerifyCa | .VerifyFull => .VerifyFull
+        }
+        application_name: options.application_name.clone() ?? ""
+        options: options.options.clone() ?? ""
+        max_cached_stmts: options.statement_cache_capacity
+    }
+}
+
+priv fn sized(config: pg.Config, connection: laravel.config.Database.Connection) -> sql.pg.PoolConfig {
+    sql.pg.PoolConfig {
+        max_size: std.num.max<u64>(connection.max_connections.to_u64(), 1)
+        acquire_timeout_ms: connection.acquire_timeout.as_millis()
+        idle_ttl_ns: nanos(connection.idle_timeout)
+        max_lifetime_ns: nanos(connection.max_lifetime)
+        ..sql.pg.PoolConfig.from_pg(config)
+    }
+}
+
+priv fn nanos(duration: Option<laravel.time.ExactDuration>) -> u64 {
+    match duration { .Some(d) => d.as_micros().saturating_mul(1000), .None => 0 }
+}
+
+priv fn sqlite(options: laravel.config.Database.SqliteOptions, config: laravel.config.Config) -> Database needs { std.sys.Fs } fails { laravel.Error } {
+    if options.in_memory() { return .Unavailable { reason: "an in-memory SQLite database is only for tests: provide `sql.sqlite.Memory`" } }
+    if options.read_only { fail laravel.Error.msg("SQLite databases can't be opened read-only") }
+    if !options.foreign_keys { fail laravel.Error.msg("SQLite databases always enforce foreign keys") }
+    let path = std.path.join(config.app.base_path, options.filename)
+    if !options.create_if_missing {
+        let found = std.sys.Fs.exists(path) catch { e => fail laravel.Error.from_show(e).context("the database `$path` can't be read") }
+        if !found { return .Unavailable { reason: "the database `$path` doesn't exist; add `?mode=rwc` to its URL to create it" } }
+    }
+    let cache: sql.StmtCache = if options.statement_cache_capacity == 0 { .Off } else { .Lru { cap: options.statement_cache_capacity } }
+    .Sqlite { path, options: sql.sqlite.OpenOptions { busy_ms: options.busy_timeout.as_millis(), stmt_cache: cache } }
+}
+
+/// Reads a URL such as `sqlite://database/database.sqlite?mode=rwc`.
+priv fn sqlite_options(url: str) -> laravel.config.Database.SqliteOptions fails { laravel.Error } {
+    let rest = url[7..].clone()
+    let mark = rest.find("?") ?? rest.len()
+    let path = rest[..mark].clone()
+    if path.starts_with("//") { path = path[2..].clone() }
+    let options = laravel.config.Database.SqliteOptions {}
+    if !path.is_empty() && path != ":memory:" { options.filename = laravel.url.decode(path) ?? path }
+    if mark == rest.len() { return options }
+    let query = rest[mark + 1..].clone()
+    for pair in query.split("&") {
+        let equals = pair.find("=") ?? pair.len()
+        let key = pair[..equals].clone()
+        let value: str = if equals < pair.len() { pair[equals + 1..].clone() } else { "" }
+        match key {
+            "mode" => match value {
+                "ro" => options.read_only = true
+                "rw" => options.create_if_missing = false
+                "rwc" => options.create_if_missing = true
+                "memory" => options.filename = ":memory:"
+                _ => fail laravel.Error.msg("unknown value \"$value\" for SQLite `mode`")
+            }
+            "busy_timeout" => {
+                let millis = std.num.parse_u32(value) catch { _ => fail laravel.Error.msg("unknown value \"$value\" for `busy_timeout`") }
+                options.busy_timeout = laravel.time.ExactDuration.from_millis(millis.to_i64())
+            }
+            "foreign_keys" => options.foreign_keys = match value.ascii_lower_str() {
+                "1" | "true" | "on" | "yes" => true
+                "0" | "false" | "off" | "no" => false
+                _ => fail laravel.Error.msg("unknown value \"$value\" for `foreign_keys`")
+            }
+            "statement_cache_capacity" => {
+                options.statement_cache_capacity = std.num.parse_u64(value) catch { _ => fail laravel.Error.msg("unknown value \"$value\" for `statement_cache_capacity`") }
+            }
+            _ => {}
+        }
+    }
+    options
+}

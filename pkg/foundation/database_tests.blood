@@ -1,0 +1,66 @@
+namespace laravel.foundation
+
+priv fn config_of(vars: [(str, str)]) -> laravel.config.Config fails { laravel.config.InvalidEnv } {
+    let env = laravel.config.Env.from_pairs([("APP_ENV", "local")])
+    for v in vars { env.set(v.0, v.1) }
+    let config = laravel.config.Config.from_env(mut env)
+    env.validate()?
+    config
+}
+
+test "a SQLite URL opens its file only when it's there or may be created" {
+    provide { std.sys.MemFs } {
+        let missing = database(config_of([("DATABASE_URL", "sqlite://database/app.sqlite")])?)?
+        let .Unavailable { reason } = missing else { fail laravel.Error.msg("the file is missing") }
+        assert reason.contains("doesn't exist")
+
+        let created = database(config_of([("DATABASE_URL", "sqlite://database/app.sqlite?mode=rwc&busy_timeout=250")])?)?
+        let .Sqlite { path, options } = created else { fail laravel.Error.msg("the file can be created") }
+        assert path.ends_with("database/app.sqlite")
+        assert options.busy_ms == 250
+
+        std.sys.Fs.make_dir_all(std.text.strip_suffix(path, "/app.sqlite") ?? path)?
+        std.sys.Fs.write(path, b"")?
+        assert database(config_of([("DATABASE_URL", "sqlite://database/app.sqlite")])?)? is .Sqlite { .. }
+    }
+}
+
+test "a PostgreSQL URL is read into a pool" {
+    provide { std.sys.MemFs } {
+        let found = database(config_of([("DATABASE_URL", "postgres://alice:secret@db.test:5433/shop")])?)?
+        let .Postgres { pool } = found else { fail laravel.Error.msg("expected PostgreSQL") }
+        assert pool.pg.host == "db.test"
+        assert pool.pg.port == 5433
+        assert pool.pg.database == "shop"
+        assert pool.pg.password == "secret"
+    }
+}
+
+test "settings that can't be used are errors" {
+    provide { std.sys.MemFs } {
+        for url in ["sqlite://a.sqlite?mode=ro", "sqlite://a.sqlite?mode=other", "sqlite://a.sqlite?foreign_keys=off", "sqlite://a.sqlite?busy_timeout=x"] {
+            assert (try database(config_of([("DATABASE_URL", url.clone())])?)) is .Err(_)
+        }
+    }
+}
+
+priv service Lines { fn all() -> Vec<str> }
+
+priv layer CapturedLines: std.Log, Lines {
+    let lines: Shared<Mutex<Vec<str>>> = Shared.new_mutex<Vec<str>>([])
+
+    fn all() -> Vec<str> { Shared.with_mutex(lines) { mut kept => kept.clone() } }
+    fn enabled(_level: std.log.Level, _target: str) -> bool { true }
+    fn emit(_level: std.log.Level, target: str, _ctx: Option<std.log.SpanContext>, msg: str, _fields: [std.log.Field]) {
+        Shared.with_mutex(lines) { mut kept => kept.push("$target: $msg") }
+    }
+    fn begin_span(_level: std.log.Level, _target: str, _parent: Option<std.log.SpanContext>, _name: str, _fields: [std.log.Field]) -> Option<std.log.SpanOpen> { .None }
+    fn end_span(move open: std.log.SpanOpen, _status: std.log.SpanStatus, _fields: [std.log.Field]) { let _ = std.log.SpanOpen.into_parts(move open) }
+}
+
+test "without a database every query fails and says why in the log" {
+    provide { CapturedLines, NoDatabase("the database is missing") } {
+        assert (try sql.Db.exec_script("select 1")) is .Err(.Connection)
+        assert Lines.all() == ["laravel::database: the database is missing"]
+    }
+}

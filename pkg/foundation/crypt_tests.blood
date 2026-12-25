@@ -1,0 +1,30 @@
+namespace laravel.foundation
+
+priv fn app_with(key: str) -> laravel.config.App {
+    let env = laravel.config.Env.from_pairs([("APP_ENV", "local"), ("APP_KEY", key.clone())])
+    laravel.config.Config.from_env(mut env).app
+}
+
+test "only commands that encrypt nothing run without a key" {
+    provide { std.sys.Random.Live } {
+        for line in ["list", "--no-interaction key:generate", "migrate --help"] {
+            assert (try encrypter(app_with(""), laravel.console.split_words(line)?)) is .Ok(_)
+        }
+        for line in ["serve", "migrate", "queue:work", "reports:send list"] {
+            assert (try encrypter(app_with(""), laravel.console.split_words(line)?)) is .Err(_)
+        }
+        assert (try encrypter(app_with(""), [])) is .Err(_)
+    }
+}
+
+test "the key in the configuration encrypts" {
+    provide { std.sys.Random.Live } {
+        let key = "base64:AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8="
+        let one = encrypter(app_with(key), ["serve"])?
+        let two = encrypter(app_with(key), [])?
+        provide { laravel.crypt.Crypt.Live(move one) } {
+            let sealed = laravel.crypt.encrypt_string("secret")?
+            provide { laravel.crypt.Crypt.Live(move two) } { assert laravel.crypt.decrypt_string(sealed)? == "secret" }
+        }
+    }
+}

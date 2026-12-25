@@ -18,9 +18,11 @@ pub layer App: http.App needs { Kernel, laravel.routing.RouteTable, laravel.erro
     }
 }
 
-// The kernel matches routes itself, after middleware that may change the method or the host. Blood's
-// router only has to let encoded slashes through, which it refuses in paths no route allows them in.
-fn accept_paths(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+/// Lets every path through to the kernel, for an application whose `http.App` wraps [[App]].
+///
+/// The kernel matches routes itself, after middleware that may change the method or the host. Blood's
+/// router only has to let encoded slashes through, which it refuses in paths no route allows them in.
+pub fn accept_paths(mut b: http.RouterBuilder) fails { http.RouteConflict } {
     let pattern = ""
     for depth in 1..=16u64 {
         pattern.push("/{p$depth}")

@@ -1,0 +1,127 @@
+/// A small application, composed the way `skeleton` composes a real one.
+namespace laravel.foundation
+
+const KEY: str = "base64:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
+
+layer Web: laravel.http.Routes {
+    fn map(mut route: laravel.routing.Router) {
+        route.health = "/up"
+        route.web { route =>
+            route.get("/", "home")
+            route.get("/visits", "visits")
+            route.post("/name", "name")
+            route.get("/broken", "broken")
+        }
+        route.api { route => route.get("/id", "id") }
+    }
+}
+
+layer Pages: laravel.http.Handlers needs { laravel.cache.Store, sql.Db, laravel.db.Transactions, std.Log } {
+    fn call(action: str, mut request: laravel.http.Request) -> laravel.http.Response fails { laravel.Error } {
+        match action {
+            "home" => {
+                std.Log.info("Rendering", [])
+                laravel.http.Response.html("<h1>Hello</h1>")
+            }
+            "visits" => {
+                let visits = (request.session.get<i64>("visits") ?? 0) + 1
+                request.session.put("visits", visits)
+                let total = laravel.cache.increment_or_add("visits", 1, laravel.cache.FOREVER)?
+                laravel.http.Response.text("$visits of $total")
+            }
+            "name" => laravel.http.Response.text("name=${request.text("name") ?? "null"}")
+            "broken" => fail laravel.Error.msg("the printer is on fire")
+            "id" => laravel.http.Response.text(request.id ?? "-")
+            _ => fail laravel.Error.msg("no handler for `$action`")
+        }
+    }
+}
+
+/// Gives each request a scope of its own.
+layer Http: http.App needs { Services } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } { laravel.http.accept_paths(mut b)? }
+    fn handle(mut req: http.Request) -> http.Response {
+        let arrival = Arrival.of(req)
+        provide {
+            laravel.context.Context.Scoped(laravel.context.Values {}), laravel.logging.Logger.In(arrival.work()), Defaults,
+            laravel.db.AfterCommit.None, laravel.db.Connection, Pages, laravel.http.Views.None,
+            laravel.http.Kernel.Dispatch, WebMiddleware, laravel.http.Kernel.Routing, PublicFiles, GlobalMiddleware(arrival, []), laravel.http.App, RequestLog(arrival)
+        } { http.App.handle(mut req) }
+    }
+}
+
+fn settings(vars: [(str, str)]) -> laravel.config.Config fails { laravel.config.InvalidEnv } {
+    let env = laravel.config.Env.from_pairs([("APP_KEY", KEY), ("APP_ENV", "local")])
+    for v in vars { env.set(v.0, v.1) }
+    let config = laravel.config.Config.from_env(mut env)
+    env.validate()?
+    config
+}
+
+bundle Fakes = {
+    std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live, std.sys.Stdio.Capture, laravel.redis.Manager.Fake, sql.sqlite.Memory, Configured, Web, Http,
+}
+
+fn cookies(response: http.TestRes) -> str {
+    let pairs: Vec<str> = []
+    for line in response.headers_all("set-cookie") { pairs.push(line[..line.find(";") ?? line.len()].clone()) }
+    std.text.join(pairs, "; ")
+}
+
+fn visit_twice() -> str needs { http.App } fails { std.Malformed } {
+    let first = http.call_req(http.TestReq.get("/visits"))
+    let second = http.call_req(http.TestReq.get("/visits").header("cookie", cookies(first)))
+    "${first.body_text()?}, ${second.body_text()?}"
+}
+
+test "a request passes the middleware, its handler and the error pages" {
+    let config = settings([])?
+    provide {
+        laravel.config.Settings.Of(config), laravel.logging.Logger.Channels(laravel.logging.Settings { logging: config.logging.clone(), local: true }),
+        laravel.crypt.Crypt.Live(laravel.crypt.Encrypter.new(KEY, .Aes256Cbc)?), laravel.hash.Hasher.Bcrypt(4),
+        laravel.url.Urls.Live(config.app.clone()), laravel.errors.Errors.Live(config.app.clone()), Fakes,
+    } {
+        let home = http.call_req(http.TestReq.get("/").header("x-request-id", "abc-1"))
+        assert home.status == 200 && home.body_text()? == "<h1>Hello</h1>"
+        assert home.header("x-request-id") == .Some("abc-1") && home.header("x-frame-options") == .Some("SAMEORIGIN")
+        assert cookies(home).contains("laravel_session=") && cookies(home).contains("XSRF-TOKEN=")
+        let log = std.sys.Stdio.Capture.stderr_text() ?? ""
+        assert log.contains("INFO request{id=\"abc-1\" method=\"GET\" path=\"/\"}: app: Rendering")
+        assert log.contains("GET     200  /  ")
+
+        assert http.call_req(http.TestReq.get("/up")).status == 200
+        assert http.call_req(http.TestReq.get("/api/id/").header("x-request-id", "bad id")).body_text()?.len() > 10
+        assert http.call_req(http.TestReq.get("/missing")).status == 404
+        assert http.call_req(http.TestReq.post("/name").header("content-type", "application/x-www-form-urlencoded").body_text("name=x")).status == 403
+        let named = http.TestReq.post("/name").header("content-type", "application/x-www-form-urlencoded").header("sec-fetch-site", "same-origin")
+        assert http.call_req(named.body_text("name=+Taylor+")).body_text()? == "name=Taylor"
+
+        std.sys.Fs.make_dir_all("./public")?
+        std.sys.Fs.write("./public/robots.txt", b"User-agent: *")?
+        let robots = http.call_req(http.TestReq.get("/robots.txt"))
+        assert robots.status == 200 && robots.body_text()? == "User-agent: *" && robots.header("x-frame-options") == .Some("SAMEORIGIN")
+        assert http.call_req(http.TestReq.post("/robots.txt")).status == 404
+
+        let broken = http.call_req(http.TestReq.get("/broken").header("accept", "application/json"))
+        assert broken.status == 500 && broken.body_text()? == "{\"message\":\"Server Error\"}"
+        assert (std.sys.Stdio.Capture.stderr_text() ?? "").contains("laravel::errors: the printer is on fire")
+    }
+}
+
+test "the configuration chooses the cache store and the session driver" {
+    for (session, cache) in [("cookie", "memory"), ("memory", "database"), ("file", "memory"), ("database", "database")] {
+        let config = settings([("SESSION_DRIVER", session.clone()), ("CACHE_STORE", cache.clone())])?
+        provide {
+            laravel.config.Settings.Of(config), laravel.logging.Logger.Channels(laravel.logging.Settings { logging: config.logging.clone() }),
+            laravel.crypt.Crypt.Live(laravel.crypt.Encrypter.new(KEY, .Aes256Cbc)?), laravel.hash.Hasher.Bcrypt(4),
+            laravel.url.Urls.Live(config.app.clone()), laravel.errors.Errors.Live(config.app.clone()), Fakes,
+        } {
+            laravel.session.create_table()?
+            laravel.cache.create_tables(laravel.config.Cache.DatabaseStore {})?
+            assert visit_twice()? == "1 of 1, 2 of 2"
+            assert laravel.db.table("sessions").count()? == (if session == "database" { 1 } else { 0 })
+            assert laravel.db.table("cache").count()? == (if cache == "database" { 1 } else { 0 })
+            assert std.sys.Fs.exists("./storage/framework/sessions")? == (session == "file")
+        }
+    }
+}

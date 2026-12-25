@@ -1,0 +1,21 @@
+/// The services an application provides to its requests, commands and jobs.
+namespace laravel.foundation
+
+/// Chooses what the configuration names, over the layers that keep the `memory` drivers' data. Provide them with the
+/// layers of [[Services]] that take a section of the configuration.
+pub bundle Configured = {
+    laravel.cache.Store.Memory, CacheStore, laravel.session.Store.Memory, SessionStore, laravel.lottery.Draws.Random,
+    laravel.routing.RouteTable.Live,
+}
+
+/// What the process shares: write `needs { laravel.foundation.Services }` on the layers that give each request, command
+/// and job a scope of its own.
+pub bundle Services = {
+    std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live, laravel.config.Settings.Of, laravel.logging.Logger.Channels, NoDatabase, laravel.cache.Store.Memory,
+    laravel.session.Store.Memory, laravel.lottery.Draws.Random, laravel.routing.RouteTable.Live, laravel.crypt.Crypt.Live,
+    laravel.hash.Hasher.Bcrypt, laravel.url.Urls.Live, laravel.errors.Errors.Live, laravel.redis.Manager.Connect,
+}
+
+/// For each request, command or job of an application without finish callbacks or streams of its own. To add some, provide
+/// your layer and the others of these by themselves.
+pub bundle Defaults = { laravel.errors.Reporter.Log, laravel.context.FinishCallbacks.None, laravel.http.Streams.None }

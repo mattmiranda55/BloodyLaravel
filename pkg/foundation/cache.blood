@@ -1,0 +1,236 @@
+/// The cache store that `CACHE_STORE` names.
+namespace laravel.foundation
+
+/// A driver this package can choose while the application runs.
+@derive(Eq, Show)
+priv enum CacheDriver {
+    Memory
+    Database(laravel.config.Cache.DatabaseStore)
+    Redis(laravel.config.Cache.RedisStore)
+    Discard
+}
+
+priv struct ChosenCache {
+    name: str
+    driver: CacheDriver
+    prefix: str
+    /// How often the database's expired rows are deleted, in nanoseconds, or 0 for never.
+    prune_every: i64
+}
+
+/// The default store of the `cache` section, over a base `laravel.cache.Store.Memory` that keeps what the
+/// `memory` driver stores:
+///
+/// ```blood
+/// provide { laravel.cache.Store.Memory, laravel.foundation.CacheStore, .. } { .. }
+/// ```
+///
+/// Fails for a store that isn't configured, and for the `failover` driver and the application's own ones, which
+/// need layers that the application provides instead of this one.
+pub layer CacheStore: laravel.cache.Store
+    needs { laravel.cache.Store, laravel.config.Settings, laravel.redis.Manager, sql.Db, std.sys.Clock }
+    fails { laravel.Error }
+{
+    let config: laravel.config.Config = laravel.config.current()
+    let chosen: ChosenCache = choose_cache(config)?
+    let next_prune: Shared<Mutex<i64>> = Shared.new_mutex<i64>(0)
+
+    fn name() -> str { chosen.name.clone() }
+
+    fn get(key: str) -> Option<str> fails { laravel.cache.StoreError } {
+        match chosen.driver {
+            .Memory => laravel.cache.Store.get(key)?
+            .Database(config) => settled(try { provide { laravel.cache.Store.Database(config.clone()), laravel.cache.Store.Prefixed(chosen.prefix.clone()) } { try laravel.cache.Store.get(key) } })?
+            .Redis(config) => provide { laravel.cache.Store.Redis(config.clone()), laravel.cache.Store.Prefixed(chosen.prefix.clone()) } { laravel.cache.Store.get(key)? }
+            .Discard => provide { laravel.cache.Store.Discard } { laravel.cache.Store.get(key)? }
+        }
+    }
+
+    fn put(key: str, value: str, ttl: std.time.Duration) fails { laravel.cache.StoreError } {
+        prune_when_due(chosen, next_prune)?
+        match chosen.driver {
+            .Memory => laravel.cache.Store.put(key, value, ttl)?
+            .Database(config) => settled(try { provide { laravel.cache.Store.Database(config.clone()), laravel.cache.Store.Prefixed(chosen.prefix.clone()) } { try laravel.cache.Store.put(key, value, ttl) } })?
+            .Redis(config) => provide { laravel.cache.Store.Redis(config.clone()), laravel.cache.Store.Prefixed(chosen.prefix.clone()) } { laravel.cache.Store.put(key, value, ttl)? }
+            .Discard => provide { laravel.cache.Store.Discard } { laravel.cache.Store.put(key, value, ttl)? }
+        }
+    }
+
+    fn add(key: str, value: str, ttl: std.time.Duration) -> bool fails { laravel.cache.StoreError } {
+        prune_when_due(chosen, next_prune)?
+        match chosen.driver {
+            .Memory => laravel.cache.Store.add(key, value, ttl)?
+            .Database(config) => settled(try { provide { laravel.cache.Store.Database(config.clone()), laravel.cache.Store.Prefixed(chosen.prefix.clone()) } { try laravel.cache.Store.add(key, value, ttl) } })?
+            .Redis(config) => provide { laravel.cache.Store.Redis(config.clone()), laravel.cache.Store.Prefixed(chosen.prefix.clone()) } { laravel.cache.Store.add(key, value, ttl)? }
+            .Discard => provide { laravel.cache.Store.Discard } { laravel.cache.Store.add(key, value, ttl)? }
+        }
+    }
+
+    fn increment(key: str, by: i64) -> Option<i64> fails { laravel.cache.StoreError } {
+        match chosen.driver {
+            .Memory => laravel.cache.Store.increment(key, by)?
+            .Database(config) => settled(try { provide { laravel.cache.Store.Database(config.clone()), laravel.cache.Store.Prefixed(chosen.prefix.clone()) } { try laravel.cache.Store.increment(key, by) } })?
+            .Redis(config) => provide { laravel.cache.Store.Redis(config.clone()), laravel.cache.Store.Prefixed(chosen.prefix.clone()) } { laravel.cache.Store.increment(key, by)? }
+            .Discard => provide { laravel.cache.Store.Discard } { laravel.cache.Store.increment(key, by)? }
+        }
+    }
+
+    fn forget(key: str) -> bool fails { laravel.cache.StoreError } {
+        match chosen.driver {
+            .Memory => laravel.cache.Store.forget(key)?
+            .Database(config) => settled(try { provide { laravel.cache.Store.Database(config.clone()), laravel.cache.Store.Prefixed(chosen.prefix.clone()) } { try laravel.cache.Store.forget(key) } })?
+            .Redis(config) => provide { laravel.cache.Store.Redis(config.clone()), laravel.cache.Store.Prefixed(chosen.prefix.clone()) } { laravel.cache.Store.forget(key)? }
+            .Discard => provide { laravel.cache.Store.Discard } { laravel.cache.Store.forget(key)? }
+        }
+    }
+
+    fn flush() fails { laravel.cache.StoreError } {
+        match chosen.driver {
+            .Memory => laravel.cache.Store.flush()?
+            .Database(config) => settled(try { provide { laravel.cache.Store.Database(config.clone()), laravel.cache.Store.Prefixed(chosen.prefix.clone()) } { try laravel.cache.Store.flush() } })?
+            .Redis(config) => provide { laravel.cache.Store.Redis(config.clone()), laravel.cache.Store.Prefixed(chosen.prefix.clone()) } { laravel.cache.Store.flush()? }
+            .Discard => provide { laravel.cache.Store.Discard } { laravel.cache.Store.flush()? }
+        }
+    }
+
+    fn increment_or_add(key: str, by: i64, ttl: std.time.Duration) -> i64 fails { laravel.cache.StoreError } {
+        prune_when_due(chosen, next_prune)?
+        match chosen.driver {
+            .Memory => laravel.cache.Store.increment_or_add(key, by, ttl)?
+            .Database(config) => settled(try { provide { laravel.cache.Store.Database(config.clone()), laravel.cache.Store.Prefixed(chosen.prefix.clone()) } { try laravel.cache.Store.increment_or_add(key, by, ttl) } })?
+            .Redis(config) => provide { laravel.cache.Store.Redis(config.clone()), laravel.cache.Store.Prefixed(chosen.prefix.clone()) } { laravel.cache.Store.increment_or_add(key, by, ttl)? }
+            .Discard => provide { laravel.cache.Store.Discard } { laravel.cache.Store.increment_or_add(key, by, ttl)? }
+        }
+    }
+
+    fn compare_and_swap(key: str, current: Option<str>, new: str, ttl: std.time.Duration) -> bool fails { laravel.cache.StoreError } {
+        prune_when_due(chosen, next_prune)?
+        match chosen.driver {
+            .Memory => laravel.cache.Store.compare_and_swap(key, current, new, ttl)?
+            .Database(config) => settled(try { provide { laravel.cache.Store.Database(config.clone()), laravel.cache.Store.Prefixed(chosen.prefix.clone()) } { try laravel.cache.Store.compare_and_swap(key, current, new, ttl) } })?
+            .Redis(config) => provide { laravel.cache.Store.Redis(config.clone()), laravel.cache.Store.Prefixed(chosen.prefix.clone()) } { laravel.cache.Store.compare_and_swap(key, current, new, ttl)? }
+            .Discard => provide { laravel.cache.Store.Discard } { laravel.cache.Store.compare_and_swap(key, current, new, ttl)? }
+        }
+    }
+
+    fn touch(key: str, ttl: std.time.Duration) -> bool fails { laravel.cache.StoreError } {
+        match chosen.driver {
+            .Memory => laravel.cache.Store.touch(key, ttl)?
+            .Database(config) => settled(try { provide { laravel.cache.Store.Database(config.clone()), laravel.cache.Store.Prefixed(chosen.prefix.clone()) } { try laravel.cache.Store.touch(key, ttl) } })?
+            .Redis(config) => provide { laravel.cache.Store.Redis(config.clone()), laravel.cache.Store.Prefixed(chosen.prefix.clone()) } { laravel.cache.Store.touch(key, ttl)? }
+            .Discard => provide { laravel.cache.Store.Discard } { laravel.cache.Store.touch(key, ttl)? }
+        }
+    }
+
+    fn many(keys: [str]) -> Vec<Option<str>> fails { laravel.cache.StoreError } {
+        match chosen.driver {
+            .Memory => laravel.cache.Store.many(keys)?
+            .Database(config) => settled(try { provide { laravel.cache.Store.Database(config.clone()), laravel.cache.Store.Prefixed(chosen.prefix.clone()) } { try laravel.cache.Store.many(keys) } })?
+            .Redis(config) => provide { laravel.cache.Store.Redis(config.clone()), laravel.cache.Store.Prefixed(chosen.prefix.clone()) } { laravel.cache.Store.many(keys)? }
+            .Discard => provide { laravel.cache.Store.Discard } { laravel.cache.Store.many(keys)? }
+        }
+    }
+
+    fn put_many(values: [(str, str)], ttl: std.time.Duration) fails { laravel.cache.StoreError } {
+        prune_when_due(chosen, next_prune)?
+        match chosen.driver {
+            .Memory => laravel.cache.Store.put_many(values, ttl)?
+            .Database(config) => settled(try { provide { laravel.cache.Store.Database(config.clone()), laravel.cache.Store.Prefixed(chosen.prefix.clone()) } { try laravel.cache.Store.put_many(values, ttl) } })?
+            .Redis(config) => provide { laravel.cache.Store.Redis(config.clone()), laravel.cache.Store.Prefixed(chosen.prefix.clone()) } { laravel.cache.Store.put_many(values, ttl)? }
+            .Discard => provide { laravel.cache.Store.Discard } { laravel.cache.Store.put_many(values, ttl)? }
+        }
+    }
+
+    fn prune() -> bool fails { laravel.cache.StoreError } {
+        match chosen.driver {
+            .Memory => laravel.cache.Store.prune()?
+            .Database(config) => settled(try { provide { laravel.cache.Store.Database(config.clone()), laravel.cache.Store.Prefixed(chosen.prefix.clone()) } { try laravel.cache.Store.prune() } })?
+            .Redis(config) => provide { laravel.cache.Store.Redis(config.clone()), laravel.cache.Store.Prefixed(chosen.prefix.clone()) } { laravel.cache.Store.prune()? }
+            .Discard => provide { laravel.cache.Store.Discard } { laravel.cache.Store.prune()? }
+        }
+    }
+
+    fn acquire_lock(name: str, owner: str, ttl: std.time.Duration) -> bool fails { laravel.cache.StoreError } {
+        match chosen.driver {
+            .Memory => laravel.cache.Store.acquire_lock(name, owner, ttl)?
+            .Database(config) => settled(try { provide { laravel.cache.Store.Database(config.clone()), laravel.cache.Store.Prefixed(chosen.prefix.clone()) } { try laravel.cache.Store.acquire_lock(name, owner, ttl) } })?
+            .Redis(config) => provide { laravel.cache.Store.Redis(config.clone()), laravel.cache.Store.Prefixed(chosen.prefix.clone()) } { laravel.cache.Store.acquire_lock(name, owner, ttl)? }
+            .Discard => provide { laravel.cache.Store.Discard } { laravel.cache.Store.acquire_lock(name, owner, ttl)? }
+        }
+    }
+
+    fn release_lock(name: str, owner: str) -> bool fails { laravel.cache.StoreError } {
+        match chosen.driver {
+            .Memory => laravel.cache.Store.release_lock(name, owner)?
+            .Database(config) => settled(try { provide { laravel.cache.Store.Database(config.clone()), laravel.cache.Store.Prefixed(chosen.prefix.clone()) } { try laravel.cache.Store.release_lock(name, owner) } })?
+            .Redis(config) => provide { laravel.cache.Store.Redis(config.clone()), laravel.cache.Store.Prefixed(chosen.prefix.clone()) } { laravel.cache.Store.release_lock(name, owner)? }
+            .Discard => provide { laravel.cache.Store.Discard } { laravel.cache.Store.release_lock(name, owner)? }
+        }
+    }
+
+    fn force_release_lock(name: str) fails { laravel.cache.StoreError } {
+        match chosen.driver {
+            .Memory => laravel.cache.Store.force_release_lock(name)?
+            .Database(config) => settled(try { provide { laravel.cache.Store.Database(config.clone()), laravel.cache.Store.Prefixed(chosen.prefix.clone()) } { try laravel.cache.Store.force_release_lock(name) } })?
+            .Redis(config) => provide { laravel.cache.Store.Redis(config.clone()), laravel.cache.Store.Prefixed(chosen.prefix.clone()) } { laravel.cache.Store.force_release_lock(name)? }
+            .Discard => provide { laravel.cache.Store.Discard } { laravel.cache.Store.force_release_lock(name)? }
+        }
+    }
+
+    fn refresh_lock(name: str, owner: str, ttl: std.time.Duration) -> bool fails { laravel.cache.StoreError } {
+        match chosen.driver {
+            .Memory => laravel.cache.Store.refresh_lock(name, owner, ttl)?
+            .Database(config) => settled(try { provide { laravel.cache.Store.Database(config.clone()), laravel.cache.Store.Prefixed(chosen.prefix.clone()) } { try laravel.cache.Store.refresh_lock(name, owner, ttl) } })?
+            .Redis(config) => provide { laravel.cache.Store.Redis(config.clone()), laravel.cache.Store.Prefixed(chosen.prefix.clone()) } { laravel.cache.Store.refresh_lock(name, owner, ttl)? }
+            .Discard => provide { laravel.cache.Store.Discard } { laravel.cache.Store.refresh_lock(name, owner, ttl)? }
+        }
+    }
+
+    fn lock_owner(name: str) -> Option<str> fails { laravel.cache.StoreError } {
+        match chosen.driver {
+            .Memory => laravel.cache.Store.lock_owner(name)?
+            .Database(config) => settled(try { provide { laravel.cache.Store.Database(config.clone()), laravel.cache.Store.Prefixed(chosen.prefix.clone()) } { try laravel.cache.Store.lock_owner(name) } })?
+            .Redis(config) => provide { laravel.cache.Store.Redis(config.clone()), laravel.cache.Store.Prefixed(chosen.prefix.clone()) } { laravel.cache.Store.lock_owner(name)? }
+            .Discard => provide { laravel.cache.Store.Discard } { laravel.cache.Store.lock_owner(name)? }
+        }
+    }
+}
+
+priv fn choose_cache(all: laravel.config.Config) -> ChosenCache fails { laravel.Error } {
+    let config = all.cache
+    let name = config.default.clone()
+    let .Some(store) = config.store("") else { fail laravel.Error.msg("cache store `$name` isn't configured") }
+    let prune_every: i64 = 0
+    let driver: CacheDriver = match store {
+        .Memory => .Memory
+        .Database(database) => {
+            if database.prune_every is .Some(every) { prune_every = every.to_std().ns }
+            // This layer prunes, because the driver's own is new for every operation.
+            .Database(laravel.config.Cache.DatabaseStore { prune_every: .None, ..database.clone() })
+        }
+        .Redis(redis) => .Redis(redis.clone())
+        .Discard => .Discard
+        .Failover(_) | .Custom(_) => fail laravel.Error.msg("cache store `$name` uses the `${store.driver()}` driver, so provide its layers in place of `CacheStore`")
+    }
+    ChosenCache { name, driver, prefix: config.prefix.clone(), prune_every }
+}
+
+priv fn prune_when_due(chosen: ChosenCache, next_prune: Shared<Mutex<i64>>) needs { sql.Db, std.sys.Clock } fails { laravel.cache.StoreError } {
+    let .Database(config) = chosen.driver else { return }
+    if chosen.prune_every == 0 { return }
+    let now = std.time.wall_ns()
+    let due = Shared.with_mutex(next_prune) { mut next =>
+        if now < next { return false }
+        next = now.saturating_add(chosen.prune_every)
+        true
+    }
+    if due { let _ = settled(try { provide { laravel.cache.Store.Database(config.clone()) } { try laravel.cache.Store.prune() } })? }
+}
+
+// The driver's layer fails when its tables have names it can't use.
+priv fn settled<T>(move result: Result<Result<T, laravel.cache.StoreError>, laravel.Error>) -> T fails { laravel.cache.StoreError } {
+    match move result {
+        .Ok(answer) => match move answer { .Ok(value) => value, .Err(e) => fail e }
+        .Err(e) => fail .Failed(e)
+    }
+}

@@ -1,0 +1,37 @@
+/// The encrypter that `APP_KEY` makes.
+namespace laravel.foundation
+
+/// The built-in commands that encrypt nothing, so they run before there's a key.
+priv const KEYLESS: [str; 14] = [
+    "help", "list", "about", "inspire", "key:generate", "route:list", "event:list", "cache:clear", "cache:prune", "lang:publish",
+    "migrate:status", "db:wipe", "down", "up",
+]
+
+/// Encrypts with the `key`, `previous_keys` and `cipher` of the `app` section.
+///
+/// Without a usable key, only the built-in commands that encrypt nothing run, with a key that's thrown away. For any
+/// other command this fails: what it encrypted could never be read again.
+pub fn encrypter(app: laravel.config.App, args: [str]) -> laravel.crypt.Encrypter needs { std.sys.Random } fails { laravel.Error } {
+    try { laravel.crypt.Encrypter.from_keys(app.key, app.previous_keys, app.cipher)? } catch {
+        e => {
+            if !runs_without_key(args) { fail laravel.Error.from_show(e) }
+            throwaway(app.cipher)?
+        }
+    }
+}
+
+priv fn throwaway(cipher: laravel.crypt.Cipher) -> laravel.crypt.Encrypter needs { std.sys.Random } fails { laravel.Error } {
+    let key = laravel.crypt.Encrypter.generate_key(cipher) catch { e => fail laravel.Error.from_show(e) }
+    laravel.crypt.Encrypter.new(key, cipher) catch { e => fail laravel.Error.from_show(e) }
+}
+
+// `serve` is what runs when no command is named.
+priv fn runs_without_key(args: [str]) -> bool {
+    let command = ""
+    for arg in args {
+        if arg == "--" { break }
+        if arg == "--help" || arg == "-h" || arg == "--version" || arg == "-V" { return true }
+        if command.is_empty() && !arg.starts_with("-") { command = arg.clone() }
+    }
+    KEYLESS.any { name => name == command }
+}

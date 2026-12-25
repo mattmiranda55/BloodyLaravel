@@ -1,0 +1,42 @@
+/// The files in `public/`.
+namespace laravel.foundation
+
+/// Serves the files of the application's `public` directory, such as `/favicon.ico` and Vite's `/build/*`, to requests that no
+/// route answers.
+///
+/// Files and directories whose name starts with a dot aren't served, nor are links that lead outside the directory.
+/// Provide it after `laravel.http.Kernel.Routing`.
+pub layer PublicFiles: laravel.http.Kernel
+    needs { laravel.http.Kernel, laravel.routing.RouteTable, laravel.config.Settings, std.sys.Fs }
+{
+    let config: laravel.config.Config = laravel.config.current()
+
+    fn handle(mut request: laravel.http.Request) -> laravel.http.Response {
+        if request.method is .Get | .Head {
+            if public_file(config.app.public_path(""), request.path) is .Some(file) {
+                if laravel.http.is_unrouted(request) { return laravel.http.Response.file(file) }
+            }
+        }
+        laravel.http.Kernel.handle(mut request)
+    }
+}
+
+/// The file that a URL's path names in `directory`, with its links followed.
+priv fn public_file(directory: str, path: str) -> Option<str> needs { std.sys.Fs } {
+    let .Some(decoded) = laravel.url.decode(path) else { return .None }
+    let relative = std.text.strip_prefix(decoded, "/") ?? return .None
+    let clean = laravel.storage.clean_path(relative) catch { laravel.Error { .. } => return .None }
+    if has_dotfile(clean) { return .None }
+    let base = std.sys.Fs.resolve(directory) catch { std.sys.IoError { .. } => return .None }
+    let real = std.sys.Fs.resolve("$base/$clean") catch { std.sys.IoError { .. } => return .None }
+    // A link may lead anywhere.
+    let inside = std.text.strip_prefix(real, "$base/") ?? return .None
+    if has_dotfile(inside) { return .None }
+    let stat = std.sys.Fs.stat(real) catch { std.sys.IoError { .. } => return .None }
+    if stat.kind is .File { .Some(real) } else { .None }
+}
+
+priv fn has_dotfile(path: str) -> bool {
+    for part in path.split("/") { if part.starts_with(".") { return true } }
+    false
+}
