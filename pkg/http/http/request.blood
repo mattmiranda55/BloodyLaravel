@@ -38,6 +38,9 @@ pub struct Request {
     pub unencrypted: Vec<str> = []
     /// The form that invalid input belongs to, on a page with several. [[Request.validate]] sets it.
     pub error_bag: str = "default"
+    /// What a form may show again of the submitted input, without its secrets. [[Request.validate]]
+    /// sets it, since the input's type says which fields are passwords.
+    pub shown_input: Option<std.json.Value> = .None
     /// The signed-in user's key, which authentication middleware sets.
     pub user: Option<str> = .None
     /// The request's ID, which `AssignRequestId` sets.

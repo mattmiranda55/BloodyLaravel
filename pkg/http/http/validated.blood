@@ -14,6 +14,8 @@ pub fn Request.validate<T: laravel.validation.Input>(mut request: Request) -> T 
 pub fn Request.validate_with<T: laravel.validation.Input>(mut request: Request, more: laravel.validation.Rules) -> T needs { laravel.validation.Validator } fails { laravel.Error } {
     let input = request.validation_input()
     laravel.validation.authorize<T>(input)?
+    let sent = laravel.validation.Value.from_dom(request.body_input)
+    request.shown_input = laravel.validation.old_input<T>(sent)?.to_dom()
     try { laravel.validation.validate_with<T>(input, more)? } catch {
         laravel.Error { status, message, causes, headers, errors, kind, public } => {
             fail laravel.Error { status, message, causes, headers, errors, kind, public }
@@ -21,6 +23,24 @@ pub fn Request.validate_with<T: laravel.validation.Input>(mut request: Request, 
         invalid => {
             request.error_bag = invalid.form()
             fail invalid.into_error()
+        }
+    }
+}
+
+/// Reads the query string as a `T`, such as a list's filters. A bad value of a field that has a default
+/// or is optional is ignored, so that old bookmarks keep working. Other bad input is a 400.
+pub fn Request.validate_query<T: laravel.validation.Input>(request: Request) -> T needs { laravel.validation.Validator } fails { laravel.Error } {
+    let input = laravel.validation.Value.from_dom(request.query_input)
+    if input.is_null() { input = laravel.validation.Value.object() }
+    laravel.validation.authorize<T>(input)?
+    try { laravel.validation.validate_query<T>(input)? } catch {
+        laravel.Error { status, message, causes, headers, errors, kind, public } => {
+            fail laravel.Error { status, message, causes, headers, errors, kind, public }
+        }
+        invalid => {
+            let error = invalid.into_error()
+            error.status = 400
+            fail error
         }
     }
 }

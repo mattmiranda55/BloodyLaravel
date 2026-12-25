@@ -1,0 +1,39 @@
+namespace laravel.http
+
+@derive(laravel.db.FromRow, std.Json)
+priv struct Title { title: str }
+
+priv layer Shelf: Routes {
+    fn map(mut route: laravel.routing.Router) { route.api { route => route.get("/books", "index") } }
+}
+
+priv layer ShelfHandlers: Handlers needs { sql.Db, laravel.lang.Translator, laravel.context.Context } {
+    fn call(_action: str, mut request: Request) -> Response fails { laravel.Error } {
+        provide { laravel.pagination.Location.Of(request) } {
+            let books = laravel.pagination.paginate<Title>(laravel.db.table("books").select(["title"]).order_by("title"), 2)?
+            let titles = std.text.join([book.title.clone() for book in books.items], "")
+            Response.text("$titles ${books.current_page()} ${books.previous_page_url() ?? "-"} ${books.next_page_url() ?? "-"}")
+        }
+    }
+}
+
+test "a paginated query follows the request's page and address" {
+    provide {
+        std.sys.MemFs, std.sys.Clock.Test, sql.sqlite.Memory, laravel.lang.Translator.English, laravel.context.Context.Scoped(laravel.context.Values {}),
+        Shelf, laravel.routing.RouteTable.Live, ShelfHandlers, Views.None, Streams.None, laravel.errors.Reporter.Fake,
+        laravel.errors.Errors.Live(laravel.config.App {}), App, Kernel.Dispatch, Kernel.Routing
+    } {
+        laravel.db.unprepared("create table books (title text not null); insert into books values ('A'), ('B'), ('C'), ('D'), ('E')")?
+        let books = "http://shop.test/api/books"
+        for (query, shown) in [
+            ("?page=2", "CD 2 $books?page=1 $books?page=3"),
+            ("?page=3", "E 3 $books?page=2 -"),
+            ("", "AB 1 - $books?page=2"),
+            ("?page=zero", "AB 1 - $books?page=2"),
+            ("?page=-1", "AB 1 - $books?page=2"),
+            ("?page=0", "AB 1 - $books?page=2"),
+        ] {
+            assert http.call_req(http.TestReq.get("/api/books$query").host("shop.test")).body_text()? == shown
+        }
+    }
+}

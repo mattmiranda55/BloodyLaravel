@@ -1,0 +1,16 @@
+/// Pagination that follows the request.
+namespace laravel.http
+
+/// The page a request asks for, and the address its page links start from. Put it around the query
+/// in the handler:
+///
+/// ```blood
+/// provide { laravel.pagination.Location.Of(request) } { User.query().paginate(15)? }
+/// ```
+///
+/// A handler that paginates without any `Location` doesn't compile, so leave it out of the needs of
+/// the `Handlers` layer: a layer keeps the services it was built with, not each request's.
+pub layer laravel.pagination.Location.Of(request: Request): laravel.pagination.Location {
+    fn path() -> str { request.url() }
+    fn query_string() -> str { request.query_string.clone() }
+}

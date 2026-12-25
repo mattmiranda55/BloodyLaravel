@@ -8,6 +8,16 @@ priv struct NewUser {
     name: str
     @laravel.validation.Input(min_value: 18)
     age: Option<u8>
+    pin: Option<laravel.hash.Password>
+}
+
+@derive(laravel.validation.Input)
+@laravel.validation.Input(anyone: true)
+priv struct Filters {
+    @laravel.validation.Input(min_value: 1)
+    year: Option<u16>
+    @laravel.validation.Input(required: true)
+    shelf: str
 }
 
 @derive(laravel.validation.Input)
@@ -32,6 +42,7 @@ priv layer FormRoutes: Routes {
             route.post("/login", "login")
             route.post("/album", "album")
             route.get("/hello/{name}", "hello")
+            route.get("/books", "books")
         }
         route.api { route => route.get("/plain", "plain") }
     }
@@ -52,13 +63,17 @@ priv layer FormHandlers: Handlers
             "login" => Response.text(request.validate<Login>()?.email)
             "album" => Response.text(std.text.join(["${photo.name}:${photo.size()}" for photo in request.validate<Album>()?.photos], ","))
             "hello" => request.view(laravel.view.View.new("hello", laravel.view.Data.new().with("name", request.param("name") ?? "")))?
+            "books" => {
+                let filters = request.validate_query<Filters>()?
+                Response.text("${filters.shelf} ${filters.year ?? 0}")
+            }
             "plain" => Response.text("plain").with_cookie(laravel.cookie.Cookie.new("seen", "yes"))
             _ => fail laravel.Error.msg("no handler for `$action`")
         }
     }
 }
 
-const CREATE: str = "<form action=\"{{ route('store') }}\">{{ csrf_field() }}<input value=\"{{ old('name', '') }}\">{{ error('name') or '' }}|{{ error('email', form='login') or '' }}</form>"
+const CREATE: str = "<form action=\"{{ route('store') }}\">{{ csrf_field() }}<input value=\"{{ old('name', '') }}\">{{ error('name') or '' }}|{{ error('email', form='login') or '' }}</form>{{ old('pin', 'no pin') }}"
 
 priv fn session_cookie(response: http.TestRes) -> str {
     for line in response.headers_all("set-cookie") {
@@ -82,7 +97,7 @@ test "a form page shows what was wrong with what the visitor typed" {
         laravel.url.Urls.Live(app.clone()), laravel.view.Engine.Plain, FormHandlers, Views.Templates, Streams.None, laravel.errors.Reporter.Fake, laravel.errors.Errors.Live(app.clone()),
         laravel.crypt.Crypt.Live(laravel.crypt.Encrypter.new("base64:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=", .Aes256Cbc)?),
         laravel.session.Store.Memory, laravel.lottery.Draws.Random, App, Kernel.Dispatch, laravel.session.PreventRequestForgery(app.clone(), session.clone(), laravel.session.Forgery {}),
-        laravel.session.StartSession(app.clone(), session.clone()), EncryptCookies([]), Kernel.Routing, laravel.session.CookieDefaults(app, session)
+        laravel.session.StartSession(app.clone(), session.clone()), EncryptCookies([]), Kernel.Routing, ConvertEmptyStringsToNull([]), TrimStrings([]), laravel.session.CookieDefaults(app, session)
     } {
         std.sys.Fs.make_dir_all("/views/users")?
         std.sys.Fs.write_atomic("/views/users/create.html", CREATE)?
@@ -92,24 +107,28 @@ test "a form page shows what was wrong with what the visitor typed" {
         let cookie = session_cookie(page)
         let html = page.body_text()?
         assert page.status == 200
-        assert html.contains("<form action=\"http://localhost/users\">") && html.contains("name=\"_token\"") && html.ends_with("<input value=\"\">|</form>")
+        assert html.contains("<form action=\"http://localhost/users\">") && html.contains("name=\"_token\"") && html.ends_with("<input value=\"\">|</form>no pin")
 
-        let refused = http.call_req(post_form("/users", cookie, "name=%3Cb%3ETaylor+Otwell&age=20"))
+        let refused = http.call_req(post_form("/users", cookie, "name=++%3Cb%3ETaylor+Otwell+&age=20&pin=1234"))
         assert refused.status == 302 && (refused.header("location") ?? "") == "http://localhost/users/create"
         let again = http.call_req(http.TestReq.get("/users/create").header("cookie", cookie)).body_text()?
         assert again.contains("value=\"&lt;b&gt;Taylor Otwell\"")
-        assert again.contains(">The name field must not be greater than 10 characters.|</form>")
+        assert again.contains(">The name field must not be greater than 10 characters.|</form>no pin")
 
-        assert http.call_req(post_form("/login", cookie, "email=")).status == 302
-        assert http.call_req(http.TestReq.get("/users/create").header("cookie", cookie)).body_text()?.ends_with(">|The email field is required.</form>")
+        assert http.call_req(post_form("/login", cookie, "email=+++")).status == 302
+        assert http.call_req(http.TestReq.get("/users/create").header("cookie", cookie)).body_text()?.ends_with(">|The email field is required.</form>no pin")
 
         let json = http.call_req(http.TestReq.post("/users").header("content-type", "application/json").header("accept", "application/json").header("sec-fetch-site", "same-origin").body_text("{\"age\": 5}"))
         assert json.status == 422
         assert json.body_text()? == "{\"message\":\"The name field is required. (and 1 more error)\",\"errors\":{\"name\":[\"The name field is required.\"],\"age\":[\"The age field must be at least 18.\"]}}"
 
-        let saved = http.call_req(post_form("/users", cookie, "name=Ada&age=36"))
+        let saved = http.call_req(post_form("/users", cookie, "name=+Ada+&age="))
         assert (saved.header("location") ?? "") == "http://localhost/hello/Ada"
         assert http.call_req(http.TestReq.get("/hello/Ada").header("cookie", cookie)).body_text()? == "Hello Ada, Welcome!"
+
+        assert http.call_req(http.TestReq.get("/books?shelf=new&year=1999")).body_text()? == "new 1999"
+        assert http.call_req(http.TestReq.get("/books?shelf=new&year=soon")).body_text()? == "new 0"
+        assert http.call_req(http.TestReq.get("/books?year=1999")).status == 400
 
         let parts = "--b\r\nContent-Disposition: form-data; name=\"photos[]\"; filename=\"a.png\"\r\n\r\n123\r\n--b\r\nContent-Disposition: form-data; name=\"photos[]\"; filename=\"b.png\"\r\n\r\n12345\r\n--b--\r\n"
         let upload = post_form("/album", cookie, "").header("accept", "application/json")

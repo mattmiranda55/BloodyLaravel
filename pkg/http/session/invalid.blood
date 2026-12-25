@@ -15,7 +15,8 @@ pub fn redirect_invalid(move response: laravel.http.Response, request: laravel.h
 /// Flashes the submitted form, for the next page to fill in again. Passwords and the fields in
 /// `except` are left out, and so is what's over 256 KB.
 pub fn laravel.http.Response.with_input(move response: laravel.http.Response, request: laravel.http.Request, except: Vec<str> = []) -> laravel.http.Response {
-    let input = if request.body_input is .Object { .. } { request.body_input.clone() } else { laravel.http.json_empty() }
+    let sent = request.shown_input.clone() ?? request.body_input.clone()
+    let input = if sent is .Object { .. } { sent } else { laravel.http.json_empty() }
     for name in laravel.http.PASSWORD_FIELDS { input = laravel.http.json_forget(input, name) }
     for path in except { input = laravel.http.json_forget(input, path) }
     let left = OLD_INPUT_LIMIT
