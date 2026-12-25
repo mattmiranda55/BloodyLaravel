@@ -327,7 +327,7 @@ test "other extensions are the engine's, or templates" {
     }
 }
 
-test "plain text isn't escaped" {
+test "plain text isn't escaped, and the markup that becomes text is" {
     provide {
         laravel.head.Document.Scoped(laravel.head.Config {}, laravel.head.Page {}),
         std.sys.MemFs, std.sys.Clock.Fixed, laravel.lang.Translator.English, laravel.context.Context.Scoped(laravel.context.Values {}),
@@ -335,7 +335,7 @@ test "plain text isn't escaped" {
     } {
         let files: Vec<(str, str)> = [("page.html", "{{ '<b>' }}{% if mail_text %}text{% else %}html{% endif %}")]
         assert rendered_view(Setup { files: files.clone(), format: .PlainText }, View.page("page")) == "<b>html"
-        assert rendered_view(Setup { files: files.clone(), format: .TextVersion }, View.page("page")) == "<b>text"
+        assert rendered_view(Setup { files: files.clone(), format: .TextVersion }, View.page("page")) == "&lt;b&gt;text"
     }
 }
 

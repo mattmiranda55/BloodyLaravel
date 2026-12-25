@@ -175,7 +175,8 @@ pub enum Format {
     Html
     /// Text without escaping, such as an email's own text template.
     PlainText
-    /// Text without escaping, from a template that's for both: `mail_text` is true in it.
+    /// Markup that an email's text body is made from, with values escaped. `mail_text` is true in
+    /// it, so the mail components can be simpler.
     TextVersion
 }
 

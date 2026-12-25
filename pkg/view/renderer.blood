@@ -165,7 +165,7 @@ priv fn rendered_markup(view: View, file: File, move data: Dict, format: Format,
     if file.extension != "html" {
         let given: Rendering = Rendering {
             name: view.name.clone(), path: file.path.clone(), extension: file.extension.clone(), source: file.source()?,
-            data: data.clone(), block: view.block.clone(), html: format == .Html,
+            data: data.clone(), block: view.block.clone(), html: format != .PlainText,
         }
         if Engine.render(given)? is .Some(html) { return html.markup }
     }
@@ -176,9 +176,9 @@ priv fn rendered_markup(view: View, file: File, move data: Dict, format: Format,
     }
     provide { Runtime.Laravel(place) } {
         if view.block is .Some(block) {
-            render_block(move template, move data, format == .Html, block)?
+            render_block(move template, move data, format != .PlainText, block)?
         } else {
-            render_template(move template, move data, format == .Html)?
+            render_template(move template, move data, format != .PlainText)?
         }
     }
 }
