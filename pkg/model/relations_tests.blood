@@ -1,0 +1,226 @@
+namespace laravel.model.tests
+
+priv const BLOG: str = """
+create table authors (id integer primary key, name text not null);
+create table profiles (id integer primary key, author_id integer not null unique, bio text not null);
+create table posts (id integer primary key, author_id integer not null, editor_id integer, title text not null, votes integer not null default 0);
+create table tags (id integer primary key, name text not null);
+create table post_tag (post_id integer not null, tag_id integer not null, pinned integer not null default 0, created_at text, updated_at text);
+"""
+
+@derive(Eq, Show, laravel.model.Model)
+priv struct Author {
+    id: i64
+    name: str
+    posts: laravel.model.HasMany<Post>
+    profile: laravel.model.HasOne<Profile>
+    @laravel.model.Model(foreign_key: "editor_id") edited: laravel.model.HasMany<Post>
+}
+
+@derive(Eq, Show, laravel.model.Model)
+priv struct Profile {
+    id: i64
+    author_id: i64
+    bio: str
+    author: laravel.model.BelongsTo<Author>
+}
+
+@derive(Eq, Show, laravel.model.Model)
+priv struct Post {
+    id: i64
+    author_id: i64
+    editor_id: Option<i64>
+    title: str
+    @laravel.model.Model(default: true) votes: i64
+    author: laravel.model.BelongsTo<Author>
+    @laravel.model.Model(foreign_key: "editor_id") editor: laravel.model.BelongsTo<Author>
+    @laravel.model.Model(pivot: "pinned", pivot_timestamps: true) tags: laravel.model.BelongsToMany<Tag>
+}
+
+@derive(Eq, Show, laravel.model.Model)
+priv struct Tag {
+    id: i64
+    name: str
+    posts: laravel.model.BelongsToMany<Post>
+}
+
+/// Ursula wrote A, B and C, Octavia wrote D, and Jane nothing. Octavia edits A.
+priv fn blog() needs { sql.Db, std.sys.Clock, std.sys.Random } fails { laravel.Error } {
+    laravel.db.unprepared(BLOG)?
+    let _ = Author.insert([Author.New { name: "Ursula" }, Author.New { name: "Octavia" }, Author.New { name: "Jane" }])?
+    let _ = Post.insert([
+        Post.New { author_id: 1, editor_id: .Some(2), title: "A", votes: .Some(5) }
+        Post.New { author_id: 1, title: "B", votes: .Some(7) }
+        Post.New { author_id: 1, title: "C", votes: .Some(1) }
+        Post.New { author_id: 2, title: "D", votes: .Some(4) }
+    ])?
+    let _ = Profile.insert([Profile.New { author_id: 1, bio: "Writes" }])?
+    let _ = Tag.insert([Tag.New { name: "rust" }, Tag.New { name: "blood" }, Tag.New { name: "php" }])?
+}
+
+priv fn titles(posts: Vec<Post>) -> str {
+    let out = ""
+    for post in posts { out.push(post.title) }
+    out
+}
+
+test "the keys and join tables follow Laravel's conventions" {
+    let posts = Author.c().posts.link()
+    assert (posts.parent_table, posts.parent_column, posts.related_table, posts.related_column) == ("authors", "id", "posts", "author_id")
+    assert Author.c().edited.link().related_column == "editor_id"
+    let author = Post.c().author.link()
+    assert (author.parent_column, author.related_table, author.related_column) == ("author_id", "authors", "id")
+    assert Post.c().editor.link().parent_column == "editor_id"
+    let .Some(join) = Post.c().tags.link().join else { fail laravel.Error.msg("no join table") }
+    assert (join.table, join.parent, join.related) == ("post_tag", "post_id", "tag_id")
+    assert join.columns == ["pinned", "created_at", "updated_at"]
+    let .Some(join) = Tag.c().posts.link().join else { fail laravel.Error.msg("no join table") }
+    assert (join.table, join.parent, join.related) == ("post_tag", "tag_id", "post_id")
+}
+
+test "with loads each relation of every model" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, Testing } {
+        blog()?
+        let authors = Author.query().with(Author.c().posts.order_by(Post.c().id)).with(Author.c().profile).with(Author.c().edited).order_by(Author.c().id).get()?
+        assert titles(authors[0].posts.get()?) == "ABC" && titles(authors[1].posts.get()?) == "D" && authors[2].posts.get()?.is_empty()
+        assert authors[0].profile.get()? is .Some(profile) && profile.bio == "Writes"
+        assert authors[1].profile.get()? is .None
+        assert titles(authors[1].edited.get()?) == "A" && authors[0].edited.get()?.is_empty()
+
+        let posts = Post.query().with(Post.c().author).with(Post.c().editor).order_by(Post.c().id).get()?
+        assert posts[0].author.get()?.name == "Ursula" && posts[3].author.get()?.name == "Octavia"
+        assert posts[0].editor.get()?.name == "Octavia" && posts[1].editor.optional()? is .None
+        assert failure(try posts[1].editor.get()).message == "Post.editor found no row"
+    }
+}
+
+test "a relation that isn't loaded fails with what to add" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, Testing } {
+        blog()?
+        let author = Author.find_or_fail(1)?
+        assert !author.posts.is_loaded()
+        assert failure(try author.posts.get()).message == "Author.posts isn't loaded; add `.with(..)` for it to the query"
+        assert failure(try author.posts.count()).message == "Author.posts isn't counted; add `.with_count(..)` for it to the query"
+        assert failure(try author.posts.sum(Post.c().votes)).message == "Author.posts holds no `sum_votes`; add `.with_sum(..)` for it to the query"
+        Author.c().posts.load(mut author)?
+        assert author.posts.count()? == 3
+        // A refresh or an update keeps the columns and drops nothing that's loaded...
+        let _ = author.update { a => a.name = "Le Guin" }?
+        assert author.posts.is_loaded()
+    }
+}
+
+test "relations load through relations" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, Testing } {
+        blog()?
+        let _ = Post.c().tags.attach(Post.find_or_fail(1)?, [1i64, 2])?
+        let _ = Post.c().tags.attach(Post.find_or_fail(4)?, [2i64])?
+        let authors = Author.query().with(Author.c().posts.order_by(Post.c().id).with(Post.c().tags.order_by(Tag.c().id)).with(Post.c().editor)).order_by(Author.c().id).get()?
+        let posts = authors[0].posts.get()?
+        assert posts[0].editor.get()?.name == "Octavia"
+        assert posts[0].tags.get()?.len() == 2 && posts[0].tags.get()?[1].name == "blood" && posts[1].tags.get()?.is_empty()
+        assert authors[1].posts.get()?[0].tags.get()?[0].name == "blood"
+        Author.c().posts.with_count(Post.c().tags).load_many(mut authors)?
+        assert authors[0].posts.get()?[0].tags.count()? == 2
+    }
+}
+
+test "clauses on a relation choose what it loads, with limits for each parent" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, Testing } {
+        blog()?
+        let best = Author.c().posts.filter(Post.c().votes.gt(1)).order_by(Post.c().votes.desc())
+        let authors = Author.query().with(best).order_by(Author.c().id).get()?
+        assert titles(authors[0].posts.get()?) == "BA" && titles(authors[1].posts.get()?) == "D"
+        let authors = Author.query().with(best.clone().limit(1)).order_by(Author.c().id).get()?
+        assert titles(authors[0].posts.get()?) == "B" && titles(authors[1].posts.get()?) == "D"
+        assert titles(best.of(authors[0]).get()?) == "BA"
+        assert Author.c().posts.of(authors[0]).filter(Post.c().title.eq("C")).delete()? == 1
+        assert Author.c().posts.of(authors[0]).count()? == 2 && Post.query().count()? == 3
+        let tagged = Post.c().author.of(Post.find_or_fail(4)?).first()?
+        assert tagged is .Some(author) && author.name == "Octavia"
+    }
+}
+
+test "counts and sums come with the models, and filter them" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, Testing } {
+        blog()?
+        let authors = Author.query().with_count(Author.c().posts).with_sum(Author.c().posts, Post.c().votes).with_max(Author.c().posts, Post.c().votes).order_by(Author.c().id).get()?
+        assert authors[0].posts.count()? == 3 && authors[1].posts.count()? == 1 && authors[2].posts.count()? == 0
+        assert authors[0].posts.sum(Post.c().votes)? == .Some(13) && authors[2].posts.sum(Post.c().votes)? == .None
+        assert authors[0].posts.max(Post.c().votes)? == .Some(7)
+        assert !authors[0].posts.is_loaded()
+        assert std.json.encode(authors[2]) == "{\"id\":3,\"name\":\"Jane\",\"posts_count\":0,\"posts_sum_votes\":null,\"posts_max_votes\":null}"
+
+        assert Author.query().has(Author.c().posts).order_by(Author.c().id).pluck(Author.c().name)? == ["Ursula", "Octavia"]
+        assert Author.query().doesnt_have(Author.c().posts).pluck(Author.c().name)? == ["Jane"]
+        assert Author.query().has(Author.c().posts.filter(Post.c().votes.gt(6))).pluck(Author.c().name)? == ["Ursula"]
+        assert Post.query().has(Post.c().author.filter(Author.c().name.eq("Octavia"))).pluck(Post.c().title)? == ["D"]
+        assert Author.query().filter(Author.c().posts.count().ge(2i64)).pluck(Author.c().name)? == ["Ursula"]
+        assert Author.query().filter(Author.c().posts.sum(Post.c().votes).lt(5i64)).pluck(Author.c().name)? == ["Octavia"]
+        assert Author.query().order_by(Author.c().posts.sum(Post.c().votes).desc()).pluck(Author.c().name)? == ["Ursula", "Octavia", "Jane"]
+        let _ = Post.c().tags.attach(Post.find_or_fail(1)?, [3i64])?
+        assert Tag.query().has(Tag.c().posts).pluck(Tag.c().name)? == ["php"]
+        assert Post.query().doesnt_have(Post.c().tags).count()? == 3
+    }
+}
+
+test "attach, detach, sync and toggle change the join rows" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, Testing } {
+        blog()?
+        laravel.time.travel_to(at("2026-11-03T09:00:00Z")?)
+        let post = Post.find_or_fail(1)?
+        let tags = Post.c().tags.order_by(Tag.c().id)
+        assert Post.c().tags.attach_with(post, [1i64], laravel.db.values().set("pinned", true))? == 1
+        assert Post.c().tags.attach(post, [2i64])? == 1
+        tags.load(mut post)?
+        let joins = post.tags.pivots()?
+        assert joins[0].get<bool>("pinned")? && !joins[1].get<bool>("pinned")?
+        assert joins[0].get<laravel.time.Timestamp>("created_at")? == at("2026-11-03T09:00:00Z")?
+
+        let changes = Post.c().tags.sync(post, [2i64, 3])?
+        assert changes == laravel.model.SyncChanges { attached: [3], detached: [1] }
+        assert Post.c().tags.sync(post, [2i64, 3])? == laravel.model.SyncChanges {}
+        assert Post.c().tags.sync_without_detaching(post, [1i64, 2, 1])? == laravel.model.SyncChanges { attached: [1] }
+        assert Post.c().tags.toggle(post, [1i64, 2])? == laravel.model.SyncChanges { detached: [1, 2] }
+        assert Post.c().tags.update_pivot(post, [3i64], laravel.db.values().set("pinned", true))? == 1
+        tags.load(mut post)?
+        assert post.tags.get()?.len() == 1 && post.tags.pivots()?[0].get<bool>("pinned")?
+        // The other post's join rows stay...
+        let _ = Post.c().tags.attach(Post.find_or_fail(2)?, [1i64])?
+        assert Post.c().tags.detach(post, [3i64, 1])? == 1
+        assert Post.c().tags.detach_all(Post.find_or_fail(2)?)? == 1
+        assert laravel.db.table("post_tag").count()? == 0 && Tag.query().count()? == 3
+    }
+}
+
+test "creating through a relation sets the foreign key or the join row" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, Testing } {
+        blog()?
+        let jane = Author.find_or_fail(3)?
+        let values = laravel.model.Draft {}
+        values.set(Post.c().title, "E")
+        let post = Author.c().posts.create(jane, values)?
+        assert post.author_id == 3 && Author.c().posts.of(jane).count()? == 1
+        let tag = Post.c().tags.create(post, Tag.New { name: "new" })?
+        assert Post.c().tags.of(post).pluck(Tag.c().name)? == ["new"] && Tag.c().posts.of(tag).first()? == .Some(post)
+    }
+}
+
+test "loaded relations are in the JSON, and others are left out" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, Testing } {
+        blog()?
+        let post = Post.query().with(Post.c().author).with(Post.c().editor).with(Post.c().tags).find_or_fail(4i64)?
+        let text = std.json.encode(post)
+        assert text == "{\"id\":4,\"author_id\":2,\"editor_id\":null,\"title\":\"D\",\"votes\":4,\"author\":{\"id\":2,\"name\":\"Octavia\"},\"editor\":null,\"tags\":[]}"
+        assert std.json.decode<Post>(text)? == post
+    }
+}
+
+test "pages of models load their relations" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, laravel.context.Context.Scoped(laravel.context.Values {}), laravel.lang.Translator.English, laravel.pagination.Location.Root, Testing } {
+        blog()?
+        let page = Post.query().with(Post.c().author).order_by(Post.c().id.desc()).paginate(2)?
+        assert (page.total, page.last_page()) == (4, 2)
+        assert page.items[0].author.get()?.name == "Octavia" && page.items[1].author.get()?.name == "Ursula"
+    }
+}

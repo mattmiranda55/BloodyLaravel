@@ -1,0 +1,115 @@
+/// Fake data for factories, such as names, email addresses, text, numbers and times.
+namespace laravel.model
+
+/// A generator of random fake data for a factory's definition, states and sequences.
+///
+/// The same seed gives the same data, apart from times, which are relative to `now`.
+pub struct Faker {
+    rng: std.rand.Rng
+    now: laravel.time.Timestamp
+}
+
+/// A faker that starts from `seed`, for repeatable data.
+pub fn Faker.seeded(seed: u64, now: laravel.time.Timestamp) -> Faker { Faker { rng: std.rand.seeded(seed), now } }
+
+/// A faker with a random seed.
+pub fn faker() -> Faker needs { std.sys.Random, std.sys.Clock } fails { laravel.Error } {
+    let seed = std.rand.below(18446744073709551615) catch { _ => fail laravel.Error.msg("the system has no random numbers to seed fake data with") }
+    Faker.seeded(seed, laravel.now())
+}
+
+priv const FIRST_NAMES: [str; 24] = ["Abigail", "Amir", "Beatriz", "Caleb", "Chen", "Daniela", "Elena", "Emeka", "Freya", "Hassan", "Ingrid", "James", "Jess", "Kenji", "Leila", "Marco", "Nadia", "Omar", "Priya", "Rosa", "Samuel", "Taylor", "Yuki", "Zoe"]
+priv const LAST_NAMES: [str; 24] = ["Adeyemi", "Andersson", "Barros", "Bauer", "Carter", "Dubois", "Fischer", "Garcia", "Haddad", "Ito", "Jensen", "Kowalski", "Larsen", "Moreau", "Nguyen", "Okafor", "Patel", "Quinn", "Rossi", "Santos", "Tanaka", "Walker", "Young", "Zhang"]
+priv const WORDS: [str; 32] = ["alias", "amet", "aperiam", "aut", "beatae", "commodi", "dolor", "eaque", "enim", "error", "et", "facere", "fuga", "harum", "id", "ipsum", "iste", "labore", "magni", "minima", "nemo", "nisi", "odit", "omnis", "placeat", "quam", "quia", "ratione", "sed", "totam", "ullam", "velit"]
+priv const CITIES: [str; 12] = ["Bergen", "Bristol", "Cork", "Dayton", "Fresno", "Ghent", "Kyoto", "Leeds", "Lyon", "Porto", "Quito", "Tampa"]
+priv const COUNTRIES: [str; 12] = ["Belgium", "Brazil", "Canada", "Ecuador", "France", "Ghana", "India", "Ireland", "Japan", "Norway", "Portugal", "United States"]
+priv const STREETS: [str; 8] = ["Cedar Lane", "Church Street", "Hill Road", "Lake Avenue", "Main Street", "Maple Drive", "Oak Street", "Park Avenue"]
+priv const COMPANY_KINDS: [str; 5] = ["and Sons", "Group", "Inc", "LLC", "Ltd"]
+priv const LETTERS: str = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
+
+priv fn Faker.one_of(mut fake: Faker, items: [str]) -> str { items[fake.rng.below(std.num.max<u64>(items.len, 1))].clone() }
+
+/// A first and last name.
+pub fn Faker.name(mut fake: Faker) -> str { "${fake.first_name()} ${fake.last_name()}" }
+pub fn Faker.first_name(mut fake: Faker) -> str { fake.one_of(FIRST_NAMES) }
+pub fn Faker.last_name(mut fake: Faker) -> str { fake.one_of(LAST_NAMES) }
+
+/// An email address at `example.com`. It has a random part long enough that two of them don't collide,
+/// so it suits a unique column.
+pub fn Faker.email(mut fake: Faker) -> str { "${fake.user_name()}@example.com" }
+/// A user name, such as `rosa.k3v9x0qd2m`. It doesn't repeat either.
+pub fn Faker.user_name(mut fake: Faker) -> str { "${std.text.lower(fake.first_name())}.${std.text.lower(fake.alphanumeric(12))}" }
+
+pub fn Faker.word(mut fake: Faker) -> str { fake.one_of(WORDS) }
+/// Words with spaces between them.
+pub fn Faker.words(mut fake: Faker, count: u64) -> str {
+    let out = ""
+    for i in 0..count {
+        if i > 0 { out.push(" ") }
+        out.push(fake.word())
+    }
+    out
+}
+/// Three words with dashes and a random part, which doesn't repeat, such as `nemo-et-odit-8f3kq0zt1b`.
+pub fn Faker.slug(mut fake: Faker) -> str { "${fake.words(3).replace(" ", "-")}-${std.text.lower(fake.alphanumeric(10))}" }
+/// A sentence of four to nine words.
+pub fn Faker.sentence(mut fake: Faker) -> str {
+    let count = 4 + fake.rng.below(6)
+    "${laravel.str.upper_first(fake.words(count))}."
+}
+/// Three to six sentences.
+pub fn Faker.paragraph(mut fake: Faker) -> str {
+    let out = fake.sentence()
+    for _ in 0..2 + fake.rng.below(4) {
+        out.push(" ")
+        out.push(fake.sentence())
+    }
+    out
+}
+
+/// A whole number from `low` to `high`, with both. It leaves out only the largest `i64`.
+pub fn Faker.number(mut fake: Faker, low: i64, high: i64) -> i64 {
+    if high == std.i64.MAX { return fake.rng.range_i64(low, high) }
+    fake.rng.range_i64(low, high + 1)
+}
+/// A number from `low` up to `high`.
+pub fn Faker.float(mut fake: Faker, low: f64, high: f64) -> f64 { low + (high - low) * fake.rng.unit() }
+/// `true` this many times in a hundred.
+pub fn Faker.boolean(mut fake: Faker, percent: u8 = 50) -> bool { fake.rng.below(100) < percent.to_u64() }
+/// One of `items`, or a failure when there are none.
+pub fn Faker.pick<T: std.Clone>(mut fake: Faker, items: Vec<T>) -> T fails { laravel.Error } {
+    if items.is_empty() { fail laravel.Error.msg("can't pick from an empty list") }
+    items[fake.rng.below(items.len())].clone()
+}
+
+/// A time within the last `span`, such as `fake.past(laravel.time.weeks(1))`.
+pub fn Faker.past(mut fake: Faker, span: laravel.time.Span) -> laravel.time.Timestamp { fake.between(fake.now.minus(span), fake.now) }
+/// A time within the next `span`.
+pub fn Faker.future(mut fake: Faker, span: laravel.time.Span) -> laravel.time.Timestamp { fake.between(fake.now, fake.now.plus(span)) }
+/// A time from `start` to `end`.
+pub fn Faker.between(mut fake: Faker, start: laravel.time.Timestamp, end: laravel.time.Timestamp) -> laravel.time.Timestamp {
+    laravel.time.Timestamp.from_micros(fake.number(start.micros, end.micros))
+}
+/// The current time.
+pub fn Faker.now(fake: Faker) -> laravel.time.Timestamp { fake.now }
+
+pub fn Faker.company(mut fake: Faker) -> str { "${fake.last_name()} ${fake.one_of(COMPANY_KINDS)}" }
+pub fn Faker.city(mut fake: Faker) -> str { fake.one_of(CITIES) }
+pub fn Faker.country(mut fake: Faker) -> str { fake.one_of(COUNTRIES) }
+pub fn Faker.street_address(mut fake: Faker) -> str { "${fake.number(1, 999)} ${fake.one_of(STREETS)}" }
+/// Five digits.
+pub fn Faker.postal_code(mut fake: Faker) -> str { "${fake.number(10000, 99999)}" }
+/// A number in the range that the United States keeps for fiction.
+pub fn Faker.phone_number(mut fake: Faker) -> str { "+1${fake.number(201, 989)}55501${fake.number(10, 99)}" }
+/// A URL at `example.com`.
+pub fn Faker.url(mut fake: Faker) -> str { "https://example.com/${fake.slug()}" }
+pub fn Faker.uuid(mut fake: Faker) -> std.Uuid { std.Uuid.v7_from(std.num.max<i64>(fake.now.millis(), 0).to_u64(), fake.rng.next(), fake.rng.next()) }
+/// Random letters and digits.
+pub fn Faker.alphanumeric(mut fake: Faker, length: u64) -> str {
+    let out = ""
+    for _ in 0..length {
+        let at = fake.rng.below(LETTERS.len())
+        out.push(LETTERS[at..at + 1])
+    }
+    out
+}

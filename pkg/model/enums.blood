@@ -1,0 +1,47 @@
+/// Enums as columns.
+namespace laravel.model
+
+/// Lets a column hold an enum whose variants carry no data, under each variant's name in JSON:
+///
+///     @derive(Copy, Eq, Show, std.Json, laravel.model.EnumColumn)
+///     @std.Json(rename_all: "snake_case")
+///     pub enum Plan { Free, Pro }
+///
+/// It implements `laravel.db.IntoExpr` and `laravel.db.Decode`. Reading a name that no variant has
+/// fails.
+@deriver(
+    derive_enum_column,
+    outputs: ["default", "impl laravel.db.IntoExpr for {T}", "impl laravel.db.Decode for {T}"],
+    uses: [laravel.db.IntoExpr, laravel.db.Decode, laravel.model.internal.enum_expr, laravel.model.internal.enum_decode]
+)
+pub trait EnumColumn { fn enum_column() -> bool }
+
+/// The variant's name as a value.
+pub fn laravel.model.internal.enum_expr<E: std.Json>(value: E) -> laravel.db.Expr {
+    .Value(.Text(laravel.enums.name(value) ?? std.json.encode(value)))
+}
+
+/// The variant that a cell names.
+pub fn laravel.model.internal.enum_decode<E: std.Json>(cell: sql.Val) -> E fails { laravel.Error } {
+    let name = laravel.db.Decode.decode<str>(cell)?
+    laravel.enums.from_name<E>(name) ?? fail laravel.Error.msg("`$name` isn't one of the column's values")
+}
+
+/// Builds the two implementations.
+@budget(max_steps: 1000000)
+pub fn derive_enum_column(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Refused } {
+    let info = std.meta.def_info(s, s.target)
+    let std.meta.DefShape.Enum { variants, .. } = info.shape else { fail refused("", "`laravel.model.EnumColumn` requires an enum") }
+    for v in variants { if !v.fields.is_empty() { fail refused(v.name, "`laravel.model.EnumColumn` requires variants without data") } }
+    let b = std.meta.builder(s)
+    let me = named(mut b, s.target, [])
+    let p0 = std.meta.param(mut b, 0)
+    let write = known(s, "laravel.model.internal.enum_expr")?
+    let read = known(s, "laravel.model.internal.enum_decode")?
+    let items: Vec<std.meta.Item> = [
+        std.meta.Item.Impl { trait_def: s.trait_def, self_type: me, fns: [impl_fn("enum_column", std.meta.bool_lit(mut b, true))] }
+        std.meta.Item.Impl { trait_def: known(s, "laravel.db.IntoExpr")?, self_type: me, fns: [impl_fn("into_expr", quote { $write::<$me>($p0) })] }
+        std.meta.Item.Impl { trait_def: known(s, "laravel.db.Decode")?, self_type: me, fns: [impl_fn("decode", quote { $read::<$me>($p0)? })] }
+    ]
+    std.meta.items(b, items)
+}

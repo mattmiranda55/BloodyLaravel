@@ -1,0 +1,292 @@
+/// The fields that hold a model's related models.
+namespace laravel.model
+
+/// What a relation's field holds: the related models once a query loaded them, and the counts and
+/// sums that a query computed from them.
+@derive(Eq, Show)
+pub struct Related<T> {
+    /// The relation's name for messages, such as `User.posts`.
+    pub relation: str
+    pub is_loaded: bool = false
+    pub items: Vec<T> = []
+    /// The columns of the join row of each item, for a many-to-many relation.
+    pub pivots: Vec<laravel.db.Row> = []
+    /// Such as `("count", 2)` and `("sum_votes", 12)`.
+    pub aggregates: Vec<(str, laravel.db.Value)> = []
+}
+
+/// The one model that this model's foreign key points at: a post's user.
+@derive(Eq, Show)
+pub struct BelongsTo<T> { pub related: Related<T> }
+/// The one model whose foreign key points at this one: a user's phone.
+@derive(Eq, Show)
+pub struct HasOne<T> { pub related: Related<T> }
+/// The models whose foreign key points at this one: a user's posts.
+@derive(Eq, Show)
+pub struct HasMany<T> { pub related: Related<T> }
+/// The models that rows of a join table connect to this one: a user's roles.
+@derive(Eq, Show)
+pub struct BelongsToMany<T> { pub related: Related<T> }
+
+@derive(Copy, Eq, Show)
+pub enum Kind { BelongsTo, HasOne, HasMany, BelongsToMany }
+
+/// The rows that a query found for the relation of many models at once, by the key they belong to.
+pub struct Loaded {
+    pub columns: Vec<str> = []
+    pub rows: Vec<Vec<sql.Val>> = []
+    /// The key of each row as text, sorted, with the row's place in `rows`.
+    pub index: Vec<(str, u64)> = []
+    /// The join table's columns that the rows have too.
+    pub pivots: Vec<str> = []
+    /// The aggregate that the rows hold instead of models, or empty.
+    pub aggregate: str = ""
+}
+
+/// The name a query gives the key that a related row belongs to.
+priv const OWNER: str = "laravel_key"
+/// The name a query gives an aggregate.
+priv const VALUE: str = "laravel_value"
+/// What a query puts before the name of a join table's column.
+priv const PIVOT: str = "laravel_pivot_"
+
+/// The places of the rows that belong to `key`, in the order the query returned them.
+priv fn Loaded.of(loaded: Loaded, key: laravel.db.Value) -> Vec<u64> {
+    let out: Vec<u64> = []
+    if key is .Null { return out }
+    let text = key_text(key)
+    let low = 0u64
+    let high = loaded.index.len()
+    while low < high {
+        let middle = low + (high - low) / 2
+        if loaded.index[middle].0 < text { low = middle + 1 } else { high = middle }
+    }
+    while low < loaded.index.len() && loaded.index[low].0 == text {
+        out.push(loaded.index[low].1)
+        low += 1
+    }
+    out
+}
+
+/// A field that holds related models. The four kinds of field implement it.
+pub trait Slot {
+    fn empty(relation: str) -> Self
+    fn kind() -> Kind
+    /// Adds the value of `column` of each model at the end of `path`, which starts at this field's
+    /// models.
+    fn collect(slot: Self, path: [str], column: str, mut out: Vec<laravel.db.Value>)
+    /// Gives this field the rows that belong to `key`, or passes them on to the field at the end of
+    /// `path`.
+    fn attach(mut slot: Self, path: [str], key: laravel.db.Value, column: str, loaded: Loaded) fails { laravel.Error }
+    fn put(slot: Self, name: str, mut first: bool, mut out: [u8], mut at: u64)
+    fn member(bytes: [u8], members: laravel.model.internal.Members, name: str, relation: str) -> Self fails { std.json.Bad }
+}
+
+/// [[Slot.collect]] from a model on: `path` names the relations to follow, such as `User.posts`.
+priv fn collect_from<M: Model>(model: M, path: [str], column: str, mut out: Vec<laravel.db.Value>) {
+    if path.len == 0 { out.push(M.get(model, column)) } else { M.collect(model, path[0], path[1..], column, mut out) }
+}
+
+/// [[Slot.attach]] from a model on.
+priv fn attach_to<M: Model>(mut model: M, path: [str], column: str, loaded: Loaded) fails { laravel.Error } {
+    if path.len == 0 { return }
+    let key = if path.len == 1 { M.get(model, column) } else { laravel.db.Value.Null }
+    M.attach(mut model, path[0], path[1..], key, column, loaded)?
+}
+
+priv fn Related.collect<T: Model>(related: Related<T>, path: [str], column: str, mut out: Vec<laravel.db.Value>) {
+    for item in related.items { collect_from<T>(item, path, column, mut out) }
+}
+
+priv fn Related.attach<T: Model>(mut related: Related<T>, path: [str], key: laravel.db.Value, column: str, loaded: Loaded) fails { laravel.Error } {
+    if path.len > 0 {
+        for item in mut related.items { attach_to<T>(mut item, path, column, loaded)? }
+        return
+    }
+    let places = loaded.of(key)
+    if loaded.aggregate != "" {
+        // A model without related rows has no group, so its count is 0 and its sum `NULL`.
+        let value: laravel.db.Value = if loaded.aggregate == "count" { .Integer(0) } else { .Null }
+        if !places.is_empty() { value = laravel.db.column(loaded.columns, loaded.rows[places[0]], VALUE)? }
+        related.set_aggregate(loaded.aggregate, value)
+        return
+    }
+    related.items = []
+    related.pivots = []
+    related.is_loaded = true
+    for place in places {
+        related.items.push(T.read(loaded.columns, loaded.rows[place])?)
+        if loaded.pivots.is_empty() { continue }
+        let pivot = laravel.db.Row { columns: [], cells: [] }
+        for name in loaded.pivots {
+            for i in 0..loaded.columns.len() {
+                if loaded.columns[i] == "$PIVOT$name" {
+                    pivot.columns.push(name.clone())
+                    pivot.cells.push(loaded.rows[place][i].clone())
+                }
+            }
+        }
+        related.pivots.push(pivot)
+    }
+}
+
+priv fn Related.set_aggregate<T>(mut related: Related<T>, name: str, move value: laravel.db.Value) {
+    for i in 0..related.aggregates.len() {
+        if related.aggregates[i].0 == name {
+            related.aggregates[i].1 = value
+            return
+        }
+    }
+    related.aggregates.push((name.clone(), value))
+}
+
+/// The error when code reads a relation that no query loaded.
+priv fn Related.check<T>(related: Related<T>) fails { laravel.Error } {
+    if !related.is_loaded { fail laravel.Error.msg("${related.relation} isn't loaded; add `.with(..)` for it to the query").with_kind("RelationNotLoaded") }
+}
+
+/// The aggregate called `name`, such as `sum_votes`.
+priv fn Related.aggregate<T>(related: Related<T>, name: str) -> laravel.db.Value fails { laravel.Error } {
+    for (held, value) in related.aggregates { if held == name { return value.clone() } }
+    let method = match (try std.text.split_once(name, "_")).ok() { .Some(parts) => parts.before, .None => name.clone() }
+    fail laravel.Error.msg("${related.relation} holds no `$name`; add `.with_$method(..)` for it to the query")
+}
+
+/// How many related rows there are: what `with_count` computed, or the loaded models.
+priv fn Related.count<T>(related: Related<T>) -> u64 fails { laravel.Error } {
+    for (held, value) in related.aggregates { if held == "count" && value is .Integer(n) { return n.to_u64() } }
+    if !related.is_loaded { fail laravel.Error.msg("${related.relation} isn't counted; add `.with_count(..)` for it to the query") }
+    related.items.len()
+}
+
+priv fn Related.put<T: std.Json>(related: Related<T>, one: bool, name: str, mut first: bool, mut out: [u8], mut at: u64) {
+    if related.is_loaded {
+        if one {
+            put_name(name, mut first, mut out, mut at)
+            if related.items.is_empty() { std.json.put(mut out, mut at, "null") } else { T.to_json(related.items[0], mut out, mut at) }
+        } else {
+            laravel.model.internal.put_member(name, related.items, mut first, mut out, mut at)
+        }
+    }
+    for (aggregate, value) in related.aggregates {
+        put_name("${name}_$aggregate", mut first, mut out, mut at)
+        std.json.put(mut out, mut at, value.to_json())
+    }
+}
+
+/// Reads the loaded models back. Counts and sums aren't read.
+priv fn Related.member<T: std.Json>(one: bool, bytes: [u8], members: laravel.model.internal.Members, name: str, relation: str) -> Related<T> fails { std.json.Bad } {
+    let out: Related<T> = Related { relation: relation.clone() }
+    if !has_member(members, name) { return out }
+    out.is_loaded = true
+    if one {
+        if laravel.model.internal.member<Option<T>>(bytes, members, name, true)? is .Some(item) { out.items.push(item) }
+    } else {
+        out.items = laravel.model.internal.member<Vec<T>>(bytes, members, name, false)?
+    }
+    out
+}
+
+/// The model, or a failure when it isn't loaded or no row has the key.
+pub fn BelongsTo.get<T: std.Clone>(field: BelongsTo<T>) -> T fails { laravel.Error } {
+    field.optional()? ?? fail laravel.Error.msg("${field.related.relation} found no row")
+}
+
+/// The model, or `.None` when the foreign key is `NULL` or no row has it.
+pub fn BelongsTo.optional<T: std.Clone>(field: BelongsTo<T>) -> Option<T> fails { laravel.Error } {
+    field.related.check()?
+    if field.related.items.is_empty() { .None } else { .Some(field.related.items[0].clone()) }
+}
+
+pub fn BelongsTo.is_loaded<T>(field: BelongsTo<T>) -> bool { field.related.is_loaded }
+
+/// The model, or `.None` when there is none.
+pub fn HasOne.get<T: std.Clone>(field: HasOne<T>) -> Option<T> fails { laravel.Error } {
+    field.related.check()?
+    if field.related.items.is_empty() { .None } else { .Some(field.related.items[0].clone()) }
+}
+
+pub fn HasOne.is_loaded<T>(field: HasOne<T>) -> bool { field.related.is_loaded }
+
+/// The models.
+pub fn HasMany.get<T: std.Clone>(field: HasMany<T>) -> Vec<T> fails { laravel.Error } {
+    field.related.check()?
+    field.related.items.clone()
+}
+
+pub fn HasMany.is_loaded<T>(field: HasMany<T>) -> bool { field.related.is_loaded }
+
+/// How many there are, from `with_count` or else from the loaded models.
+pub fn HasMany.count<T>(field: HasMany<T>) -> u64 fails { laravel.Error } { field.related.count()? }
+
+/// The sum that `with_sum` computed, or `.None` when there are no rows.
+pub fn HasMany.sum<T, C, V: laravel.db.Decode>(field: HasMany<T>, column: Column<C, V>) -> Option<V> fails { laravel.Error } {
+    laravel.db.Decode.decode<Option<V>>(field.related.aggregate("sum_${column.name}")?.to_val(.Sqlite)?)?
+}
+
+/// The largest value, which `with_max` computed, or `.None` when there are no rows.
+pub fn HasMany.max<T, C, V: laravel.db.Decode>(field: HasMany<T>, column: Column<C, V>) -> Option<V> fails { laravel.Error } {
+    laravel.db.Decode.decode<Option<V>>(field.related.aggregate("max_${column.name}")?.to_val(.Sqlite)?)?
+}
+
+/// The models.
+pub fn BelongsToMany.get<T: std.Clone>(field: BelongsToMany<T>) -> Vec<T> fails { laravel.Error } {
+    field.related.check()?
+    field.related.items.clone()
+}
+
+pub fn BelongsToMany.is_loaded<T>(field: BelongsToMany<T>) -> bool { field.related.is_loaded }
+
+/// How many there are, from `with_count` or else from the loaded models.
+pub fn BelongsToMany.count<T>(field: BelongsToMany<T>) -> u64 fails { laravel.Error } { field.related.count()? }
+
+/// The join row of each of the models, in the same order, with the columns that `pivot` names:
+/// `user.roles.pivots()?[0].get<str>("level")?`.
+pub fn BelongsToMany.pivots<T>(field: BelongsToMany<T>) -> Vec<laravel.db.Row> fails { laravel.Error } {
+    field.related.check()?
+    field.related.pivots.clone()
+}
+
+impl<T: Model + std.Json> Slot for BelongsTo<T> {
+    fn empty(relation: str) -> BelongsTo<T> { BelongsTo { related: Related { relation: relation.clone() } } }
+    fn kind() -> Kind { .BelongsTo }
+    fn collect(slot: BelongsTo<T>, path: [str], column: str, mut out: Vec<laravel.db.Value>) { slot.related.collect(path, column, mut out) }
+    fn attach(mut slot: BelongsTo<T>, path: [str], key: laravel.db.Value, column: str, loaded: Loaded) fails { laravel.Error } { slot.related.attach(path, key, column, loaded)? }
+    fn put(slot: BelongsTo<T>, name: str, mut first: bool, mut out: [u8], mut at: u64) { slot.related.put(true, name, mut first, mut out, mut at) }
+    fn member(bytes: [u8], members: laravel.model.internal.Members, name: str, relation: str) -> BelongsTo<T> fails { std.json.Bad } {
+        BelongsTo { related: Related.member(true, bytes, members, name, relation)? }
+    }
+}
+
+impl<T: Model + std.Json> Slot for HasOne<T> {
+    fn empty(relation: str) -> HasOne<T> { HasOne { related: Related { relation: relation.clone() } } }
+    fn kind() -> Kind { .HasOne }
+    fn collect(slot: HasOne<T>, path: [str], column: str, mut out: Vec<laravel.db.Value>) { slot.related.collect(path, column, mut out) }
+    fn attach(mut slot: HasOne<T>, path: [str], key: laravel.db.Value, column: str, loaded: Loaded) fails { laravel.Error } { slot.related.attach(path, key, column, loaded)? }
+    fn put(slot: HasOne<T>, name: str, mut first: bool, mut out: [u8], mut at: u64) { slot.related.put(true, name, mut first, mut out, mut at) }
+    fn member(bytes: [u8], members: laravel.model.internal.Members, name: str, relation: str) -> HasOne<T> fails { std.json.Bad } {
+        HasOne { related: Related.member(true, bytes, members, name, relation)? }
+    }
+}
+
+impl<T: Model + std.Json> Slot for HasMany<T> {
+    fn empty(relation: str) -> HasMany<T> { HasMany { related: Related { relation: relation.clone() } } }
+    fn kind() -> Kind { .HasMany }
+    fn collect(slot: HasMany<T>, path: [str], column: str, mut out: Vec<laravel.db.Value>) { slot.related.collect(path, column, mut out) }
+    fn attach(mut slot: HasMany<T>, path: [str], key: laravel.db.Value, column: str, loaded: Loaded) fails { laravel.Error } { slot.related.attach(path, key, column, loaded)? }
+    fn put(slot: HasMany<T>, name: str, mut first: bool, mut out: [u8], mut at: u64) { slot.related.put(false, name, mut first, mut out, mut at) }
+    fn member(bytes: [u8], members: laravel.model.internal.Members, name: str, relation: str) -> HasMany<T> fails { std.json.Bad } {
+        HasMany { related: Related.member(false, bytes, members, name, relation)? }
+    }
+}
+
+impl<T: Model + std.Json> Slot for BelongsToMany<T> {
+    fn empty(relation: str) -> BelongsToMany<T> { BelongsToMany { related: Related { relation: relation.clone() } } }
+    fn kind() -> Kind { .BelongsToMany }
+    fn collect(slot: BelongsToMany<T>, path: [str], column: str, mut out: Vec<laravel.db.Value>) { slot.related.collect(path, column, mut out) }
+    fn attach(mut slot: BelongsToMany<T>, path: [str], key: laravel.db.Value, column: str, loaded: Loaded) fails { laravel.Error } { slot.related.attach(path, key, column, loaded)? }
+    fn put(slot: BelongsToMany<T>, name: str, mut first: bool, mut out: [u8], mut at: u64) { slot.related.put(false, name, mut first, mut out, mut at) }
+    fn member(bytes: [u8], members: laravel.model.internal.Members, name: str, relation: str) -> BelongsToMany<T> fails { std.json.Bad } {
+        BelongsToMany { related: Related.member(false, bytes, members, name, relation)? }
+    }
+}

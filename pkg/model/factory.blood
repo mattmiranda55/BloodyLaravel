@@ -1,0 +1,90 @@
+/// Factories, which create models with fake data for tests and seeders.
+namespace laravel.model
+
+/// A model with a factory. Implement it below the model, with fake values for the columns that the
+/// database has no default for:
+///
+///     impl laravel.model.HasFactory for User {
+///         fn definition(mut fake: laravel.model.Faker) -> laravel.model.Draft {
+///             laravel.model.draft(User.New { name: fake.name(), email: fake.email() })
+///         }
+///     }
+///
+/// Leave a foreign key out with `.without(Post.c().user_id)`; [[Factory.for_parent]] fills it.
+pub trait HasFactory { fn definition(mut fake: Faker) -> Draft }
+
+/// Models that are about to be created. [[factory]] makes one, and each method changes all of them.
+/// A state is an ordinary function that takes a factory and returns it:
+///
+///     pub fn laravel.model.Factory.unverified(move users: laravel.model.Factory<User>) -> laravel.model.Factory<User> {
+///         users.set(User.c().email_verified_at, .None)
+///     }
+pub struct Factory<M> {
+    pub drafts: Vec<Draft>
+    fake: Faker
+}
+
+/// The columns of an input struct, such as a model's `New`.
+pub fn draft<F: Fill>(values: F) -> Draft { F.fill(values) }
+
+/// The draft without a column that something else sets.
+pub fn Draft.without<T, V>(draft: Draft, column: Column<T, V>) -> Draft {
+    let out = Draft {}
+    for (name, value) in draft.entries { if name != column.name { out.put(name, value.clone()) } }
+    out
+}
+
+/// Starts creating `count` models from the model's definition:
+/// `laravel.model.factory<User>().create()?` or `laravel.model.factory<User>(3).create_many()?`.
+pub fn factory<M: HasFactory>(count: u64 = 1) -> Factory<M> needs { std.sys.Random, std.sys.Clock } fails { laravel.Error } {
+    factory_with<M>(faker()?, count)
+}
+
+/// [[factory]] with your own faker, such as `Faker.seeded(7, laravel.now())` for repeatable data.
+pub fn factory_with<M: HasFactory>(move fake: Faker, count: u64 = 1) -> Factory<M> {
+    let drafts: Vec<Draft> = []
+    for _ in 0..count { drafts.push(M.definition(mut fake)) }
+    Factory { drafts, fake }
+}
+
+/// Gives a column the same value in every model.
+pub fn Factory.set<M, T, V: laravel.db.IntoExpr>(move f: Factory<M>, column: Column<T, V>, value: V) -> Factory<M> {
+    for draft in mut f.drafts { draft.put(column.name, laravel.model.internal.value_of(value)) }
+    f
+}
+
+/// Changes every model with a function, which also gets the faker:
+/// `.state { post, fake => post.set(Post.c().published_at, fake.future(laravel.time.weeks(1))) }`.
+pub fn Factory.state<M>(move f: Factory<M>, change: (mut Draft, mut Faker) -> ()) -> Factory<M> {
+    for draft in mut f.drafts { change(mut draft, mut f.fake) }
+    f
+}
+
+/// Changes every model by its place, from 0:
+/// `.sequence { user, index => user.set(User.c().admin, index % 2 == 0) }`.
+pub fn Factory.sequence<M>(move f: Factory<M>, change: (mut Draft, u64) -> ()) -> Factory<M> {
+    let index = 0u64
+    for draft in mut f.drafts {
+        change(mut draft, index)
+        index += 1
+    }
+    f
+}
+
+/// Makes the models belong to an existing one: `factory<Post>(3).for_parent(Post.c().user, user)`.
+pub fn Factory.for_parent<M: Model, P: Model + std.Json>(move f: Factory<M>, relation: Relation<M, P, BelongsTo<P>>, parent: P) -> Factory<M> {
+    let link = relation.link()
+    for draft in mut f.drafts { draft.put(link.parent_column, Model.get<P>(parent, link.related_column)) }
+    f
+}
+
+/// Creates the models, with their hooks and events.
+pub fn Factory.create_many<M: Model>(f: Factory<M>) -> Vec<M> needs { sql.Db, Events, std.sys.Clock, std.sys.Random } fails { laravel.Error } {
+    create_many<M, Draft>(f.drafts)?
+}
+
+/// Creates the only model of the factory, with its hooks and events.
+pub fn Factory.create<M: Model>(f: Factory<M>) -> M needs { sql.Db, Events, std.sys.Clock, std.sys.Random } fails { laravel.Error } {
+    if f.drafts.len() != 1 { fail laravel.Error.msg("`create` creates one model, and this factory makes ${f.drafts.len()}; call `create_many`") }
+    create<M, Draft>(f.drafts[0])?
+}

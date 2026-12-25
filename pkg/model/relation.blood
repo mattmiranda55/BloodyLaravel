@@ -1,0 +1,224 @@
+/// Relations between models: what `User.c().posts` is.
+namespace laravel.model
+
+/// A relation of `P` to the models `R`, which a field of type `S` holds: `User.c().posts` is a
+/// `Relation<User, Post, HasMany<Post>>`. It's an ordinary value, and the clauses it takes choose
+/// which related models it means:
+///
+///     User.query().with(User.c().posts.filter(Post.c().published.eq(true)).latest(Post.c().created_at))
+pub struct Relation<P, R, S> {
+    pub options: Options
+    pub query: Option<Query<R>> = .None
+    pub nested: Vec<Eager> = []
+}
+
+/// How a relation's tables are joined. What's empty follows Laravel's conventions.
+@derive(Eq, Show)
+pub struct Options {
+    /// The model and field, such as `User.posts`.
+    pub name: str
+    pub foreign_key: str = ""
+    /// The column the foreign key points at, when it isn't the key.
+    pub local_key: str = ""
+    /// The join table's column that points at the related model.
+    pub related_key: str = ""
+    /// The join table.
+    pub table: str = ""
+    /// The other columns of the join table to read, separated by commas.
+    pub pivot: str = ""
+    pub pivot_timestamps: bool = false
+}
+
+/// A relation's join table.
+@derive(Eq, Show)
+pub struct JoinTable {
+    pub table: str
+    /// The column that points at the model that has the relation.
+    pub parent: str
+    /// The column that points at the related model.
+    pub related: str
+    pub columns: Vec<str>
+    pub timestamps: bool
+}
+
+/// The columns that connect a relation's tables.
+@derive(Eq, Show)
+pub struct Link {
+    pub kind: Kind
+    pub parent_table: str
+    /// The parent's column that the relation goes by.
+    pub parent_column: str
+    pub related_table: str
+    /// The related table's column that equals `parent_column`, or with a join table the one that the
+    /// join table points at.
+    pub related_column: str
+    pub join: Option<JoinTable>
+}
+
+/// The relation that a derive makes a column struct's field.
+pub fn laravel.model.internal.relation<P, R, S>(name: str, foreign_key: str, local_key: str, related_key: str, table: str, pivot: str, pivot_timestamps: bool) -> Relation<P, R, S> {
+    Relation {
+        options: Options {
+            name: name.clone(), foreign_key: foreign_key.clone(), local_key: local_key.clone(), related_key: related_key.clone(),
+            table: table.clone(), pivot: pivot.clone(), pivot_timestamps,
+        }
+    }
+}
+
+priv fn or_default(text: str, move default: str) -> str { if text == "" { default } else { text.clone() } }
+
+/// The tables and columns of the relation.
+pub fn Relation.link<P: Model, R: Model, S: Slot>(rel: Relation<P, R, S>) -> Link {
+    let parent = P.meta()
+    let related = R.meta()
+    let o = rel.options
+    let kind = S.kind()
+    let parent_id = "${laravel.str.snake(parent.name)}_id"
+    let related_id = "${laravel.str.snake(related.name)}_id"
+    let link = Link {
+        kind, parent_table: parent.table, parent_column: or_default(o.local_key, parent.key.clone()),
+        related_table: related.table, related_column: or_default(o.foreign_key, parent_id.clone()), join: .None,
+    }
+    match kind {
+        .HasOne | .HasMany => {}
+        .BelongsTo => {
+            link.parent_column = or_default(o.foreign_key, related_id)
+            link.related_column = or_default(o.local_key, related.key.clone())
+        }
+        .BelongsToMany => {
+            link.related_column = related.key.clone()
+            let first = laravel.str.snake(parent.name)
+            let second = laravel.str.snake(related.name)
+            let table = if first < second { "${first}_$second" } else { "${second}_$first" }
+            let columns: Vec<str> = []
+            for name in o.pivot.split(",") { if name.trim() != "" { columns.push(name.trim()) } }
+            if o.pivot_timestamps { columns.push("created_at"); columns.push("updated_at") }
+            link.join = .Some(JoinTable {
+                table: or_default(o.table, table), parent: or_default(o.foreign_key, parent_id), related: or_default(o.related_key, related_id), columns
+                timestamps: o.pivot_timestamps
+            })
+        }
+    }
+    link
+}
+
+/// The relation's own query, before it's narrowed to a parent.
+priv fn start_of<P, R: Model, S>(rel: Relation<P, R, S>) -> Query<R> {
+    match rel.query { .Some(query) => query.clone(), .None => query<R>() }
+}
+
+/// Changes which related models the relation means, with a function on their query.
+pub fn Relation.scope<P, R: Model, S>(move rel: Relation<P, R, S>, change: (move Query<R>) -> Query<R>) -> Relation<P, R, S> {
+    rel.query = .Some(change(start_of(rel)))
+    rel
+}
+
+/// Only the related models that meet a condition.
+pub fn Relation.filter<P, R: Model, S, C: laravel.db.IntoCondition>(move rel: Relation<P, R, S>, condition: C) -> Relation<P, R, S> { rel.query = .Some(start_of(rel).filter(condition)); rel }
+pub fn Relation.order_by<P, R: Model, S, O: laravel.db.IntoOrder>(move rel: Relation<P, R, S>, order: O) -> Relation<P, R, S> { rel.query = .Some(start_of(rel).order_by(order)); rel }
+/// Newest first, by a column such as `Post.c().created_at`.
+pub fn Relation.latest<P, R: Model, S, C: laravel.db.IntoColumn>(move rel: Relation<P, R, S>, column: C) -> Relation<P, R, S> { rel.query = .Some(start_of(rel).latest(column)); rel }
+pub fn Relation.oldest<P, R: Model, S, C: laravel.db.IntoColumn>(move rel: Relation<P, R, S>, column: C) -> Relation<P, R, S> { rel.query = .Some(start_of(rel).oldest(column)); rel }
+/// At most this many related models for each parent.
+pub fn Relation.limit<P, R: Model, S>(move rel: Relation<P, R, S>, limit: u64) -> Relation<P, R, S> { rel.query = .Some(start_of(rel).limit(limit)); rel }
+
+/// Also loads a relation of the related models: `User.c().posts.with(Post.c().comments)`.
+pub fn Relation.with<P, R: Model, S, R2: Model, S2: Slot>(move rel: Relation<P, R, S>, other: Relation<R, R2, S2>) -> Relation<P, R, S> {
+    rel.nested.push(other.eager())
+    rel
+}
+
+/// Also counts a relation of the related models.
+pub fn Relation.with_count<P, R: Model, S, R2: Model, S2: Slot>(move rel: Relation<P, R, S>, other: Relation<R, R2, S2>) -> Relation<P, R, S> {
+    rel.nested.push(aggregate_of(other, .Count, ""))
+    rel
+}
+
+/// The related models with the join table joined, and the column that holds the key of their parent.
+priv fn joined(link: Link, move query: laravel.db.Query) -> (laravel.db.Query, laravel.db.Expr) {
+    match link.join {
+        .Some(join) => {
+            let on = laravel.db.column_of(join.table, join.related).eq(laravel.db.column_of(link.related_table, link.related_column))
+            (query.join(join.table, on), laravel.db.column_of(join.table, join.parent))
+        }
+        .None => (query, laravel.db.column_of(link.related_table, link.related_column))
+    }
+}
+
+/// The query for the related models of one parent: `User.c().posts.of(user).get()?`. Add clauses, or
+/// count, update and delete its rows, as with any query.
+pub fn Relation.of<P: Model, R: Model, S: Slot>(rel: Relation<P, R, S>, parent: P) -> Query<R> {
+    let link = rel.link()
+    let query = start_of(rel)
+    let (base, owner) = joined(link, query.base.clone())
+    query.base = base.filter(owner.eq(P.get(parent, link.parent_column)))
+    query.eager = rel.nested.clone()
+    query
+}
+
+/// The related rows of every parent as a table called `laravel_related`, with their parent's key and
+/// one value.
+priv fn Relation.rows<P: Model, R: Model, S: Slot>(rel: Relation<P, R, S>, move value: laravel.db.Expr) -> laravel.db.Query {
+    let link = rel.link()
+    let (base, owner) = joined(link, start_of(rel).to_base())
+    let rows = base.unordered().select([owner.alias(OWNER), value.alias(VALUE)])
+    let parent = laravel.db.column_of(link.parent_table, link.parent_column)
+    laravel.db.table(laravel.db.sub(rows, "laravel_related")).filter(laravel.db.column_of("laravel_related", OWNER).eq(parent))
+}
+
+/// A condition on the parent: it has a related model that the relation's clauses allow.
+pub fn Relation.exists<P: Model, R: Model, S: Slot>(rel: Relation<P, R, S>) -> laravel.db.Condition {
+    laravel.db.exists(rel.rows(laravel.db.expr(1i64)).select([laravel.db.expr(1i64)]))
+}
+
+/// How many related models a parent has, as an expression for its query:
+/// `User.query().filter(User.c().posts.count().ge(3i64))`.
+pub fn Relation.count<P: Model, R: Model, S: Slot>(rel: Relation<P, R, S>) -> laravel.db.Expr {
+    laravel.db.expr(rel.rows(laravel.db.expr(1i64)).select([laravel.db.col("*").count()]))
+}
+
+/// The sum of a column of a parent's related models, `NULL` without any, as an expression.
+pub fn Relation.sum<P: Model, R: Model, S: Slot, T, V>(rel: Relation<P, R, S>, column: Column<T, V>) -> laravel.db.Expr {
+    laravel.db.expr(rel.rows(column.expr()).select([laravel.db.column_of("laravel_related", VALUE).sum()]))
+}
+
+/// Keeps the models that have a related one: `User.query().has(User.c().posts)`, or
+/// `.has(User.c().posts.filter(Post.c().votes.gt(100)))` for one that meets a condition.
+pub fn Query.has<M: Model, R: Model, S: Slot>(move q: Query<M>, rel: Relation<M, R, S>) -> Query<M> { q.filter(rel.exists()) }
+
+/// Keeps the models without a related one.
+pub fn Query.doesnt_have<M: Model, R: Model, S: Slot>(move q: Query<M>, rel: Relation<M, R, S>) -> Query<M> { q.filter(rel.exists().not()) }
+
+/// Loads a relation of every model the query finds, with one query for all of them. A dot in Laravel
+/// is a `with` here: `Post.query().with(Post.c().comments.with(Comment.c().author))`.
+pub fn Query.with<M: Model, R: Model, S: Slot>(move q: Query<M>, rel: Relation<M, R, S>) -> Query<M> { q.eager.push(rel.eager()); q }
+
+/// Counts a relation of every model the query finds, for `user.posts.count()?` and the JSON key
+/// `posts_count`.
+pub fn Query.with_count<M: Model, R: Model, S: Slot>(move q: Query<M>, rel: Relation<M, R, S>) -> Query<M> { q.eager.push(aggregate_of(rel, .Count, "")); q }
+
+/// Sums a column of a relation, for `user.posts.sum(Post.c().votes)?`.
+pub fn Query.with_sum<M: Model, R: Model, S: Slot, T, V>(move q: Query<M>, rel: Relation<M, R, S>, column: Column<T, V>) -> Query<M> { q.eager.push(aggregate_of(rel, .Sum, column.name)); q }
+
+/// Finds the largest value of a column of a relation, for `user.posts.max(Post.c().created_at)?`.
+pub fn Query.with_max<M: Model, R: Model, S: Slot, T, V>(move q: Query<M>, rel: Relation<M, R, S>, column: Column<T, V>) -> Query<M> { q.eager.push(aggregate_of(rel, .Max, column.name)); q }
+
+/// Creates a related model with its foreign key set to the parent's, or attaches it through the join
+/// table. `values` is a [[Draft]] or an input struct, since the related model's `New` already asks for
+/// the key.
+pub fn Relation.create<P: Model, R: Model, S: Slot, F: Fill>(rel: Relation<P, R, S>, parent: P, values: F) -> R needs { sql.Db, Events, std.sys.Clock, std.sys.Random } fails { laravel.Error } {
+    let link = rel.link()
+    let draft = F.fill(values)
+    match link.kind {
+        .HasOne | .HasMany => {
+            draft.put(link.related_column, P.get(parent, link.parent_column))
+            create<R, Draft>(draft)?
+        }
+        .BelongsToMany => {
+            let made = create<R, Draft>(draft)?
+            let _ = insert_links(link, P.get(parent, link.parent_column), [R.get(made, link.related_column)], laravel.db.values())?
+            made
+        }
+        .BelongsTo => fail laravel.Error.msg("${rel.options.name} belongs to its model; create that first and set the foreign key")
+    }
+}

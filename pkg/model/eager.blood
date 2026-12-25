@@ -1,0 +1,132 @@
+/// Loading the relations of many models with one query for each.
+namespace laravel.model
+
+/// A relation to load for the models of a query, whatever its types. [[Query.with]] makes it.
+pub struct Eager {
+    name: str
+    link: Link
+    /// The related models' query, without the join table.
+    query: laravel.db.Query
+    nested: Vec<Eager>
+    /// What to compute instead of loading models: the function, its column, and its name for
+    /// [[Related]].
+    aggregate: Option<(laravel.db.Aggregate, str, str)>
+}
+
+/// The relation as something to load.
+pub fn Relation.eager<P: Model, R: Model, S: Slot>(rel: Relation<P, R, S>) -> Eager {
+    Eager { name: rel.options.name.clone(), link: rel.link(), query: start_of(rel).to_base(), nested: rel.nested.clone(), aggregate: .None }
+}
+
+priv fn aggregate_of<P: Model, R: Model, S: Slot>(rel: Relation<P, R, S>, function: laravel.db.Aggregate, column: str) -> Eager {
+    let eager = rel.eager()
+    let name = match function { .Count => "count", .Sum => "sum_$column", .Max => "max_$column", _ => column.clone() }
+    eager.aggregate = .Some((function, column.clone(), name))
+    eager
+}
+
+/// The most keys one query lists, which keeps it under every database's limit of placeholders.
+priv const KEYS_PER_QUERY: u64 = 10000
+
+/// The keys without `NULL` and duplicates.
+priv fn distinct(keys: Vec<laravel.db.Value>) -> Vec<laravel.db.Value> {
+    let texts: Vec<(str, u64)> = []
+    for i in 0..keys.len() { if !(keys[i] is .Null) { texts.push((key_text(keys[i]), i)) } }
+    sort_index(mut texts)
+    let out: Vec<laravel.db.Value> = []
+    for i in 0..texts.len() { if i == 0 || texts[i].0 != texts[i - 1].0 { out.push(keys[texts[i].1].clone()) } }
+    out
+}
+
+priv fn sort_index(mut index: Vec<(str, u64)>) {
+    index.sort_by(|a: (str, u64), b: (str, u64)| -> std.Ordering { a.0.cmp(b.0).then(a.1.cmp(b.1)) })
+}
+
+/// Reads the related rows of these keys.
+priv fn Eager.fetch(eager: Eager, keys: Vec<laravel.db.Value>) -> Loaded needs { sql.Db } fails { laravel.Error } {
+    let out = Loaded {}
+    if eager.aggregate is .Some(aggregate) { out.aggregate = aggregate.2.clone() }
+    if eager.link.join is .Some(join) { out.pivots = join.columns.clone() }
+    let from = 0u64
+    while from < keys.len() {
+        let to = std.num.min<u64>(from + KEYS_PER_QUERY, keys.len())
+        let rows = eager.query_for(keys[from..to]).to_sql(laravel.db.driver()?)?.rows()?
+        out.columns = rows.columns.clone()
+        for row in rows.items {
+            out.index.push((key_text(laravel.db.column<laravel.db.Value>(rows.columns, row.vals, OWNER)?), out.rows.len()))
+            out.rows.push(row.vals.clone())
+        }
+        from = to
+    }
+    sort_index(mut out.index)
+    out
+}
+
+priv fn Eager.query_for(eager: Eager, keys: [laravel.db.Value]) -> laravel.db.Query {
+    let link = eager.link
+    let limit = eager.query.row_limit
+    let offset = eager.query.row_offset ?? 0
+    let (base, owner) = joined(link, eager.query.clone())
+    base.row_limit = .None
+    base.row_offset = .None
+    base = base.filter(owner.clone().is_in(keys))
+    let picked = eager.aggregate is .None && (limit.is_some() || offset > 0)
+    if eager.aggregate is .Some(aggregate) {
+        let value = if aggregate.1 == "" { laravel.db.col("*") } else { laravel.db.column_of(link.related_table, aggregate.1) }
+        return base.unordered().select([owner.clone().alias(OWNER), value.aggregate(aggregate.0).alias(VALUE)]).group_by([owner])
+    }
+    let columns: Vec<laravel.db.Selection> = [laravel.db.sel(laravel.db.column_of(link.related_table, "*")), owner.clone().alias(OWNER)]
+    if link.join is .Some(join) {
+        for name in join.columns { columns.push(laravel.db.column_of(join.table, name).alias("$PIVOT$name")) }
+    }
+    if !picked { return base.select(columns) }
+    // A limit is for each parent, so number the rows of each and keep the first ones.
+    columns.push(laravel.db.row_number([owner], base.orders.clone()).alias("laravel_row"))
+    let row = laravel.db.column_of("laravel_ranked", "laravel_row")
+    let ranked = laravel.db.table(laravel.db.sub(base.unordered().select(columns), "laravel_ranked")).filter(row.clone().gt(offset))
+    if limit is .Some(limit) { ranked = ranked.filter(row.clone().le(offset.saturating_add(limit))) }
+    ranked.order_by(row)
+}
+
+/// Loads relations of the models at the end of `path`.
+priv fn load_at<M: Model>(mut models: Vec<M>, path: Vec<str>, relations: Vec<Eager>) needs { sql.Db } fails { laravel.Error } {
+    for eager in relations {
+        let keys: Vec<laravel.db.Value> = []
+        for model in models { collect_from<M>(model, path, eager.link.parent_column, mut keys) }
+        if keys.is_empty() { continue }
+        let loaded = eager.fetch(distinct(keys))?
+        let here = path.clone()
+        here.push(eager.name.clone())
+        for model in mut models { attach_to<M>(mut model, here, eager.link.parent_column, loaded)? }
+        load_at<M>(mut models, here, eager.nested)?
+    }
+}
+
+/// [[load_at]] for one model.
+priv fn load_one<M: Model>(mut model: M, path: Vec<str>, relations: Vec<Eager>) needs { sql.Db } fails { laravel.Error } {
+    for eager in relations {
+        let keys: Vec<laravel.db.Value> = []
+        collect_from<M>(model, path, eager.link.parent_column, mut keys)
+        if keys.is_empty() { continue }
+        let loaded = eager.fetch(distinct(keys))?
+        let here = path.clone()
+        here.push(eager.name.clone())
+        attach_to<M>(mut model, here, eager.link.parent_column, loaded)?
+        load_one<M>(mut model, here, eager.nested)?
+    }
+}
+
+/// Loads a relation of a model that you already have: `User.c().posts.load(mut user)?`.
+pub fn Relation.load<P: Model, R: Model, S: Slot>(rel: Relation<P, R, S>, mut parent: P) needs { sql.Db } fails { laravel.Error } {
+    load_one<P>(mut parent, [], [rel.eager()])?
+}
+
+/// Loads a relation of every model of a list, with one query.
+pub fn Relation.load_many<P: Model, R: Model, S: Slot>(rel: Relation<P, R, S>, mut parents: Vec<P>) needs { sql.Db } fails { laravel.Error } {
+    load_at<P>(mut parents, [], [rel.eager()])?
+}
+
+/// Counts a relation of a model that you already have.
+pub fn Relation.load_count<P: Model, R: Model, S: Slot>(rel: Relation<P, R, S>, mut parent: P) needs { sql.Db } fails { laravel.Error } {
+    load_one<P>(mut parent, [], [aggregate_of(rel, .Count, "")])?
+}

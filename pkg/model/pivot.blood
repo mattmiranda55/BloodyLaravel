@@ -1,0 +1,123 @@
+/// The join rows of many-to-many relations.
+namespace laravel.model
+
+/// What [[Relation.sync]] and [[Relation.toggle]] changed.
+@derive(Eq, Show)
+pub struct SyncChanges<K> {
+    pub attached: Vec<K> = []
+    pub detached: Vec<K> = []
+}
+
+/// The rows of the join table that belong to one parent.
+priv fn links_of(join: JoinTable, parent: laravel.db.Value) -> laravel.db.Query {
+    laravel.db.table(join.table).filter(laravel.db.col(join.parent).eq(parent))
+}
+
+priv fn insert_links(link: Link, parent: laravel.db.Value, keys: [laravel.db.Value], values: laravel.db.Values) -> u64 needs { sql.Db, std.sys.Clock } fails { laravel.Error } {
+    let .Some(join) = link.join else { fail laravel.Error.msg("only a many-to-many relation has a join table") }
+    let rows: Vec<laravel.db.Values> = []
+    for key in keys {
+        let row = laravel.db.values().set(join.parent, parent).set(join.related, key)
+        if join.timestamps {
+            let now = laravel.now()
+            row = row.set("created_at", now).set("updated_at", now)
+        }
+        row.merge(values)
+        rows.push(row)
+    }
+    laravel.db.table(join.table).insert(rows)?
+}
+
+/// The join table and the parent's key.
+priv fn ends<P: Model, R: Model + std.Json>(rel: Relation<P, R, BelongsToMany<R>>, parent: P) -> (Link, JoinTable, laravel.db.Value) fails { laravel.Error } {
+    let link = rel.link()
+    let .Some(join) = link.join.clone() else { fail laravel.Error.msg("${rel.options.name} has no join table") }
+    let key = P.get(parent, link.parent_column)
+    (link, join, key)
+}
+
+priv fn values_of<K: laravel.db.IntoExpr>(keys: [K]) -> Vec<laravel.db.Value> {
+    let out: Vec<laravel.db.Value> = []
+    for key in keys { out.push(laravel.model.internal.value_of(key)) }
+    out
+}
+
+/// Whether one of `keys` is `key`, whatever the types of their columns.
+priv fn holds(keys: Vec<laravel.db.Value>, key: laravel.db.Value) -> bool {
+    let text = key_text(key)
+    for other in keys { if key_text(other) == text { return true } }
+    false
+}
+
+/// Adds join rows for these related keys: `User.c().roles.attach(user, [1, 2])?`. It doesn't look for
+/// ones that are already there; [[Relation.sync_without_detaching]] does.
+pub fn Relation.attach<P: Model, R: Model + std.Json, K: laravel.db.IntoExpr>(rel: Relation<P, R, BelongsToMany<R>>, parent: P, keys: [K]) -> u64 needs { sql.Db, std.sys.Clock } fails { laravel.Error } {
+    rel.attach_with(parent, keys, laravel.db.values())?
+}
+
+/// [[Relation.attach]] with values for the join table's other columns:
+/// `User.c().roles.attach_with(user, [1], laravel.db.values().set("level", "admin"))?`.
+pub fn Relation.attach_with<P: Model, R: Model + std.Json, K: laravel.db.IntoExpr>(rel: Relation<P, R, BelongsToMany<R>>, parent: P, keys: [K], values: laravel.db.Values) -> u64 needs { sql.Db, std.sys.Clock } fails { laravel.Error } {
+    let (link, _, key) = ends(rel, parent)?
+    insert_links(link, key, values_of(keys), values)?
+}
+
+/// Removes the join rows of these related keys, and returns how many there were. The related models
+/// stay.
+pub fn Relation.detach<P: Model, R: Model + std.Json, K: laravel.db.IntoExpr>(rel: Relation<P, R, BelongsToMany<R>>, parent: P, keys: [K]) -> u64 needs { sql.Db } fails { laravel.Error } {
+    if keys.len == 0 { return 0 }
+    let (_, join, key) = ends(rel, parent)?
+    links_of(join, key).filter(laravel.db.col(join.related).is_in(keys)).delete()?
+}
+
+/// Removes every join row of the parent.
+pub fn Relation.detach_all<P: Model, R: Model + std.Json>(rel: Relation<P, R, BelongsToMany<R>>, parent: P) -> u64 needs { sql.Db } fails { laravel.Error } {
+    let (_, join, key) = ends(rel, parent)?
+    links_of(join, key).delete()?
+}
+
+/// Changes the join table's other columns for these related keys.
+pub fn Relation.update_pivot<P: Model, R: Model + std.Json, K: laravel.db.IntoExpr>(rel: Relation<P, R, BelongsToMany<R>>, parent: P, keys: [K], move values: laravel.db.Values) -> u64 needs { sql.Db, std.sys.Clock } fails { laravel.Error } {
+    if keys.len == 0 || values.is_empty() { return 0 }
+    let (_, join, key) = ends(rel, parent)?
+    if join.timestamps { values = values.set("updated_at", laravel.now()) }
+    links_of(join, key).filter(laravel.db.col(join.related).is_in(keys)).update(values)?
+}
+
+/// Makes these the parent's only related models: it attaches the ones that are missing and detaches
+/// the others.
+pub fn Relation.sync<P: Model, R: Model + std.Json, K: laravel.db.IntoExpr + laravel.db.Decode + std.Clone>(rel: Relation<P, R, BelongsToMany<R>>, parent: P, keys: [K]) -> SyncChanges<K> needs { sql.Db, std.sys.Clock } fails { laravel.Error } {
+    rel.change_links(parent, keys, true, false)?
+}
+
+/// Attaches the related models that are missing, and keeps the others.
+pub fn Relation.sync_without_detaching<P: Model, R: Model + std.Json, K: laravel.db.IntoExpr + laravel.db.Decode + std.Clone>(rel: Relation<P, R, BelongsToMany<R>>, parent: P, keys: [K]) -> SyncChanges<K> needs { sql.Db, std.sys.Clock } fails { laravel.Error } {
+    rel.change_links(parent, keys, false, false)?
+}
+
+/// Attaches each of these that is missing, and detaches each that is there.
+pub fn Relation.toggle<P: Model, R: Model + std.Json, K: laravel.db.IntoExpr + laravel.db.Decode + std.Clone>(rel: Relation<P, R, BelongsToMany<R>>, parent: P, keys: [K]) -> SyncChanges<K> needs { sql.Db, std.sys.Clock } fails { laravel.Error } {
+    rel.change_links(parent, keys, false, true)?
+}
+
+priv fn Relation.change_links<P: Model, R: Model + std.Json, K: laravel.db.IntoExpr + laravel.db.Decode + std.Clone>(rel: Relation<P, R, BelongsToMany<R>>, parent: P, keys: [K], remove_others: bool, remove_given: bool) -> SyncChanges<K> needs { sql.Db, std.sys.Clock } fails { laravel.Error } {
+    let (link, join, key) = ends(rel, parent)?
+    let linked: Vec<laravel.db.Value> = links_of(join, key).pluck(join.related)?
+    let wanted = values_of(keys)
+    let out: SyncChanges<K> = SyncChanges {}
+    let add: Vec<laravel.db.Value> = []
+    let drop: Vec<laravel.db.Value> = []
+    for i in 0..keys.len {
+        if holds(linked, wanted[i]) {
+            if remove_given && !holds(drop, wanted[i]) { drop.push(wanted[i].clone()) }
+        } else if !holds(add, wanted[i]) {
+            add.push(wanted[i].clone())
+            out.attached.push(keys[i].clone())
+        }
+    }
+    if remove_others { for old in linked { if !holds(wanted, old) && !holds(drop, old) { drop.push(old.clone()) } } }
+    for old in drop { out.detached.push(laravel.db.Decode.decode<K>(old.to_val(.Sqlite)?)?) }
+    if !drop.is_empty() { let _ = links_of(join, key).filter(laravel.db.col(join.related).is_in(drop)).delete()? }
+    if !add.is_empty() { let _ = insert_links(link, key, add, laravel.db.values())? }
+    out
+}

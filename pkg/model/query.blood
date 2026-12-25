@@ -9,6 +9,8 @@ pub enum Trashed { Without, With, Only }
 pub struct Query<M> {
     pub base: laravel.db.Query
     pub trashed: Trashed = .Without
+    /// The relations to load for the models it finds.
+    pub eager: Vec<Eager> = []
 }
 
 /// Starts a query for the rows of `M`: `Post.query()`.
@@ -75,7 +77,9 @@ priv fn hydrate<M: Model>(rows: sql.Rows) -> Vec<M> fails { laravel.Error } {
 
 /// Every model that matches.
 pub fn Query.get<M: Model>(q: Query<M>) -> Vec<M> needs { sql.Db } fails { laravel.Error } {
-    hydrate<M>(q.to_base().to_sql(laravel.db.driver()?)?.rows()?)?
+    let models = hydrate<M>(q.to_base().to_sql(laravel.db.driver()?)?.rows()?)?
+    load_at<M>(mut models, [], q.eager)?
+    models
 }
 
 /// The first model that matches.

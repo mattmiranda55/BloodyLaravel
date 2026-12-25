@@ -1,9 +1,12 @@
 /// Models: structs whose values are rows of a table.
 namespace laravel.model
 
-/// What `@laravel.model.Model(..)` accepts. The first group goes on the struct, the rest on a field.
+/// What `@laravel.model.Model(..)` accepts: the first group on the struct, the second on a column, and
+/// the third on a relation.
 pub struct Attrs {
-    /// The table's name, when it isn't the struct's name in snake case and plural.
+    /// The table's name, when it isn't the struct's name in snake case and plural. On a many-to-many
+    /// relation, the join table's, when it isn't both structs' names in snake case and alphabetical
+    /// order, such as `role_user`.
     pub table: str = ""
     /// The column a route finds the model by, when it isn't the key.
     pub route_key: str = ""
@@ -17,11 +20,23 @@ pub struct Attrs {
     pub key: bool = false
     /// The database has a default, so a create may leave the column out.
     pub default: bool = false
-    /// Left out of the model's JSON.
+    /// Left out of the model's JSON. It works on a relation too.
     pub hidden: bool = false
     /// Marks the row as deleted instead of removing it. The field is an `Option` of a
     /// `laravel.time.Timestamp`, usually called `deleted_at`.
     pub soft_delete: bool = false
+
+    /// The column that points at the other model. It's the field's name and `_id` for a `BelongsTo`,
+    /// and this struct's name and `_id` for the others.
+    pub foreign_key: str = ""
+    /// The column that the foreign key points at, when it isn't the key.
+    pub local_key: str = ""
+    /// The join table's column that points at the related model, when it isn't its name and `_id`.
+    pub related_key: str = ""
+    /// The join table's other columns to read, such as `"level,expires_at"`.
+    pub pivot: str = ""
+    /// The join table has `created_at` and `updated_at`.
+    pub pivot_timestamps: bool = false
 }
 
 /// Where a create gets the key of a new row that doesn't set one.
@@ -97,6 +112,10 @@ pub struct Meta {
 /// - `Post.New`, what a create takes. A column that needs a value is a required field of it.
 /// - Functions that read and write rows, such as `Post.find(1)` and `post.update { p => .. }`.
 ///
+/// A field of type [[BelongsTo]], [[HasOne]], [[HasMany]] or [[BelongsToMany]] is a relation instead of
+/// a column. `Post.c()` has a [[Relation]] for it, and a query fills the field when you ask for it with
+/// [[Query.with]].
+///
 /// It also implements `std.Json`, which leaves out the fields marked `hidden`, so don't derive that
 /// too.
 ///
@@ -148,6 +167,8 @@ pub struct Meta {
         laravel.model.Key,
         laravel.model.Meta,
         laravel.model.Query,
+        laravel.model.Relation,
+        laravel.model.Slot,
         laravel.model.all,
         laravel.model.create,
         laravel.model.create_many,
@@ -169,6 +190,7 @@ pub struct Meta {
         laravel.model.internal.put_maybe_uuid,
         laravel.model.internal.put_member,
         laravel.model.internal.put_uuid,
+        laravel.model.internal.relation,
         laravel.model.internal.set,
         laravel.model.internal.set_some,
         laravel.model.internal.uuid_member,
@@ -200,6 +222,10 @@ pub trait Model {
     fn get(model: Self, column: str) -> laravel.db.Value
     /// Gives a column the value of a cell, and ignores a column the model doesn't have.
     fn set(mut model: Self, column: str, cell: sql.Val) fails { laravel.Error }
+    /// [[Slot.collect]] of the field that holds `relation`, such as `User.posts`.
+    fn collect(model: Self, relation: str, path: [str], column: str, mut out: Vec<laravel.db.Value>)
+    /// [[Slot.attach]] of the field that holds `relation`.
+    fn attach(mut model: Self, relation: str, path: [str], key: laravel.db.Value, column: str, loaded: Loaded) fails { laravel.Error }
 }
 
 /// The error when no row has the key that a lookup needs, which responds with a 404.

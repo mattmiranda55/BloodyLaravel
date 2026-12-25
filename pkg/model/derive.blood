@@ -36,7 +36,67 @@ priv fn impl_fn(name: str, body: std.meta.Expr) -> std.meta.ImplFn {
     std.meta.ImplFn { name: name.clone(), overflow: .Default, body }
 }
 
-/// The columns, which are the fields in order.
+priv struct PlannedRelation {
+    field: str
+    /// Such as `User.posts`.
+    name: str
+    ty: std.meta.Ty
+    related: std.meta.Ty
+    foreign_key: str
+    local_key: str
+    related_key: str
+    table: str
+    pivot: str
+    pivot_timestamps: bool
+    hidden: bool
+}
+
+/// The related model's type, and the kind of field, or `.None` for a column.
+priv fn relation_of(s: std.meta.Schema, ty: std.meta.Ty) -> Option<(std.meta.Ty, str)> {
+    for kind in ["BelongsTo", "HasOne", "HasMany", "BelongsToMany"] {
+        if std.meta.instance_item(s, ty, "laravel.model.$kind") is .Some(related) { return .Some((related, kind.clone())) }
+    }
+    .None
+}
+
+/// The relations, which are the fields of a relation's type.
+priv fn plan_relations(s: std.meta.Schema, fields: Vec<std.meta.Field>, columns: Vec<PlannedColumn>) -> Vec<PlannedRelation> fails { std.meta.Refused } {
+    let out: Vec<PlannedRelation> = []
+    let owner = std.meta.def_info(s, s.target).name
+    for f in fields {
+        let .Some(found) = relation_of(s, f.ty) else { continue }
+        let (related, kind) = found
+        for name in ["column", "key", "default", "soft_delete", "route_key", "morph"] {
+            if std.meta.has_attr(f.attrs, name)? { fail refused(f.name, "`$name` doesn't go on a relation") }
+        }
+        for name in ["table", "related_key", "pivot", "pivot_timestamps"] {
+            if kind != "BelongsToMany" && std.meta.has_attr(f.attrs, name)? { fail refused(f.name, "`$name` goes on a `BelongsToMany` relation") }
+        }
+        let foreign_key = std.meta.attr_str(f.attrs, "foreign_key", if kind == "BelongsTo" { "${f.name}_id" } else { "" })?
+        let local_key = std.meta.attr_str(f.attrs, "local_key", "")?
+        // The one of them that is this model's own column has to exist.
+        let own = if kind == "BelongsTo" { foreign_key } else { local_key }
+        let known_column = own == ""
+        for c in columns { if c.name == own { known_column = true } }
+        if !known_column { fail refused(f.name, "the relation needs the column `$own`, which the model doesn't have") }
+        out.push(PlannedRelation {
+            field: f.name.clone()
+            name: "$owner.${f.name}"
+            ty: f.ty
+            related
+            foreign_key
+            local_key
+            related_key: std.meta.attr_str(f.attrs, "related_key", "")?
+            table: std.meta.attr_str(f.attrs, "table", "")?
+            pivot: std.meta.attr_str(f.attrs, "pivot", "")?
+            pivot_timestamps: std.meta.attr_bool(f.attrs, "pivot_timestamps")?
+            hidden: std.meta.attr_bool(f.attrs, "hidden")?
+        })
+    }
+    out
+}
+
+/// The columns, which are the other fields in order.
 priv fn plan_columns(s: std.meta.Schema, fields: Vec<std.meta.Field>) -> Vec<PlannedColumn> fails { std.meta.Refused } {
     let out: Vec<PlannedColumn> = []
     let marked = 0u64
@@ -48,8 +108,12 @@ priv fn plan_columns(s: std.meta.Schema, fields: Vec<std.meta.Field>) -> Vec<Pla
     if marked > 1 { fail refused("", "a model has one key, so mark only one field with `@laravel.model.Model(key: true)`") }
     if deleted > 1 { fail refused("", "mark only one field with `@laravel.model.Model(soft_delete: true)`") }
     for f in fields {
+        if relation_of(s, f.ty).is_some() { continue }
         for name in ["table", "route_key", "morph"] {
-            if std.meta.has_attr(f.attrs, name)? { fail refused(f.name, "`$name` goes on the struct, not on a field") }
+            if std.meta.has_attr(f.attrs, name)? { fail refused(f.name, "`$name` goes on the struct, not on a column") }
+        }
+        for name in ["foreign_key", "local_key", "related_key", "pivot", "pivot_timestamps"] {
+            if std.meta.has_attr(f.attrs, name)? { fail refused(f.name, "`$name` goes on a relation, not on a column") }
         }
         let inner = std.meta.instance_item(s, f.ty, "std.Option")
         let key = if marked > 0 { std.meta.attr_bool(f.attrs, "key")? } else { f.name == "id" }
@@ -175,8 +239,8 @@ priv fn is_uuid(s: std.meta.Schema, ty: std.meta.Ty) -> bool {
     std.meta.ty_node(s, ty) is .Named { def, .. } && std.meta.def_info(s, def).path == "std.Uuid"
 }
 
-/// The `std.Json` implementation: an object with every column that isn't hidden.
-priv fn json_impl(s: std.meta.Schema, mut b: std.meta.Builder, columns: Vec<PlannedColumn>, model: std.meta.Ty) -> std.meta.Item fails { std.meta.Refused } {
+/// The `std.Json` implementation: an object with every column and loaded relation that isn't hidden.
+priv fn json_impl(s: std.meta.Schema, mut b: std.meta.Builder, columns: Vec<PlannedColumn>, relations: Vec<PlannedRelation>, model: std.meta.Ty) -> std.meta.Item fails { std.meta.Refused } {
     let put = known(s, "std.json.put")?
     let put_member = known(s, "laravel.model.internal.put_member")?
     let member = known(s, "laravel.model.internal.member")?
@@ -204,6 +268,20 @@ priv fn json_impl(s: std.meta.Schema, mut b: std.meta.Builder, columns: Vec<Plan
             inits.push(std.meta.FieldInit { name: c.field.clone(), value: quote { $member::<$(c.ty)>($p0, $members, $(c.field), $optional)? } })
         }
     }
+    let slot = known(s, "laravel.model.Slot")?
+    for r in relations {
+        let label = std.meta.str_lit(mut b, r.name)
+        if r.hidden {
+            inits.push(std.meta.FieldInit { name: r.field.clone(), value: std.meta.trait_call_typed(mut b, slot, "empty", [r.ty], [std.meta.read_arg(label)]) })
+            continue
+        }
+        let field = quote { $p0.$(r.field) }
+        let name = std.meta.str_lit(mut b, r.field)
+        puts.push(std.meta.trait_call_typed(mut b, slot, "put", [r.ty], [std.meta.read_arg(field), std.meta.read_arg(name), std.meta.inout_arg(first), std.meta.inout_arg(p1), std.meta.inout_arg(p2)]))
+        let name = std.meta.str_lit(mut b, r.field)
+        let read = std.meta.trait_call_typed(mut b, slot, "member", [r.ty], [std.meta.read_arg(p0), std.meta.read_arg(members), std.meta.read_arg(name), std.meta.read_arg(label)])
+        inits.push(std.meta.FieldInit { name: r.field.clone(), value: std.meta.push_expr(mut b, .Propagate { value: read }) })
+    }
     let yes = std.meta.bool_lit(mut b, true)
     let object = quote { $put(mut $p1, mut $p2, "{"); ..$puts; $put(mut $p1, mut $p2, "}") }
     let write = std.meta.let_expr(mut b, "first", bool_ty, yes, object)
@@ -219,6 +297,42 @@ priv fn json_impl(s: std.meta.Schema, mut b: std.meta.Builder, columns: Vec<Plan
         impl_fn("from_json_at", read_at)
         impl_fn("absent", absent)
     ] }
+}
+
+/// `match relation { "User.posts" => .., _ => () }`.
+priv fn by_relation(mut b: std.meta.Builder, relation: std.meta.Expr, relations: Vec<PlannedRelation>, calls: Vec<std.meta.Expr>) -> std.meta.Expr {
+    let arms: Vec<std.meta.MatchArm> = []
+    for i in 0..relations.len() {
+        let pat = std.meta.str_pat(mut b, relations[i].name)
+        arms.push(std.meta.arm(mut b, pat, calls[i]))
+    }
+    let nothing = std.meta.push_expr(mut b, .Unit)
+    let wild = std.meta.wild_pat(mut b)
+    arms.push(std.meta.arm(mut b, wild, nothing))
+    std.meta.match_expr(mut b, relation, arms)
+}
+
+/// The two functions that reach the relations' fields.
+priv fn relation_fns(s: std.meta.Schema, mut b: std.meta.Builder, relations: Vec<PlannedRelation>) -> Vec<std.meta.ImplFn> fails { std.meta.Refused } {
+    let slot = known(s, "laravel.model.Slot")?
+    let p0 = std.meta.param(mut b, 0)
+    let p1 = std.meta.param(mut b, 1)
+    let p2 = std.meta.param(mut b, 2)
+    let p3 = std.meta.param(mut b, 3)
+    let p4 = std.meta.param(mut b, 4)
+    let p5 = std.meta.param(mut b, 5)
+    let collects: Vec<std.meta.Expr> = []
+    let attaches: Vec<std.meta.Expr> = []
+    for r in relations {
+        let field = quote { $p0.$(r.field) }
+        collects.push(std.meta.trait_call_typed(mut b, slot, "collect", [r.ty], [std.meta.read_arg(field), std.meta.read_arg(p2), std.meta.read_arg(p3), std.meta.inout_arg(p4)]))
+        let field = quote { $p0.$(r.field) }
+        attaches.push(std.meta.push_expr(mut b, .Propagate { value: std.meta.trait_call_typed(mut b, slot, "attach", [r.ty], [std.meta.inout_arg(field), std.meta.read_arg(p2), std.meta.read_arg(p3), std.meta.read_arg(p4), std.meta.read_arg(p5)]) }))
+    }
+    [
+        impl_fn("collect", by_relation(mut b, p1, relations, collects))
+        impl_fn("attach", by_relation(mut b, p1, relations, attaches))
+    ]
 }
 
 /// `let draft = Draft {}; ..stmts; draft`.
@@ -237,6 +351,7 @@ pub fn derive_model(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.
         _ => fail refused("", "a model is a struct with named fields")
     }
     let columns = plan_columns(s, fields)?
+    let relations = plan_relations(s, fields, columns)?
     let key: Option<PlannedColumn> = .None
     for c in columns { if c.key { key = .Some(c.clone()) } }
     let .Some(key) = key else { fail refused("", "a model needs a key: name a field `id`, or mark one with `@laravel.model.Model(key: true)`") }
@@ -306,6 +421,17 @@ pub fn derive_model(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.
             fills.push(quote { $set_some::<$(c.inner)>(mut $draft, $(c.name), $p0.$(c.field)) })
         }
     }
+    let relation = known(s, "laravel.model.Relation")?
+    let relation_new = known(s, "laravel.model.internal.relation")?
+    let slot = known(s, "laravel.model.Slot")?
+    for r in relations {
+        let args: Vec<std.meta.Ty> = [t.model, r.related, r.ty]
+        col_fields.push(std.meta.StructField { name: r.field.clone(), ty: named(mut b, relation, args) })
+        let made = quote { $relation_new::<$(t.model), $(r.related), $(r.ty)>($(r.name), $(r.foreign_key), $(r.local_key), $(r.related_key), $(r.table), $(r.pivot), $(r.pivot_timestamps)) }
+        col_inits.push(std.meta.FieldInit { name: r.field.clone(), value: made })
+        let label = std.meta.str_lit(mut b, r.name)
+        reads.push(std.meta.FieldInit { name: r.field.clone(), value: std.meta.trait_call_typed(mut b, slot, "empty", [r.ty], [std.meta.read_arg(label)]) })
+    }
     let null = std.meta.enum_unit(mut b, known(s, "laravel.db.Value")?, "Null")
     let wild = std.meta.wild_pat(mut b)
     gets.push(std.meta.arm(mut b, wild, null))
@@ -326,21 +452,23 @@ pub fn derive_model(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.
     let cols_ty = std.meta.push_ty(mut b, .Emitted { item: 0 })
     let cols_def = std.meta.emitted_def(0)
     let name = info.name.clone()
+    let model_fns: Vec<std.meta.ImplFn> = [
+        impl_fn("meta", meta)
+        impl_fn("read", read)
+        impl_fn("values", values)
+        impl_fn("get", quote { match $p1 { ..$gets } })
+        impl_fn("set", quote { match $p1 { ..$assigns } })
+    ]
+    for f in relation_fns(s, mut b, relations)? { model_fns.push(f.clone()) }
     let items: Vec<std.meta.Item> = [
         std.meta.Item.Struct { name: "$name.Cols", fields: col_fields }
         std.meta.Item.Struct { name: "$name.New", fields: new_fields }
         function("$name.c", [], cols_ty, [], quote { $cols_def { ..$col_inits } })
-        std.meta.Item.Impl { trait_def: s.trait_def, self_type: t.model, fns: [
-            impl_fn("meta", meta)
-            impl_fn("read", read)
-            impl_fn("values", values)
-            impl_fn("get", quote { match $p1 { ..$gets } })
-            impl_fn("set", quote { match $p1 { ..$assigns } })
-        ] }
+        std.meta.Item.Impl { trait_def: s.trait_def, self_type: t.model, fns: model_fns }
         std.meta.Item.Impl { trait_def: known(s, "laravel.db.FromRow")?, self_type: t.model, fns: [impl_fn("from_row", read)] }
         std.meta.Item.Impl { trait_def: known(s, "laravel.model.Fill")?, self_type: t.row, fns: [impl_fn("fill", fill)] }
     ]
-    items.push(json_impl(s, mut b, columns, t.model)?)
+    items.push(json_impl(s, mut b, columns, relations, t.model)?)
     for item in forwarders(s, mut b, t)? { items.push(item.clone()) }
     std.meta.items(b, items)
 }

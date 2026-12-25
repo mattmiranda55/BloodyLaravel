@@ -1,0 +1,120 @@
+namespace laravel.model.tests
+
+@derive(Copy, Eq, Show, std.Json, laravel.model.EnumColumn)
+@std.Json(rename_all: "snake_case")
+priv enum Plan { Free, ProYearly }
+
+@derive(Eq, Show, laravel.model.Model)
+priv struct Team {
+    id: i64
+    name: str
+    plan: Plan
+    previous_plan: Option<Plan>
+    settings: laravel.db.Json<Vec<str>>
+    @laravel.model.Model(soft_delete: true) deleted_at: Option<laravel.time.Timestamp>
+    members: laravel.model.HasMany<Member>
+}
+
+@derive(Eq, Show, laravel.model.Model)
+priv struct Member {
+    id: i64
+    team_id: i64
+    email: str
+    admin: bool
+    team: laravel.model.BelongsTo<Team>
+}
+
+priv const TEAMS: str = """
+create table teams (id integer primary key, name text not null, plan text not null, previous_plan text, settings text not null, deleted_at text);
+create table members (id integer primary key, team_id integer not null, email text not null unique, admin integer not null);
+"""
+
+impl laravel.model.HasFactory for Team {
+    fn definition(mut fake: laravel.model.Faker) -> laravel.model.Draft {
+        laravel.model.draft(Team.New { name: fake.company(), plan: .Free, settings: laravel.db.Json { value: ["dark"] } })
+    }
+}
+
+impl laravel.model.HasFactory for Member {
+    fn definition(mut fake: laravel.model.Faker) -> laravel.model.Draft {
+        laravel.model.draft(Member.New { team_id: 0, email: fake.email(), admin: false }).without(Member.c().team_id)
+    }
+}
+
+priv fn yearly(move teams: laravel.model.Factory<Team>) -> laravel.model.Factory<Team> { teams.set(Team.c().plan, .ProYearly) }
+
+test "factories create models with states, sequences and parents" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, Testing } {
+        laravel.db.unprepared(TEAMS)?
+        let team = laravel.model.factory<Team>()?.create()?
+        assert team.id == 1 && team.plan == .Free && team.name != ""
+        let teams = yearly(laravel.model.factory<Team>(2)?).sequence { team, index => team.set(Team.c().name, "Team $index") }.create_many()?
+        assert teams.len() == 2 && teams[1].name == "Team 1" && teams[1].plan == .ProYearly
+        let members = laravel.model.factory<Member>(20)?.for_parent(Member.c().team, team).state { member, fake => member.set(Member.c().admin, fake.boolean(100)) }.create_many()?
+        assert members.len() == 20 && Team.c().members.of(team).filter(Member.c().admin.eq(true)).count()? == 20
+        assert laravel.model.created_models().len() == 23
+
+        assert failure(try laravel.model.factory<Member>()?.create()).message == "can't create a `Member` without `team_id`"
+        assert failure(try laravel.model.factory<Team>(2)?.create()).message == "`create` creates one model, and this factory makes 2; call `create_many`"
+    }
+}
+
+test "a seeded faker repeats its data" {
+    let now = at("2026-11-03T09:00:00Z")?
+    let first = laravel.model.Faker.seeded(7, now)
+    let second = laravel.model.Faker.seeded(7, now)
+    for _ in 0..20 {
+        assert first.name() == second.name() && first.email() == second.email() && first.paragraph() == second.paragraph()
+        let number = first.number(-3, 3)
+        assert number >= -3 && number <= 3 && second.number(-3, 3) == number
+        let past = first.past(laravel.time.weeks(1))
+        assert past.micros <= now.micros && past.micros >= now.minus(laravel.time.weeks(1)).micros
+        assert second.past(laravel.time.weeks(1)) == past
+        assert first.pick<i64>([1, 2])? == second.pick<i64>([1, 2])?
+    }
+    assert first.email() != first.email()
+    assert !first.boolean(0) && first.boolean(100)
+}
+
+test "enum and JSON columns are typed" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, Testing } {
+        laravel.db.unprepared(TEAMS)?
+        let team = Team.create(Team.New { name: "A", plan: .ProYearly, settings: laravel.db.Json { value: ["dark", "wide"] } })?
+        assert laravel.db.table("teams").pluck<str>("plan")? == ["pro_yearly"]
+        assert Team.find_or_fail(1)?.settings.value == ["dark", "wide"]
+        assert team.update { t => t.previous_plan = .Some(t.plan); t.plan = .Free }?
+        assert Team.query().filter(Team.c().plan.eq(.Free)).filter(Team.c().previous_plan.eq(.ProYearly)).count()? == 1
+        assert std.json.encode(team) == "{\"id\":1,\"name\":\"A\",\"plan\":\"free\",\"previous_plan\":\"pro_yearly\",\"settings\":[\"dark\",\"wide\"],\"deleted_at\":null}"
+        let _ = laravel.db.table("teams").update(laravel.db.values().set("plan", "gold"))?
+        assert failure(try Team.find(1)).message.contains("`gold` isn't one of the column's values")
+    }
+}
+
+test "soft deletes keep the row and hide it" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, Testing } {
+        laravel.db.unprepared(TEAMS)?
+        laravel.time.travel_to(at("2026-11-03T09:00:00Z")?)
+        let teams = laravel.model.factory<Team>(3)?.create_many()?
+        let team = teams[0].clone()
+        team.delete()?
+        assert laravel.model.trashed(team) && team.deleted_at == .Some(at("2026-11-03T09:00:00Z")?)
+        assert Team.find(1)? == .None && Team.query().count()? == 2
+        assert Team.query().with_trashed().count()? == 3
+        assert Team.query().only_trashed().get()? == [team.clone()]
+        assert laravel.model.restore(mut team)?
+        assert !laravel.model.trashed(team) && Team.find(1)? == .Some(team.clone())
+        assert Team.query().filter(Team.c().id.gt(1)).delete()? == 2
+        assert Team.query().only_trashed().restore()? == 2
+        laravel.model.force_delete(mut team)?
+        assert Team.query().with_trashed().count()? == 2
+        assert Team.query().force_delete()? == 2 && Team.query().with_trashed().count()? == 0
+
+        // A relation leaves out the related rows that are marked as deleted...
+        let team = laravel.model.factory<Team>()?.create()?
+        let member = laravel.model.factory<Member>()?.for_parent(Member.c().team, team).create()?
+        team.delete()?
+        assert Member.query().doesnt_have(Member.c().team).count()? == 1
+        Member.c().team.load(mut member)?
+        assert member.team.optional()? is .None
+    }
+}

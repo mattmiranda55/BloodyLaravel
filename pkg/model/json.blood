@@ -22,7 +22,7 @@ pub struct laravel.model.internal.Members {
     depth: u64 = 0
 }
 
-priv fn laravel.model.internal.Members.has(members: laravel.model.internal.Members, name: str) -> bool {
+priv fn has_member(members: laravel.model.internal.Members, name: str) -> bool {
     for (found, _) in members.items { if found == name { return true } }
     false
 }
