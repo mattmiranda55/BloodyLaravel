@@ -58,10 +58,10 @@ priv fn read_field(raw: Option<view Value>, field: FieldRules, path: str, mut fa
             if value.as_object() is .Some(object) { return .Some(read_object(object, rules, path, mut failures)) }
         }
         .List(item) => {
-            if value.list_keys() is .Some(keys) { return .Some(read_items(value, keys, item.view(), path, mut failures)) }
+            if value.list_keys() is .Some(keys) { return .Some(transformed(read_items(value, keys, item.view(), path, mut failures), field.transform)) }
         }
         .Map(item) => {
-            if value.as_object() is .Some(_) { return .Some(read_items(value, value.keys() ?? [], item.view(), path, mut failures)) }
+            if value.as_object() is .Some(_) { return .Some(transformed(read_items(value, value.keys() ?? [], item.view(), path, mut failures), field.transform)) }
         }
         _ => {
             match read_scalar(value, field.shape) {
@@ -127,7 +127,7 @@ priv fn read_scalar(value: Value, shape: Shape) -> Result<Value, Message> {
         .Password => {
             let .Text(text) = value else { return .Err(Message.from_type("string")) }
             let max = laravel.hash.MAX_PASSWORD_BYTES
-            if text.len() > max { .Err(Message.rule("max_bytes").with("max", "$max")) } else { .Ok(value.clone()) }
+            if text.len() > max { .Err(Message.from_type("max_bytes").with("max", "$max")) } else { .Ok(value.clone()) }
         }
         .Bool => if value.to_bool() is .Some(b) { .Ok(.Bool(b)) } else { .Err(Message.from_type("boolean")) }
         .Integer { min, max } => read_integer(value, min, max)
@@ -137,7 +137,13 @@ priv fn read_scalar(value: Value, shape: Shape) -> Result<Value, Message> {
             if contains_text(names, text) { .Ok(value.clone()) } else { .Err(Message.from_type("selected")) }
         }
         .Formatted(format) => {
-            if value is .Text(text) && fits_format(text, format) { .Ok(value.clone()) } else { .Err(Message.rule("invalid")) }
+            if value is .Text(text) && fits_format(text, format) { return .Ok(value.clone()) }
+            .Err(match format {
+                .Date | .DateTime | .Timestamp => Message.from_type("date")
+                .Time => Message.rule("invalid")
+                .Uuid => Message.from_type("uuid")
+                .Ip => Message.from_type("ip")
+            })
         }
         .File => if value is .File(_) { .Ok(value.clone()) } else { .Err(Message.rule("invalid")) }
         _ => .Ok(value.clone())

@@ -1,0 +1,95 @@
+/// The package as another one uses it, with files and a `check` of the whole value.
+namespace laravel.validation.example_tests
+
+@derive(laravel.validation.Input)
+@laravel.validation.Input(anyone: true, check: check_dates)
+struct Booking {
+    @laravel.validation.Input(required: true, max_length: 20)
+    room: str
+    from: laravel.time.Date
+    until: laravel.time.Date
+    @laravel.validation.Input(image: true, max_kilobytes: 1)
+    photo: Option<laravel.validation.File>
+    @laravel.validation.Input(each: "mimes:pdf,png|extensions:pdf,png")
+    papers: Vec<laravel.validation.File> = []
+}
+
+fn check_dates(booking: Booking, mut errors: laravel.validation.Invalid) {
+    if booking.until <= booking.from { errors.add("until", "The stay must be at least one night.") }
+}
+
+fn png(name: str, extra: u64) -> laravel.validation.File {
+    let contents: Vec<u8> = [137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82]
+    for _ in 0..extra { contents.push(0) }
+    laravel.validation.File { name: name.clone(), content_type: "image/png", contents }
+}
+
+/// The errors of a booking as JSON, or the name of its room.
+fn book(input: laravel.validation.Value) -> str needs { laravel.validation.Validator } fails { laravel.Error } {
+    try { laravel.validation.receive<Booking>(input)?.room } catch {
+        laravel.Error { message, .. } => fail laravel.Error.msg(message)
+        invalid => invalid.to_json()
+    }
+}
+
+fn stay(until: str) -> laravel.validation.Value { laravel.validation.Value.from_form("room=Blue&from=2026-05-01&until=$until") }
+
+test "the check runs on the value once every rule passed" {
+    provide { std.sys.Host, laravel.validation.CustomRules.None, laravel.validation.Validator.WithoutDatabase } {
+        assert book(stay("2026-05-02"))? == "Blue"
+        assert book(stay("2026-05-01"))?.contains(r#""errors":{"until":["The stay must be at least one night."]}"#)
+        assert book(stay("soon"))?.contains(r#""errors":{"until":["The until field must be a valid date."]}"#)
+    }
+}
+
+test "files are checked by their contents, size and extension" {
+    provide { std.sys.Host, laravel.validation.CustomRules.None, laravel.validation.Validator.WithoutDatabase } {
+        let good = stay("2026-05-02")
+        good.set("photo", .File(png("me.jpg", 0)))
+        good.set("papers", .List([.File(png("a.png", 0))]))
+        assert book(good)? == "Blue"
+        let big = stay("2026-05-02")
+        big.set("photo", .File(png("me.png", 1024)))
+        assert book(big)?.contains("The photo field must not be greater than 1 kilobytes.")
+        let fake = stay("2026-05-02")
+        fake.set("photo", .File(laravel.validation.File { name: "me.png", content_type: "image/png", contents: [80, 75, 3, 4] }))
+        fake.set("papers", .List([.File(png("a.php", 0))]))
+        assert book(fake)?.contains(r#""photo":["The photo field must be an image."],"papers.0":["The papers.0 field must have one of the following extensions: pdf, png."]"#)
+        let text = stay("2026-05-02")
+        text.set("photo", laravel.validation.Value.text("me.png"))
+        assert book(text)?.contains(r#""photo":["#)
+    }
+}
+
+/// The layer of the README.
+layer AppRules: laravel.validation.CustomRules {
+    fn check(name: str, _args: [str], field: laravel.validation.Field) -> Vec<laravel.validation.Message> fails { laravel.Error } {
+        match name {
+            "slug" => if field.text() is .Some(text) && text.contains(" ") {
+                [laravel.validation.Message.new("The :attribute field must be a slug.")]
+            } else { [] }
+            _ => fail laravel.validation.unknown_rule(name)
+        }
+    }
+}
+
+@derive(laravel.validation.Input)
+@laravel.validation.Input(anyone: true)
+struct Page {
+    @laravel.validation.Input(required: true, custom: "slug")
+    slug: str
+}
+
+test "an application adds its own rules" {
+    provide { std.sys.Host, AppRules, laravel.validation.Validator.WithoutDatabase } {
+        assert laravel.validation.receive<Page>(laravel.validation.Value.from_form("slug=about-us"))?.slug == "about-us"
+        let message = try {
+            let _ = laravel.validation.receive<Page>(laravel.validation.Value.from_form("slug=about+us"))?
+            ""
+        } catch {
+            laravel.Error { message, .. } => fail laravel.Error.msg(message)
+            invalid => invalid.first("slug") ?? ""
+        }
+        assert message == "The slug field must be a slug."
+    }
+}

@@ -1,0 +1,251 @@
+/// Labels, messages and positions of derived input.
+namespace laravel.validation
+
+@derive(Input)
+priv struct Labeled {
+    @Input(alias: "email", label: "email address",
+        rules: "required => Please enter your :attribute.|max_length:2 => Your :attribute allows :max characters.")
+    name: str
+    @Input(label: "tag list", invalid: "Send a :attribute.", each_label: "tag",
+        rules: "max_items:1 => Choose at most :max :attribute.",
+        each: "required => Tag #:position cannot be blank.|max_length:2 => :Attribute #:position allows :max characters.")
+    tags: Option<Vec<Option<str>>>
+    @Input(label: "age in years", invalid: "Enter a whole :attribute.")
+    age: Option<u8>
+    @Input(label: "delivery method")
+    delivery: Option<str>
+    @Input(required_if: "delivery,ship", label: "shipping address")
+    address: Option<str>
+    @Input(required_with: "delivery,address", label: "contact number")
+    contact: Option<str>
+}
+
+test "a list's messages and its items' messages are apart" {
+    provide { std.sys.Host, CustomRules.None, Validator.WithoutDatabase } {
+        assert fails_with<Labeled>(r#"{"email": "abc", "tags": ["", "long"], "age": "bad"}"#, r#"{
+            "email": ["Your email address allows 2 characters."],
+            "tags": ["Choose at most 1 tag list."],
+            "tags.0": ["Tag #1 cannot be blank."],
+            "tags.1": ["Tag #2 allows 2 characters."],
+            "age": ["Enter a whole age in years."]
+        }"#)?
+        assert fails_with<Labeled>(r#"{"name": "ok", "tags": "bad", "age": 256}"#,
+            r#"{"tags": ["Send a tag list."], "age": ["Enter a whole age in years."]}"#)?
+        assert fails_with<Labeled>("email=&tags[7]=", r#"{"email": ["Please enter your email address."], "tags.7": ["Tag #8 cannot be blank."]}"#)?
+    }
+}
+
+test "labels name a field in its own messages and in others'" {
+    provide { std.sys.Host, CustomRules.None, Validator.WithoutDatabase } {
+        assert fails_with<Labeled>(r#"{"name": "ok", "delivery": "ship"}"#, r#"{
+            "address": ["The shipping address field is required when delivery method is ship."],
+            "contact": ["The contact number field is required when delivery method / shipping address is present."]
+        }"#)?
+    }
+}
+
+@derive(Input)
+priv struct Child {
+    @Input(alias: "nickname", label: "display name", rules: "required => :Attribute #:position is required.")
+    name: str
+    @Input(label: "item count")
+    quantity: u8
+    @Input(alias: "kind", label: "shipping mode")
+    mode: Option<str>
+    @Input(required_if: "mode,ship", label: "street address")
+    street: Option<str>
+    @Input(each: "required => Tag #:position is required.")
+    tags: Option<Vec<str>>
+}
+
+@derive(Input)
+priv struct Parent {
+    @Input(alias: "members")
+    children: Option<Vec<Child>>
+    @Input(alias: "home")
+    child: Option<Child>
+}
+
+test "labels and positions of a nested object are its own" {
+    provide { std.sys.Host, CustomRules.None, Validator.WithoutDatabase } {
+        assert fails_with<Parent>("members[7][nickname]=&members[7][quantity]=bad&members[2][nickname]=ok&members[2][quantity]=bad&home[nickname]=ok&home[quantity]=bad", r#"{
+            "members.7.nickname": ["Display name #8 is required."],
+            "members.7.quantity": ["The item count field must be an integer."],
+            "members.2.quantity": ["The item count field must be an integer."],
+            "home.quantity": ["The item count field must be an integer."]
+        }"#)?
+        assert fails_with<Parent>("members[7][name]=ok&members[7][quantity]=1&members[7][kind]=ship&members[7][tags][2]=&members[2][name]=ok&members[2][quantity]=1&members[2][kind]=pickup&home[name]=ok&home[quantity]=1&home[kind]=ship", r#"{
+            "members.7.street": ["The street address field is required when shipping mode is ship."],
+            "members.7.tags.2": ["Tag #8 is required."],
+            "home.street": ["The street address field is required when shipping mode is ship."]
+        }"#)?
+    }
+}
+
+test "camel case names read as words, except inside lists" {
+    provide { std.sys.Host, CustomRules.None, Validator.WithoutDatabase } {
+        assert rules_give(Rules.new().field("lastName", "required_unless:firstName,tAylor").field("items.0.unitPrice", "max_value:0"),
+            r#"{"firstName": "dAyle", "lastName": "", "items": [{"unitPrice": 1}]}"#, r#"{
+                "lastName": ["The last name field is required unless first name is in tAylor."],
+                "items.0.unitPrice": ["The items.0.unitPrice field must not be greater than 0."]
+            }"#)?
+    }
+}
+
+@derive(Input)
+priv struct Reading {
+    @Input(rules: "required => Supply your :attribute.", label: "account number")
+    number: u32
+    @Input(rules: "required => Pick something.", invalid: "Pick yes or no.")
+    enabled: bool
+    @Input(invalid: "Send text.")
+    text: str
+    @Input(each_label: "score", each_invalid: ":Attribute #:position must be whole.")
+    scores: Vec<u32>
+    @Input(invalid: "Send a number.")
+    amount: Option<f64>
+    @Input(invalid: "Number is too large.")
+    small: Option<f32>
+}
+
+test "a value of the wrong type uses the field's own messages" {
+    provide { std.sys.Host, CustomRules.None, Validator.WithoutDatabase } {
+        assert fails_with<Reading>(r#"{"enabled": "bad", "text": 4, "scores": ["bad"], "amount": "NaN", "small": "1e40"}"#, r#"{
+            "number": ["Supply your account number."], "enabled": ["Pick yes or no."], "text": ["Send text."],
+            "scores.0": ["Score #1 must be whole."], "amount": ["Send a number."], "small": ["Number is too large."]
+        }"#)?
+        assert fails_with<Reading>(r#"{"number": 1, "enabled": null, "text": "", "scores": []}"#, r#"{"enabled": ["Pick something."]}"#)?
+    }
+}
+
+test "labels and values go into a message as they are" {
+    provide { std.sys.Host, CustomRules.None, Validator.WithoutDatabase } {
+        assert rules_give(Rules.new().label("name", "name :max").field("name", "max_length:1 => :Attribute / :ATTRIBUTE / :attribute / :max / :unknown"),
+            r#"{"name": "long"}"#, r#"{"name": ["Name :max / NAME :MAX / name :max / 1 / :unknown"]}"#)?
+        assert rules_give(Rules.new().field("value", "required_if:other,:attribute").label("other", "mode :value"),
+            r#"{"other": ":attribute"}"#, r#"{"value": ["The value field is required when mode :value is :attribute."]}"#)?
+    }
+}
+
+@derive(Input)
+priv struct RequiredTags {
+    @Input(rules: "required => Choose tags.", each: "required => Fill tag #:position.")
+    tags: Option<Vec<Option<str>>>
+}
+
+test "`required` of a list and of its items have their own messages" {
+    provide { std.sys.Host, CustomRules.None, Validator.WithoutDatabase } {
+        assert fails_with<RequiredTags>(r#"{"tags": []}"#, r#"{"tags": ["Choose tags."]}"#)?
+        assert fails_with<RequiredTags>(r#"{"tags": [null]}"#, r#"{"tags.0": ["Fill tag #1."]}"#)?
+        assert fails_with<Labeled>(r#"{"name": "ok", "tags": null}"#, "{}")?
+    }
+}
+
+@derive(Input)
+priv struct CamelMember {
+    @Input(rename: "firstName", required: true)
+    first_name: Option<str>
+    item_count: u8
+    @Input(rename: "deliveryMode")
+    delivery_mode: Option<str>
+    @Input(required_if: "delivery_mode,ship")
+    street_address: Option<str>
+}
+
+@derive(Input)
+priv struct CamelMembers { members: Vec<CamelMember> }
+
+test "names inside lists keep the spelling that was sent" {
+    provide { std.sys.Host, CustomRules.None, Validator.WithoutDatabase } {
+        assert fails_with<CamelMembers>(r#"{"members": [{"deliveryMode": "ship"}]}"#, r#"{
+            "members.0.firstName": ["The members.0.firstName field is required."],
+            "members.0.item_count": ["The members.0.item_count field is required."],
+            "members.0.street_address": ["The members.0.street_address field is required when members.0.deliveryMode is ship."]
+        }"#)?
+    }
+}
+
+@derive(Input)
+priv struct Typed {
+    @Input(decimal: "2")
+    mode: f64
+    @Input(gt: "mode")
+    threshold: i64
+    @Input(required_if: "mode,1.0")
+    name: Option<str>
+}
+
+test "messages show typed values as PHP does" {
+    provide { std.sys.Host, CustomRules.None, Validator.WithoutDatabase } {
+        assert fails_with<Typed>(r#"{"mode": 1.00, "threshold": 1}"#, r#"{
+            "threshold": ["The threshold field must be greater than 1."], "name": ["The name field is required when mode is 1."]
+        }"#)?
+        assert rules_give(Rules.new().field("value", "gt:other"), r#"{"other": 1e999, "value": 0}"#, r#"{"value": ["The value field must be greater than INF."]}"#)?
+    }
+}
+
+@derive(Input)
+priv struct LongPassword {
+    @Input(required: true, invalid: "Use at most :max bytes.")
+    password: laravel.hash.Password
+}
+
+test "a password that is too long says how long it may be" {
+    let long = ""
+    for _ in 0..73 { long.push("a") }
+    provide { std.sys.Host, CustomRules.None, Validator.WithoutDatabase } {
+        assert fails_with<LongPassword>("password=$long", r#"{"password": ["Use at most 72 bytes."]}"#)?
+        assert fails_with<LongPassword>("password=${long[1..73]}", "{}")?
+    }
+}
+
+@derive(Input)
+priv struct TypedFormats {
+    address: std.sys.IpAddr
+    id: std.Uuid
+    @Input(uuid: true)
+    owner: std.Uuid
+    starts_on: laravel.time.Date
+    @Input(datetime: true)
+    starts_at: laravel.time.Timestamp
+    ids: Vec<std.Uuid>
+}
+
+test "a field's type checks its format, once" {
+    provide { std.sys.Host, CustomRules.None, Validator.WithoutDatabase } {
+        assert fails_with<TypedFormats>(r#"{"address": "nowhere", "id": "nope", "owner": "nope", "starts_on": "2024-13-01", "starts_at": "tomorrow", "ids": ["nope"]}"#, r#"{
+            "address": ["The address field must be a valid IP address."], "id": ["The id field must be a valid UUID."],
+            "owner": ["The owner field must be a valid UUID."], "starts_on": ["The starts on field must be a valid date."],
+            "starts_at": ["The starts at field must be a valid date."], "ids.0": ["The ids.0 field must be a valid UUID."]
+        }"#)?
+    }
+}
+
+@derive(Input)
+@Input(rename_all: "camelCase")
+priv struct ShippingAddress {
+    @Input(alias: "country")
+    country_code: str
+    @Input(required_if: "country_code,US")
+    postal_code: Option<str>
+}
+
+@derive(Input)
+@Input(rename_all: "camelCase")
+priv struct CheckoutForm {
+    @Input(alias: "shipping")
+    shipping_address: ShippingAddress
+    @Input(required_if: "shipping_address.country_code,US")
+    phone_number: Option<str>
+}
+
+test "rules name the struct's fields and find them under every name" {
+    provide { std.sys.Host, CustomRules.None, Validator.WithoutDatabase } {
+        assert fails_with<CheckoutForm>(r#"{"shippingAddress": {"countryCode": "US"}}"#, r#"{
+            "shippingAddress.postalCode": ["The shipping address.postal code field is required when shipping address.country code is US."],
+            "phoneNumber": ["The phone number field is required when shipping address.country code is US."]
+        }"#)?
+        assert fails_with<CheckoutForm>("shipping[country]=US&shipping[postalCode]=60601",
+            r#"{"phoneNumber": ["The phone number field is required when shipping address.country code is US."]}"#)?
+    }
+}

@@ -1,0 +1,77 @@
+/// Transforms on every shape of field.
+namespace laravel.validation
+
+@derive(Input)
+priv struct NestedContact {
+    @Input(transform: "lowercase", required: true, email: true)
+    email: str
+}
+
+@derive(Input)
+priv struct Shapes {
+    @Input(transform: "uppercase", required: true, min_length: 2, max_length: 2, uppercase: true, one_of: "US,CA")
+    country: str
+    @Input(transform: "lowercase")
+    nickname: Option<str>
+    @Input(transform: "uppercase")
+    code: Sometimes<str>
+    @Input(transform: "lowercase")
+    optional_code: Sometimes<Option<str>>
+    @Input(transform: "lowercase", each: "email", distinct: true)
+    invites: Vec<str>
+    @Input(transform: "lowercase")
+    aliases: std.BTreeMap<str, str>
+    contact: NestedContact
+}
+
+test "transforms change the text in every shape, before the rules run" {
+    provide { std.sys.Host, CustomRules.None, Validator.WithoutDatabase } {
+        let shapes = valid<Shapes>(r#"{"country": "us", "nickname": "ÜBER", "code": "ab-1", "optional_code": "XyZ",
+            "invites": ["Alice@Example.com", "BOB@EXAMPLE.COM"], "aliases": {"Primary": "Admin@Example.com"},
+            "contact": {"email": "Nested@Example.com"}}"#)?
+        assert shapes.country == "US"
+        assert shapes.nickname == .Some("über")
+        assert shapes.code is .Present("AB-1")
+        assert shapes.optional_code is .Present(.Some("xyz"))
+        assert shapes.invites == ["alice@example.com", "bob@example.com"]
+        assert (shapes.aliases.get_cloned("Primary") ?? "") == "admin@example.com"
+        assert shapes.contact.email == "nested@example.com"
+        assert fails_with<Shapes>(r#"{"country": "us", "invites": ["Alice@Example.com", "alice@example.com"], "aliases": {},
+            "contact": {"email": "b@example.com"}}"#, r#"{"invites": ["The invites field has a duplicate value."]}"#)?
+    }
+}
+
+@derive(Input)
+priv struct StatusFilters {
+    @Input(transform: "lowercase", one_of: "all,active,archived")
+    status: str = "ALL"
+    @Input(transform: "uppercase")
+    country: Option<str>
+}
+
+test "a query string's values and defaults are transformed too" {
+    provide { std.sys.Host, CustomRules.None, Validator.WithoutDatabase } {
+        let filters = validate_query<StatusFilters>(Value.from_form("status=ACTIVE&country=us"))?
+        assert filters.status == "active"
+        assert filters.country == .Some("US")
+        assert validate_query<StatusFilters>(Value.from_form("status=INVALID"))?.status == "all"
+    }
+}
+
+@derive(Input)
+priv struct Tags {
+    @Input(transform: "lowercase", distinct: true)
+    tags: Vec<str>
+}
+
+test "a large list is transformed and compared quickly" {
+    let tags: Vec<Value> = []
+    for i in 0..10000 { tags.push(.Text("TAG-$i")) }
+    let input = Value.object()
+    input.set("tags", .List(move tags))
+    provide { std.sys.Host, CustomRules.None, Validator.WithoutDatabase } {
+        let read = validate<Tags>(input)?
+        assert read.tags.len() == 10000
+        assert read.tags[9999] == "tag-9999"
+    }
+}

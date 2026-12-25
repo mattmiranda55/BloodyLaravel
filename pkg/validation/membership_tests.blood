@@ -1,0 +1,51 @@
+/// `contains`, `distinct_by`, and checks of single fields.
+namespace laravel.validation
+
+@derive(Input)
+priv struct Invitee {
+    @Input(rename: "emailAddress", email: true, label: "email address")
+    email_address: Option<str>
+    seat: Option<u32>
+}
+
+@derive(Input)
+priv struct Invites {
+    @Input(rules: "distinct_by:email_address|distinct_by:seat => Seat #:position is taken.")
+    invitees: Vec<Invitee>
+    @Input(contains: "1", doesnt_contain: "2")
+    codes: Option<Vec<u32>>
+}
+
+test "items that share a field's value fail at that field" {
+    provide { std.sys.Host, CustomRules.None, Validator.WithoutDatabase } {
+        assert fails_with<Invites>(r#"{"invitees": [{"emailAddress": "a@x.io", "seat": 1}, {"emailAddress": "b@x.io", "seat": 2}, {"emailAddress": "a@x.io", "seat": "2"}, {}, {}]}"#, r#"{
+            "invitees.0.emailAddress": ["The email address field has a duplicate value."],
+            "invitees.2.emailAddress": ["The email address field has a duplicate value."],
+            "invitees.1.seat": ["Seat #2 is taken."],
+            "invitees.2.seat": ["Seat #3 is taken."]
+        }"#)?
+        assert fails_with<Invites>("invitees[7][seat]=1&invitees[2][seat]=2&invitees[4][seat]=01",
+            r#"{"invitees.7.seat": ["Seat #8 is taken."], "invitees.4.seat": ["Seat #5 is taken."]}"#)?
+    }
+}
+
+test "typed items are compared as the values they read as" {
+    provide { std.sys.Host, CustomRules.None, Validator.WithoutDatabase } {
+        assert fails_with<Invites>(r#"{"invitees": [], "codes": ["1", "03"]}"#, "{}")?
+        assert fails_with<Invites>(r#"{"invitees": [], "codes": ["x", "02"]}"#, r#"{
+            "codes": ["The codes field is missing a required value.", "The codes field must not contain any of the following: 2."],
+            "codes.0": ["The codes.0 field must be an integer."]
+        }"#)?
+    }
+}
+
+test "only the named fields are checked" {
+    let input = r#"{"invitees": [{"seat": 1, "emailAddress": "no"}, {"seat": 1}], "codes": "bad"}"#
+    provide { std.sys.Host, CustomRules.None, Validator.WithoutDatabase } {
+        assert precheck_gives<Invites>(input, "invitees.1.seat", r#"{"invitees.1.seat": ["Seat #2 is taken."]}"#)?
+        assert precheck_gives<Invites>(input, "invitees.*.emailAddress", r#"{"invitees.0.emailAddress": ["The email address field must be a valid email address."]}"#)?
+        for only in ["", "unknown", "invitees.1.emailAddress"] { assert precheck_gives<Invites>(input, only, "{}")? }
+        let unnamed: Option<()> = try precheck<Invites>(Value.from_json(input)?, .None)
+        assert unnamed is .None
+    }
+}

@@ -101,7 +101,7 @@ test "too many errors fail the query, since some fields weren't checked" {
     }
 }
 
-@derive(Input)
+@derive(Copy, Input)
 priv struct Report {
     @Input(max_value: 100)
     limit: u32 = 10

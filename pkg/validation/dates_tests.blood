@@ -1,0 +1,64 @@
+/// Dates against formats, other fields and today, and time zones.
+namespace laravel.validation
+
+@derive(Input)
+priv struct Appointment {
+    @Input(required: true, timezone: true)
+    timezone: str
+    @Input(alias: "start", datetime: true, label: "start time")
+    starts_at: laravel.time.Timestamp
+    @Input(date_equals: "starts_at")
+    confirmed_at: laravel.time.Timestamp
+    @Input(date_format: "%d/%m/%Y,%Y-%m-%d", label: "birthday")
+    birthday: str
+    @Input(date_format: "%H:%M")
+    reminder: Option<str>
+}
+
+test "dates are checked as they were sent, and read as their types" {
+    provide { std.sys.Host, CustomRules.None, Validator.WithoutDatabase } {
+        let read = valid<Appointment>(r#"{"timezone": "America/Chicago", "start": "2024-02-29T00:00:00.123456789Z",
+            "confirmed_at": "2024-02-28T19:00:00.123456789-05:00", "birthday": "29/02/2024"}"#)?
+        assert read.starts_at == read.confirmed_at
+        assert valid<Appointment>("timezone=UTC&start=2024-02-29T00:00:00Z&confirmed_at=2024-02-29T01:00:00%2B01:00&birthday=2024-02-29&reminder=09:30")?.reminder == .Some("09:30")
+        assert fails_with<Appointment>(r#"{"timezone": "+05:30", "start": "2024-02-29T00:00:00.123456789Z",
+            "confirmed_at": "2024-02-29T00:00:00.123456788Z", "birthday": "29/02/2023"}"#, r#"{
+            "timezone": ["The timezone field must be a valid timezone."],
+            "confirmed_at": ["The confirmed at field must be a date equal to start time."],
+            "birthday": ["The birthday field must match the format %d/%m/%Y, %Y-%m-%d."]
+        }"#)?
+        for (zone, is_known) in [("America/Chicago", true), ("Mars/Olympus", false), ("EST5EDT,M3.2.0,M11.1.0", false)] {
+            assert rules_give(Rules.new().field("zone", "timezone"), "{\"zone\": \"$zone\"}",
+                if is_known { "{}" } else { r#"{"zone": ["The zone field must be a valid timezone."]}"# })?
+        }
+    }
+}
+
+test "formats need real dates and the exact text" {
+    let cases: [(str, str, bool)] = [
+        ("%d/%m/%Y", "29/02/2024", true), ("%d/%m/%Y", "29/02/2023", false), ("%d/%m/%Y", "1/02/2024", false),
+        ("%Y-%m-%d", "2024-02-29junk", false), ("%Y-%m-%dT%H:%M", "2024-02-29T23:59", true), ("%Y-%m-%dT%H:%M", "2024-04-31T23:59", false),
+        ("%H:%M", "09:30", true), ("%H:%M", "24:00", false)
+    ]
+    provide { std.sys.Host, CustomRules.None, Validator.WithoutDatabase } {
+        for (format, text, passes) in cases {
+            assert rules_give(Rules.new().field("date", "date_format:$format"), "{\"date\": \"$text\"}",
+                if passes { "{}" } else { "{\"date\": [\"The date field must match the format $format.\"]}" })?
+        }
+    }
+}
+
+test "today is the clock's date" {
+    provide { std.sys.Host } {
+        provide { std.sys.Clock.Fixed } {
+            let today = "${laravel.time.today()}"
+            provide { CustomRules.None, Validator.WithoutDatabase } {
+                for (rule, date, passes) in [("after_today", "", false), ("today_or_after", "", true), ("before_today", "", false),
+                    ("today_or_before", "", true), ("after_today", "2999-01-01", true), ("before_today", "1900-01-01", true)] {
+                    let (_, errors) = run_rules(Rules.new().field("date", rule), Value.from_json("{\"date\": \"${if date.is_empty() { today } else { date }}\"}")?, [])?
+                    assert errors.is_empty() == passes
+                }
+            }
+        }
+    }
+}

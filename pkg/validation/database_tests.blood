@@ -1,0 +1,285 @@
+/// The `exists` and `unique` rules over SQLite.
+namespace laravel.validation
+
+/// How often a rule looked for a row since the last time this was asked.
+priv service Lookups { fn taken() -> u64 }
+
+/// Live validation that counts its queries.
+priv layer CountedLookups: Validator, Lookups needs { sql.Db, std.sys.Clock, std.sys.Fs, CustomRules } {
+    let count: Shared<Mutex<u64>> = Shared.new_mutex<u64>(0)
+
+    fn taken() -> u64 { Shared.with_mutex(count) { mut n => std.mem.replace(mut n, 0) } }
+    fn has_row(lookup: Lookup) -> bool fails { laravel.Error } {
+        Shared.with_mutex(count) { mut n => n += 1 }
+        lookup.run()?
+    }
+    fn today() -> laravel.time.Date { laravel.time.today() }
+    fn has_timezone(name: str) -> bool { is_known_timezone(name) }
+    fn check_custom(name: str, args: [str], field: Field) -> Vec<Message> fails { laravel.Error } { CustomRules.check(name, args, field)? }
+    fn allows(ability: str, input: Value) -> bool fails { laravel.Error } { CustomRules.allows(ability, input)? }
+    fn is_logged_in() -> bool fails { laravel.Error } { CustomRules.is_logged_in()? }
+    fn is_current_password(password: str) -> bool fails { laravel.Error } { CustomRules.is_current_password(password)? }
+    fn password_rule() -> PasswordRule { CustomRules.password_rule() }
+    fn request_rules(name: str, input: Value) -> Rules fails { laravel.Error } { CustomRules.rules(name, input)? }
+    fn context(name: str) -> Option<str> fails { laravel.Error } { CustomRules.context(name)? }
+}
+
+/// A request of the user, for one team and project.
+priv layer RequestValues(user: Option<str>, team: str, project: str): CustomRules {
+    fn context(name: str) -> Option<str> {
+        match name {
+            "user" => user.clone()
+            "team" => .Some(team.clone())
+            "project" => .Some(project.clone())
+            _ => .None
+        }
+    }
+    fn rules(name: str, _input: Value) -> Rules fails { laravel.Error } {
+        match name {
+            "at_most_two" => Rules.new().field("order.tag_ids", "max_items:2")
+            _ => fail laravel.Error.msg("unknown rules")
+        }
+    }
+}
+
+priv fn seed() needs { sql.Db } fails { sql.Error } {
+    for statement in [
+        "create table labels (id bigint primary key, project_id bigint not null)",
+        "insert into labels (id, project_id) values (10, 1), (11, 1), (20, 2)",
+        "create table users (id bigint primary key, email varchar(255) not null, team_id bigint)",
+        "create table teams (id bigint primary key, name varchar(255), slug varchar(255), archived_at varchar(32))",
+        "create table tags (id bigint primary key)",
+        "insert into users (id, email, team_id) values (1, 'taylor@example.com', 2), (2, 'jess@example.com', 3)",
+        "insert into teams (id, name, slug, archived_at) values (2, 'Laravel', 'laravel', null), (3, 'Classic', 'classic', '2026-01-01')",
+        "insert into tags (id) values (1), (3)"
+    ] { let _ = sql.Db.run(.Auto, .Exec, statement, [], 0)? }
+}
+
+@derive(Input)
+priv struct Registration {
+    @Input(required: true, email: true, unique: "users")
+    email: str
+    @Input(required: true, exists: "teams,id")
+    team_id: i64
+    @Input(each: "exists:tags,id")
+    tag_ids: Vec<i64>
+    @Input(exists: "users,id")
+    owner_id: Option<u64>
+    @Input(exists: "teams,slug")
+    team_slug: Option<str>
+}
+
+test "values are looked up as their field's type" {
+    provide { std.sys.Host, sql.sqlite.Memory, RequestValues(.None, "2", "1"), CountedLookups } {
+        seed()?
+        assert fails_with<Registration>("email=taylor%40example.com&team_id=7&tag_ids[0]=1&tag_ids[1]=9", r#"{
+            "email": ["The email has already been taken."],
+            "team_id": ["The selected team id is invalid."],
+            "tag_ids.1": ["The selected tag_ids.1 is invalid."]
+        }"#)?
+        let registration = valid<Registration>("email=dayle%40example.com&team_id=2&tag_ids[0]=3&tag_ids[1]=1")?
+        assert registration.team_id == 2
+        assert registration.tag_ids == [3, 1]
+        assert valid<Registration>(r#"{"email": "abigail@example.com", "team_id": 2, "tag_ids": [], "owner_id": 1, "team_slug": "laravel"}"#)?.owner_id == .Some(1)
+        assert fails_with<Registration>(r#"{"email": "abigail@example.com", "team_id": 2, "tag_ids": [], "owner_id": 18446744073709551615, "team_slug": "lara\u0000vel"}"#,
+            r#"{"owner_id": ["The selected owner id is invalid."], "team_slug": ["The selected team slug is invalid."]}"#)?
+        let _ = Lookups.taken()
+        assert fails_with<Registration>(r#"{"email": "dayle", "team_id": "two", "tag_ids": []}"#, r#"{
+            "email": ["The email field must be a valid email address."], "team_id": ["The team id field must be an integer."]
+        }"#)?
+        // A field that already failed isn't looked up.
+        assert Lookups.taken() == 0
+    }
+}
+
+@derive(Input)
+priv struct OwnProfile {
+    @Input(required: true, unique: "users,email,{user}")
+    email: str
+}
+
+@derive(Copy, Input)
+priv struct Join {
+    @Input(required: true, exists: "teams,id,archived_at,NULL")
+    team_id: i64
+}
+
+@derive(Input)
+priv struct Invitation {
+    @Input(required: true, email: true, unique: "users,email,NULL,id,team_id,{team}")
+    email: str
+}
+
+@derive(Input)
+priv struct LabelIssue {
+    @Input(each: "exists:labels,id,project_id,{project}")
+    label_ids: Vec<i64>
+}
+
+test "`unique` skips the row of the user, and filters narrow the rows" {
+    let taylor = r#"{"email": "taylor@example.com"}"#
+    let taken = r#"{"email": ["The email has already been taken."]}"#
+    provide { std.sys.Host, sql.sqlite.Memory } {
+        seed()?
+        provide { RequestValues(.Some("1"), "3", "1"), Validator.Live } {
+            assert valid<OwnProfile>(taylor)?.email == "taylor@example.com"
+            assert fails_with<OwnProfile>(r#"{"email": "jess@example.com"}"#, taken)?
+            assert valid<Join>(r#"{"team_id": 2}"#)?.team_id == 2
+            assert fails_with<Join>(r#"{"team_id": 3}"#, r#"{"team_id": ["The selected team id is invalid."]}"#)?
+            assert valid<Invitation>(taylor)?.email == "taylor@example.com"
+            assert valid<LabelIssue>(r#"{"label_ids": [10, 11]}"#)?.label_ids == [10, 11]
+            assert fails_with<LabelIssue>(r#"{"label_ids": [10, 20]}"#, r#"{"label_ids.1": ["The selected label_ids.1 is invalid."]}"#)?
+        }
+        provide { RequestValues(.None, "2", "2"), Validator.Live } {
+            assert fails_with<OwnProfile>(taylor, taken)?
+            assert fails_with<Invitation>(taylor, taken)?
+            assert valid<LabelIssue>(r#"{"label_ids": [20]}"#)?.label_ids == [20]
+        }
+        // A value from the request is only ever a value.
+        for project in ["NOT_NULL", "!2", "NULL", "1 or 1=1"] {
+            provide { RequestValues(.None, "2", project), Validator.Live } {
+                assert fails_with<LabelIssue>(r#"{"label_ids": [10]}"#, r#"{"label_ids.0": ["The selected label_ids.0 is invalid."]}"#)?
+            }
+        }
+    }
+}
+
+test "rules built by hand ignore a row by any column" {
+    let name = r#"{"name": "Laravel"}"#
+    let taken = r#"{"name": ["The name has already been taken."]}"#
+    provide { std.sys.Host, sql.sqlite.Memory, CustomRules.None, Validator.Live } {
+        seed()?
+        assert rules_give(Rules.new().field("name", "required|unique:teams,name"), name, taken)?
+        assert rules_give(Rules.new().with("name", [Rule.unique("teams", "name").ignore("laravel", "slug")]), name, "{}")?
+        assert rules_give(Rules.new().with("name", [Rule.unique("teams", "name").ignore("classic", "slug")]), name, taken)?
+        // The ignored column is null in the row that has the name.
+        assert rules_give(Rules.new().with("name", [Rule.unique("teams", "name").ignore("2026-01-01", "archived_at")]), name, taken)?
+        assert rules_give(Rules.new().with("name", [Rule.unique("teams", "name").filter("slug", "!laravel")]), name, "{}")?
+        assert rules_give(Rules.new().with("name", [Rule.exists("teams", "name").filter("slug", "!laravel")]), name,
+            r#"{"name": ["The selected name is invalid."]}"#)?
+        assert rules_give(Rules.new().with("name", [Rule.exists("teams", "name").filter("archived_at", "NOT_NULL")]), name,
+            r#"{"name": ["The selected name is invalid."]}"#)?
+        // Without a column, it's the field's own name.
+        assert rules_give(Rules.new().field("name", "exists:teams"), name, "{}")?
+        assert rules_give(Rules.new().field("name", "exists:teams"), r#"{"name": ["Laravel"]}"#, r#"{"name": ["The selected name is invalid."]}"#)?
+    }
+}
+
+/// The message of the server error that the rules end in.
+priv fn error_of(rules: Rules, text: str) -> str needs { Validator } fails { std.json.Bad } {
+    let input = input_from(text)?
+    try {
+        let _ = run_rules(rules, input, [])?
+        "no error"
+    } catch { laravel.Error { message, status, .. } => "$status $message" }
+}
+
+test "a rule that can't look is a server error, not an invalid input" {
+    let email = r#"{"email": "taylor@example.com"}"#
+    provide { std.sys.Host, sql.sqlite.Memory, CustomRules.None } {
+        provide { Validator.Live } {
+            assert error_of(Rules.new().with("email", [Rule.unique("users; DROP TABLE users", "email")]), email)?
+                == "500 `users; DROP TABLE users` isn't a table or column name for a database validation rule"
+            assert error_of(Rules.new().with("email", [Rule.exists("users", "email").filter("a = 1 --", "1")]), email)?
+                == "500 `a = 1 --` isn't a table or column name for a database validation rule"
+            assert error_of(Rules.new().field("email", "exists:missing_table,email"), email)?.starts_with("500 a validation rule's query failed: ")
+        }
+        provide { Validator.WithoutDatabase } {
+            assert error_of(Rules.new().field("email", "exists:users,email"), email)?
+                == "500 a rule looks in the table `users`, but validation has no database here"
+        }
+    }
+}
+
+@derive(Input)
+priv struct PickTags {
+    @Input(max_items: 10, each: "exists:tags,id")
+    tag_ids: Vec<i64>
+}
+
+@derive(Input)
+@Input(rules: "at_most_two")
+priv struct PickOrder { order: PickTags }
+
+@derive(Input)
+priv struct PickTagMap {
+    @Input(max_items: 3, each: "exists:tags,id")
+    tags: std.BTreeMap<str, i64>
+}
+
+@derive(Copy, Input)
+priv struct PickTagItem {
+    @Input(exists: "tags,id")
+    tag_id: i64
+}
+
+@derive(Input)
+priv struct PickTagItems {
+    @Input(max_items: 2)
+    items: Vec<PickTagItem>
+    @Input(exists: "tags,id")
+    fallback_tag_id: Option<i64>
+}
+
+/// Whether checking only the fields in `only` gives these errors.
+priv fn precheck_gives<T: Input>(text: str, only: str, expected: str) -> bool needs { std.sys.Stdio, Validator } fails { laravel.Error, std.json.Bad } {
+    let input = input_from(text)?
+    let found = try {
+        precheck<T>(input, .Some(only.clone()))?
+        Invalid.new()
+    } catch {
+        laravel.Error { message, .. } => fail laravel.Error.msg(message)
+        invalid => invalid
+    }
+    matches_errors(text, found, expected)?
+}
+
+test "a list that fails its own rules doesn't look up each item" {
+    let ones = ""
+    for _ in 0..1000 { ones.push(if ones.is_empty() { "1" } else { ",1" }) }
+    let eleven = r#"{"tag_ids": [1,1,1,1,1,1,1,1,1,1,1]}"#
+    provide { std.sys.Host, sql.sqlite.Memory, RequestValues(.None, "2", "1"), CountedLookups } {
+        seed()?
+        assert fails_with<PickTags>("{\"tag_ids\": [$ones]}", r#"{"tag_ids": ["The tag ids field must not have more than 10 items."]}"#)?
+        assert precheck_gives<PickTags>(eleven, "tag_ids.*", "{}")?
+        assert fails_with<PickOrder>(r#"{"order": {"tag_ids": [1, 1, 9]}}"#, r#"{"order.tag_ids": ["The order.tag ids field must not have more than 2 items."]}"#)?
+        assert precheck_gives<PickOrder>(r#"{"order": {"tag_ids": [1, 1, 9]}}"#, "order.tag_ids.*", "{}")?
+        assert Lookups.taken() == 0
+        assert precheck_gives<PickOrder>(r#"{"order": {"tag_ids": [1, 9]}}"#, "order.tag_ids.*", r#"{"order.tag_ids.1": ["The selected order.tag_ids.1 is invalid."]}"#)?
+        assert Lookups.taken() == 2
+        assert fails_with<PickTags>(r#"{"tag_ids": [1, 3, 1]}"#, "{}")?
+        assert Lookups.taken() == 3
+        // Keys with dots don't stop each other.
+        assert fails_with<PickTagMap>(r#"{"tags": {"a": 999, "a.b": 888}}"#, r#"{
+            "tags.a": ["The selected tags.a is invalid."], "tags.a.b": ["The selected tags.a.b is invalid."]
+        }"#)?
+        assert Lookups.taken() == 2
+        assert fails_with<PickTagItems>(r#"{"items": [{"tag_id": 1}, {"tag_id": 2}, {"tag_id": 3}], "fallback_tag_id": 999}"#, r#"{
+            "items": ["The items field must not have more than 2 items."],
+            "fallback_tag_id": ["The selected fallback tag id is invalid."]
+        }"#)?
+        assert Lookups.taken() == 1
+    }
+}
+
+@derive(Input)
+priv struct RegisterEmail {
+    @Input(transform: "lowercase", required: true, email: true, unique: "users,email")
+    email: str
+}
+
+@derive(Input)
+priv struct LookupEmail {
+    @Input(transform: "lowercase", required: true, email: true, exists: "users,email")
+    email: str
+}
+
+test "the database is asked for transformed values" {
+    let email = r#"{"email": "Taylor@Example.COM"}"#
+    provide { std.sys.Host, sql.sqlite.Memory, CustomRules.None, Validator.Live } {
+        seed()?
+        assert fails_with<RegisterEmail>(email, r#"{"email": ["The email has already been taken."]}"#)?
+        assert valid<RegisterEmail>(r#"{"email": "NewUser@Example.COM"}"#)?.email == "newuser@example.com"
+        assert valid<LookupEmail>(email)?.email == "taylor@example.com"
+    }
+}

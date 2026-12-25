@@ -23,6 +23,8 @@ pub struct FieldRules {
     /// Other names the field may be sent under.
     pub aliases: Vec<str>
     pub rules: Vec<Rule>
+    /// The struct's name for the field, which rules of other fields may use too.
+    pub declared: str
     /// Skips the rules for null, as Laravel's `nullable` does.
     pub nullable: bool
     /// Skips the rules of a field that wasn't sent.
@@ -41,7 +43,7 @@ pub struct FieldRules {
 /// A field that takes any value.
 pub fn FieldRules.new(name: str) -> FieldRules {
     FieldRules {
-        name: name.clone(), aliases: [], rules: [], nullable: false, sometimes: false, needs_value: false, default_value: .None
+        name: name.clone(), aliases: [], rules: [], declared: "", nullable: false, sometimes: false, needs_value: false, default_value: .None
         transform: .None, shown: Presentation { label: .None, invalid: .None }, shape: .Any, mistake: .None
     }
 }
@@ -191,10 +193,13 @@ pub fn Rules.merge(mut r: Rules, move more: Rules) {
     }
 }
 
-/// Where the field called `name` is, by its name or another name it accepts.
+/// Where the field called `name` is, by its name, its name in the struct, or another name it accepts.
 pub fn Rules.position(r: Rules, name: str) -> Option<u64> {
     for i in 0..r.fields.len() {
         if r.fields[i].name == name { return .Some(i) }
+    }
+    for i in 0..r.fields.len() {
+        if !name.is_empty() && r.fields[i].declared == name { return .Some(i) }
     }
     for i in 0..r.fields.len() {
         for alias in r.fields[i].aliases {

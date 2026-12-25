@@ -4,9 +4,10 @@ namespace laravel.validation.internal
 pub fn no_rules() -> laravel.validation.Rules { laravel.validation.Rules.new() }
 
 /// A field of the type `T`. One with a default needn't be sent.
-pub fn field_of<T: laravel.validation.Input>(name: str, has_default: bool) -> laravel.validation.FieldRules {
+pub fn field_of<T: laravel.validation.Input>(name: str, declared: str, has_default: bool) -> laravel.validation.FieldRules {
     let field = T.definition()
     field.name = name.clone()
+    field.declared = declared.clone()
     if has_default { field.needs_value = false }
     field
 }

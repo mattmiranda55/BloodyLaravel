@@ -6,7 +6,7 @@ priv fn refuse(field: str, reason: str) -> std.meta.Refused { std.meta.Refused {
 /// The attributes that say something about a whole type.
 priv fn is_type_attribute(key: str) -> bool {
     match key {
-        "anyone" | "authenticated" | "authorize" | "form" | "rename_all" | "rules" | "after" => true
+        "anyone" | "authenticated" | "authorize" | "form" | "rename_all" | "rules" | "check" => true
         _ => false
     }
 }
@@ -101,7 +101,7 @@ priv fn write_definition(mut w: Writer, s: std.meta.Schema, fields: Vec<std.meta
         let has_default = !(f.default is std.meta.Default.Required)
         let name_arg = w.text(name)
         let default_arg = std.meta.read_arg(std.meta.bool_lit(mut w.b, has_default))
-        let begun = w.call(s, "field_of", [f.ty], [name_arg, default_arg])?
+        let begun = w.call(s, "field_of", [f.ty], [name_arg, w.text(f.name), default_arg])?
         w.steps.push(.Let { name: local.clone(), ty: field_ty, value: begun })
         if default_text(f.default) is .Some((kind, text)) {
             let args: Vec<std.meta.CallArg> = [w.own(local), w.text(kind), w.text(text)]
@@ -218,9 +218,9 @@ priv fn derive_struct(s: std.meta.Schema, fields: Vec<std.meta.Field>) -> std.me
         std.meta.ImplFn { name: "form", overflow: .Default, body: form }
         std.meta.ImplFn { name: "request_rules", overflow: .Default, body: request }
     ]
-    if std.meta.attr_fn(attrs, "after")? is .Some(hook) {
+    if std.meta.attr_fn(attrs, "check")? is .Some(hook) {
         let args: Vec<std.meta.CallArg> = [std.meta.read_arg(std.meta.param(mut w.b, 0)), std.meta.inout_arg(std.meta.param(mut w.b, 1))]
-        fns.push(std.meta.ImplFn { name: "after", overflow: .Default, body: std.meta.fn_call(mut w.b, hook, args) })
+        fns.push(std.meta.ImplFn { name: "check", overflow: .Default, body: std.meta.fn_call(mut w.b, hook, args) })
     }
     std.meta.emit(w.b, fns)
 }

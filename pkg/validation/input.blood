@@ -23,9 +23,9 @@ pub struct Misfit {
 ///
 /// ```blood
 /// @derive(laravel.validation.Input)
-/// @laravel.validation.Input(anyone)
+/// @laravel.validation.Input(anyone: true)
 /// pub struct StorePost {
-///     @laravel.validation.Input(required, max_length: 255)
+///     @laravel.validation.Input(required: true, max_length: 255)
 ///     title: str
 ///     body: Option<str>
 /// }
@@ -64,7 +64,7 @@ pub trait Input {
     /// The rules that [[CustomRules.rules]] adds for each request.
     fn request_rules() -> str { "" }
     /// Checks of the whole value once every rule passed.
-    fn after(_x: Self, mut _errors: Invalid) {}
+    fn check(_x: Self, mut _errors: Invalid) {}
 }
 
 pub fn misfit(rule: str) -> Misfit { Misfit { message: Message.from_type(rule) } }

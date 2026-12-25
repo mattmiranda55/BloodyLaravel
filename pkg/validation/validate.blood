@@ -24,7 +24,7 @@ pub fn validate_with<T: Input>(input: Value, more: Rules) -> T needs { Validator
         }
     }
     let errors = Invalid.new().for_form(form)
-    T.after(value, mut errors)
+    T.check(value, mut errors)
     if !errors.is_empty() { fail errors }
     value
 }
@@ -49,11 +49,14 @@ pub fn authorize<T: Input>(input: Value) needs { Validator } fails { laravel.Err
 
 /// Checks only the fields that a form names while the user fills it in, as Laravel Precognition does.
 /// `only` is the `Precognition-Validate-Only` header: paths separated by commas, in which `*` stands
-/// for any item.
-pub fn precheck<T: Input>(input: Value, only: str) needs { Validator } fails { Invalid, laravel.Error } {
+/// for any item. Without the header, every field is checked, and with an empty one none is.
+pub fn precheck<T: Input>(input: Value, only: Option<str>) needs { Validator } fails { Invalid, laravel.Error } {
     let paths: Vec<str> = []
-    for path in only.split(",") {
-        if !path.trim().is_empty() { paths.push(path.trim()) }
+    if only is .Some(names) {
+        for path in names.split(",") {
+            if !path.trim().is_empty() { paths.push(path.trim()) }
+        }
+        if paths.is_empty() { return }
     }
     let (_, found) = run_rules(all_rules<T>(input)?, input, paths)?
     if !found.is_empty() { fail (move found).for_form(T.form()) }

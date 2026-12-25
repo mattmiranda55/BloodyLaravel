@@ -1,0 +1,139 @@
+/// `gt`, `gte`, `lt` and `lte` against other fields.
+namespace laravel.validation
+
+@derive(Input)
+priv struct PriceRange {
+    @Input(alias: "low", required: true, label: "Minimum price")
+    minimum: u64
+    @Input(required: true, gte: "minimum", label: "Maximum price")
+    maximum: u64
+    @Input(lte: "maximum")
+    discount: Option<f64>
+    @Input(gt: "minimum")
+    above: Option<f64>
+    @Input(lt: "maximum")
+    below: Option<f64>
+    @Input(each: "gt:minimum => Entry :position must exceed :other (:value).")
+    samples: Vec<Option<f64>> = []
+}
+
+@derive(Input)
+priv struct Catalog {
+    minimum: u64
+    price: PriceRange
+    ranges: Vec<PriceRange>
+}
+
+@derive(Copy, Input)
+priv struct Limits {
+    @Input(label: "Price floor")
+    floor: u64
+}
+
+@derive(Copy, Input)
+priv struct Offer {
+    @Input(alias: "prices")
+    limits: Limits
+    @Input(rules: "gte:limits.floor => :attribute must meet :other (:value).")
+    amount: u64
+}
+
+@derive(Copy, Input)
+priv struct DefaultRange {
+    minimum: u64 = 0
+    @Input(gte: "minimum")
+    maximum: u64
+}
+
+test "comparisons read numbers as their fields do" {
+    provide { std.sys.Host, CustomRules.None, Validator.WithoutDatabase } {
+        let range = valid<PriceRange>(r#"{"minimum": 5, "maximum": 5, "discount": 5, "above": 6, "below": 4, "samples": [null, 6]}"#)?
+        assert range.samples.len() == 2
+        assert range.samples[0] is .None
+        assert range.samples[1] == .Some(6.0)
+        // An f64 that rounds down to `minimum` isn't above it, and the next f64 is.
+        assert fails_with<PriceRange>("low=9007199254740992&maximum=9007199254740993&above=9007199254740992.000000000000000001&samples[7]=9007199254740994",
+            r#"{"above": ["The above field must be greater than 9007199254740992."]}"#)?
+        let exact = valid<PriceRange>("low=9007199254740992&maximum=9007199254740993&above=9007199254740994&samples[7]=9007199254740994")?
+        assert exact.minimum == 9007199254740992
+        assert exact.above == .Some(9007199254740994.0)
+    }
+}
+
+test "comparisons say what they compared with, under the keys that were sent" {
+    provide { std.sys.Host, CustomRules.None, Validator.WithoutDatabase } {
+        assert fails_with<PriceRange>("minimum=10&maximum=5&discount=6&above=10&below=5&samples[7]=10", r#"{
+            "maximum": ["The Maximum price field must be greater than or equal to 10."],
+            "discount": ["The discount field must be less than or equal to 5."],
+            "above": ["The above field must be greater than 10."],
+            "below": ["The below field must be less than 5."],
+            "samples.7": ["Entry 8 must exceed Minimum price (10)."]
+        }"#)?
+    }
+}
+
+test "a comparison with a bad or missing field fails, and other checks still run" {
+    provide { std.sys.Host, CustomRules.None, Validator.WithoutDatabase } {
+        assert fails_with<PriceRange>(r#"{"minimum": false, "maximum": 1}"#, r#"{
+            "minimum": ["The Minimum price field must be an integer."],
+            "maximum": ["The Maximum price field must be greater than or equal to Minimum price."]
+        }"#)?
+        assert fails_with<PriceRange>(r#"{"minimum": 1, "maximum": 1.5}"#, r#"{"maximum": ["The Maximum price field must be an integer."]}"#)?
+        assert fails_with<PriceRange>(r#"{"minimum": 1, "maximum": null}"#, r#"{"maximum": ["The Maximum price field is required."]}"#)?
+        assert fails_with<DefaultRange>(r#"{"maximum": 1}"#, r#"{"maximum": ["The maximum field must be greater than or equal to minimum."]}"#)?
+    }
+}
+
+test "objects and list items compare only their own fields" {
+    provide { std.sys.Host, CustomRules.None, Validator.WithoutDatabase } {
+        let catalog = valid<Catalog>(r#"{"minimum": 100, "price": {"minimum": 1, "maximum": 2, "above": 2},
+            "ranges": [{"minimum": 5, "maximum": 5}, {"minimum": 10, "maximum": 11}]}"#)?
+        assert catalog.ranges[1].maximum == 11
+        assert fails_with<Catalog>("minimum=100&price[minimum]=1&price[maximum]=2&ranges[2][low]=5&ranges[2][maximum]=5&ranges[7][low]=10&ranges[7][maximum]=9&ranges[7][samples][3]=10", r#"{
+            "ranges.7.maximum": ["The Maximum price field must be greater than or equal to 10."],
+            "ranges.7.samples.3": ["Entry 8 must exceed Minimum price (10)."]
+        }"#)?
+    }
+}
+
+test "a dotted name finds aliases and labels, and a field's own name goes before its aliases" {
+    provide { std.sys.Host, CustomRules.None, Validator.WithoutDatabase } {
+        assert fails_with<Offer>("prices[floor]=10&amount=9", r#"{"amount": ["amount must meet Price floor (10)."]}"#)?
+        assert valid<PriceRange>(r#"{"minimum": 1, "low": 10, "maximum": 5}"#)?.minimum == 1
+        assert valid<Offer>(r#"{"limits": {"floor": 1}, "prices": {"floor": 10}, "amount": 5}"#)?.limits.floor == 1
+    }
+}
+
+test "a reference that isn't a number fails, and is neither a length nor a number itself" {
+    provide { std.sys.Host, CustomRules.None, Validator.WithoutDatabase } {
+        for rule in ["gt", "gte", "lt", "lte"] {
+            let rules = Rules.new().field("value", "$rule:other => $rule requires :value.").label("other", "Other amount")
+            for other in ["", ",\"other\":null", ",\"other\":false", ",\"other\":true", ",\"other\":\"\"", ",\"other\":\"text\"",
+                ",\"other\":\"NaN\"", ",\"other\":\"inf\"", ",\"other\":[]", ",\"other\":{\"value\":0}"] {
+                assert rules_give(rules, "{\"value\":1$other}", "{\"value\":[\"$rule requires Other amount.\"]}")?
+            }
+            let (_, errors) = run_rules(Rules.new().field("value", "$rule:1"), Value.from_json(r#"{"value": 5}"#)?, [])?
+            assert errors.has("value")
+        }
+        assert rules_give(Rules.new().field("value", "gt:1"), r#"{"value": 5, "1": 4}"#, "{}")?
+    }
+}
+
+test "numbers of any size and precision compare exactly" {
+    let cases: [(str, str, i8)] = [
+        ("340282366920938463463374607431768211455", "340282366920938463463374607431768211454", 1),
+        ("-170141183460469231731687303715884105728", "-170141183460469231731687303715884105727", -1),
+        ("9007199254740993.000000000000000001", "9007199254740993", 1),
+        ("1e-1000000", "0", 1), ("-1e-1000000", "0", -1), ("-0.0000e1000000", "0", 0),
+        ("9.007199254740993e15", "9007199254740993.0", 0)
+    ]
+    provide { std.sys.Host, CustomRules.None, Validator.WithoutDatabase } {
+        for (left, right, order) in cases {
+            for (rule, passes) in [("gt", order > 0), ("gte", order >= 0), ("lt", order < 0), ("lte", order <= 0)] {
+                let input = Value.from_json("{\"value\":\"$left\",\"other\":\"$right\"}")?
+                let (_, errors) = run_rules(Rules.new().field("value", "$rule:other"), input, [])?
+                assert errors.is_empty() == passes
+            }
+        }
+    }
+}
