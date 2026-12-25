@@ -1,0 +1,123 @@
+/// Checking what a test dispatched.
+namespace laravel.queue
+
+/// A job that [[Queue.Fake]] recorded.
+@derive(Eq, Show)
+pub struct Recorded {
+    pub connection: str
+    pub queue: str
+    pub payload: Payload
+    pub delay: laravel.time.ExactDuration
+}
+
+/// A recorded job with its data, from [[pushed]].
+@derive(Eq, Show)
+pub struct Pushed<J> {
+    pub job: J
+    pub id: JobId
+    pub connection: str
+    pub queue: str
+    pub delay: laravel.time.ExactDuration
+    /// The names of the jobs that run after it.
+    pub chain: Vec<str>
+    pub batch: Option<BatchId>
+}
+
+/// The jobs that [[Queue.Fake]] recorded.
+pub service Pushes {
+    fn all() -> Vec<Recorded>
+}
+
+/// Records jobs instead of keeping them. It provides both services:
+/// `provide { laravel.queue.Queue.Fake } { .. }`. Unique jobs still take their locks.
+pub layer Queue.Fake: Queue, Pushes {
+    let state: Shared<Mutex<Vec<Recorded>>> = Shared.new_mutex<Vec<Recorded>>([])
+
+    fn all() -> Vec<Recorded> { Shared.with_mutex(state) { mut jobs => jobs.clone() } }
+    fn connection(name: Option<str>) -> Connection { Connection { name: name.clone() ?? "fake", driver: "fake" } }
+    fn push(connection: str, queue: str, jobs: Vec<PendingJob>) {
+        Shared.with_mutex(state) { mut recorded =>
+            for job in jobs {
+                recorded.push(Recorded { connection: connection.clone(), queue: queue.clone(), payload: job.payload.clone(), delay: job.delay })
+            }
+        }
+    }
+    fn reserve(connection: str, queues: Vec<str>) -> Option<Reserved> { .None }
+    fn renew(job: Reserved, lasting: laravel.time.ExactDuration) -> bool { false }
+    fn delete(job: Reserved) -> bool { false }
+    fn release(job: Reserved, delay: laravel.time.ExactDuration) -> bool { false }
+    fn clear(connection: str, queue: str) -> u64 { 0 }
+    fn sizes(connection: str, queue: str) -> Sizes { Sizes {} }
+}
+
+/// The dispatches of `J`, in order. Fails when one can't be read as a `J`.
+pub fn pushed<J: Job + std.Json>() -> Vec<Pushed<J>> needs { Pushes } fails { laravel.Error } {
+    let found: Vec<Pushed<J>> = []
+    for one in Pushes.all() {
+        if one.payload.job != Job.job_name<J>() { continue }
+        found.push(Pushed<J> {
+            job: decode_data<J>(one.payload.data, "the job `${one.payload.job}`")?
+            id: one.payload.id
+            connection: one.connection.clone()
+            queue: one.queue.clone()
+            delay: one.delay
+            chain: chain_names(one.payload)
+            batch: one.payload.batch
+        })
+    }
+    found
+}
+
+priv fn chain_names(payload: Payload) -> Vec<str> {
+    let names: Vec<str> = []
+    if payload.chain is .Some(chain) { for link in chain.jobs { names.push(link.name()) } }
+    names
+}
+
+priv fn recorded_names() -> Vec<str> needs { Pushes } {
+    let names: Vec<str> = []
+    for one in Pushes.all() { names.push(one.payload.job.clone()) }
+    names
+}
+
+priv fn times_pushed<J: Job>() -> u64 needs { Pushes } {
+    let times: u64 = 0
+    for name in recorded_names() { if name == Job.job_name<J>() { times += 1 } }
+    times
+}
+
+/// Checks that `J` was dispatched.
+pub fn assert_pushed<J: Job>() needs { Pushes, std.test.Asserts } {
+    std.test.assert_msg(times_pushed<J>() > 0, "expected job `${Job.job_name<J>()}` to be pushed at least once; recorded jobs: ${recorded_names()}")
+}
+
+/// Checks that `J` was dispatched exactly this many times.
+pub fn assert_pushed_times<J: Job>(expected: u64) needs { Pushes, std.test.Asserts } {
+    let actual = times_pushed<J>()
+    std.test.assert_msg(actual == expected, "expected job `${Job.job_name<J>()}` to be pushed $expected time(s), but recorded $actual")
+}
+
+/// Checks that a dispatch of `J` matches: `assert_pushed_where<Ship> { p => p.job.order == 7 }?`.
+pub fn assert_pushed_where<J: Job + std.Json>(matches: |Pushed<J>| -> bool) needs { Pushes, std.test.Asserts } fails { laravel.Error } {
+    let jobs = pushed<J>()?
+    let found = false
+    for one in jobs { if matches(one) { found = true } }
+    std.test.assert_msg(found, "expected job `${Job.job_name<J>()}` matching the predicate; recorded ${jobs.len()} job(s) of this type")
+}
+
+/// Checks that `J` wasn't dispatched.
+pub fn assert_not_pushed<J: Job>() needs { Pushes, std.test.Asserts } { assert_pushed_times<J>(0) }
+
+/// Checks that no job was dispatched.
+pub fn assert_nothing_pushed() needs { Pushes, std.test.Asserts } {
+    let names = recorded_names()
+    std.test.assert_msg(names.is_empty(), "expected no jobs to be pushed; recorded jobs: $names")
+}
+
+/// Checks that `J` was dispatched with these jobs after it in its chain, by name.
+pub fn assert_pushed_with_chain<J: Job>(rest: Vec<str>) needs { Pushes, std.test.Asserts } {
+    let chains: Vec<Vec<str>> = []
+    for one in Pushes.all() { if one.payload.job == Job.job_name<J>() { chains.push(chain_names(one.payload)) } }
+    let name = Job.job_name<J>()
+    std.test.assert_msg(chains.contains(rest), "expected job `$name` to be pushed with the chain $rest; recorded chains of `$name`: $chains")
+}

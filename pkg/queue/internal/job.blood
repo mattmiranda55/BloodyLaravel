@@ -2,11 +2,10 @@
 namespace laravel.queue.internal
 
 /// The options of a job, from its attributes. Zero and empty mean unset.
-pub fn options(queue: str, tries: u64, max_errors: u64, backoff: str, timeout: u64, retry_for: u64, unique_for: u64) -> laravel.queue.JobOptions {
+pub fn options(queue: str, tries: u64, backoff: str, timeout: u64, retry_for: u64, unique_for: u64) -> laravel.queue.JobOptions {
     laravel.queue.JobOptions {
         queue: if queue.is_empty() { .None } else { .Some(queue.clone()) }
         tries: count(tries)
-        max_errors: count(max_errors)
         backoff: lengths(backoff) ?? []
         timeout: length(timeout)
         retry_for: length(retry_for)

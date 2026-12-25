@@ -1,0 +1,168 @@
+/// Dispatching batches, and running their callbacks.
+namespace laravel.queue
+
+/// A batch that's about to be dispatched, from [[batch]].
+pub struct PendingBatch {
+    priv id: BatchId
+    priv name: Option<str> = .None
+    priv jobs: Vec<Chain> = []
+    priv options: BatchOptions
+    priv known: Vec<Registered> = []
+}
+
+/// Starts a batch, whose jobs run in any order:
+///
+/// ```
+/// let import = laravel.queue.batch()?.named("Import").then(laravel.queue.callback("import.done", 7)?)
+/// for row in rows { import = import.add(ImportRow { row })? }
+/// let id = import.dispatch()?
+/// ```
+pub fn batch() -> PendingBatch needs { std.sys.Random, std.sys.Clock } fails { laravel.Error } {
+    PendingBatch { id: BatchId.generate()?, options: BatchOptions {} }
+}
+
+/// Adds a job.
+pub fn PendingBatch.add<J: Job + std.Json>(move p: PendingBatch, job: J) -> PendingBatch needs { std.sys.Random, std.sys.Clock } fails { laravel.Error } {
+    p.jobs.push(Chain { jobs: [.Job(EncodedJob.new(job)?)] })
+    if own_queue(p.known, Job.job_name<J>()) is .None { p.known.push(registered<J>()) }
+    p
+}
+
+/// Names the batch.
+pub fn PendingBatch.named(move p: PendingBatch, name: str) -> PendingBatch {
+    p.name = .Some(name.clone())
+    p
+}
+
+/// The connection that the batch's jobs go to.
+pub fn PendingBatch.on_connection(move p: PendingBatch, connection: str) -> PendingBatch {
+    p.options.connection = .Some(connection.clone())
+    p
+}
+
+/// The queue that the batch's jobs go to, instead of their own.
+pub fn PendingBatch.on_queue(move p: PendingBatch, queue: str) -> PendingBatch {
+    p.options.queue = .Some(queue.clone())
+    p
+}
+
+/// Carries on after a job fails. Otherwise the first failure cancels the batch.
+pub fn PendingBatch.allow_failures(move p: PendingBatch) -> PendingBatch {
+    p.options.allow_failures = .Some(true)
+    p
+}
+
+/// Calls a callback, from [[callback]], once every job has succeeded.
+pub fn PendingBatch.then(move p: PendingBatch, call: EncodedCallback) -> PendingBatch {
+    p.options.then.push(call.clone())
+    p
+}
+
+/// Calls a callback when the first job fails.
+pub fn PendingBatch.on_failure(move p: PendingBatch, call: EncodedCallback) -> PendingBatch {
+    p.options.catch_callbacks.push(call.clone())
+    p
+}
+
+/// Calls a callback once every job has ended, however they ended.
+pub fn PendingBatch.finally(move p: PendingBatch, call: EncodedCallback) -> PendingBatch {
+    p.options.finally.push(call.clone())
+    p
+}
+
+/// Dispatches the batch's jobs, and returns its ID. A batch without jobs is finished at once.
+pub fn PendingBatch.dispatch(p: PendingBatch) -> BatchId
+    needs { Queue, Batches, Jobs, laravel.context.Context, laravel.errors.Reporter, std.sys.Clock }
+    fails { laravel.Error }
+{
+    let values = laravel.context.values()
+    Batches.create(BatchSpec { id: p.id, name: p.name.clone(), jobs: p.jobs.clone(), options: p.options.clone() })?
+    if p.jobs.is_empty() {
+        call_batch(p.id, Reached { then: true, finally: true, options: p.options.clone() }, .None, values)
+        return p.id
+    }
+    let jobs: Vec<EncodedJob> = []
+    for chain in p.jobs { for link in chain.jobs { if link is .Job(job) { jobs.push(job.clone()) } } }
+    push_batch(p.id, p.options, jobs, p.known, values)?
+    p.id
+}
+
+/// Pushes jobs of a batch. When a push fails, the batch is cancelled and skips the rest.
+priv fn push_batch(id: BatchId, options: BatchOptions, jobs: Vec<EncodedJob>, known: Vec<Registered>, values: laravel.context.Values)
+    needs { Queue, Batches, Jobs, laravel.errors.Reporter, std.sys.Clock }
+    fails { laravel.Error }
+{
+    let at: u64 = 0
+    while at < jobs.len() {
+        let result = try {
+            let connection = Queue.connection(options.connection)?
+            let group: Vec<PendingJob> = []
+            let queue = batch_queue(options, known, jobs[at], connection)
+            for i in at..jobs.len() {
+                if batch_queue(options, known, jobs[i], connection) != queue || (connection.runs_inline() && i > at) { break }
+                // A batch's jobs all run, so they take no unique lock...
+                let payload = Payload.new(jobs[i], values)
+                payload.unique = .None
+                payload.batch = .Some(id)
+                group.push(PendingJob { payload })
+            }
+            let count = group.len()
+            let pushed = try Queue.push(connection.name, queue, group)
+            // A job that ran here has already recorded its own failure...
+            if connection.runs_inline() && pushed is .Err(e) { let _ = laravel.errors.report(e) } else { pushed? }
+            count
+        }
+        match result {
+            .Ok(count) => at += count
+            .Err(e) => {
+                Batches.cancel(id)?
+                for i in at..jobs.len() { settle_batch(id, jobs[i].id, .Skipped, .None, values)? }
+                fail e.clone()
+            }
+        }
+    }
+}
+
+priv fn batch_queue(options: BatchOptions, known: Vec<Registered>, job: EncodedJob, connection: Connection) -> str {
+    options.queue.clone() ?? own_queue(known, job.job) ?? connection.queue.clone()
+}
+
+/// Counts the end of a batch's job, and calls the callbacks that waited for it.
+priv fn settle_batch(id: BatchId, job: JobId, ended: Ended, error: Option<laravel.Error>, values: laravel.context.Values)
+    needs { Batches, Jobs, laravel.errors.Reporter }
+    fails { laravel.Error }
+{
+    if Batches.record(id, job, ended)? is .Some(reached) { call_batch(id, reached, error, values) }
+}
+
+priv fn call_batch(id: BatchId, reached: Reached, error: Option<laravel.Error>, values: laravel.context.Values) needs { Batches, Jobs, laravel.errors.Reporter } {
+    let batch = laravel.errors.report_error(try Batches.find(id)) ?? .None
+    if reached.failed { call_all(reached.options.catch_callbacks, .Catch, batch, error, values) }
+    if reached.then { call_all(reached.options.then, .Then, batch, .None, values) }
+    if reached.finally { call_all(reached.options.finally, .Finally, batch, .None, values) }
+}
+
+/// Runs callbacks, and reports the ones that fail.
+priv fn call_all(calls: Vec<EncodedCallback>, point: CallbackPoint, batch: Option<Batch>, error: Option<laravel.Error>, values: laravel.context.Values) needs { Jobs, laravel.errors.Reporter } {
+    for call in calls {
+        let ran = try Jobs.callback(Callback {
+            name: call.callback.clone()
+            data: call.data.clone()
+            values: values.clone()
+            point
+            batch: batch.clone()
+            error: error.clone()
+        })
+        if ran is .Err(e) { let _ = laravel.errors.report(e) }
+    }
+}
+
+/// The batch with this ID.
+pub fn find_batch(id: BatchId) -> Option<Batch> needs { Batches } fails { laravel.Error } { Batches.find(id)? }
+
+/// Cancels a batch. Its jobs that haven't run yet are skipped, and its `then` callbacks never run.
+pub fn cancel_batch(id: BatchId) needs { Batches } fails { laravel.Error } { Batches.cancel(id)? }
+
+priv fn is_cancelled(id: BatchId) -> bool needs { Batches } fails { laravel.Error } {
+    match Batches.find(id)? { .Some(batch) => batch.is_cancelled(), .None => false }
+}

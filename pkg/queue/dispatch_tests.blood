@@ -1,0 +1,189 @@
+namespace laravel.queue
+
+/// A job that notes `id`, and then does what `then` says.
+@derive(std.Json, Eq, laravel.queue.Job)
+@laravel.queue.Job(name: "work", queue: "podcasts", tries: 3, backoff: "10s, 1m", timeout: "2m")
+priv struct Work { id: i64, then: str = "" }
+
+@derive(std.Json, Eq, Copy, laravel.queue.Job)
+@laravel.queue.Job(name: "unique", unique_for: "10m")
+priv struct OnlyOne {
+    @laravel.queue.Job(unique_id: true)
+    id: i64
+}
+
+@derive(std.Json, Eq, Copy, laravel.queue.Job)
+@laravel.queue.Job(name: "short", retry_for: "1m", backoff: "20s")
+priv struct Short { id: i64 }
+
+@derive(std.Json, Eq, Copy, laravel.queue.Job)
+@laravel.queue.Job(name: "slow", timeout: "50ms")
+priv struct Slow { id: i64 }
+
+/// What the jobs of a test did.
+pub service Notes {
+    fn add(line: str)
+    fn take() -> Vec<str>
+}
+
+pub layer Notes.Kept: Notes {
+    let lines: Shared<Mutex<Vec<str>>> = Shared.new_mutex<Vec<str>>([])
+    fn add(line: str) { Shared.with_mutex(lines) { mut all => all.push(line.clone()) } }
+    fn take() -> Vec<str> {
+        Shared.with_mutex(lines) { mut all =>
+            let taken = all.clone()
+            all = []
+            taken
+        }
+    }
+}
+
+priv fn work(mut attempt: Attempt) needs { Notes, laravel.context.Context, std.sys.Clock, std.sys.Random } fails { laravel.Error } {
+    let job = attempt.job<Work>()?
+    let tenant = laravel.context.get<str>("tenant") ?? ""
+    Notes.add("ran ${job.id} for '$tenant' on ${attempt.connection}/${attempt.queue} as ${attempt.number}")
+    match job.then {
+        "error" => fail laravel.Error.msg("the podcast is corrupt")
+        "fail" => attempt.fail_with(laravel.Error.msg("the podcast is lost"))
+        "release" => attempt.release(laravel.time.seconds(30))
+        "delete" => attempt.delete()
+        "limited" => fail laravel.Error { status: 429, kind: "TooManyAttempts", message: "Too Many Attempts.", headers: [("Retry-After", "45")] }
+        "add" => attempt.add_to_batch(Work { id: job.id + 100 })?
+        "cancel" => attempt.cancel_batch()
+        "more" => attempt.prepend_to_chain(Work { id: job.id + 100 })?
+        "tenant" => laravel.context.add("tenant", "other")
+        _ => {}
+    }
+}
+
+pub layer Jobs.Test: Jobs needs { Notes, laravel.errors.Reporter, std.tasks.Tasks, std.sys.Clock, std.sys.Random } {
+    fn registered() -> Vec<Registered> { [registered<Work>(), registered<OnlyOne>(), registered<Short>(), registered<Slow>()] }
+
+    fn run(mut attempt: Attempt) fails { laravel.Error } {
+        let values = attempt.values.clone()
+        provide { laravel.context.Context.Scoped(values), laravel.context.FinishCallbacks.None } {
+            in_context(mut attempt) { mut a =>
+                match a.name {
+                    "work" => work(mut a)?
+                    "unique" => Notes.add("unique ${a.job<OnlyOne>()?.id}")
+                    "slow" => std.tasks.sleep(std.time.seconds(20)) catch { std.tasks.Cancelled {} => fail laravel.Error.msg("cancelled") }
+                    "short" => fail laravel.Error.msg("short on time")
+                    _ => fail a.unknown()
+                }
+            }?
+        }
+    }
+
+    fn failed(attempt: Attempt, error: laravel.Error) fails { laravel.Error } { Notes.add("failed ${attempt.name}: ${error.message}") }
+
+    fn callback(call: Callback) fails { laravel.Error } {
+        let progress = match call.batch { .Some(b) => " ${b.processed_jobs()}/${b.total_jobs}, ${b.failed_jobs} failed", .None => "" }
+        let error = match call.error { .Some(e) => " (${e.message})", .None => "" }
+        let point = match call.point { .Then => "then", .Catch => "catch", .Finally => "finally" }
+        Notes.add("${call.name} ${call.input<i64>()?} $point$progress$error")
+    }
+}
+
+priv fn config() -> laravel.config.Queue { std.Default.default<laravel.config.Queue>() }
+
+test "the fake records jobs with where they were sent" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, std.tasks.PoolTasks, laravel.context.Context.Scoped(laravel.context.Values {}), laravel.cache.Store.Memory, Queue.Fake } {
+        assert_nothing_pushed()
+        let id = job(Work { id: 42 })?.on_connection("database").delay(laravel.time.minutes(5)).dispatch()?
+        let _ = job(Work { id: 43 })?.on_queue("urgent").dispatch()?
+        assert_pushed<Work>()
+        assert_pushed_times<Work>(2)
+        assert_not_pushed<OnlyOne>()
+        assert_pushed_where<Work> { p => p.job.id == 43 && p.queue == "urgent" && p.connection == "fake" }?
+        let first = pushed<Work>()?[0].clone()
+        assert id == .Some(first.id) && first.queue == "podcasts" && first.connection == "database" && first.delay == seconds(300)
+
+        // A unique job is dispatched once until its lock runs out, for each of its IDs.
+        assert dispatch(OnlyOne { id: 1 })? is .Some(_)
+        assert dispatch(OnlyOne { id: 1 })? is .None
+        assert dispatch(OnlyOne { id: 2 })? is .Some(_)
+        travel(600)
+        assert dispatch(OnlyOne { id: 1 })? is .Some(_)
+        assert_pushed_times<OnlyOne>(3)
+
+        let ids = bulk([job(Work { id: 1 })?, job(Work { id: 2 })?, job(OnlyOne { id: 2 })?, job(OnlyOne { id: 2 })?])?
+        assert ids[0] is .Some(_) && ids[1] is .Some(_) && ids[2] is .Some(_) && ids[3] is .None
+
+        let _ = chain(Work { id: 5 })?.then(OnlyOne { id: 9 })?.then(Work { id: 6 })?.dispatch()?
+        assert_pushed_with_chain<Work>(["unique", "work"])
+    }
+}
+
+test "the sync queue runs jobs in a context of their own" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, std.tasks.PoolTasks, laravel.cache.Store.Memory, Batches.None, Notes.Kept, laravel.errors.Reporter.Fake, laravel.context.Context.Scoped(laravel.context.Values {}) } {
+        provide { Jobs.Test } { provide { Queue.Sync } {
+            laravel.context.add("tenant", "acme")
+            assert dispatch(Work { id: 42, then: "tenant" })? is .Some(_)
+            let _ = job(Work { id: 43 })?.on_connection("redis").on_queue("urgent").dispatch()?
+            assert Notes.take() == ["ran 42 for 'acme' on sync/podcasts as 1", "ran 43 for 'acme' on sync/urgent as 1"]
+
+            let failed = try dispatch(Work { id: 1, then: "error" })
+            assert failed is .Err(e) && e.message == "the podcast is corrupt"
+            let lost = try dispatch_sync(Work { id: 2, then: "fail" })
+            assert lost is .Err(e) && e.message == "the podcast is lost"
+            let _ = dispatch(Work { id: 3, then: "release" })?
+            let _ = dispatch(Work { id: 4, then: "delete" })?
+            let notes = Notes.take()
+            assert notes.len() == 6 && notes[1] == "failed work: the podcast is corrupt" && notes[3] == "failed work: the podcast is lost"
+
+            // Its lock is free again once a unique job has run.
+            assert dispatch(OnlyOne { id: 1 })? is .Some(_) && dispatch(OnlyOne { id: 1 })? is .Some(_)
+            assert Notes.take() == ["unique 1", "unique 1"]
+        } }
+    }
+}
+
+test "chains run their jobs in order, and stop at a failure" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, std.tasks.PoolTasks, laravel.cache.Store.Memory, Batches.None, Notes.Kept, laravel.errors.Reporter.Fake, laravel.context.Context.Scoped(laravel.context.Values {}) } {
+        provide { Jobs.Test } { provide { Queue.Sync } {
+            let _ = chain(Work { id: 1, then: "tenant" })?.then(Work { id: 2, then: "more" })?.then(Work { id: 3 })?.dispatch()?
+            assert Notes.take() == [
+                "ran 1 for '' on sync/podcasts as 1", "ran 2 for 'other' on sync/podcasts as 1",
+                "ran 102 for 'other' on sync/podcasts as 1", "ran 3 for 'other' on sync/podcasts as 1",
+            ]
+            let failed = try chain(Work { id: 1 })?.then(Work { id: 2, then: "error" })?.then(Work { id: 3 })?.on_queue("high").on_failure(callback("sorry", 7i64)?).dispatch()
+            assert failed is .Err(_)
+            assert Notes.take().contains("sorry 7 catch (the podcast is corrupt)")
+        } }
+    }
+}
+
+test "batches count their jobs and call their callbacks" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, std.tasks.PoolTasks, sql.sqlite.Memory } {
+        create_tables(config())?
+        provide { laravel.cache.Store.Memory, Batches.Database(config().batches), Notes.Kept, laravel.errors.Reporter.Fake, laravel.context.Context.Scoped(laravel.context.Values {}) } {
+            provide { Jobs.Test } { provide { Queue.Sync } {
+                let plan = batch()?.named("Import").add(Work { id: 1 })?.add(Work { id: 2, then: "add" })?
+                let id = plan.then(callback("done", 1i64)?).on_failure(callback("oops", 1i64)?).finally(callback("end", 1i64)?).dispatch()?
+                assert Notes.take() == [
+                    "ran 1 for '' on sync/podcasts as 1", "ran 2 for '' on sync/podcasts as 1", "ran 102 for '' on sync/podcasts as 1",
+                    "done 1 then 3/3, 0 failed", "end 1 finally 3/3, 0 failed",
+                ]
+                let done = find_batch(id)?.unwrap_or(Batch { id, total_jobs: 0, pending_jobs: 0, failed_jobs: 0, created_at: laravel.now() })
+                assert done.is_finished() && done.progress() == 100 && done.name == .Some("Import") && !done.is_cancelled()
+
+                // The first failure cancels the batch, and the jobs after it are skipped.
+                let failing = batch()?.add(Work { id: 1, then: "error" })?.add(Work { id: 2 })?.on_failure(callback("oops", 2i64)?).then(callback("done", 2i64)?).finally(callback("end", 2i64)?)
+                let cancelled = failing.dispatch()?
+                assert Notes.take() == [
+                    "ran 1 for '' on sync/podcasts as 1", "oops 2 catch 0/2, 1 failed (the podcast is corrupt)",
+                    "failed work: the podcast is corrupt", "end 2 finally 1/2, 1 failed",
+                ]
+                assert find_batch(cancelled)? is .Some(b) && b.is_cancelled() && b.has_failures() && b.progress() == 50
+
+                let _ = batch()?.add(Work { id: 1, then: "error" })?.add(Work { id: 2 })?.allow_failures().finally(callback("end", 3i64)?).dispatch()?
+                assert Notes.take() == ["ran 1 for '' on sync/podcasts as 1", "failed work: the podcast is corrupt", "ran 2 for '' on sync/podcasts as 1", "end 3 finally 1/2, 1 failed"]
+
+                let _ = batch()?.add(Work { id: 1, then: "cancel" })?.add(Work { id: 2 })?.then(callback("done", 4i64)?).dispatch()?
+                assert Notes.take() == ["ran 1 for '' on sync/podcasts as 1"]
+                let _ = batch()?.then(callback("done", 5i64)?).dispatch()?
+                assert Notes.take() == ["done 5 then 0/0, 0 failed"]
+            } }
+        }
+    }
+}

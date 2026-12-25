@@ -1,0 +1,121 @@
+/// The jobs that failed for good.
+namespace laravel.queue
+
+/// A job that failed for good.
+@derive(Eq, Show)
+pub struct FailedJob {
+    pub id: JobId
+    pub connection: str
+    pub queue: str
+    /// The payload's JSON.
+    pub payload: str
+    pub error: str
+    pub failed_at: laravel.time.Timestamp
+}
+
+/// The job's name as `queue:failed` lists it, or `""` when its payload can't be read.
+pub fn FailedJob.name(job: FailedJob) -> str {
+    let payload = std.json.Value.parse(job.payload) ?? .Null
+    let name = payload.get("display_name") ?? payload.get("job") ?? .Null
+    name.as_str() ?? ""
+}
+
+/// Keeps the jobs that failed for good.
+pub service FailedJobs {
+    /// Whether failed jobs are kept at all.
+    fn keeps() -> bool { true }
+    /// Keeps a job, in the place of an earlier failure of the same job.
+    fn record(job: FailedJob) fails { laravel.Error }
+    /// Every failed job, the last one first.
+    fn all() -> Vec<FailedJob> fails { laravel.Error }
+    fn find(id: JobId) -> Option<FailedJob> fails { laravel.Error }
+    /// Deletes a failed job. False when there's none.
+    fn forget(id: JobId) -> bool fails { laravel.Error }
+    /// Deletes the jobs that failed before a time, or all of them, and counts them.
+    fn flush(before: Option<laravel.time.Timestamp>) -> u64 fails { laravel.Error }
+}
+
+/// Keeps no failed jobs. A job that fails for good is reported and discarded.
+pub layer FailedJobs.Discard: FailedJobs {
+    fn keeps() -> bool { false }
+    fn record(job: FailedJob) {}
+    fn all() -> Vec<FailedJob> { [] }
+    fn find(id: JobId) -> Option<FailedJob> { .None }
+    fn forget(id: JobId) -> bool { false }
+    fn flush(before: Option<laravel.time.Timestamp>) -> u64 { 0 }
+}
+
+/// Keeps failed jobs in a table, `failed_jobs` by default. [[create_tables]] creates it.
+pub layer FailedJobs.Database(config: laravel.config.Queue.FailedTable): FailedJobs needs { sql.Db } fails { laravel.Error } {
+    let kept: FailedTable = failed_table(config)?
+
+    fn record(job: FailedJob) fails { laravel.Error } {
+        let id = "${job.id}"
+        let _ = try {
+            sql"DELETE FROM ${kept.name} WHERE job_id = $id".exec()?
+            sql"INSERT INTO ${kept.name} (job_id, connection, queue, payload, error, failed_at) VALUES ($id, ${job.connection}, ${job.queue}, ${job.payload}, ${job.error}, ${job.failed_at.to_sql()})".exec()?
+        } catch { e => fail database_failed(e) }
+    }
+
+    fn all() -> Vec<FailedJob> fails { laravel.Error } {
+        let rows = try {
+            sql"SELECT job_id, connection, queue, payload, error, failed_at FROM ${kept.name} ORDER BY id DESC".query_as<FailedRow>()?
+        } catch { e => fail database_failed(e) }
+        let jobs: Vec<FailedJob> = []
+        for row in rows { jobs.push(failed_job(row)?) }
+        jobs
+    }
+
+    fn find(id: JobId) -> Option<FailedJob> fails { laravel.Error } {
+        let row = try {
+            sql"SELECT job_id, connection, queue, payload, error, failed_at FROM ${kept.name} WHERE job_id = ${"$id"}".query_opt<FailedRow>()?
+        } catch { e => fail database_failed(e) }
+        match row { .Some(row) => .Some(failed_job(row)?), .None => .None }
+    }
+
+    fn forget(id: JobId) -> bool fails { laravel.Error } {
+        try { sql"DELETE FROM ${kept.name} WHERE job_id = ${"$id"}".exec()? > 0 } catch { e => fail database_failed(e) }
+    }
+
+    fn flush(before: Option<laravel.time.Timestamp>) -> u64 fails { laravel.Error } {
+        let which = match before { .Some(time) => sql" WHERE failed_at < ${time.to_sql()}", .None => sql"" }
+        try { sql"DELETE FROM ${kept.name}$which".exec()?.to_u64() } catch { e => fail database_failed(e) }
+    }
+}
+
+priv struct FailedTable { name: sql.Query }
+
+priv fn failed_table(config: laravel.config.Queue.FailedTable) -> FailedTable needs { sql.Db } fails { laravel.Error } { FailedTable { name: table_name(config.table)? } }
+
+@derive(sql.Row)
+priv struct FailedRow { job_id: str, connection: str, queue: str, payload: str, error: str, failed_at: laravel.time.Timestamp }
+
+priv fn failed_job(row: FailedRow) -> FailedJob fails { laravel.Error } {
+    let id = JobId.parse(row.job_id) catch { e => fail laravel.Error.msg("the failed job ID `${row.job_id}` isn't a job ID: ${e.message}") }
+    FailedJob { id, connection: row.connection.clone(), queue: row.queue.clone(), payload: row.payload.clone(), error: row.error.clone(), failed_at: row.failed_at }
+}
+
+/// Puts a failed job back on its queue, and deletes it from the failed jobs. False when no failed
+/// job has the ID.
+pub fn retry(id: JobId) -> bool
+    needs { FailedJobs, Queue, Batches, laravel.cache.Store, std.sys.Random, std.sys.Clock }
+    fails { laravel.Error }
+{
+    if !FailedJobs.keeps() { fail not_kept() }
+    let .Some(job) = FailedJobs.find(id)? else { return false }
+    let payload = Payload.decode(job.payload)?
+    if payload.batch is .Some(batch) {
+        if is_cancelled(batch)? { fail laravel.Error.msg("batch `$batch` was cancelled, so its failed jobs can't be retried") }
+    }
+    payload.dispatched_at = laravel.now().seconds()
+    payload.deduplication_id = .None
+    if !send(payload, Queue.connection(.Some(job.connection.clone()))?, job.queue, NO_DELAY)? {
+        fail laravel.Error.msg("another dispatch of `${payload.job}` holds its unique lock")
+    }
+    let _ = FailedJobs.forget(id)?
+    true
+}
+
+priv fn not_kept() -> laravel.Error {
+    laravel.Error.msg("failed jobs aren't kept; `laravel.config.Queue.failed` is `.Discard`")
+}

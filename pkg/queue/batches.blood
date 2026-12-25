@@ -1,0 +1,171 @@
+/// Where batches are kept, and how their progress is counted.
+namespace laravel.queue
+
+/// How one of a batch's jobs ended.
+@derive(Copy, Eq, Show)
+pub enum Ended { Succeeded, Failed, Skipped }
+
+/// What a job's end led to, with the callbacks of the batch.
+@derive(Eq, Show)
+pub struct Reached {
+    /// The last job succeeded, and the batch wasn't cancelled.
+    pub then: bool = false
+    /// This is the batch's first failure.
+    pub failed: bool = false
+    /// Every job has ended.
+    pub finally: bool = false
+    pub options: BatchOptions
+}
+
+/// Keeps batches and the outcome of each of their jobs.
+pub service Batches {
+    /// Keeps a new batch, which is finished at once when it has no jobs.
+    fn create(spec: BatchSpec) fails { laravel.Error }
+    /// Adds jobs to a batch, and answers where they go.
+    fn add(id: BatchId, jobs: Vec<JobId>) -> BatchOptions fails { laravel.Error }
+    /// Counts the end of a job. `.None` when it was counted before.
+    fn record(id: BatchId, job: JobId, ended: Ended) -> Option<Reached> fails { laravel.Error }
+    fn find(id: BatchId) -> Option<Batch> fails { laravel.Error }
+    fn cancel(id: BatchId) fails { laravel.Error }
+}
+
+/// For applications without batches. Dispatching one fails.
+pub layer Batches.None: Batches {
+    fn create(spec: BatchSpec) fails { laravel.Error } { fail no_batches() }
+    fn add(id: BatchId, jobs: Vec<JobId>) -> BatchOptions fails { laravel.Error } { fail no_batches() }
+    fn record(id: BatchId, job: JobId, ended: Ended) -> Option<Reached> fails { laravel.Error } { fail no_batches() }
+    fn find(id: BatchId) -> Option<Batch> { .None }
+    fn cancel(id: BatchId) {}
+}
+
+priv fn no_batches() -> laravel.Error { laravel.Error.msg("no batches are kept: provide `laravel.queue.Batches.Database`") }
+
+/// Keeps batches in tables, `job_batches` and `job_batch_jobs` by default. [[create_tables]] creates
+/// them.
+pub layer Batches.Database(config: laravel.config.Queue.BatchTables): Batches needs { sql.Db, std.sys.Clock } fails { laravel.Error } {
+    let tables: BatchTables = batch_tables(config)?
+
+    fn create(spec: BatchSpec) fails { laravel.Error } { create_batch(tables, spec)? }
+    fn add(id: BatchId, jobs: Vec<JobId>) -> BatchOptions fails { laravel.Error } { add_jobs(tables, id, jobs)? }
+    fn record(id: BatchId, job: JobId, ended: Ended) -> Option<Reached> fails { laravel.Error } { record_end(tables, id, job, ended)? }
+    fn find(id: BatchId) -> Option<Batch> fails { laravel.Error } { find_row(tables, id)? }
+
+    fn cancel(id: BatchId) fails { laravel.Error } {
+        let _ = try {
+            sql"UPDATE ${tables.batches} SET cancelled_at = ${laravel.now().to_sql()} WHERE id = ${"$id"} AND cancelled_at IS NULL".exec()?
+        } catch { e => fail database_failed(e) }
+    }
+}
+
+priv struct BatchTables { batches: sql.Query, jobs: sql.Query }
+
+priv fn batch_tables(config: laravel.config.Queue.BatchTables) -> BatchTables needs { sql.Db } fails { laravel.Error } {
+    BatchTables { batches: table_name(config.table)?, jobs: table_name(config.jobs_table)? }
+}
+
+@derive(sql.Row)
+priv struct BatchRow {
+    name: Option<str>
+    total_jobs: i64
+    pending_jobs: i64
+    failed_jobs: i64
+    options: str
+    created_at: laravel.time.Timestamp
+    cancelled_at: Option<laravel.time.Timestamp>
+    finished_at: Option<laravel.time.Timestamp>
+}
+
+priv fn read_row(tables: BatchTables, id: BatchId) -> Option<BatchRow> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT name, total_jobs, pending_jobs, failed_jobs, options, created_at, cancelled_at, finished_at FROM ${tables.batches} WHERE id = ${"$id"}".query_opt<BatchRow>()?
+}
+
+priv fn find_row(tables: BatchTables, id: BatchId) -> Option<Batch> needs { sql.Db } fails { laravel.Error } {
+    let row = read_row(tables, id) catch { e => fail database_failed(e) }
+    let .Some(row) = row else { return .None }
+    .Some(Batch {
+        id
+        name: row.name.clone()
+        total_jobs: counted(row.total_jobs)
+        pending_jobs: counted(row.pending_jobs)
+        failed_jobs: counted(row.failed_jobs)
+        created_at: row.created_at
+        cancelled_at: row.cancelled_at
+        finished_at: row.finished_at
+    })
+}
+
+priv fn insert_jobs(tables: BatchTables, id: BatchId, jobs: Vec<JobId>) needs { sql.Db } fails { sql.Error } {
+    let at: u64 = 0
+    while at < jobs.len() {
+        let rows: Vec<sql.Query> = []
+        for i in at..std.num.min(at + BULK_ROWS, jobs.len()) { rows.push(sql"(${"$id"}, ${"${jobs[i]}"}, 'pending')") }
+        at += rows.len()
+        let _ = sql"INSERT INTO ${tables.jobs} (batch_id, job_id, status) VALUES ${sql.join_queries(rows, ", ")}".exec()?
+    }
+}
+
+priv fn create_batch(tables: BatchTables, spec: BatchSpec) needs { sql.Db, std.sys.Clock } fails { laravel.Error } {
+    let jobs: Vec<JobId> = []
+    for chain in spec.jobs { for link in chain.jobs { if link is .Job(job) { jobs.push(job.id) } } }
+    let total = jobs.len().to_i64()
+    let now = laravel.now().to_sql()
+    let finished: Option<str> = if jobs.is_empty() { .Some(now.clone()) } else { .None }
+    let options = std.json.encode(spec.options)
+    try { sql.tx_write(|mut tx| { provide { sql.InTx(tx.id()) } {
+        let _ = sql"INSERT INTO ${tables.batches} (id, name, total_jobs, pending_jobs, failed_jobs, options, created_at, finished_at) VALUES (${"${spec.id}"}, ${spec.name}, $total, $total, 0, $options, $now, $finished)".exec()?
+        insert_jobs(tables, spec.id, jobs)?
+    } })? } catch { e => fail database_failed(e) }
+}
+
+priv fn add_jobs(tables: BatchTables, id: BatchId, jobs: Vec<JobId>) -> BatchOptions needs { sql.Db } fails { laravel.Error } {
+    let added = jobs.len().to_i64()
+    let row = try { sql.tx_write(|mut tx| { provide { sql.InTx(tx.id()) } {
+        let _ = sql"UPDATE ${tables.batches} SET total_jobs = total_jobs + $added, pending_jobs = pending_jobs + $added, finished_at = NULL WHERE id = ${"$id"}".exec()?
+        let row = read_row(tables, id)?
+        if row is .Some(_) { insert_jobs(tables, id, jobs)? }
+        row
+    } })? } catch { e => fail database_failed(e) }
+    let .Some(row) = row else { fail laravel.Error.msg("the batch `$id` doesn't exist") }
+    read_options(row.options)?
+}
+
+priv fn read_options(text: str) -> BatchOptions fails { laravel.Error } {
+    std.json.decode<BatchOptions>(text) catch { e => fail laravel.Error.msg("a batch's options couldn't be read: ${e.format()}") }
+}
+
+priv fn set_status(tables: BatchTables, id: BatchId, job: JobId, from: str, to: str) -> bool needs { sql.Db } fails { sql.Error } {
+    sql"UPDATE ${tables.jobs} SET status = $to WHERE batch_id = ${"$id"} AND job_id = ${"$job"} AND status = $from".exec()? > 0
+}
+
+priv fn record_end(tables: BatchTables, id: BatchId, job: JobId, ended: Ended) -> Option<Reached> needs { sql.Db, std.sys.Clock } fails { laravel.Error } {
+    let now = laravel.now().to_sql()
+    let found: Option<BatchRow> = try { sql.tx_write(|mut tx| { provide { sql.InTx(tx.id()) } {
+        let status = match ended { .Succeeded => "succeeded", .Failed => "failed", .Skipped => "skipped" }
+        let changed = set_status(tables, id, job, "pending", status)?
+        // A failed job that `queue:retry` ran again no longer counts as failed...
+        let retried = !changed && ended == .Succeeded && set_status(tables, id, job, "failed", status)?
+        if !changed && !retried { return .None }
+        let done: i64 = if ended == .Failed { 0 } else { 1 }
+        let failed: i64 = if ended == .Failed { 1 } else if retried { -1 } else { 0 }
+        let _ = sql"UPDATE ${tables.batches} SET pending_jobs = pending_jobs - $done, failed_jobs = failed_jobs + $failed WHERE id = ${"$id"}".exec()?
+        read_row(tables, id)?
+    } })? } catch { e => fail database_failed(e) }
+    let .Some(row) = found else { return .None }
+    let options = read_options(row.options)?
+    let failed_now = ended == .Failed
+    let cancelled = row.cancelled_at is .Some(_)
+    if failed_now && options.allow_failures != .Some(true) && !cancelled {
+        let _ = try { sql"UPDATE ${tables.batches} SET cancelled_at = $now WHERE id = ${"$id"}".exec()? } catch { e => fail database_failed(e) }
+        cancelled = true
+    }
+    // The worker that sets `finished_at` is the one that runs the callbacks...
+    let finished_now = row.pending_jobs == row.failed_jobs && try {
+        sql"UPDATE ${tables.batches} SET finished_at = $now WHERE id = ${"$id"} AND finished_at IS NULL".exec()? > 0
+    } catch { e => fail database_failed(e) }
+    .Some(Reached {
+        then: !cancelled && !failed_now && row.pending_jobs == 0
+        failed: failed_now && row.failed_jobs == 1
+        finally: finished_now
+        options
+    })
+}

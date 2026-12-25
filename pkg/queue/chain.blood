@@ -1,0 +1,79 @@
+/// Chains: jobs that run one after another.
+namespace laravel.queue
+
+/// A chain that's about to be dispatched, from [[chain]].
+pub struct PendingChain {
+    priv chain: Chain
+    priv known: Vec<Registered>
+    priv delay: Option<laravel.time.Moment> = .None
+}
+
+/// Starts a chain. Each job runs once the one before it has succeeded:
+///
+/// ```
+/// laravel.queue.chain(ShipOrder { id })?.then(NotifyBuyer { id })?.dispatch()?
+/// ```
+pub fn chain<J: Job + std.Json>(job: J) -> PendingChain needs { std.sys.Random, std.sys.Clock } fails { laravel.Error } {
+    PendingChain { chain: Chain {}, known: [] }.then(job)?
+}
+
+/// Adds a job to the end of the chain.
+pub fn PendingChain.then<J: Job + std.Json>(move p: PendingChain, job: J) -> PendingChain needs { std.sys.Random, std.sys.Clock } fails { laravel.Error } {
+    p.chain.jobs.push(.Job(EncodedJob.new(job)?))
+    p.known.push(registered<J>())
+    p
+}
+
+/// The connection that the chain's jobs go to.
+pub fn PendingChain.on_connection(move p: PendingChain, connection: str) -> PendingChain {
+    p.chain.connection = .Some(connection.clone())
+    p
+}
+
+/// The queue that the chain's jobs go to, instead of their own.
+pub fn PendingChain.on_queue(move p: PendingChain, queue: str) -> PendingChain {
+    p.chain.queue = .Some(queue.clone())
+    p
+}
+
+/// Keeps the first job from running for this long.
+pub fn PendingChain.delay(move p: PendingChain, delay: laravel.time.Span) -> PendingChain {
+    p.delay = .Some(.After(delay))
+    p
+}
+
+/// Calls a callback, from [[callback]], when a job of the chain fails for good. The jobs after it
+/// don't run.
+pub fn PendingChain.on_failure(move p: PendingChain, call: EncodedCallback) -> PendingChain {
+    p.chain.catch_callbacks.push(call.clone())
+    p
+}
+
+/// Dispatches the chain's first job, and returns its ID as [[PendingDispatch.dispatch]] does.
+pub fn PendingChain.dispatch(p: PendingChain) -> Option<JobId>
+    needs { Queue, laravel.context.Context, laravel.cache.Store, std.sys.Random, std.sys.Clock }
+    fails { laravel.Error }
+{
+    let delay = match p.delay { .Some(delay) => delay.remaining(), .None => NO_DELAY }
+    dispatch_next(p.chain, laravel.context.values(), p.known, delay)?
+}
+
+/// Dispatches the first job of `chain`, with the rest after it. `known` has the jobs' own queues.
+priv fn dispatch_next(chain: Chain, values: laravel.context.Values, known: Vec<Registered>, delay: laravel.time.ExactDuration) -> Option<JobId>
+    needs { Queue, laravel.cache.Store, std.sys.Random, std.sys.Clock }
+    fails { laravel.Error }
+{
+    let rest = chain.clone()
+    let next = rest.jobs.remove(0) ?? return .None
+    let .Job(job) = next else { fail laravel.Error.msg("a batch in a chain can't be dispatched: this version runs chains of jobs") }
+    let connection = Queue.connection(chain.connection)?
+    let queue = chain.queue.clone() ?? own_queue(known, job.job) ?? connection.queue.clone()
+    let payload = Payload.new(job, values).with_chain(rest)
+    if send(payload, connection, queue, delay)? { .Some(job.id) } else { .None }
+}
+
+/// The queue that a job's own options name.
+priv fn own_queue(known: Vec<Registered>, name: str) -> Option<str> {
+    for one in known { if one.name == name { return one.options.queue.clone() } }
+    .None
+}

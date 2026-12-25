@@ -9,9 +9,6 @@ pub struct JobOptions {
     /// How many times the job may run, counting releases. The worker ignores this when `retry_for`
     /// is set.
     pub tries: Option<u32> = .None
-    /// How many of the job's runs may fail before it fails for good. A run that stops its worker
-    /// counts as a failed run.
-    pub max_errors: Option<u32> = .None
     /// How long to wait before each retry, in order. The last one repeats once the list runs out.
     pub backoff: Vec<laravel.time.ExactDuration> = []
     /// How long one attempt may run.
@@ -33,7 +30,6 @@ pub struct JobAttrs {
     pub name: str = ""
     pub queue: str = ""
     pub tries: u32 = 0
-    pub max_errors: u32 = 0
     pub backoff: str = ""
     pub timeout: str = ""
     pub retry_for: str = ""

@@ -1,0 +1,46 @@
+/// Runs the database queue on a real PostgreSQL server when `LARAVEL_TEST_POSTGRES_URL` names a
+/// disposable database. It drops the queue's tables there.
+namespace laravel.queue
+
+test "an unreachable server is an error, and the database queue works on the server of LARAVEL_TEST_POSTGRES_URL" {
+    provide { std.sys.Host } {
+        let unreachable = sql.pg.PoolConfig.from_pg(pg.Config.from_url("postgres://postgres@127.0.0.1:1/none?sslmode=disable")?)
+        let reached = try { provide { sql.pg.Open(unreachable) } { sql"SELECT 1".exec()? } }
+        assert reached is .Err(_)
+
+        let .Some(url) = std.sys.Env.var("LARAVEL_TEST_POSTGRES_URL") else { return }
+        let server = sql.pg.PoolConfig.from_pg(pg.Config.from_url(url)?)
+        provide { sql.pg.Open(server) } {
+            let _ = sql"DROP TABLE IF EXISTS jobs, failed_jobs, job_batches, job_batch_jobs".exec()?
+            create_tables(config())?
+            provide { std.sys.Clock.Test } { provide { Queue.Database(config()) } { check_driver("database")? } }
+
+            // A worker skips the job that another connection has locked.
+            provide { Queue.Database(config()) } {
+                push_number("database", "locked", 1, 0)?
+                push_number("database", "locked", 2, 0)?
+            }
+            sql.tx_write(|mut tx| { provide { sql.InTx(tx.id()) } {
+                let locked = sql"SELECT id FROM jobs WHERE queue = 'locked' ORDER BY id LIMIT 1 FOR UPDATE".exec()?
+                assert locked == 1
+                provide { sql.pg.Open(server) } { provide { Queue.Database(config()) } {
+                    let _ = take("database", ["locked"], 2, 1)?
+                    assert Queue.reserve("database", ["locked"])? is .None
+                } }
+            } })?
+            provide { Queue.Database(config()) } { let _ = take("database", ["locked"], 1, 1)? }
+
+            provide { FailedJobs.Database(laravel.config.Queue.FailedTable {}) } {
+                let failed_at = laravel.time.Timestamp.from_seconds(laravel.now().seconds())
+                let job = FailedJob { id: JobId.generate()?, connection: "database", queue: "low", payload: "{}", error: "lost", failed_at }
+                FailedJobs.record(job)?
+                FailedJobs.record(job)?
+                assert FailedJobs.all()? == [job.clone()] && FailedJobs.find(job.id)? is .Some(_)
+                assert FailedJobs.forget(job.id)? && !FailedJobs.forget(job.id)? && FailedJobs.find(job.id)? is .None
+                FailedJobs.record(job)?
+                assert FailedJobs.flush(.Some(failed_at))? == 0 && FailedJobs.flush(.None)? == 1
+            }
+            drop_tables(config())?
+        }
+    }
+}

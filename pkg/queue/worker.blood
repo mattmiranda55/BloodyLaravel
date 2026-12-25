@@ -1,0 +1,225 @@
+/// Taking jobs from a queue, running them, and retrying or failing them.
+namespace laravel.queue
+
+/// How many times a job runs when it doesn't say.
+priv const DEFAULT_TRIES: u32 = 1
+
+/// How long an attempt may take when its job doesn't say.
+pub const DEFAULT_TIMEOUT: laravel.time.ExactDuration = laravel.time.ExactDuration.from_seconds(60)
+
+/// How long after its timeout a job may still need to settle.
+priv const GRACE: laravel.time.ExactDuration = laravel.time.ExactDuration.from_seconds(10)
+
+/// What a worker did with a job.
+@derive(Copy, Eq)
+pub enum JobOutcome { Succeeded, Released, Deleted, Retrying, Failed }
+
+impl Show for JobOutcome {
+    fn show(o: JobOutcome, mut out: str) {
+        out.push(match o { .Succeeded => "succeeded", .Released => "released", .Deleted => "deleted", .Retrying => "retrying", .Failed => "failed" })
+    }
+}
+
+/// A job that a worker ran.
+@derive(Eq, Show)
+pub struct Processed {
+    /// The job's name, or its display name.
+    pub name: str
+    pub outcome: JobOutcome
+    pub duration: std.time.Duration
+    pub error: Option<laravel.Error> = .None
+}
+
+/// Takes the next job of the first of these queues that has one, and runs it. `.None` when they have
+/// no job ready. `queue:work` does this in a loop.
+pub fn work_once(connection: str, queues: Vec<str>) -> Option<Processed>
+    needs { Queue, Jobs, Batches, FailedJobs, laravel.cache.Store, laravel.errors.Reporter, std.Log, std.tasks.Tasks, std.sys.Random, std.sys.Clock }
+    fails { laravel.Error }
+{
+    let .Some(job) = Queue.reserve(connection, queues)? else { return .None }
+    .Some(process(job)?)
+}
+
+/// Runs a job that this worker holds, and deletes it, releases it or fails it for good.
+pub fn process(job: Reserved) -> Processed
+    needs { Queue, Jobs, Batches, FailedJobs, laravel.cache.Store, laravel.errors.Reporter, std.Log, std.tasks.Tasks, std.sys.Random, std.sys.Clock }
+    fails { laravel.Error }
+{
+    let timer = std.time.Timer.start()
+    let payload = Payload.decode(job.payload) catch { e => return fail_unreadable(job, e, timer)? }
+    let options = match (try find_registered(payload.job)) { .Ok(one) => one.options.clone(), .Err(_) => JobOptions {} }
+    if payload.retries is .Some(retries) {
+        options.tries = .Some(retries.tries)
+        options.backoff = retries.backoff.clone()
+    }
+    let limit = options.timeout ?? DEFAULT_TIMEOUT
+    let attempt = Attempt.new(payload, job.connection, job.queue, job.attempts)
+    let outcome = match exhausted(job, payload, options) {
+        .Some(error) => Outcome.Failed { error: error.clone(), retry: false }
+        .None => run_held(job, payload, mut attempt, limit)?
+    }
+    let (settled, error) = settle(job, payload, options, attempt, outcome)?
+    Processed { name: payload.name(), outcome: settled, duration: std.time.nanos(timer.elapsed_ns()), error }
+}
+
+/// Runs the job, and what follows from it while the queue still has the job, so that neither its
+/// chain nor its batch is lost.
+priv fn run_held(job: Reserved, payload: Payload, mut attempt: Attempt, limit: laravel.time.ExactDuration) -> Outcome
+    needs { Queue, Jobs, Batches, laravel.cache.Store, laravel.errors.Reporter, std.tasks.Tasks, std.sys.Random, std.sys.Clock }
+    fails { laravel.Error }
+{
+    let needed = limit.add(GRACE)
+    if needed > LEASE { let _ = Queue.renew(job, needed)? }
+    let outcome = run_limited(payload, mut attempt, limit)
+    let running = payload.clone()
+    let finished = try finish_job(mut running, outcome, attempt)
+    let .Err(e) = finished else { return outcome }
+    if outcome is .Failed { .. } {
+        let _ = laravel.errors.report(e)
+        return outcome
+    }
+    .Failed { error: e.clone(), retry: true }
+}
+
+/// Runs the job with a time limit. A job is cancelled at the next point where it waits, and one that
+/// never waits runs to its end.
+priv fn run_limited(payload: Payload, mut attempt: Attempt, limit: laravel.time.ExactDuration) -> Outcome needs { Jobs, Batches, std.tasks.Tasks } {
+    let done = std.sync.WaitFlag.new()
+    let late = std.sync.Atomic.new<bool>(false)
+    let owner = std.perf.thread_id()
+    let outcome = scope {
+        let running = std.tasks.scope_token()
+        let timer = fork {
+            // Without another thread the timer would hold up the job, so there's no limit...
+            if std.perf.thread_id() != owner && !done.wait_timeout(limit.to_std().ns.to_u64()) {
+                late.store(true, .SeqCst)
+                running.cancel()
+            }
+        }
+        let outcome = attempt_job(payload, mut attempt)
+        done.notify_all()
+        timer.join_ok()
+        outcome
+    }
+    if outcome is .Failed { .. } && late.load(.SeqCst) {
+        return .Failed { error: laravel.Error.msg("`${payload.name()}` ran longer than its timeout of $limit").with_kind("JobTimedOut"), retry: true }
+    }
+    outcome
+}
+
+/// Why a job may not run again, when a worker stopped in the middle of its last try.
+priv fn exhausted(job: Reserved, payload: Payload, options: JobOptions) -> Option<laravel.Error> needs { std.sys.Clock } {
+    if expires_within(payload, options, NO_DELAY) { return .Some(laravel.Error.msg("`${payload.name()}` has run past its `retry_for`")) }
+    let tries = options.tries ?? DEFAULT_TRIES
+    if options.retry_for is .Some(_) || job.attempts <= tries { return .None }
+    .Some(laravel.Error.msg("`${payload.name()}` has been attempted more than its $tries `tries` allow"))
+}
+
+/// Whether the job's `retry_for` ends before `delay` has passed.
+priv fn expires_within(payload: Payload, options: JobOptions, delay: laravel.time.ExactDuration) -> bool needs { std.sys.Clock } {
+    let .Some(window) = options.retry_for else { return false }
+    let end = laravel.time.Timestamp.from_seconds(payload.dispatched_at).shift(window.as_micros().to_i64())
+    end <= laravel.time.Timestamp.from_seconds(laravel.now().seconds()).shift(delay.as_micros().to_i64())
+}
+
+/// How long to wait before the next try. The last delay repeats.
+priv fn backoff_after(attempts: u32, options: JobOptions) -> laravel.time.ExactDuration {
+    if options.backoff.is_empty() { return NO_DELAY }
+    options.backoff[std.num.min(attempts.saturating_sub(1).to_u64(), options.backoff.len() - 1)]
+}
+
+priv fn settle(job: Reserved, payload: Payload, options: JobOptions, attempt: Attempt, outcome: Outcome) -> (JobOutcome, Option<laravel.Error>)
+    needs { Queue, Jobs, Batches, FailedJobs, laravel.cache.Store, laravel.errors.Reporter, std.Log, std.sys.Clock }
+    fails { laravel.Error }
+{
+    match outcome {
+        .Succeeded => (delete_job(job, payload, .Succeeded)?, .None)
+        .Deleted | .Skipped => (delete_job(job, payload, .Deleted)?, .None)
+        .Settled(error) => (delete_job(job, payload, .Failed)?, .Some(error.clone()))
+        .Released(delay) => (release_job(job, delay, .Released)?, .None)
+        .Failed { error, retry } => {
+            let limited = retry_after(error)
+            let delay = limited ?? backoff_after(job.attempts, options)
+            let expires = expires_within(payload, options, delay)
+            if retry && limited is .Some(_) && !expires { return (release_job(job, delay, .Released)?, .Some(error.clone())) }
+            let out_of_tries = options.retry_for is .None && job.attempts >= (options.tries ?? DEFAULT_TRIES)
+            if retry && !expires && !out_of_tries {
+                std.Log.warn("The job failed and will be retried: ${error.describe()}", [.Str("job", payload.job), .Int("attempt", job.attempts.to_i64())])
+                return (release_job(job, delay, .Retrying)?, .Some(error.clone()))
+            }
+            let why = if retry && expires && limited is .None {
+                error.clone().context("`${payload.job}` has run out of its `retry_for`, so it won't be retried")
+            } else { error.clone() }
+            fail_job(job, payload, attempt, why)?
+            (.Failed, .Some(why))
+        }
+    }
+}
+
+/// How long a `TooManyAttempts` error asks to wait. Such a job is released rather than failed.
+priv fn retry_after(error: laravel.Error) -> Option<laravel.time.ExactDuration> {
+    if error.kind != "TooManyAttempts" { return .None }
+    for (name, value) in error.headers {
+        if name.lower() == "retry-after" { return .Some(laravel.time.ExactDuration.from_seconds(std.num.parse_i64(value) ?? 0)) }
+    }
+    .None
+}
+
+/// Warns when another worker took the job over in the meantime, and says whether this one still
+/// held it.
+priv fn was_held(job: Reserved, held: bool) -> bool needs { std.Log } {
+    if !held { std.Log.warn("A job's reservation lapsed before it finished, and another worker took it over", [.Str("connection", job.connection)]) }
+    held
+}
+
+priv fn delete_job(job: Reserved, payload: Payload, outcome: JobOutcome) -> JobOutcome
+    needs { Queue, laravel.cache.Store, laravel.errors.Reporter, std.Log }
+    fails { laravel.Error }
+{
+    if was_held(job, Queue.delete(job)?) { let _ = laravel.errors.report_error(try release_unique(payload)) }
+    outcome
+}
+
+priv fn release_job(job: Reserved, delay: laravel.time.ExactDuration, outcome: JobOutcome) -> JobOutcome needs { Queue, std.Log } fails { laravel.Error } {
+    let _ = was_held(job, Queue.release(job, delay)?)
+    outcome
+}
+
+/// Keeps a job with the failed jobs, and tells its batch, its chain and its `failed` hook.
+priv fn fail_job(job: Reserved, payload: Payload, attempt: Attempt, error: laravel.Error)
+    needs { Queue, Jobs, Batches, FailedJobs, laravel.cache.Store, laravel.errors.Reporter, std.Log, std.sys.Clock }
+    fails { laravel.Error }
+{
+    if !was_held(job, Queue.delete(job)?) { return }
+    record_failure(job, payload.id, error)
+    let _ = laravel.errors.report_error(try release_unique(payload))
+    run_failed_hooks(payload, attempt, error)
+    let _ = laravel.errors.report(error)
+}
+
+priv fn record_failure(job: Reserved, id: JobId, error: laravel.Error) needs { FailedJobs, laravel.errors.Reporter, std.sys.Clock } {
+    let _ = laravel.errors.report_error(try FailedJobs.record(FailedJob {
+        id
+        connection: job.connection.clone()
+        queue: job.queue.clone()
+        payload: job.payload.clone()
+        error: error.describe()
+        failed_at: laravel.now()
+    }))
+}
+
+/// Fails a job whose payload can't be read, under its own ID when the payload still has one.
+priv fn fail_unreadable(job: Reserved, error: laravel.Error, timer: std.time.Timer) -> Processed
+    needs { Queue, FailedJobs, laravel.errors.Reporter, std.Log, std.sys.Random, std.sys.Clock }
+    fails { laravel.Error }
+{
+    let stored = std.json.Value.parse(job.payload) ?? .Null
+    let written = (stored.get("id") ?? .Null).as_str() ?? ""
+    let id = match (try JobId.parse(written)) { .Ok(id) => id, .Err(_) => JobId.generate()? }
+    if was_held(job, Queue.delete(job)?) {
+        record_failure(job, id, error)
+        let _ = laravel.errors.report(error)
+    }
+    let name = (stored.get("display_name") ?? stored.get("job") ?? .Null).as_str() ?? "an unreadable job"
+    Processed { name, outcome: .Failed, duration: std.time.nanos(timer.elapsed_ns()), error: .Some(error.clone()) }
+}

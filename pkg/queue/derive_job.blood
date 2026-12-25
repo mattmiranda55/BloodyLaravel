@@ -60,7 +60,6 @@ pub fn derive_job(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Re
     let name = std.meta.str_lit(mut b, std.meta.attr_str(attrs, "name", info.path)?)
     let args: Vec<std.meta.CallArg> = [std.meta.read_arg(std.meta.str_lit(mut b, std.meta.attr_str(attrs, "queue", "")?))]
     args.push(std.meta.read_arg(std.meta.u64_lit(mut b, attr_count(attrs, "tries")?)))
-    args.push(std.meta.read_arg(std.meta.u64_lit(mut b, attr_count(attrs, "max_errors")?)))
     args.push(std.meta.read_arg(std.meta.str_lit(mut b, backoff)))
     for n in [timeout, retry_for, if unique { 9223372036854775807 } else { unique_for }] {
         args.push(std.meta.read_arg(std.meta.u64_lit(mut b, n)))

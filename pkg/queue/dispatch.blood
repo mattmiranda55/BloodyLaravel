@@ -1,0 +1,160 @@
+/// Dispatching jobs.
+namespace laravel.queue
+
+/// A job that's about to be dispatched, from [[job]].
+pub struct PendingDispatch {
+    priv job: EncodedJob
+    priv options: JobOptions
+    priv connection: Option<str> = .None
+    priv queue: Option<str> = .None
+    priv delay: Option<laravel.time.Moment> = .None
+    priv display_name: Option<str> = .None
+    priv retries: Option<Retries> = .None
+}
+
+/// Prepares a dispatch, to say where the job goes and when it runs:
+/// `laravel.queue.job(ProcessPodcast { .. })?.on_queue("urgent").delay(laravel.time.minutes(5)).dispatch()?`.
+pub fn job<J: Job + std.Json>(job: J) -> PendingDispatch needs { std.sys.Random, std.sys.Clock } fails { laravel.Error } {
+    PendingDispatch { job: EncodedJob.new(job)?, options: Job.options<J>() }
+}
+
+/// Uses another connection than the default one.
+pub fn PendingDispatch.on_connection(move p: PendingDispatch, connection: str) -> PendingDispatch {
+    p.connection = .Some(connection.clone())
+    p
+}
+
+/// Uses another queue than the job's own.
+pub fn PendingDispatch.on_queue(move p: PendingDispatch, queue: str) -> PendingDispatch {
+    p.queue = .Some(queue.clone())
+    p
+}
+
+/// Keeps the job from running for this long. The `sync` connection runs it at once.
+pub fn PendingDispatch.delay(move p: PendingDispatch, delay: laravel.time.Span) -> PendingDispatch {
+    p.delay = .Some(.After(delay))
+    p
+}
+
+/// Keeps the job from running before this time. The `sync` connection runs it at once.
+pub fn PendingDispatch.delay_until(move p: PendingDispatch, time: laravel.time.Timestamp) -> PendingDispatch {
+    p.delay = .Some(.At(time))
+    p
+}
+
+/// What `queue:work` and `queue:failed` call the job.
+pub fn PendingDispatch.display_name(move p: PendingDispatch, name: str) -> PendingDispatch {
+    p.display_name = .Some(name.clone())
+    p
+}
+
+/// Replaces the tries and the backoff of the job's options for this dispatch.
+pub fn PendingDispatch.retries(move p: PendingDispatch, retries: Retries) -> PendingDispatch {
+    p.retries = .Some(retries.clone())
+    p
+}
+
+/// Dispatches the job, with the values of the current context, and returns its ID, or `.None` when
+/// it's unique and another dispatch of it is still waiting or running.
+///
+/// On the `sync` connection this runs the job, and fails when the job does.
+pub fn PendingDispatch.dispatch(p: PendingDispatch) -> Option<JobId>
+    needs { Queue, laravel.context.Context, laravel.cache.Store, std.sys.Random, std.sys.Clock }
+    fails { laravel.Error }
+{
+    let connection = Queue.connection(p.connection)?
+    let queue = p.queue.clone() ?? p.options.queue.clone() ?? connection.queue.clone()
+    let payload = Payload.new(p.job, laravel.context.values())
+    payload.display_name = p.display_name.clone()
+    payload.retries = p.retries.clone()
+    let delay = match p.delay { .Some(delay) => delay.remaining(), .None => NO_DELAY }
+    if send(payload, connection, queue, delay)? { .Some(p.job.id) } else { .None }
+}
+
+/// Dispatches a job to its own queue on the default connection. See [[PendingDispatch.dispatch]].
+pub fn dispatch<J: Job + std.Json>(job: J) -> Option<JobId>
+    needs { Queue, laravel.context.Context, laravel.cache.Store, std.sys.Random, std.sys.Clock }
+    fails { laravel.Error }
+{
+    laravel.queue.job(job)?.dispatch()?
+}
+
+/// Dispatches several jobs, in order, and returns their IDs as [[PendingDispatch.dispatch]] does.
+/// Jobs next to each other that go to the same queue at once are pushed together.
+pub fn bulk(jobs: Vec<PendingDispatch>) -> Vec<Option<JobId>>
+    needs { Queue, laravel.context.Context, laravel.cache.Store, std.sys.Random, std.sys.Clock }
+    fails { laravel.Error }
+{
+    let ids: Vec<Option<JobId>> = []
+    let group = Group {}
+    for p in jobs {
+        let connection = Queue.connection(p.connection)?
+        if p.job.unique is .Some(_) || connection.runs_inline() || p.delay is .Some(_) {
+            group.flush()?
+            ids.push(p.dispatch()?)
+            continue
+        }
+        let queue = p.queue.clone() ?? p.options.queue.clone() ?? connection.queue.clone()
+        let payload = Payload.new(p.job, laravel.context.values())
+        payload.display_name = p.display_name.clone()
+        payload.retries = p.retries.clone()
+        group.add(connection.name, queue, payload)?
+        ids.push(.Some(p.job.id))
+    }
+    group.flush()?
+    ids
+}
+
+/// Jobs next to each other that go to the same queue.
+priv struct Group {
+    connection: str = ""
+    queue: str = ""
+    jobs: Vec<PendingJob> = []
+}
+
+priv fn Group.add(mut g: Group, connection: str, queue: str, payload: Payload) needs { Queue } fails { laravel.Error } {
+    if g.connection != connection || g.queue != queue { g.flush()? }
+    g.connection = connection.clone()
+    g.queue = queue.clone()
+    g.jobs.push(PendingJob { payload: payload.clone() })
+}
+
+priv fn Group.flush(mut g: Group) needs { Queue } fails { laravel.Error } {
+    if g.jobs.is_empty() { return }
+    let jobs = std.mem.take(mut g.jobs)
+    Queue.push(g.connection, g.queue, jobs)?
+}
+
+/// Pushes one job, and takes its unique lock first. False when another dispatch holds the lock.
+priv fn send(payload: Payload, connection: Connection, queue: str, delay: laravel.time.ExactDuration) -> bool
+    needs { Queue, laravel.cache.Store, std.sys.Random }
+    fails { laravel.Error }
+{
+    let pushed = payload.clone()
+    let .Some(unique) = payload.unique else {
+        Queue.push(connection.name, queue, [PendingJob { payload: pushed, delay }])?
+        return true
+    }
+    let lock = laravel.cache.lock(unique.key(payload.job), unique.lifetime())?
+    if !lock.acquire()? { return false }
+    pushed.unique = .Some(Unique { owner: .Some(lock.owner.clone()), ..unique.clone() })
+    let result = try Queue.push(connection.name, queue, [PendingJob { payload: pushed, delay }])
+    // A job that ran at once is done...
+    if result is .Err(_) || connection.runs_inline() { let _ = lock.release()? }
+    result?
+    true
+}
+
+/// The name of the lock that unique dispatches of `job` share.
+priv fn Unique.key(u: Unique, job: str) -> str { "laravel:unique:${job.len()}:$job:${u.id}" }
+
+priv fn Unique.lifetime(u: Unique) -> std.time.Duration {
+    if u.ttl >= laravel.time.FOREVER { laravel.cache.FOREVER } else { u.ttl.to_std() }
+}
+
+/// Lets the next dispatch of a unique job through.
+priv fn release_unique(payload: Payload) needs { laravel.cache.Store } fails { laravel.Error } {
+    if payload.unique is .Some(unique) && unique.owner is .Some(owner) {
+        let _ = laravel.cache.restore_lock(unique.key(payload.job), owner).release()?
+    }
+}

@@ -1,0 +1,101 @@
+namespace laravel.queue
+
+/// Runs a command, which has to succeed and print these texts.
+priv fn called(line: str, texts: Vec<str>)
+    needs {
+        laravel.console.Commands, laravel.console.Console, laravel.console.Transcript, laravel.errors.Reporter, laravel.cache.Store,
+        std.sys.Random, std.test.Asserts
+    }
+{
+    let result = laravel.console.call(line)
+    result.assert_successful()
+    printed(result, texts)
+}
+
+/// Runs a command, which has to fail and print these texts.
+priv fn fails_with(line: str, texts: Vec<str>)
+    needs {
+        laravel.console.Commands, laravel.console.Console, laravel.console.Transcript, laravel.errors.Reporter, laravel.cache.Store,
+        std.sys.Random, std.test.Asserts
+    }
+{
+    let result = laravel.console.call(line)
+    result.assert_failed()
+    printed(result, texts)
+}
+
+priv fn printed(result: laravel.console.CommandResult, texts: Vec<str>) needs { std.test.Asserts } {
+    for text in texts {
+        std.test.assert_msg(result.stdout.contains(text) || result.stderr.contains(text), "`${result.line}` didn't print `$text`:\n${result.stdout}\n${result.stderr}")
+    }
+}
+
+test "the queue commands work a queue, and list, retry and delete its failed jobs" {
+    provide {
+        std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory, std.Log.Null, std.tasks.PoolTasks, std.sys.Signals.Test
+    } {
+        create_tables(config())?
+        provide {
+            laravel.cache.Store.Memory, Batches.Database(config().batches), FailedJobs.Database(laravel.config.Queue.FailedTable {}), Notes.Kept,
+            laravel.errors.Reporter.Fake, laravel.context.Context.Scoped(laravel.context.Values {}), Queue.Database(config()), laravel.console.Console.Fake([])
+        } { provide { Jobs.Test, laravel.console.Commands.None } { provide { Commands.Queue } {
+            queue_job(job(Work { id: 1 })?.on_queue("low"))?
+            queue_job(job(Work { id: 2, then: "fail" })?.on_queue("high").display_name("Import podcast"))?
+            queue_job(job(Work { id: 3, then: "error" })?.on_queue("low"))?
+            called("queue:work --queue=high,low --stop-when-empty", ["Processing jobs from `database:high`, `database:low`. Press Ctrl+C to stop.", "Import podcast failed", "the podcast is lost", "work retrying"])
+            let notes = Notes.take()
+            assert notes.len() == 4 && notes[0] == "ran 2 for '' on database/high as 1" && notes[2] == "ran 1 for '' on database/low as 1"
+            called("queue:clear --queue low", ["1 job cleared from `database:low`."])
+
+            let id = FailedJobs.all()?[0].id
+            called("queue:failed", ["$id", "database:high", "Import podcast"])
+            called("queue:retry $id", ["Failed job `$id` retried."])
+            fails_with("queue:retry $id nope", ["no failed job has the ID `$id`", "no failed job has the ID `nope`"])
+            called("queue:failed", ["No failed jobs found."])
+
+            called("queue:work --queue high --max-jobs 1", [])
+            called("queue:retry all", [])
+            assert FailedJobs.all()?.is_empty()
+            called("queue:work --queue high --max-jobs 1", [])
+            called("queue:forget $id", [])
+            fails_with("queue:forget $id", [])
+            queue_job(job(Work { id: 2, then: "fail" })?)?
+            called("queue:work --queue podcasts --max-jobs 1", [])
+            called("queue:flush --hours 1", ["No failed jobs found."])
+            travel(3601)
+            called("queue:flush --hours 1", ["1 failed job deleted."])
+        } } }
+    }
+}
+
+/// Jobs that take a minute, and those named `stop` also ask the program to stop.
+pub layer Jobs.Stopping: Jobs needs { std.sys.Signals.TestControl, std.sys.Clock } {
+    fn registered() -> Vec<Registered> { [registered<Work>()] }
+    fn run(mut attempt: Attempt) fails { laravel.Error } {
+        std.time.sleep(std.time.seconds(60))
+        if attempt.job<Work>()?.then == "stop" { std.sys.Signals.Test.inject(std.sys.Signal.Term) }
+    }
+}
+
+test "the worker refuses a connection that keeps no jobs, and stops when its time is up or it's told to" {
+    provide {
+        std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory, std.Log.Null, std.tasks.PoolTasks, std.sys.Signals.Test
+    } {
+        create_tables(config())?
+        provide {
+            laravel.cache.Store.Memory, Batches.None, FailedJobs.Discard, laravel.errors.Reporter.Fake,
+            laravel.context.Context.Scoped(laravel.context.Values {}), Queue.Database(config()), laravel.console.Console.Fake([])
+        } { provide { Jobs.Stopping, laravel.console.Commands.None } { provide { Commands.Queue } {
+            called("queue:failed", ["Failed jobs aren't kept."])
+            fails_with("queue:retry all", ["failed jobs aren't kept"])
+            queue_job(job(Work { id: 1 })?)?
+            queue_job(job(Work { id: 2, then: "stop" })?)?
+            queue_job(job(Work { id: 3 })?)?
+            called("queue:work --queue podcasts --max-time 30", [])
+            assert Queue.sizes("database", "podcasts")?.pending == 2
+            called("queue:work --queue podcasts", [])
+            assert Queue.sizes("database", "podcasts")?.pending == 1
+            provide { Queue.Discard } { provide { Commands.Queue } { fails_with("queue:work", []) } }
+        } } }
+    }
+}

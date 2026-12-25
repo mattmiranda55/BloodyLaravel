@@ -1,0 +1,252 @@
+/// The queue's console commands.
+namespace laravel.queue
+
+/// Run the jobs of a queue as they arrive.
+@derive(cli.Command)
+priv struct WorkArgs {
+    /// The connection to work, or the default one.
+    @cli.Command(positional)
+    connection: Option<str>
+    /// The queues to work, separated by commas, the most urgent one first.
+    @cli.Command(value_name: "NAMES")
+    queue: Option<str>
+    /// How many seconds to wait when no job is ready.
+    @cli.Command(value_name: "SECONDS", default: "3")
+    sleep: u32
+    /// Stop after this many jobs.
+    @cli.Command(value_name: "COUNT")
+    max_jobs: Option<u64>
+    /// Stop after this many seconds.
+    @cli.Command(value_name: "SECONDS")
+    max_time: Option<u64>
+    /// Stop once no job is ready.
+    stop_when_empty: bool
+}
+
+/// Delete every job of a queue.
+@derive(cli.Command)
+priv struct ClearArgs {
+    /// The connection, or the default one.
+    @cli.Command(positional)
+    connection: Option<str>
+    /// The queue, or the connection's default one.
+    @cli.Command(value_name: "NAME")
+    queue: Option<str>
+}
+
+/// Put failed jobs back on their queues.
+@derive(cli.Command)
+priv struct RetryArgs {
+    /// The IDs of the failed jobs, or `all`.
+    @cli.Command(positional)
+    ids: Vec<str>
+}
+
+/// Delete a failed job.
+@derive(cli.Command)
+priv struct ForgetArgs {
+    /// The ID of the failed job.
+    @cli.Command(positional)
+    id: str
+}
+
+/// Delete every failed job.
+@derive(cli.Command, Copy)
+priv struct FlushArgs {
+    /// Keep the jobs that failed in the last hours.
+    @cli.Command(value_name: "HOURS")
+    hours: Option<u32>
+}
+
+/// Adds `queue:work`, `queue:clear`, `queue:failed`, `queue:retry`, `queue:forget` and `queue:flush` to
+/// the commands of the layer it wraps.
+pub layer Commands.Queue: laravel.console.Commands
+    needs {
+        laravel.console.Commands, laravel.console.Console, Queue, Jobs, Batches, FailedJobs, laravel.cache.Store,
+        laravel.errors.Reporter, std.Log, std.tasks.Tasks, std.sys.Signals, std.sys.Random, std.sys.Clock
+    }
+{
+    fn all() -> Vec<laravel.console.Definition> {
+        let all = laravel.console.Commands.all()
+        all.push(laravel.console.command<WorkArgs>("queue:work"))
+        all.push(laravel.console.command<ClearArgs>("queue:clear"))
+        all.push(laravel.console.plain_command("queue:failed", "List the failed jobs."))
+        all.push(laravel.console.command<RetryArgs>("queue:retry"))
+        all.push(laravel.console.command<ForgetArgs>("queue:forget"))
+        all.push(laravel.console.command<FlushArgs>("queue:flush"))
+        all
+    }
+
+    fn run(input: laravel.console.Input) -> u8 fails { laravel.Error } {
+        match input.command {
+            "queue:work" => work_queue(input.decode<WorkArgs>()?)?
+            "queue:clear" => clear_queue(input.decode<ClearArgs>()?)?
+            "queue:failed" => list_failed()?
+            "queue:retry" => retry_failed(input.decode<RetryArgs>()?.ids)?
+            "queue:forget" => forget_failed(input.decode<ForgetArgs>()?.id)?
+            "queue:flush" => flush_failed(input.decode<FlushArgs>()?.hours)?
+            _ => laravel.console.Commands.run(input)?
+        }
+    }
+}
+
+priv fn work_queue(args: WorkArgs) -> u8
+    needs {
+        laravel.console.Console, Queue, Jobs, Batches, FailedJobs, laravel.cache.Store, laravel.errors.Reporter, std.Log,
+        std.tasks.Tasks, std.sys.Signals, std.sys.Random, std.sys.Clock
+    }
+    fails { laravel.Error }
+{
+    let connection = Queue.connection(args.connection)?
+    if connection.driver == "sync" || connection.driver == "discard" { fail keeps_no_jobs(connection) }
+    let queues: Vec<str> = []
+    let places: Vec<str> = []
+    for name in (args.queue.clone() ?? connection.queue.clone()).split(",") {
+        if name.trim().is_empty() { continue }
+        queues.push(name.trim().clone())
+        places.push("`${connection.name}:${name.trim()}`")
+    }
+    laravel.console.info("Processing jobs from ${std.text.join(places, ", ")}. Press Ctrl+C to stop.")
+    let timer = std.time.Timer.start()
+    laravel.console.trap_shutdown { mut stop =>
+        let taken: u64 = 0
+        let error_wait: i64 = 0
+        while !stop.is_requested() {
+            if taken >= (args.max_jobs ?? std.u64.MAX) { break }
+            if timer.elapsed_ms() / 1000 >= (args.max_time ?? std.u64.MAX) { break }
+            let job = match (try Queue.reserve(connection.name, queues)) {
+                .Ok(job) => job.clone()
+                .Err(e) => {
+                    if args.stop_when_empty { fail e.clone() }
+                    error_wait = if error_wait == 0 { std.num.max(args.sleep.to_i64(), 1) } else { std.num.min(error_wait * 2, 60) }
+                    let wait = std.time.seconds(error_wait)
+                    laravel.console.error("couldn't reserve a job, trying again in ${laravel.console.elapsed(wait)}: ${laravel.console.clean(e.describe())}")
+                    let _ = laravel.errors.report(e)
+                    let _ = stop.wait(wait)
+                    continue
+                }
+            }
+            error_wait = 0
+            let .Some(reserved) = job else {
+                if args.stop_when_empty { break }
+                let _ = stop.wait(std.time.seconds(args.sleep.to_i64()))
+                continue
+            }
+            taken += 1
+            match (try process(reserved)) {
+                .Ok(processed) => print_processed(processed)
+                .Err(e) => {
+                    laravel.console.error("a job couldn't be settled: ${laravel.console.clean(e.describe())}")
+                    let _ = laravel.errors.report(e)
+                }
+            }
+        }
+    }?
+    0
+}
+
+priv fn print_processed(processed: Processed) needs { laravel.console.Console } {
+    // Failures are reported to the logs, so `--quiet` hides every job line...
+    if laravel.console.is_quiet() { return }
+    let duration = laravel.console.muted(laravel.console.elapsed(processed.duration))
+    let name = laravel.console.type_label(processed.name)
+    let line = if processed.outcome == .Succeeded { "$name  $duration" } else { "$name ${processed.outcome}  $duration" }
+    if processed.error is .Some(e) { line.push("\n${laravel.console.clean(e.describe())}") }
+    match processed.outcome {
+        .Succeeded => laravel.console.success(line)
+        .Released | .Deleted => laravel.console.info(line)
+        .Retrying => laravel.console.warn(line)
+        .Failed => laravel.console.error(line)
+    }
+}
+
+priv fn clear_queue(args: ClearArgs) -> u8 needs { laravel.console.Console, Queue } fails { laravel.Error } {
+    let connection = Queue.connection(args.connection)?
+    let queue = args.queue.clone() ?? connection.queue.clone()
+    let cleared = Queue.clear(connection.name, queue)?
+    let place = "`${connection.name}:$queue`"
+    match cleared {
+        0 => laravel.console.info("No jobs found on $place.")
+        1 => laravel.console.success("1 job cleared from $place.")
+        _ => laravel.console.success("$cleared jobs cleared from $place.")
+    }
+    0
+}
+
+priv const NOT_KEPT: str = "Failed jobs aren't kept. `laravel.config.Queue.failed` is `.Discard`."
+
+priv fn list_failed() -> u8 needs { laravel.console.Console, FailedJobs } fails { laravel.Error } {
+    if !FailedJobs.keeps() {
+        laravel.console.warn(NOT_KEPT)
+        return 0
+    }
+    let rows: Vec<Vec<laravel.console.Cell>> = []
+    for job in FailedJobs.all()? {
+        let time = laravel.time.Timestamp.truncate(job.failed_at, 0)
+        rows.push([
+            laravel.console.Cell.plain("${job.id}"),
+            laravel.console.Cell.plain("${job.connection}:${job.queue}"),
+            laravel.console.Cell.plain(laravel.console.type_label(job.name())),
+            laravel.console.Cell.plain(std.time.format_civil(time.utc(), "%Y-%m-%d %H:%M:%S")),
+        ])
+    }
+    if rows.is_empty() { laravel.console.info("No failed jobs found.") } else { laravel.console.listing(["ID", "Queue", "Job", "Failed at"], rows) }
+    0
+}
+
+priv fn retry_failed(ids: Vec<str>) -> u8
+    needs { laravel.console.Console, FailedJobs, Queue, Batches, laravel.cache.Store, std.sys.Random, std.sys.Clock }
+    fails { laravel.Error }
+{
+    if !FailedJobs.keeps() { fail not_kept() }
+    let chosen = ids.clone()
+    if ids.contains("all") {
+        // The oldest failure goes first...
+        chosen = []
+        for job in FailedJobs.all()? { chosen.push("${job.id}") }
+        chosen.reverse()
+        if chosen.is_empty() { laravel.console.info("No failed jobs found.") }
+    }
+    let code: u8 = 0
+    for text in chosen {
+        let retried: Result<bool, laravel.Error> = match (try JobId.parse(text)) { .Ok(id) => try retry(id), .Err(_) => .Ok(false) }
+        match retried {
+            .Ok(true) => laravel.console.success("Failed job `$text` retried.")
+            .Ok(false) => {
+                laravel.console.error("no failed job has the ID `$text`")
+                code = 1
+            }
+            .Err(e) => {
+                laravel.console.error("failed job `$text` couldn't be retried: ${laravel.console.clean(e.describe())}")
+                code = 1
+            }
+        }
+    }
+    code
+}
+
+priv fn forget_failed(text: str) -> u8 needs { laravel.console.Console, FailedJobs } fails { laravel.Error } {
+    if !FailedJobs.keeps() { fail not_kept() }
+    let forgotten = match (try JobId.parse(text)) { .Ok(id) => FailedJobs.forget(id)?, .Err(_) => false }
+    if !forgotten {
+        laravel.console.error("no failed job has the ID `$text`")
+        return 1
+    }
+    laravel.console.success("Failed job `$text` deleted.")
+    0
+}
+
+priv fn flush_failed(hours: Option<u32>) -> u8 needs { laravel.console.Console, FailedJobs, std.sys.Clock } fails { laravel.Error } {
+    if !FailedJobs.keeps() {
+        laravel.console.warn(NOT_KEPT)
+        return 0
+    }
+    let before: Option<laravel.time.Timestamp> = match hours { .Some(n) => (.Some(laravel.now().minus(laravel.time.hours(n.to_i64())))), .None => .None }
+    let deleted = FailedJobs.flush(before)?
+    match deleted {
+        0 => laravel.console.info("No failed jobs found.")
+        1 => laravel.console.success("1 failed job deleted.")
+        _ => laravel.console.success("$deleted failed jobs deleted.")
+    }
+    0
+}

@@ -14,7 +14,7 @@ pub enum Requested {
 /// What an attempt does to its batch once it ends.
 @derive(Eq, Show)
 pub struct BatchChanges {
-    pub added: Vec<Chain> = []
+    pub added: Vec<EncodedJob> = []
     pub cancel: bool = false
 }
 
@@ -38,7 +38,8 @@ pub struct Attempt {
     pub batch: Option<BatchId> = .None
     /// The job's data as JSON. [[Attempt.job]] reads it.
     pub data: std.json.Value = .Null
-    /// The values that the job's context starts with. See [[in_context]].
+    /// The values that the job's context starts with. The jobs after it in a chain start with those
+    /// it ends with, which [[in_context]] keeps here.
     pub values: laravel.context.Values = laravel.context.Values {}
     /// What the job asked for last.
     pub requested: Option<Requested> = .None
@@ -104,13 +105,8 @@ pub fn Attempt.append_to_chain<J: Job + std.Json>(mut a: Attempt, job: J) needs 
 /// Adds `job` to this job's batch, if this attempt succeeds or deletes the job. The batch doesn't
 /// finish until the new job has run.
 pub fn Attempt.add_to_batch<J: Job + std.Json>(mut a: Attempt, job: J) needs { std.sys.Random, std.sys.Clock } fails { laravel.Error } {
-    a.add_chain_to_batch(Chain { jobs: [.Job(EncodedJob.new(job)?)] })?
-}
-
-/// Adds a chain of jobs to this job's batch, as [[Attempt.add_to_batch]] adds one job.
-pub fn Attempt.add_chain_to_batch(mut a: Attempt, chain: Chain) fails { laravel.Error } {
     if a.batch is .None { fail laravel.Error.msg("the job `${a.name}` added jobs to its batch, but it isn't one of a batch's jobs") }
-    a.changes.added.push(chain.clone())
+    a.changes.added.push(EncodedJob.new(job)?)
 }
 
 /// Cancels this job's batch once this attempt ends, however it ends.
@@ -131,4 +127,26 @@ pub fn EncodedJob.new<J: Job + std.Json>(job: J) -> EncodedJob needs { std.sys.R
             .None => .None
         }
     }
+}
+
+/// Runs a job inside the context your [[Jobs]] layer provides for it, with its finish callbacks,
+/// and keeps the values the context ends with for the jobs after it in a chain:
+///
+/// ```
+/// let values = attempt.values.clone()
+/// provide { Context.Scoped(values), FinishCallbacks.App } {
+///     laravel.queue.in_context(mut attempt) { mut attempt => handle(mut attempt)? }?
+/// }
+/// ```
+pub fn in_context(mut attempt: Attempt, work: |mut Attempt| -> () fails E)
+    needs { laravel.context.Context, laravel.context.FinishCallbacks, laravel.errors.Reporter }
+    fails { E }
+{
+    defer end_context(mut attempt)
+    work(mut attempt)?
+}
+
+priv fn end_context(mut attempt: Attempt) needs { laravel.context.Context, laravel.context.FinishCallbacks, laravel.errors.Reporter } {
+    laravel.context.finish()
+    attempt.values = laravel.context.values()
 }

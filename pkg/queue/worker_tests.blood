@@ -1,0 +1,157 @@
+namespace laravel.queue
+
+priv fn queue_job(p: PendingDispatch) needs { Queue, laravel.context.Context, laravel.cache.Store, std.sys.Random, std.sys.Clock } fails { laravel.Error } { let _ = p.dispatch()? }
+
+/// Runs the next job, which has to end as `expected`.
+priv fn expect_work(expected: JobOutcome) -> str
+    needs { Queue, Jobs, Batches, FailedJobs, laravel.cache.Store, laravel.errors.Reporter, std.Log, std.tasks.Tasks, std.sys.Random, std.sys.Clock }
+    fails { laravel.Error }
+{
+    let .Some(done) = work_once("database", ["podcasts", "default"])? else { fail laravel.Error.msg("expected a job that is $expected") }
+    if done.outcome != expected { fail laravel.Error.msg("expected $expected, not ${done.outcome}") }
+    match done.error { .Some(e) => e.describe(), .None => "" }
+}
+
+test "a worker retries a job after its backoff, and keeps it once its tries run out" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory, std.Log.Null, std.tasks.PoolTasks } {
+        create_tables(config())?
+        provide {
+            laravel.cache.Store.Memory, Batches.Database(config().batches), FailedJobs.Database(laravel.config.Queue.FailedTable {}), Notes.Kept,
+            laravel.errors.Reporter.Fake, laravel.context.Context.Scoped(laravel.context.Values {}), Queue.Database(config())
+        } { provide { Jobs.Test } {
+            laravel.context.add("tenant", "acme")
+            queue_job(job(Work { id: 1, then: "error" })?)?
+            assert expect_work(.Retrying)? == "the podcast is corrupt"
+            assert work_once("database", ["podcasts"])? is .None
+            travel(10)
+            let _ = expect_work(.Retrying)?
+            travel(59)
+            assert work_once("database", ["podcasts"])? is .None
+            laravel.errors.assert_nothing_reported()
+            travel(1)
+            let _ = expect_work(.Failed)?
+            assert Notes.take() == [
+                "ran 1 for 'acme' on database/podcasts as 1", "ran 1 for 'acme' on database/podcasts as 2",
+                "ran 1 for 'acme' on database/podcasts as 3", "failed work: the podcast is corrupt",
+            ]
+            laravel.errors.assert_reported("the podcast is corrupt")
+            let failed = FailedJobs.all()?
+            assert failed.len() == 1 && failed[0].error == "the podcast is corrupt" && failed[0].queue == "podcasts" && failed[0].name() == "work"
+
+            // Retrying puts it back as a new job, with all of its tries.
+            assert retry(failed[0].id)? && !retry(failed[0].id)?
+            assert FailedJobs.all()?.is_empty()
+            let _ = expect_work(.Retrying)?
+            assert Notes.take() == ["ran 1 for 'acme' on database/podcasts as 1"]
+        } }
+    }
+}
+
+test "a worker releases, deletes and fails jobs as they ask" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory, std.Log.Null, std.tasks.PoolTasks } {
+        create_tables(config())?
+        provide {
+            laravel.cache.Store.Memory, Batches.Database(config().batches), FailedJobs.Database(laravel.config.Queue.FailedTable {}), Notes.Kept,
+            laravel.errors.Reporter.Fake, laravel.context.Context.Scoped(laravel.context.Values {}), Queue.Database(config())
+        } { provide { Jobs.Test } {
+            queue_job(job(Work { id: 1, then: "release" })?)?
+            let _ = expect_work(.Released)?
+            travel(29)
+            assert work_once("database", ["podcasts"])? is .None
+            assert Queue.clear("database", "podcasts")? == 1
+
+            // A rate limit's error releases the job until the limit allows it.
+            queue_job(job(Work { id: 2, then: "limited" })?)?
+            let _ = expect_work(.Released)?
+            assert Queue.sizes("database", "podcasts")?.delayed == 1
+            travel(45)
+            let _ = expect_work(.Released)?
+            assert Queue.clear("database", "podcasts")? == 1
+
+            queue_job(job(Work { id: 3, then: "delete" })?)?
+            let _ = expect_work(.Deleted)?
+            queue_job(job(Work { id: 4, then: "fail" })?)?
+            assert expect_work(.Failed)? == "the podcast is lost"
+            assert FailedJobs.all()?.len() == 1
+
+            // `retry_for` ends the retries, before a retry that would come too late.
+            queue_job(job(Short { id: 1 })?)?
+            let _ = expect_work(.Retrying)?
+            travel(20)
+            let _ = expect_work(.Retrying)?
+            travel(20)
+            assert expect_work(.Failed)? == "`short` has run out of its `retry_for`, so it won't be retried: short on time"
+
+            // A job is cancelled where it waits when its time is up.
+            queue_job(job(Slow { id: 1 })?)?
+            assert expect_work(.Failed)? == "`slow` ran longer than its timeout of 50ms"
+
+            // A dispatch's own retries replace the job's.
+            queue_job(job(Work { id: 5, then: "error" })?.retries(Retries { tries: 1, backoff: [] }))?
+            let _ = expect_work(.Failed)?
+        } }
+    }
+}
+
+test "a worker fails jobs that it can't run" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory, std.Log.Null, std.tasks.PoolTasks } {
+        create_tables(config())?
+        provide {
+            laravel.cache.Store.Memory, Batches.Database(config().batches), FailedJobs.Database(laravel.config.Queue.FailedTable {}), Notes.Kept,
+            laravel.errors.Reporter.Fake, laravel.context.Context.Scoped(laravel.context.Values {}), Queue.Database(config())
+        } { provide { Jobs.Test } {
+            push_number("database", "podcasts", 1, 0)?
+            assert expect_work(.Failed)? == "no job named `count` is registered: was it renamed, or removed, after it was dispatched?"
+            queue_job(job(Work { id: 1 })?)?
+            let _ = sql"UPDATE jobs SET payload = replace(payload, '\"id\":1', '\"id\":\"one\"')".exec()?
+            assert expect_work(.Failed)?.starts_with("the job `work` couldn't be decoded: ")
+            assert !Notes.take().contains("ran 1 for '' on database/podcasts as 1")
+            queue_job(job(Work { id: 1 })?)?
+            let _ = sql"UPDATE jobs SET payload = '{}'".exec()?
+            assert expect_work(.Failed)?.starts_with("a queued job couldn't be read: ")
+            assert FailedJobs.all()?.len() == 3
+
+            // The last try of a job whose worker stopped isn't repeated.
+            queue_job(job(Work { id: 9 })?)?
+            for _ in 0..3 {
+                assert Queue.reserve("database", ["podcasts"])? is .Some(_)
+                travel(60)
+            }
+            assert expect_work(.Failed)? == "`work` has been attempted more than its 3 `tries` allow"
+            assert Notes.take() == ["failed work: `work` has been attempted more than its 3 `tries` allow"]
+        } }
+    }
+}
+
+test "chains, batches and unique jobs go through a worker" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory, std.Log.Null, std.tasks.PoolTasks } {
+        create_tables(config())?
+        provide {
+            laravel.cache.Store.Memory, Batches.Database(config().batches), FailedJobs.Database(laravel.config.Queue.FailedTable {}), Notes.Kept,
+            laravel.errors.Reporter.Fake, laravel.context.Context.Scoped(laravel.context.Values {}), Queue.Database(config())
+        } { provide { Jobs.Test } {
+            assert dispatch(OnlyOne { id: 1 })? is .Some(_) && dispatch(OnlyOne { id: 1 })? is .None
+            let _ = expect_work(.Succeeded)?
+            let _ = chain(OnlyOne { id: 1 })?.then(Work { id: 2 })?.dispatch()?
+            let _ = expect_work(.Succeeded)?
+            let _ = expect_work(.Succeeded)?
+            assert Notes.take() == ["unique 1", "unique 1", "ran 2 for '' on database/podcasts as 1"]
+
+            let id = batch()?.add(Work { id: 1, then: "fail" })?.add(Work { id: 2 })?.allow_failures().then(callback("done", 1i64)?).finally(callback("end", 1i64)?).dispatch()?
+            let _ = expect_work(.Failed)?
+            let _ = expect_work(.Succeeded)?
+            assert Notes.take().contains("end 1 finally 1/2, 1 failed")
+            // A failed job that succeeds in the end completes its batch.
+            let _ = sql"UPDATE failed_jobs SET payload = replace(payload, '\"fail\"', '\"\"')".exec()?
+            assert retry(FailedJobs.all()?[0].id)?
+            let _ = expect_work(.Succeeded)?
+            assert Notes.take().contains("done 1 then 2/2, 0 failed")
+            assert find_batch(id)? is .Some(b) && b.progress() == 100
+
+            // The failed jobs of a cancelled batch stay failed.
+            let _ = batch()?.add(Work { id: 1, then: "fail" })?.dispatch()?
+            let _ = expect_work(.Failed)?
+            assert (try retry(FailedJobs.all()?[0].id)) is .Err(e) && e.message.ends_with("was cancelled, so its failed jobs can't be retried")
+        } }
+    }
+}

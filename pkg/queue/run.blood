@@ -1,0 +1,123 @@
+/// Running a job, and what follows from how it ends.
+namespace laravel.queue
+
+/// How an attempt ended.
+@derive(Eq, Show)
+priv enum Outcome {
+    Succeeded
+    Released(laravel.time.ExactDuration)
+    Deleted
+    /// The job's batch was cancelled before it ran.
+    Skipped
+    Failed { error: laravel.Error, retry: bool }
+    /// The job failed for good and dealt with that itself.
+    Settled(laravel.Error)
+}
+
+/// Runs a payload's job once. `attempt` collects what the job asks for.
+priv fn attempt_job(payload: Payload, mut attempt: Attempt) -> Outcome needs { Jobs, Batches } {
+    if (try payload.check_version()) is .Err(e) { return .Failed { error: e.clone(), retry: false } }
+    if payload.batch is .Some(batch) {
+        match (try is_cancelled(batch)) {
+            .Ok(true) => return .Skipped
+            .Ok(false) => {}
+            .Err(e) => return .Failed { error: e.clone(), retry: true }
+        }
+    }
+    if (try find_registered(payload.job)) is .Err(e) { return .Failed { error: e.clone(), retry: false } }
+    let result = try Jobs.run(mut attempt)
+    match (attempt.requested.clone(), result) {
+        (.Some(.Fail(error)), _) => .Failed { error: error.clone(), retry: false }
+        (_, .Err(e)) => .Failed { error: e.clone(), retry: e.kind != UNDECODABLE }
+        (.Some(.Settle(error)), _) => .Settled(error.clone())
+        (.Some(.Release(delay)), _) => .Released(delay)
+        (.Some(.Delete), _) => .Deleted
+        (.None, _) => .Succeeded
+    }
+}
+
+/// Tells the job's batch how it ended, and dispatches the next job of its chain.
+priv fn finish_job(mut payload: Payload, outcome: Outcome, attempt: Attempt)
+    needs { Queue, Jobs, Batches, laravel.cache.Store, laravel.errors.Reporter, std.sys.Random, std.sys.Clock }
+    fails { laravel.Error }
+{
+    let ended: Option<Ended> = match outcome {
+        .Succeeded | .Deleted => .Some(.Succeeded)
+        .Skipped => .Some(.Skipped)
+        .Settled(_) => .Some(.Failed)
+        .Released(_) | .Failed { .. } => .None
+    }
+    let error: Option<laravel.Error> = match outcome { .Settled(e) => .Some(e.clone()), _ => .None }
+    if payload.batch is .Some(batch) {
+        if attempt.changes.cancel { Batches.cancel(batch)? }
+        if ended == .Some(.Succeeded) && !attempt.changes.added.is_empty() {
+            let ids: Vec<JobId> = []
+            for job in attempt.changes.added { ids.push(job.id) }
+            let options = Batches.add(batch, ids)?
+            push_batch(batch, options, attempt.changes.added, Jobs.registered(), attempt.values)?
+        }
+        if ended is .Some(how) { settle_batch(batch, payload.id, how, error, attempt.values)? }
+    }
+    if ended != .Some(.Succeeded) || attempt.chain.is_empty() { return }
+    // The next job may need the same lock...
+    release_unique(payload)?
+    payload.unique = .None
+    let chain = Chain { jobs: attempt.chain.clone(), ..payload.chain.clone() ?? Chain {} }
+    let _ = dispatch_next(chain, attempt.values, Jobs.registered(), NO_DELAY)?
+}
+
+/// What a job's failure for good leads to: its batch and its chain hear of it, and its `failed` hook
+/// runs.
+priv fn run_failed_hooks(payload: Payload, attempt: Attempt, error: laravel.Error) needs { Jobs, Batches, laravel.errors.Reporter } {
+    if payload.batch is .Some(batch) {
+        if (try settle_batch(batch, payload.id, .Failed, .Some(error.clone()), attempt.values)) is .Err(e) { let _ = laravel.errors.report(e) }
+    }
+    if payload.chain is .Some(chain) { call_all(chain.catch_callbacks, .Catch, .None, .Some(error.clone()), attempt.values) }
+    if !(try find_registered(payload.job)).is_ok() { return }
+    if (try Jobs.failed(attempt, error)) is .Err(e) && e.kind != UNDECODABLE { let _ = laravel.errors.report(e) }
+}
+
+/// Runs a job now, once, and fails with its error.
+priv fn run_inline(payload: Payload, queue: str)
+    needs { Queue, Jobs, Batches, laravel.cache.Store, laravel.errors.Reporter, std.sys.Random, std.sys.Clock }
+    fails { laravel.Error }
+{
+    let running = payload.clone()
+    let attempt = Attempt.new(payload, "sync", queue, 1)
+    let outcome = attempt_job(payload, mut attempt)
+    let finished = try finish_job(mut running, outcome, attempt)
+    if outcome is .Failed { error, .. } {
+        if finished is .Err(e) { let _ = laravel.errors.report(e) }
+        run_failed_hooks(payload, attempt, error)
+        fail error.clone()
+    }
+    finished?
+}
+
+/// Runs each job as soon as it's dispatched, whatever connection it names, in a context of its own.
+/// Dispatching fails when the job does. Released jobs don't run again, and delays are skipped.
+pub layer Queue.Sync: Queue needs { Jobs, Batches, laravel.cache.Store, laravel.errors.Reporter, std.sys.Random, std.sys.Clock } {
+    fn connection(name: Option<str>) -> Connection { Connection { name: "sync", driver: "sync" } }
+    fn push(connection: str, queue: str, jobs: Vec<PendingJob>) fails { laravel.Error } {
+        for job in jobs { provide { Queue.Sync } { run_inline(job.payload, queue)? } }
+    }
+    fn reserve(connection: str, queues: Vec<str>) -> Option<Reserved> fails { laravel.Error } {
+        fail keeps_no_jobs(Connection { name: connection.clone(), driver: "sync" })
+    }
+    fn renew(job: Reserved, lasting: laravel.time.ExactDuration) -> bool { false }
+    fn delete(job: Reserved) -> bool { false }
+    fn release(job: Reserved, delay: laravel.time.ExactDuration) -> bool { false }
+    fn clear(connection: str, queue: str) -> u64 { 0 }
+    fn sizes(connection: str, queue: str) -> Sizes { Sizes {} }
+}
+
+/// Runs a job now, whatever the default connection, and fails with its error. The jobs after it in a
+/// chain go to their own queues. It ignores the job's unique lock.
+pub fn dispatch_sync<J: Job + std.Json>(job: J)
+    needs { Queue, Jobs, Batches, laravel.context.Context, laravel.cache.Store, laravel.errors.Reporter, std.sys.Random, std.sys.Clock }
+    fails { laravel.Error }
+{
+    let payload = Payload.new(EncodedJob.new(job)?, laravel.context.values())
+    payload.unique = .None
+    run_inline(payload, Job.options<J>().queue ?? "default")?
+}
