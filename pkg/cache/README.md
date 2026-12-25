@@ -22,7 +22,8 @@ provide {
 In tests, provide `Store.Memory` with `std.sys.Clock.Test`, or `Events.Fake` to record what happened to the cache,
 or `redis.Manager.Fake` to record commands and answer them.
 
-`redis/live_tests.blood` and `redis_store_tests.blood` also run against the disposable server of
+`postgres_tests.blood` runs the database store on the disposable database of `LARAVEL_TEST_POSTGRES_URL` when it's
+set. `redis/live_tests.blood` and `redis_store_tests.blood` also run against the disposable server of
 `LARAVEL_TEST_REDIS_URL` when it's set. They empty databases 1 to 3.
 
 ## Ported

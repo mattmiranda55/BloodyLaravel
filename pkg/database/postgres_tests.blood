@@ -1,0 +1,112 @@
+/// Runs the package on a real PostgreSQL server when `LARAVEL_TEST_POSTGRES_URL` names a disposable
+/// database, such as `postgres://postgres@127.0.0.1:5432/laravel_test`. It drops every table there.
+namespace laravel.db
+
+@derive(Eq, Show, laravel.db.FromRow)
+priv struct Member {
+    id: i64
+    name: str
+    votes: i64
+    active: bool
+    created_at: Option<laravel.time.Timestamp>
+}
+
+priv layer Teams: Migrations needs { sql.Db } {
+    fn all() -> Vec<Migration> { [migration("2026_01_01_000000_create_members"), migration("2026_01_02_000000_create_posts")] }
+    fn migrate(name: str) fails { laravel.Error } {
+        match name {
+            "2026_01_01_000000_create_members" => laravel.db.schema.create("members", |table| [
+                table.id()
+                table.string("name").unique()
+                table.integer("votes").default(0i64)
+                table.boolean("active").default(true)
+                table.jsonb("settings").nullable()
+                table.timestamps()
+            ])?
+            "2026_01_02_000000_create_posts" => laravel.db.schema.create("posts", |table| [
+                table.id()
+                table.foreign_id("member_id").references("members").cascade_on_delete()
+                table.string("title")
+                table.index(["member_id", "title"])
+            ])?
+            _ => fail unknown_migration(name)
+        }
+    }
+}
+
+test "an unreachable server is an error, and everything runs on the server of LARAVEL_TEST_POSTGRES_URL" {
+    provide { std.sys.Host } {
+        let unreachable = sql.pg.PoolConfig.from_pg(pg.Config.from_url("postgres://postgres@127.0.0.1:1/none?sslmode=disable")?)
+        let reached: Option<Vec<i64>> = try { provide { sql.pg.Open(unreachable) } { raw("select 1").get<i64>()? } }
+        assert reached is .None
+        let .Some(url) = std.sys.Env.var("LARAVEL_TEST_POSTGRES_URL") else { return }
+        let config = sql.pg.PoolConfig.from_pg(pg.Config.from_url(url)?)
+        provide { sql.pg.Open(config), AfterCommit.None } { provide { Connection, Teams } {
+            check_migrations()?
+            check_queries()?
+            check_transactions()?
+            check_changes()?
+        } }
+    }
+}
+
+priv fn check_migrations() needs { sql.Db, Transactions, Migrations } fails { laravel.Error } {
+    let names = ["2026_01_01_000000_create_members", "2026_01_02_000000_create_posts"]
+    let _ = migrate_fresh()?
+    assert migrate()?.is_empty()
+    // A second run has tables to drop, with a foreign key between them.
+    assert migrate_fresh()? == names
+    for one in migration_status()? { assert one.state.label() == "ran" }
+
+    assert laravel.db.schema.has_table("members")? && !laravel.db.schema.has_table("missing")?
+    let found: Vec<str> = []
+    for one in laravel.db.schema.tables()? { found.push(one.name.clone()) }
+    assert found == ["members", "migrations", "posts"]
+    let columns: Vec<str> = []
+    for one in laravel.db.schema.columns("members")? { columns.push(one.name.clone()) }
+    assert columns == ["id", "name", "votes", "active", "settings", "created_at", "updated_at"]
+    assert laravel.db.schema.has_unique("members", ["name"])? && laravel.db.schema.has_index("posts", ["member_id", "title"])?
+    let keys = laravel.db.schema.foreign_keys("posts")?
+    assert keys.len() == 1 && keys[0].columns == ["member_id"]
+}
+
+priv fn check_queries() needs { sql.Db } fails { laravel.Error } {
+    let members = table("members")
+    assert members.insert_get_id(values().set("name", "Taylor").set("votes", 10i64))? == 1
+    assert members.insert([values().set("name", "Abigail").set("votes", 3i64), values().set("name", "James").set("votes", 7i64)])? == 2
+    assert members.clone().filter(col("votes").gt(5i64)).order_by("name").pluck<str>("name")? == ["James", "Taylor"]
+    assert members.find<Member, i64>(1)? == .Some(Member { id: 1, name: "Taylor", votes: 10, active: true, created_at: .None })
+    assert members.count()? == 3
+    let .Err(duplicate) = try members.insert([values().set("name", "Taylor")]) else { fail laravel.Error.msg("expected an error") }
+    assert is_unique_violation(duplicate)
+    assert members.clone().filter(col("name").eq("James")).update(values().set("active", false))? == 1
+    assert !members.clone().filter(col("name").eq("James")).sole<Member>()?.active
+    assert table("posts").insert([values().set("member_id", 1i64).set("title", "Hello")])? == 1
+    let .Err(orphan) = try table("posts").insert([values().set("member_id", 404i64).set("title", "Orphan")]) else {
+        fail laravel.Error.msg("expected an error")
+    }
+    assert is_foreign_key_violation(orphan)
+    assert members.clone().filter(col("id").eq(1i64)).delete()? == 1
+    assert table("posts").count()? == 0
+}
+
+priv fn check_transactions() needs { sql.Db, Transactions } fails { laravel.Error } {
+    let members = table("members")
+    let failed: Result<(), laravel.Error> = try transaction(|| {
+        let _ = table("members").insert([values().set("name", "Nuno")])?
+        fail laravel.Error.msg("stop")
+    })
+    assert failed is .Err(e) && e.message == "stop"
+    assert members.count()? == 2
+    transaction(|| { let _ = table("members").insert([values().set("name", "Nuno")])? })?
+    assert members.count()? == 3
+}
+
+priv fn check_changes() needs { sql.Db } fails { laravel.Error } {
+    laravel.db.schema.alter("members", |table| [table.string("name").length(100).nullable().change(), table.string("email").nullable()])?
+    assert laravel.db.schema.has_column("members", "email")?
+    laravel.db.schema.rename("members", "people")?
+    assert laravel.db.schema.has_table("people")? && !laravel.db.schema.has_table("members")?
+    table("people").truncate()?
+    assert table("people").count()? == 0
+}

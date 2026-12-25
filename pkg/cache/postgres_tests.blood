@@ -1,0 +1,27 @@
+/// Runs the database store on a real PostgreSQL server when `LARAVEL_TEST_POSTGRES_URL` names a
+/// disposable database. It drops the cache's tables there.
+namespace laravel.cache
+
+test "an unreachable server is an error, and the database store works on the server of LARAVEL_TEST_POSTGRES_URL" {
+    provide { std.sys.Host } {
+        let unreachable = sql.pg.PoolConfig.from_pg(pg.Config.from_url("postgres://postgres@127.0.0.1:1/none?sslmode=disable")?)
+        let reached = try { provide { sql.pg.Open(unreachable) } { rows("cache")? } }
+        assert reached is .Err(_)
+
+        let .Some(url) = std.sys.Env.var("LARAVEL_TEST_POSTGRES_URL") else { return }
+        provide { sql.pg.Open(sql.pg.PoolConfig.from_pg(pg.Config.from_url(url)?)) } {
+            new_tables()?
+            provide { std.sys.Clock.Test } { provide { Store.Database(plain_config()) } { check_values()? } }
+            new_tables()?
+            provide { std.sys.Clock.Test } { provide { Store.Database(plain_config()) } { check_counters_and_lifetimes()? } }
+            new_tables()?
+            provide { std.sys.Clock.Test } { provide { Store.Database(plain_config()) } { check_locks()? } }
+        }
+    }
+}
+
+priv fn new_tables() needs { sql.Db } fails { laravel.Error, sql.Error } {
+    let _ = sql"DROP TABLE IF EXISTS cache".exec()?
+    let _ = sql"DROP TABLE IF EXISTS cache_locks".exec()?
+    create_tables(plain_config())?
+}

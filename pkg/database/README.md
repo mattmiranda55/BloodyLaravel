@@ -46,7 +46,7 @@ test "flights" {
 - **Migrations.** The `migrations` table with batches, `migrate`, `migration_status` and `migrate_fresh`.
 - **Seeders.** `seed`, with each seeder once in a run, and the whole run in one transaction.
 
-Everything that runs is tested on `sql.sqlite.Memory`. The other grammars are tested as strings only: no PostgreSQL, MySQL or MariaDB server ran them.
+Everything that runs is tested on `sql.sqlite.Memory`. `postgres_tests.blood` also runs migrations, queries, transactions and table changes on the disposable database of `LARAVEL_TEST_POSTGRES_URL` when it's set, and drops every table there. It passed on PostgreSQL 16. The MySQL and MariaDB grammars are tested as strings only.
 
 ## Not ported
 
