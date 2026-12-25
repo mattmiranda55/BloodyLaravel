@@ -7,7 +7,7 @@ namespace app
 /// What the whole process shares, which `main` provides.
 pub bundle Shared = { laravel.foundation.Services, laravel.storage.Disks.Local, laravel.process.Runner.System }
 
-/// The addresses of the proxies whose `X-Forwarded-*` headers to believe. The README says when `*` is safe.
+/// The addresses of the proxies whose `X-Forwarded-*` headers to believe. Only `*` has an effect: the README says why, and when it is safe.
 priv const PROXIES: [str; 0] = []
 
 /// Answers each request with a database connection, a session and a context of its own.

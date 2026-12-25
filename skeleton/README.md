@@ -69,7 +69,7 @@ Add the services that a handler needs to the `needs` of `Handlers`.
 ## Before you put it on a server
 
 - Blood is pre-alpha, and its cryptography and TLS are unaudited. Don't run this in production.
-- **The client's address is unknown without a proxy.** Blood's server doesn't tell it to the application, so throttling by client counts all clients together. Put a proxy in front, and name its address in `PROXIES` in `src/app.blood`. Use `*`, which trusts everyone, only when clients can't reach this server directly: otherwise they can claim any address.
+- **The client's address is unknown without a proxy.** Blood's server doesn't tell it to the application, so throttling by client counts all clients together. Put a proxy in front, and set `PROXIES` in `src/app.blood` to `["*"]`, with its type `[str; 1]`. Listing the proxy's own address has no effect, because the server can't tell that the request came from it. Only use `*` when clients can't reach this server directly: otherwise they can claim any address.
 - The server handles one request at a time in each process. Run several processes behind the proxy for more.
 - It listens on IPv4 only.
 - Email queued inside a database transaction may go out before the commit, unless the `database` queue uses the same connection as the transaction.
@@ -81,7 +81,7 @@ Add the services that a handler needs to the `needs` of `Handlers`.
 - Server-side rendering of pages (`build:ssr`).
 - `make:` commands.
 
-The JavaScript side was copied, not built or tried in a browser, in this port.
+The JavaScript comes from the Rust starter. `npm run build` works, and the welcome page was tried in Chromium. `npm run dev` wasn't tried.
 
 ## License
 

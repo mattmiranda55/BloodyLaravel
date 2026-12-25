@@ -17,9 +17,29 @@ This is a proof of concept: it ports what a typical application uses.
 You need Blood 0.0.22 and Clang 16 or newer.
 
 ```sh
-blood check
-blood test pkg/core
+blood check                 # the whole workspace
+blood test pkg/core         # one package: testing them all at once takes a lot of memory
 ```
+
+To run the starter application on SQLite, as its [README](skeleton/README.md) describes:
+
+```sh
+cd skeleton
+cp .env.example .env        # then set DB_CONNECTION=sqlite and DATABASE_URL as in the README
+npm install && npm run build
+blood run . -- key:generate
+blood run . -- migrate
+blood run . -- serve        # http://127.0.0.1:8000
+```
+
+Some tests also run on real servers when `LARAVEL_TEST_POSTGRES_URL` or `LARAVEL_TEST_REDIS_URL` names a disposable one. They delete what's in it.
+
+## Limits
+
+- The server handles one request at a time in each process, and a queue worker one job at a time.
+- The application doesn't know a client's address without a proxy, so guests share one rate limit.
+- Streamed responses are sent whole.
+- There's no MySQL, because Blood has no driver for it.
 
 [`AGENTS.md`](AGENTS.md) explains how Laravel's Rust APIs map to Blood. Each package's `README.md` lists what is ported and what isn't.
 
