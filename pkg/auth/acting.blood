@@ -39,6 +39,13 @@ pub fn Acting.with_scopes(move acting: Acting, scopes: Vec<str>) -> Acting { Act
 /// Lets the user past the `password.confirm` middleware.
 pub fn Acting.with_confirmed_password(move acting: Acting) -> Acting { Acting { password_confirmed: true, ..acting } }
 
+/// The key and the value that a session has while `user` is signed in, for a test that makes the session itself.
+pub fn session_entry<U: Authenticatable + laravel.model.Model>(user: U) -> (str, std.json.Value) needs { laravel.crypt.Crypt } fails { laravel.Error } {
+    let account = Account.of<U>(user)?
+    let stored = Stored { id: account.id.clone(), fingerprint: fingerprint(account) }
+    (SESSION_KEY, std.json.Value.parse(std.json.encode(stored)) ?? .Null)
+}
+
 /// Makes `user` the user of one request that a test hands to a handler itself.
 pub fn set_user<U: Authenticatable + laravel.model.Model>(mut request: laravel.http.Request, user: U) fails { laravel.Error } {
     act_as(mut request, Account.of<U>(user)?)

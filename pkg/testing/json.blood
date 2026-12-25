@@ -1,0 +1,179 @@
+/// Checks on JSON responses, the session and validation errors.
+namespace laravel.testing
+
+/// The body as JSON. Fails the test when it isn't any.
+pub fn TestResponse.json(r: TestResponse) -> std.json.Value needs { std.test.Asserts } {
+    let parsed: Option<std.json.Value> = try { std.json.Value.parse(r.text())? }
+    r.must(parsed is .Some(_), "expected a JSON response")
+    parsed ?? .Null
+}
+
+priv fn json_of<T: std.Json>(value: T) -> std.json.Value { std.json.Value.parse(std.json.encode(value)) ?? .Null }
+
+/// Checks that the JSON body has everything that `expected` has. The body may have more.
+pub fn TestResponse.assert_json<T: std.Json>(r: TestResponse, expected: T) needs { std.test.Asserts } {
+    let wanted = json_of<T>(expected)
+    r.must(json_includes(r.json(), wanted), "expected the JSON response to include ${wanted.encode()}")
+}
+
+/// Checks that the JSON body is `expected`, with fields in any order and nothing more.
+pub fn TestResponse.assert_exact_json<T: std.Json>(r: TestResponse, expected: T) needs { std.test.Asserts } {
+    let wanted = json_of<T>(expected)
+    r.must(json_equals(r.json(), wanted), "expected the JSON response to be ${wanted.encode()}")
+}
+
+/// Checks the value at a dotted path, such as `data.0.name`.
+pub fn TestResponse.assert_json_path<T: std.Json>(r: TestResponse, path: str, expected: T) needs { std.test.Asserts } {
+    r.must_equal("`$path` of the JSON response", value_at(r.json(), path), json_of<T>(expected))
+}
+
+pub fn TestResponse.assert_json_missing_path(r: TestResponse, path: str) needs { std.test.Asserts } {
+    r.must(value_at(r.json(), path) is .None, "expected the JSON response to have no `$path`")
+}
+
+/// Checks how many items the list or object at a dotted path has, or the whole body for `""`.
+pub fn TestResponse.assert_json_count(r: TestResponse, count: u64, path: str = "") needs { std.test.Asserts } {
+    let problem = match value_at(r.json(), path) {
+        .None => "it's missing"
+        .Some(.List { items }) => if items.len() == count { "" } else { "it has ${items.len()}" }
+        .Some(.Object { keys, .. }) => if keys.len() == count { "" } else { "it has ${keys.len()}" }
+        .Some(other) => "it's ${other.encode()}"
+    }
+    r.must(problem.is_empty(), "expected `$path` of the JSON response to have $count items, but $problem")
+}
+
+/// Checks that some object in the JSON body, however deep, has everything that `fragment` has.
+pub fn TestResponse.assert_json_fragment<T: std.Json>(r: TestResponse, fragment: T) needs { std.test.Asserts } {
+    let wanted = json_of<T>(fragment)
+    r.must(json_has_fragment(r.json(), wanted), "expected the JSON response to have the fragment ${wanted.encode()}")
+}
+
+pub fn TestResponse.assert_json_missing<T: std.Json>(r: TestResponse, fragment: T) needs { std.test.Asserts } {
+    let unwanted = json_of<T>(fragment)
+    r.must(!json_has_fragment(r.json(), unwanted), "expected the JSON response not to have the fragment ${unwanted.encode()}")
+}
+
+/// Checks a value that the session has after the request.
+pub fn TestResponse.assert_session_has<T: std.Json>(r: TestResponse, key: str, expected: T) needs { std.test.Asserts } {
+    r.must_equal("the session's `$key`", r.session_value(key), json_of<T>(expected))
+}
+
+pub fn TestResponse.assert_session_missing(r: TestResponse, key: str) needs { std.test.Asserts } {
+    let found = r.session_value(key)
+    r.must(found is .None || found is .Some(.Null), "expected the session to have no `$key`")
+}
+
+/// Checks the input that the response keeps for the form's next page.
+pub fn TestResponse.assert_session_has_input<T: std.Json>(r: TestResponse, path: str, expected: T) needs { std.test.Asserts } {
+    r.must_equal("the old input `$path`", r.session_value("_old_input.$path"), json_of<T>(expected))
+}
+
+/// Checks that a user is signed in after the request.
+pub fn TestResponse.assert_authenticated(r: TestResponse) needs { std.test.Asserts } {
+    r.must(r.session_value(laravel.session.USER_ID_KEY) is .Some(_), "expected a user to be logged in, but no user is")
+}
+
+/// Checks that no user is signed in after the request.
+pub fn TestResponse.assert_guest(r: TestResponse) needs { std.test.Asserts } {
+    r.must(r.session_value(laravel.session.USER_ID_KEY) is .None, "expected no user to be logged in, but one is")
+}
+
+/// Checks that this user is signed in after the request.
+pub fn TestResponse.assert_authenticated_as<U: laravel.auth.Authenticatable + laravel.model.Model>(r: TestResponse, user: U) needs { std.test.Asserts } fails { laravel.Error } {
+    let account = laravel.auth.Account.of<U>(user)?
+    r.must_equal("the user who is logged in", r.session_value(laravel.session.USER_ID_KEY), account.id)
+}
+
+/// Checks that validation refused these fields, whether the response is JSON or goes back to the form.
+pub fn TestResponse.assert_invalid(r: TestResponse, fields: [str]) needs { std.test.Asserts } {
+    let errors = r.validation_errors()
+    r.must(errors.len() > 0, "expected validation errors")
+    for field in fields { r.must(errors.any { error => error.0 == field }, "expected a validation error for `$field`") }
+}
+
+/// Checks the first message of each field.
+pub fn TestResponse.assert_invalid_messages(r: TestResponse, expected: [(str, str)]) needs { std.test.Asserts } {
+    let errors = r.validation_errors()
+    for (field, message) in expected {
+        let found: Option<str> = .None
+        for (name, text) in errors { if name == field && found is .None { found = .Some(text.clone()) } }
+        r.must(found == .Some(message.clone()), "expected the validation error `$message` for `$field`, but it's ${shown(found)}")
+    }
+}
+
+/// Checks that validation refused none of these fields, or nothing at all when there are none.
+pub fn TestResponse.assert_valid(r: TestResponse, fields: [str]) needs { std.test.Asserts } {
+    for (field, _) in r.validation_errors() {
+        r.must(fields.len() > 0 && !(fields.any { name => name == field }), "unexpected validation errors for `$field`")
+    }
+}
+
+/// Every validation error, with its field.
+priv fn TestResponse.validation_errors(r: TestResponse) -> Vec<(str, str)> {
+    let found: Vec<(str, str)> = []
+    let body: std.json.Value = std.json.Value.parse(r.text()) ?? .Null
+    let errors: Option<std.json.Value> = if value_at(body, "errors") is .Some(shown) { .Some(shown) } else { r.session_value("errors.default") }
+    if errors is .Some(.Object { keys, values }) {
+        for i in 0..keys.len() {
+            if values.get(i) is .List { items } {
+                for j in 0..items.len() { if items.get(j) is .Str { value } { found.push((keys.get(i).clone(), value.clone())) } }
+            }
+        }
+    }
+    found
+}
+
+priv fn TestResponse.session_value(r: TestResponse, key: str) -> Option<std.json.Value> {
+    match r.session { .Some(values) => value_at(values, key), .None => .None }
+}
+
+fn TestResponse.must_equal(r: TestResponse, what: str, found: Option<std.json.Value>, expected: std.json.Value) needs { std.test.Asserts } {
+    let actual = match found { .Some(value) => "`${value.encode()}`", .None => "missing" }
+    let equal = match found { .Some(value) => json_equals(value, expected), .None => false }
+    r.must(equal, "expected $what to be `${expected.encode()}`, but it's $actual")
+}
+
+priv fn value_at(value: std.json.Value, path: str) -> Option<std.json.Value> {
+    if path.is_empty() { return .Some(value.clone()) }
+    match laravel.http.input_at(value, path) { .Some(found) => .Some(found.to_owned()), .None => .None }
+}
+
+/// Whether two JSON values are the same, with fields in any order.
+fn json_equals(a: std.json.Value, b: std.json.Value) -> bool { same_shape(a, b) && json_includes(a, b) && json_includes(b, a) }
+
+priv fn same_shape(a: std.json.Value, b: std.json.Value) -> bool { a.len() == b.len() }
+
+/// Whether `actual` has everything that `expected` has. A list has to have the same items in the same places.
+fn json_includes(actual: std.json.Value, expected: std.json.Value) -> bool {
+    if expected is .Object { keys, values } {
+        if !(actual is .Object { .. }) { return false }
+        for i in 0..keys.len() {
+            let .Some(found) = actual.get_view(keys.get(i)) else { return false }
+            if !json_includes(found, values.get(i)) { return false }
+        }
+        return true
+    }
+    if expected is .List { items } {
+        for i in 0..items.len() {
+            let .Some(found) = actual.at_view(i) else { return false }
+            if !json_includes(found, items.get(i)) { return false }
+        }
+        return actual is .List { .. }
+    }
+    actual.encode() == expected.encode()
+}
+
+fn json_has_fragment(value: std.json.Value, fragment: std.json.Value) -> bool {
+    if json_includes(value, fragment) { return true }
+    match value {
+        .Object { values, .. } => {
+            for i in 0..values.len() { if json_has_fragment(values.get(i), fragment) { return true } }
+            false
+        }
+        .List { items } => {
+            for i in 0..items.len() { if json_has_fragment(items.get(i), fragment) { return true } }
+            false
+        }
+        _ => false
+    }
+}

@@ -1,0 +1,186 @@
+/// What the application answered, and checks on it.
+///
+/// A check that fails says what it expected, and shows the response.
+namespace laravel.testing
+
+pub struct TestResponse {
+    pub status: u16
+    pub headers: Vec<(str, str)>
+    pub body: Vec<u8>
+    /// The cookies it sets, with their values as they're sent.
+    pub cookies: Vec<laravel.cookie.Cookie>
+    /// What the visitor's session has after the request. `None` when the response sets no session cookie.
+    pub session: Option<std.json.Value>
+    /// The method and target of the request it answers.
+    pub request: str
+    priv referer: Option<str>
+    priv app_url: str
+    /// The cookies' values as the application set them, by name.
+    priv plain: Vec<(str, str)>
+}
+
+priv fn read_response(config: laravel.config.Config, request: TestRequest, received: http.TestRes) -> TestResponse
+    needs { laravel.session.Store, laravel.crypt.Crypt } fails { laravel.Error }
+{
+    let cookies: Vec<laravel.cookie.Cookie> = []
+    let plain: Vec<(str, str)> = []
+    let session: Option<std.json.Value> = .None
+    for line in received.headers_all("set-cookie") {
+        let .Some(cookie) = laravel.cookie.parse_set_cookie(line) else { continue }
+        let value = laravel.http.decrypt_cookie(laravel.crypt.Crypt.encrypter(), cookie.name, cookie.value) ?? cookie.value.clone()
+        if cookie.name == config.session.cookie && !laravel.session.Store.in_cookie() { session = stored_session(config.session, value)? }
+        plain.push((cookie.name.clone(), value))
+        cookies.push(cookie)
+    }
+    let referer: Option<str> = .None
+    for (name, value) in request.headers { if name == "referer" { referer = .Some(value.clone()) } }
+    TestResponse {
+        status: received.status, headers: received.headers.clone(), body: received.body.clone(), cookies, session
+        request: "${request.method.name()} ${request.target}", referer, app_url: config.app.url.clone(), plain
+    }
+}
+
+/// The first header with this name, in any case.
+pub fn TestResponse.header(r: TestResponse, name: str) -> Option<str> {
+    let key = name.ascii_lower_str()
+    for (known, value) in r.headers { if known.ascii_lower_str() == key { return .Some(value.clone()) } }
+    .None
+}
+
+/// The body as text.
+pub fn TestResponse.text(r: TestResponse) -> str { std.text.from_utf8_lossy(r.body) }
+
+/// The value of a cookie that the response sets, decrypted.
+pub fn TestResponse.cookie(r: TestResponse, name: str) -> Option<str> {
+    for (known, value) in r.plain { if known == name { return .Some(value.clone()) } }
+    .None
+}
+
+/// Checks the response's status, and shows the response when the check fails.
+pub fn TestResponse.assert_status(r: TestResponse, status: u16) needs { std.test.Asserts } {
+    r.must(r.status == status, "expected the status $status, but it's ${r.status}")
+}
+pub fn TestResponse.assert_ok(r: TestResponse) needs { std.test.Asserts } { r.assert_status(200) }
+pub fn TestResponse.assert_created(r: TestResponse) needs { std.test.Asserts } { r.assert_status(201) }
+pub fn TestResponse.assert_unauthorized(r: TestResponse) needs { std.test.Asserts } { r.assert_status(401) }
+pub fn TestResponse.assert_forbidden(r: TestResponse) needs { std.test.Asserts } { r.assert_status(403) }
+pub fn TestResponse.assert_not_found(r: TestResponse) needs { std.test.Asserts } { r.assert_status(404) }
+pub fn TestResponse.assert_method_not_allowed(r: TestResponse) needs { std.test.Asserts } { r.assert_status(405) }
+pub fn TestResponse.assert_unprocessable(r: TestResponse) needs { std.test.Asserts } { r.assert_status(422) }
+pub fn TestResponse.assert_too_many_requests(r: TestResponse) needs { std.test.Asserts } { r.assert_status(429) }
+
+/// Checks for a 204 without a body.
+pub fn TestResponse.assert_no_content(r: TestResponse) needs { std.test.Asserts } {
+    r.assert_status(204)
+    r.must(r.body.is_empty(), "expected no content, but the response has some")
+}
+
+/// Checks for a 2xx status.
+pub fn TestResponse.assert_successful(r: TestResponse) needs { std.test.Asserts } {
+    r.must(r.status >= 200 && r.status < 300, "expected a successful status, but it's ${r.status}")
+}
+
+/// Checks for a 5xx status.
+pub fn TestResponse.assert_server_error(r: TestResponse) needs { std.test.Asserts } {
+    r.must(r.status >= 500 && r.status < 600, "expected a server error, but the status is ${r.status}")
+}
+
+pub fn TestResponse.assert_header(r: TestResponse, name: str, expected: str) needs { std.test.Asserts } {
+    r.must(r.header(name) == .Some(expected.clone()), "expected the `$name` header to be `$expected`, but it's ${shown(r.header(name))}")
+}
+
+pub fn TestResponse.assert_header_missing(r: TestResponse, name: str) needs { std.test.Asserts } {
+    r.must(r.header(name) is .None, "expected no `$name` header, but it's ${shown(r.header(name))}")
+}
+
+/// Checks a cookie's value, before it was encrypted.
+pub fn TestResponse.assert_cookie(r: TestResponse, name: str, expected: str) needs { std.test.Asserts } {
+    r.must(r.cookie(name) == .Some(expected.clone()), "expected the `$name` cookie to be `$expected`, but it's ${shown(r.cookie(name))}")
+}
+
+pub fn TestResponse.assert_cookie_missing(r: TestResponse, name: str) needs { std.test.Asserts } {
+    r.must(r.cookie(name) is .None, "expected the response not to set the `$name` cookie")
+}
+
+/// Checks that the response downloads a file named `name`.
+pub fn TestResponse.assert_download(r: TestResponse, name: str) needs { std.test.Asserts } {
+    let disposition = r.header("content-disposition") ?? ""
+    r.must(disposition.starts_with("attachment") && disposition.contains(name), "expected a download of `$name`, but the `content-disposition` is `$disposition`")
+}
+
+/// Checks for a redirect, to anywhere.
+pub fn TestResponse.assert_redirect(r: TestResponse) needs { std.test.Asserts } {
+    r.must(is_redirect(r.status) && r.header("location") is .Some(_), "expected a redirect, but the status is ${r.status}")
+}
+
+/// Checks for a redirect to a path of the application, or to a full URL.
+pub fn TestResponse.assert_redirect_to(r: TestResponse, expected: str) needs { std.test.Asserts } {
+    r.assert_redirect()
+    let actual = full_url(r.app_url, r.header("location") ?? "")
+    r.must(actual == full_url(r.app_url, expected), "expected a redirect to `$expected`, but it goes to `$actual`")
+}
+
+/// Checks for a redirect to the page the request came from, which [[TestRequest.from_page]] says.
+pub fn TestResponse.assert_redirect_back(r: TestResponse) needs { std.test.Asserts } {
+    let .Some(page) = r.referer else {
+        r.must(false, "the request didn't say which page it came from: send it with `from_page`")
+        return
+    }
+    r.assert_redirect_to(page)
+}
+
+priv fn is_redirect(status: u16) -> bool { status == 301 || status == 302 || status == 303 || status == 307 || status == 308 }
+
+priv fn full_url(app_url: str, url: str) -> str {
+    let full = if url.starts_with("/") && !url.starts_with("//") { "$app_url$url" } else { url.clone() }
+    std.text.strip_suffix(full, "/") ?? full
+}
+
+/// Where the redirect leads within the application, as a path with its query. `None` when it isn't one, or it leaves.
+fn inner_location(r: TestResponse) -> Option<str> {
+    if !is_redirect(r.status) { return .None }
+    let location = r.header("location") ?? return .None
+    if location.starts_with("/") && !location.starts_with("//") { return .Some(location) }
+    let path = std.text.strip_prefix(location, r.app_url) ?? return .None
+    if path.is_empty() || path.starts_with("?") { .Some("/$path") } else if path.starts_with("/") { .Some(path.clone()) } else { .None }
+}
+
+/// Checks that the page has this text, escaped as a template does.
+pub fn TestResponse.assert_see(r: TestResponse, text: str) needs { std.test.Asserts } { r.assert_see_html(laravel.html.escape(text)) }
+
+/// Checks that the body has this markup.
+pub fn TestResponse.assert_see_html(r: TestResponse, markup: str) needs { std.test.Asserts } {
+    r.must(r.text().contains(markup), "expected the response to contain `$markup`")
+}
+
+pub fn TestResponse.assert_dont_see(r: TestResponse, text: str) needs { std.test.Asserts } { r.assert_dont_see_html(laravel.html.escape(text)) }
+
+pub fn TestResponse.assert_dont_see_html(r: TestResponse, markup: str) needs { std.test.Asserts } {
+    r.must(!r.text().contains(markup), "expected the response not to contain `$markup`")
+}
+
+/// Checks that the page has these texts, one after another.
+pub fn TestResponse.assert_see_in_order(r: TestResponse, texts: [str]) needs { std.test.Asserts } {
+    let rest = r.text()
+    for text in texts {
+        let escaped = laravel.html.escape(text)
+        let at: Option<u64> = try { rest.find(escaped)? }
+        r.must(at is .Some(_), "expected the response to contain the texts in order, but not `$text` after those before it")
+        rest = rest[(at ?? return) + escaped.len()..].clone()
+    }
+}
+
+/// The page that Inertia renders.
+pub fn TestResponse.assert_inertia(r: TestResponse) -> laravel.inertia.AssertablePage needs { std.test.Asserts } { laravel.inertia.assert_inertia(r.text()) }
+
+/// Fails the test when `passes` isn't true, with the message and the response.
+fn TestResponse.must(r: TestResponse, passes: bool, message: str) needs { std.test.Asserts } {
+    if !passes { std.test.fail_msg("$message\n\n${r.summary()}") }
+}
+
+fn TestResponse.summary(r: TestResponse) -> str {
+    let to = match r.header("location") { .Some(url) => ", redirecting to $url", .None => "" }
+    "${r.request} answered ${r.status}$to\n${laravel.str.limit(r.text(), 2000)}"
+}
+
+priv fn shown(value: Option<str>) -> str { match value { .Some(text) => "`$text`", .None => "missing" } }

@@ -1,2 +1,11 @@
-/// Application tests, response assertions and fakes.
+/// Testing an application: requests without a server, and checks on responses and the database.
+///
+/// ```blood
+/// test "a post is stored" {
+///     provide { App.Test } {
+///         laravel.testing.post("/posts").form([("title", "Hello")]).send()?.assert_redirect_to("/posts/1")
+///         laravel.testing.assert_database_has("posts", laravel.db.values().set("title", "Hello"))?
+///     }
+/// }
+/// ```
 namespace laravel.testing

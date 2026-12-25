@@ -1,0 +1,246 @@
+/// Requests to the application, without a server.
+namespace laravel.testing
+
+/// A cookie that a test sends.
+@derive(Eq, Show)
+priv struct SentCookie {
+    name: str
+    value: str
+    /// Whether it still has to be encrypted, as `EncryptCookies` expects.
+    seals: bool
+}
+
+@derive(Eq, Show)
+priv struct Attachment {
+    field: str
+    name: str
+    contents: Vec<u8>
+}
+
+/// A request to send to the application's `http.App`, through all of its middleware.
+pub struct TestRequest {
+    priv method: http.Method
+    priv target: str
+    priv headers: Vec<(str, str)>
+    priv cookies: Vec<SentCookie>
+    priv body: Vec<u8>
+    priv attachments: Vec<Attachment>
+    priv session: Vec<(str, std.json.Value)>
+    priv follows: bool
+}
+
+/// A request to `target`, a path with an optional query. As a browser does for the application's own pages, it says that
+/// it comes from the same site, so it passes the check for forged requests.
+pub fn request(method: http.Method, target: str) -> TestRequest {
+    TestRequest {
+        method, target: if target.starts_with("/") { target.clone() } else { "/$target" }, headers: [("sec-fetch-site", "same-origin")]
+        cookies: [], body: [], attachments: [], session: [], follows: false
+    }
+}
+
+pub fn get(target: str) -> TestRequest { request(.Get, target) }
+pub fn post(target: str) -> TestRequest { request(.Post, target) }
+pub fn put(target: str) -> TestRequest { request(.Put, target) }
+pub fn patch(target: str) -> TestRequest { request(.Patch, target) }
+pub fn delete(target: str) -> TestRequest { request(.Delete, target) }
+
+/// Sets a header, in place of the one with that name.
+pub fn TestRequest.header(move r: TestRequest, name: str, value: str) -> TestRequest {
+    let key = name.ascii_lower_str()
+    r.headers.retain { header => header.0 != key }
+    r.headers.push((key, value.clone()))
+    r
+}
+
+/// Sends an access token.
+pub fn TestRequest.token(move r: TestRequest, token: str) -> TestRequest { r.header("authorization", "Bearer $token") }
+
+/// Sends a cookie, encrypted as the routes of the `web` group expect.
+pub fn TestRequest.cookie(move r: TestRequest, name: str, value: str) -> TestRequest { r.with_cookie(SentCookie { name: name.clone(), value: value.clone(), seals: true }) }
+
+/// Sends a cookie as it is, for routes outside of the `web` group and names that `EncryptCookies` leaves alone.
+pub fn TestRequest.plain_cookie(move r: TestRequest, name: str, value: str) -> TestRequest {
+    r.with_cookie(SentCookie { name: name.clone(), value: value.clone(), seals: false })
+}
+
+/// Sends the cookies that a response set, so that the request continues its session.
+pub fn TestRequest.with_cookies_from(move r: TestRequest, response: TestResponse) -> TestRequest {
+    let request = move r
+    for cookie in response.cookies {
+        if cookie.value.is_empty() { request.cookies.retain { sent => sent.name != cookie.name } }
+        else { request = request.with_cookie(SentCookie { name: cookie.name.clone(), value: cookie.value.clone(), seals: false }) }
+    }
+    request
+}
+
+priv fn TestRequest.with_cookie(move r: TestRequest, move cookie: SentCookie) -> TestRequest {
+    r.cookies.retain { sent => sent.name != cookie.name }
+    r.cookies.push(cookie)
+    r
+}
+
+/// Sends `body` as JSON, and asks for a JSON response.
+pub fn TestRequest.json<T: std.Json>(move r: TestRequest, body: T) -> TestRequest {
+    r.header("accept", "application/json").body("application/json", std.bytes.of_str(std.json.encode(body)))
+}
+
+/// Asks for a JSON response.
+pub fn TestRequest.accept_json(move r: TestRequest) -> TestRequest { r.header("accept", "application/json") }
+
+/// Sends the fields of a form.
+pub fn TestRequest.form(move r: TestRequest, fields: Vec<(str, str)>) -> TestRequest {
+    r.body("application/x-www-form-urlencoded", std.bytes.of_str(laravel.url.encode_query(fields)))
+}
+
+/// Sends a body of any type.
+pub fn TestRequest.body(move r: TestRequest, content_type: str, move body: Vec<u8>) -> TestRequest {
+    let request = r.header("content-type", content_type)
+    request.body = body
+    request
+}
+
+/// Uploads a file with the form, which [[TestRequest.form]] gives its other fields.
+pub fn TestRequest.attach(move r: TestRequest, field: str, name: str, contents: [u8]) -> TestRequest {
+    r.attachments.push(Attachment { field: field.clone(), name: name.clone(), contents: std.slice.to_vec(contents) })
+    r
+}
+
+/// Puts a value in the session before the request. The application's `laravel.session.Store` has to be provided to the test.
+pub fn TestRequest.with_session<T: std.Json>(move r: TestRequest, key: str, value: T) -> TestRequest {
+    r.session.push((key.clone(), std.json.Value.parse(std.json.encode(value)) ?? .Null))
+    r
+}
+
+/// Sends the request as `user`, who has to be in the database, to a route with a session. For a route that access tokens
+/// open, make one and send it with [[TestRequest.token]].
+pub fn TestRequest.acting_as<U: laravel.auth.Authenticatable + laravel.model.Model>(move r: TestRequest, user: U) -> TestRequest
+    needs { laravel.crypt.Crypt } fails { laravel.Error }
+{
+    r.session.push(laravel.auth.session_entry<U>(user)?)
+    r
+}
+
+/// Says which page the request comes from, for responses that go back.
+pub fn TestRequest.from_page(move r: TestRequest, page: str) -> TestRequest needs { laravel.config.Settings } {
+    r.header("referer", if page.starts_with("/") { "${laravel.config.current().app.url}$page" } else { page })
+}
+
+/// Follows redirects within the application, and gives the page they lead to.
+pub fn TestRequest.follow_redirects(move r: TestRequest) -> TestRequest {
+    r.follows = true
+    r
+}
+
+priv const MAX_REDIRECTS: u64 = 10
+
+/// Sends the request, and returns what the application answered.
+pub fn TestRequest.send(move r: TestRequest) -> TestResponse
+    needs {
+        http.App, laravel.config.Settings, laravel.session.Store, laravel.crypt.Crypt, std.sys.Random, std.test.Asserts
+    }
+    fails { laravel.Error }
+{
+    let request = move r
+    if !request.attachments.is_empty() { request = attach_files(move request) }
+    if !request.session.is_empty() { request = start_session(move request)? }
+    let response = dispatch(request)?
+    if !request.follows { return response }
+    for _ in 0..MAX_REDIRECTS {
+        let .Some(next) = inner_location(response) else { return response }
+        if response.status != 307 && response.status != 308 {
+            request.method = .Get
+            request.body = []
+            request.headers.retain { header => header.0 != "content-type" }
+        }
+        request.target = next
+        request = request.with_cookies_from(response)
+        response = dispatch(request)?
+    }
+    response.must(false, "followed $MAX_REDIRECTS redirects without arriving at a page, which is likely a redirect loop")
+    response
+}
+
+priv fn dispatch(request: TestRequest) -> TestResponse
+    needs {
+        http.App, laravel.config.Settings, laravel.session.Store, laravel.crypt.Crypt, std.sys.Random
+    }
+    fails { laravel.Error }
+{
+    let config = laravel.config.current()
+    let sent = http.TestReq.new(request.method, request.target)
+    if (request.headers.all { header => header.0 != "host" }) { sent = sent.host(host_of_url(config.app.url)) }
+    for (name, value) in request.headers { sent = sent.header(name, value) }
+    let cookies: Vec<str> = []
+    for cookie in request.cookies {
+        let value = if cookie.seals { laravel.http.encrypt_cookie(laravel.crypt.Crypt.encrypter(), cookie.name, cookie.value)? } else { cookie.value.clone() }
+        cookies.push("${cookie.name}=${laravel.url.encode_segment(value)}")
+    }
+    if !cookies.is_empty() { sent = sent.header("cookie", std.text.join(cookies, "; ")) }
+    if !request.body.is_empty() { sent = sent.body_bytes(request.body) }
+    let received = http.call_req(sent)
+    if received.error is .Some(problem) { fail laravel.Error.msg("the test request to `${request.target}` can't be sent: $problem") }
+    read_response(config, request, received)?
+}
+
+/// The `host:port` of the application's URL.
+priv fn host_of_url(url: str) -> str { laravel.str.before(laravel.str.after(url, "://"), "/") }
+
+// Writes the session where the application looks for it, and sends its cookie.
+priv fn start_session(move request: TestRequest) -> TestRequest
+    needs { laravel.config.Settings, laravel.session.Store, laravel.crypt.Crypt, std.sys.Random } fails { laravel.Error }
+{
+    let config = laravel.config.current().session
+    if laravel.session.Store.in_cookie() { fail laravel.Error.msg("a test can't put values in a session of the `cookie` driver: use the `memory` driver") }
+    let found = sent_session(config, request)?
+    let id = laravel.str.random(40)?
+    let values = laravel.http.json_empty()
+    if found is .Some(known) {
+        id = known.0.clone()
+        values = known.1.clone()
+    }
+    for (key, value) in request.session { values = laravel.http.json_put(move values, key, value.clone()) }
+    let payload = if config.encrypt { laravel.crypt.encrypt_string(values.encode())? } else { values.encode() }
+    laravel.session.Store.write(id, payload, config.lifetime.to_std(), laravel.session.Identity {}, found is .None)?
+    request.session = []
+    request.cookie(config.cookie, id)
+}
+
+priv fn sent_session(config: laravel.config.Session, request: TestRequest) -> Option<(str, std.json.Value)>
+    needs { laravel.session.Store, laravel.crypt.Crypt } fails { laravel.Error }
+{
+    for cookie in request.cookies {
+        if cookie.name != config.cookie { continue }
+        let id: Option<str> = if cookie.seals { .Some(cookie.value.clone()) } else { laravel.http.decrypt_cookie(laravel.crypt.Crypt.encrypter(), cookie.name, cookie.value) }
+        if id is .Some(known) { if stored_session(config, known)? is .Some(values) { return .Some((known, values)) } }
+    }
+    .None
+}
+
+/// The values of the session `id`.
+priv fn stored_session(config: laravel.config.Session, id: str) -> Option<std.json.Value> needs { laravel.session.Store, laravel.crypt.Crypt } fails { laravel.Error } {
+    let payload = laravel.session.Store.read(id, config.lifetime.to_std())? ?? return .None
+    let json = if config.encrypt { laravel.crypt.decrypt_string(payload)? } else { payload }
+    .Some(std.json.Value.parse(json) ?? return .None)
+}
+
+priv const BOUNDARY: str = "laravel-blood-test-boundary"
+
+priv fn attach_files(move request: TestRequest) -> TestRequest {
+    let body: Vec<u8> = []
+    for (name, value) in http.Form.parse(std.text.from_utf8_lossy(request.body)) {
+        body.append_copy(std.bytes.of_str("--$BOUNDARY\r\nContent-Disposition: form-data; name=\"${quoted_name(name)}\"\r\n\r\n$value\r\n"))
+    }
+    for file in request.attachments {
+        let content_type = std.mime.from_path(file.name) ?? "application/octet-stream"
+        body.append_copy(std.bytes.of_str(
+            "--$BOUNDARY\r\nContent-Disposition: form-data; name=\"${quoted_name(file.field)}\"; filename=\"${quoted_name(file.name)}\"\r\nContent-Type: $content_type\r\n\r\n"
+        ))
+        body.append_copy(file.contents)
+        body.append_copy(b"\r\n")
+    }
+    body.append_copy(std.bytes.of_str("--$BOUNDARY--\r\n"))
+    request.attachments = []
+    request.body("multipart/form-data; boundary=$BOUNDARY", move body)
+}
+
+priv fn quoted_name(name: str) -> str { name.replace("\"", "%22").replace("\r", "%0D").replace("\n", "%0A") }

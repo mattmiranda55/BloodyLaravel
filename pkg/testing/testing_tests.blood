@@ -1,0 +1,228 @@
+/// The client and the checks, on a small application.
+namespace laravel.testing
+
+const KEY: str = "base64:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
+
+@derive(laravel.model.Model)
+struct User {
+    id: u64
+    name: str
+    email: str
+    @laravel.model.Model(hidden: true) password: Option<laravel.hash.PasswordHash>
+}
+
+impl laravel.auth.Authenticatable for User {}
+
+layer AppUsers: laravel.auth.Users needs { sql.Db, laravel.model.Events, std.sys.Clock } {
+    fn find(id: std.json.Value) -> Option<laravel.auth.Account> fails { laravel.Error } { laravel.auth.model.find<User>(id)? }
+    fn find_for_login(login: str) -> Option<laravel.auth.Account> fails { laravel.Error } { laravel.auth.model.find_for_login<User>(login)? }
+    fn find_by_email(email: str) -> Option<laravel.auth.Account> fails { laravel.Error } { laravel.auth.model.find_by_email<User>(email)? }
+    fn update_password(user: laravel.auth.Account, password: laravel.hash.PasswordHash) fails { laravel.Error } { laravel.auth.model.update_password<User>(user, password)? }
+    fn update_remember_token(user: laravel.auth.Account, token: str) fails { laravel.Error } { laravel.auth.model.update_remember_token<User>(user, token)? }
+    fn mark_email_as_verified(user: laravel.auth.Account) fails { laravel.Error } { laravel.auth.model.mark_email_as_verified<User>(user)? }
+}
+
+layer Web: laravel.http.Routes {
+    fn map(mut route: laravel.routing.Router) {
+        route.web { route =>
+            route.get("/", "home")
+            route.get("/form", "form")
+            route.post("/form", "store")
+            route.post("/avatar", "avatar")
+            route.get("/loop", "loop")
+            route.get("/theme", "theme")
+            route.get("/report", "report")
+            route.add(laravel.routing.Route.get("/me", "me").with_middleware("auth"))
+        }
+        route.api { route =>
+            route.get("/users", "users")
+            route.post("/users", "store")
+        }
+    }
+}
+
+@derive(std.Json)
+struct Listed { id: i64, name: str, tags: Vec<str> }
+
+@derive(std.Json)
+struct Page { data: Vec<Listed>, total: i64 }
+
+layer Pages: laravel.http.Handlers needs { laravel.auth.Guard } {
+    fn call(action: str, mut request: laravel.http.Request) -> laravel.http.Response fails { laravel.Error } {
+        match action {
+            "home" => laravel.http.Response.html("<h1>Tom &amp; Jerry</h1><p>${laravel.html.escape(request.session.get<str>("status") ?? "-")}</p>")
+            "form" => laravel.http.Response.html("<form>${request.session.old<str>("name") ?? ""}</form>")
+            "store" => {
+                if (request.text("name") ?? "").is_empty() { fail laravel.Error.invalid_field("name", "The name field is required.") }
+                if request.expects_json() { return laravel.http.Response.json(request.text("name")).with_status(201) }
+                laravel.http.Redirect.to("/").with("status", "Saved ${request.text("name") ?? ""}!")
+            }
+            "avatar" => {
+                let .Some(file) = request.file("avatar") else { fail laravel.abort(422) }
+                laravel.http.Response.text("${file.client_name}: ${std.text.from_utf8_lossy(file.bytes)} for ${request.text("name") ?? "-"}")
+            }
+            "loop" => laravel.http.Redirect.to("/loop")
+            "theme" => laravel.http.Response.text(request.cookie("theme") ?? "none").with_cookie(laravel.cookie.Cookie.new("theme", "dark"))
+            "report" => laravel.http.Response.download("report.csv", "a,b")
+            "me" => laravel.http.Response.text("Hi, ${laravel.auth.user_or_fail<User>(mut request)?.name}")
+            "users" => laravel.http.Response.json(Page { data: [Listed { id: 1, name: "Taylor", tags: ["admin"] }, Listed { id: 2, name: "Abigail", tags: [] }], total: 2 })
+            _ => fail laravel.Error.msg("no handler for `$action`")
+        }
+    }
+}
+
+fn settings() -> laravel.config.Config fails { laravel.config.InvalidEnv } {
+    let env = laravel.config.Env.from_pairs([("APP_KEY", KEY), ("APP_ENV", "testing"), ("SESSION_DRIVER", "memory")])
+    let config = laravel.config.Config.from_env(mut env)
+    env.validate()?
+    config
+}
+
+/// What the application under test needs from outside.
+bundle Under = {
+    std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory, laravel.cache.Store.Memory, laravel.session.Store.Memory, laravel.lottery.Draws.Random,
+    laravel.model.Events.None, laravel.errors.Reporter.Fake, AppUsers, Web, laravel.routing.RouteTable.Live, Pages, laravel.http.Views.None,
+    laravel.http.Streams.None, laravel.http.App,
+}
+
+test "requests carry forms, JSON, files, cookies and a session" {
+    let config = settings()?
+    provide {
+        Under, laravel.config.Settings.Of(config.clone()), laravel.hash.Hasher.Bcrypt(4), laravel.crypt.Crypt.Live(laravel.crypt.Encrypter.new(KEY, .Aes256Cbc)?),
+        laravel.auth.Guard.Session(laravel.auth.SessionGuard {}), laravel.errors.Errors.Live(config.app.clone()), laravel.http.Kernel.Dispatch,
+        laravel.auth.Middleware(config.app.clone(), config.session.clone(), laravel.auth.Pages {}),
+        laravel.foundation.WebMiddleware, laravel.http.Kernel.Routing
+    } {
+        let home = get("/").with_session("status", "Welcome").send()?
+        home.assert_ok()
+        home.assert_see("Tom & Jerry")
+        home.assert_dont_see("Tom &amp; Jerry")
+        home.assert_see_html("<p>Welcome</p>")
+        home.assert_see_in_order(["Tom", "Jerry", "Welcome"])
+        home.assert_session_has("status", "Welcome")
+        home.assert_guest()
+
+        let saved = post("/form").form([("name", "Taylor & co")]).send()?
+        saved.assert_redirect_to("/")
+        saved.assert_session_has("status", "Saved Taylor & co!")
+        get("/").with_cookies_from(saved).send()?.assert_see("Saved Taylor & co!")
+        let followed = post("/form").form([("name", "Taylor")]).follow_redirects().send()?
+        followed.assert_ok()
+        followed.assert_see("Saved Taylor!")
+
+        let refused = post("/form").form([("name", ""), ("team", "7")]).from_page("/form").send()?
+        refused.assert_redirect_back()
+        refused.assert_invalid(["name"])
+        refused.assert_invalid_messages([("name", "The name field is required.")])
+        refused.assert_valid(["team"])
+        refused.assert_session_has_input("team", "7")
+
+        post("/avatar").form([("name", "Taylor")]).attach("avatar", "me.txt", b"hello").send()?.assert_see("me.txt: hello for Taylor")
+
+        let theme = get("/theme").cookie("theme", "light").send()?
+        theme.assert_see("light")
+        theme.assert_cookie("theme", "dark")
+        assert theme.cookies.any { cookie => cookie.name == "theme" && cookie.value != "dark" }
+        get("/theme").plain_cookie("theme", "light").send()?.assert_see("none")
+
+        get("/report").send()?.assert_download("report.csv")
+        get("/missing").send()?.assert_not_found()
+        delete("/").send()?.assert_method_not_allowed()
+    }
+}
+
+test "JSON responses are checked whole, in part and by path" {
+    let config = settings()?
+    provide {
+        Under, laravel.config.Settings.Of(config.clone()), laravel.hash.Hasher.Bcrypt(4), laravel.crypt.Crypt.Live(laravel.crypt.Encrypter.new(KEY, .Aes256Cbc)?),
+        laravel.auth.Guard.Session(laravel.auth.SessionGuard {}), laravel.errors.Errors.Live(config.app.clone()), laravel.http.Kernel.Dispatch,
+        laravel.auth.Middleware(config.app.clone(), config.session.clone(), laravel.auth.Pages {}),
+        laravel.foundation.WebMiddleware, laravel.http.Kernel.Routing
+    } {
+        let users = get("/api/users").accept_json().send()?
+        users.assert_ok()
+        users.assert_json_path("data.0.name", "Taylor")
+        users.assert_json_path("total", 2i64)
+        users.assert_json_path("data.0.tags.0", "admin")
+        users.assert_json_missing_path("data.2")
+        users.assert_json_count(2, "data")
+        users.assert_json(Total { total: 2 })
+        users.assert_json_fragment(Named { name: "Abigail", id: 2 })
+        users.assert_json_missing(Named { name: "Abigail", id: 1 })
+        users.assert_exact_json(Page { total: 2, data: [Listed { id: 1, name: "Taylor", tags: ["admin"] }, Listed { id: 2, name: "Abigail", tags: [] }] })
+
+        let invalid = post("/api/users").json(Named { name: "", id: 1 }).send()?
+        invalid.assert_unprocessable()
+        invalid.assert_invalid(["name"])
+        post("/api/users").json(Named { name: "Taylor", id: 1 }).send()?.assert_created()
+    }
+}
+
+fn answered() -> TestResponse {
+    TestResponse {
+        status: 200, headers: [("content-type", "text/html")], body: std.slice.to_vec(b"<h1>Hello</h1>"), cookies: [], session: .None, request: "GET /"
+        referer: .None, app_url: "http://localhost", plain: []
+    }
+}
+
+test "a failed check shows the request and its response" {
+    assert answered().summary() == "GET / answered 200\n<h1>Hello</h1>"
+    assert inner_location(redirecting("http://localhost/home")) == .Some("/home")
+    assert inner_location(redirecting("http://localhost.example.com/")) is .None
+    assert inner_location(redirecting("//example.com/")) is .None
+}
+
+fn redirecting(to: str) -> TestResponse {
+    let response = answered()
+    response.status = 302
+    response.headers = [("location", to.clone())]
+    response
+}
+
+test "JSON that differs isn't taken for the same" {
+    let actual = std.json.Value.parse("{\"id\": 1, \"tags\": [\"a\", \"b\"], \"team\": {\"name\": \"Blood\"}}")?
+    for wrong in ["{\"id\": 2}", "{\"id\": \"1\"}", "{\"name\": \"Blood\"}", "{\"tags\": [\"b\"]}", "{\"tags\": [\"a\", \"b\", \"c\"]}", "[]", "null"] {
+        std.test.assert_msg(!json_includes(actual, std.json.Value.parse(wrong)?), wrong)
+    }
+    assert json_includes(actual, std.json.Value.parse("{\"team\": {\"name\": \"Blood\"}}")?)
+    assert json_has_fragment(actual, std.json.Value.parse("{\"name\": \"Blood\"}")?)
+    assert !json_equals(actual, std.json.Value.parse("{\"id\": 1, \"tags\": [\"a\", \"b\"]}")?)
+    assert !json_equals(std.json.Value.parse("[1, 2]")?, std.json.Value.parse("[1]")?)
+}
+
+@derive(Copy, std.Json)
+struct Total { total: i64 }
+
+@derive(std.Json)
+struct Named { name: str, id: i64 }
+
+test "requests act as a user, and the database is checked" {
+    let config = settings()?
+    provide {
+        Under, laravel.config.Settings.Of(config.clone()), laravel.hash.Hasher.Bcrypt(4), laravel.crypt.Crypt.Live(laravel.crypt.Encrypter.new(KEY, .Aes256Cbc)?),
+        laravel.auth.Guard.Session(laravel.auth.SessionGuard {}), laravel.errors.Errors.Live(config.app.clone()), laravel.http.Kernel.Dispatch,
+        laravel.auth.Middleware(config.app.clone(), config.session.clone(), laravel.auth.Pages {}),
+        laravel.foundation.WebMiddleware, laravel.http.Kernel.Routing
+    } {
+        laravel.db.schema.create("users", |table| [
+            table.id(), table.string("name"), table.string("email"), table.timestamp("email_verified_at").nullable()
+            table.string("password").nullable(), table.string("remember_token").nullable()
+        ])?
+        assert_database_empty("users")?
+        let taylor = User.create(User.New { name: "Taylor", email: "taylor@example.com", password: .Some(laravel.hash.make("secret")?) })?
+
+        get("/me").accept_json().send()?.assert_unauthorized()
+        let me = get("/me").acting_as(taylor)?.send()?
+        me.assert_ok()
+        me.assert_see("Hi, Taylor")
+        me.assert_authenticated()
+        me.assert_authenticated_as(taylor)?
+
+        assert_model_exists(taylor)?
+        assert_database_count("users", 1)?
+        assert_database_has("users", laravel.db.values().set("name", "Taylor").set("email_verified_at", laravel.db.Value.Null))?
+        assert_database_missing("users", laravel.db.values().set("name", "Abigail"))?
+        let _ = laravel.db.table("users").delete()?
+        assert_model_missing(taylor)?
+    }
+}

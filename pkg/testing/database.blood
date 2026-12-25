@@ -1,0 +1,62 @@
+/// Checks on what a test left in the database.
+namespace laravel.testing
+
+/// Checks that some row of the table has these values:
+///
+/// ```blood
+/// laravel.testing.assert_database_has("users", laravel.db.values().set("email", "taylor@example.com"))?
+/// ```
+///
+/// A `null` matches a column that has none.
+pub fn assert_database_has(table: str, columns: laravel.db.Values) needs { sql.Db, std.test.Asserts } fails { laravel.Error } {
+    if matching(table, columns)?.exists()? { return }
+    std.test.fail_msg("expected the `$table` table to have a row with ${described(columns)}, but it has ${row_count(laravel.db.table(table).count()?)} and none of them match")
+}
+
+/// Checks that no row of the table has these values.
+pub fn assert_database_missing(table: str, columns: laravel.db.Values) needs { sql.Db, std.test.Asserts } fails { laravel.Error } {
+    let found = matching(table, columns)?.count()?
+    std.test.assert_msg(found == 0, "expected the `$table` table to have no row with ${described(columns)}, but it has ${row_count(found)}")
+}
+
+/// Checks how many rows the table has.
+pub fn assert_database_count(table: str, count: u64) needs { sql.Db, std.test.Asserts } fails { laravel.Error } {
+    let found = laravel.db.table(table).count()?
+    std.test.assert_msg(found == count, "expected the `$table` table to have ${row_count(count)}, but it has ${row_count(found)}")
+}
+
+pub fn assert_database_empty(table: str) needs { sql.Db, std.test.Asserts } fails { laravel.Error } { assert_database_count(table, 0)? }
+
+/// Checks that the model's row is in the database.
+pub fn assert_model_exists<M: laravel.model.Model>(model: M) needs { sql.Db, std.test.Asserts } fails { laravel.Error } {
+    std.test.assert_msg(has_row<M>(model)?, "expected the model's row in the `${M.meta().table}` table, but it isn't there")
+}
+
+/// Checks that the model's row isn't in the database.
+pub fn assert_model_missing<M: laravel.model.Model>(model: M) needs { sql.Db, std.test.Asserts } fails { laravel.Error } {
+    std.test.assert_msg(!has_row<M>(model)?, "expected the model's row not to be in the `${M.meta().table}` table, but it is")
+}
+
+priv fn has_row<M: laravel.model.Model>(model: M) -> bool needs { sql.Db } fails { laravel.Error } {
+    let meta = M.meta()
+    laravel.db.table(meta.table).filter(laravel.db.col(meta.key).eq(M.get(model, meta.key))).exists()?
+}
+
+priv fn matching(table: str, columns: laravel.db.Values) -> laravel.db.Query fails { laravel.Error } {
+    let query = laravel.db.table(table)
+    for (target, value) in columns.entries {
+        let .Column(column) = target else { fail laravel.Error.msg("compare whole columns, not a key of a JSON column") }
+        query = query.filter(laravel.db.col(column.name).eq(value.clone()))
+    }
+    query
+}
+
+priv fn described(columns: laravel.db.Values) -> str {
+    let parts: Vec<str> = []
+    for (target, value) in columns.entries { parts.push("${name_of(target)} = ${match value { .Value(known) => known.to_json(), .Null => "null", _ => "an expression" }}") }
+    std.text.join(parts, ", ")
+}
+
+priv fn name_of(target: laravel.db.Target) -> str { if target is .Column(column) { column.name.clone() } else { "a JSON key" } }
+
+priv fn row_count(count: u64) -> str { if count == 1 { "1 row" } else { "$count rows" } }
