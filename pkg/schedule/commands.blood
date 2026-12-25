@@ -1,0 +1,207 @@
+/// The scheduler's console commands.
+namespace laravel.schedule
+
+/// Adds `schedule:run`, `schedule:work`, `schedule:list` and `schedule:clear-cache` to the commands of
+/// the layer it wraps, which are those that a task can run. `environment` is the application's, for
+/// [[Task.environments]].
+pub layer Commands.Schedule(environment: laravel.config.Environment): laravel.console.Commands
+    needs {
+        laravel.console.Commands, laravel.console.Console, Schedule, laravel.cache.Store, laravel.errors.Reporter,
+        std.sys.Signals, std.sys.Random, std.sys.Clock
+    }
+{
+    fn all() -> Vec<laravel.console.Definition> {
+        let all = laravel.console.Commands.all()
+        all.push(laravel.console.plain_command("schedule:run", "Run due scheduled tasks."))
+        all.push(laravel.console.plain_command("schedule:work", "Run the scheduler every minute."))
+        all.push(laravel.console.plain_command("schedule:list", "List scheduled tasks."))
+        all.push(laravel.console.plain_command("schedule:clear-cache", "Clear scheduled task overlap locks."))
+        all
+    }
+
+    fn run(input: laravel.console.Input) -> u8 fails { laravel.Error } {
+        match input.command {
+            "schedule:run" => run_once(environment)?
+            "schedule:work" => work(environment)?
+            "schedule:list" => list()?
+            "schedule:clear-cache" => clear_cache()?
+            _ => laravel.console.Commands.run(input)?
+        }
+    }
+}
+
+/// The application's tasks. Fails when one can never run.
+priv fn checked_tasks() -> Vec<Task> needs { Schedule, laravel.console.Commands, std.sys.Clock } fails { laravel.Error } {
+    let tasks = Schedule.tasks()
+    for task in tasks {
+        check(task) catch { e => fail e.context("scheduled task `${task.description}`") }
+    }
+    tasks
+}
+
+priv fn check(task: Task) needs { laravel.console.Commands, std.sys.Clock } fails { laravel.Error } {
+    let _ = readings(task)?
+    if task.overlap is .Some(ttl) && ttl.exact() <= laravel.time.ExactDuration.from_seconds(0) {
+        fail laravel.Error.msg("the overlap lock duration must be longer than zero")
+    } else {}
+    let .Command(line) = task.action else { return }
+    let words = laravel.console.split_words(line)?
+    if words.is_empty() { fail laravel.Error.msg("the command line is empty") }
+    if words[0].starts_with("schedule:") { fail laravel.Error.msg("scheduler commands can't schedule themselves") }
+    for known in laravel.console.Commands.all() {
+        if known.name == words[0] || known.aliases.contains(words[0]) { return }
+    }
+    fail laravel.Error.msg("application command `${words[0]}` isn't registered")
+}
+
+priv fn run_once(environment: laravel.config.Environment) -> u8
+    needs { laravel.console.Commands, laravel.console.Console, Schedule, laravel.cache.Store, laravel.errors.Reporter, std.sys.Signals, std.sys.Random, std.sys.Clock }
+    fails { laravel.Error }
+{
+    let now = laravel.now()
+    let due: Vec<Task> = []
+    for task in checked_tasks()? { if is_due(task, now, environment)? { due.push(task.clone()) } }
+    if due.is_empty() { laravel.console.info("No scheduled tasks are due.") }
+    let failed = laravel.console.trap_shutdown { mut stop => run_tasks(due, mut stop) }?
+    if failed { 1 } else { 0 }
+}
+
+/// Runs tasks one after another, and says whether one failed.
+priv fn run_tasks(due: Vec<Task>, mut stop: laravel.console.Trap) -> bool
+    needs { laravel.console.Commands, laravel.console.Console, Schedule, laravel.cache.Store, laravel.errors.Reporter, std.sys.Signals, std.sys.Random, std.sys.Clock }
+{
+    let failed = false
+    for task in due {
+        if stop.is_requested() { break }
+        let timer = std.time.Timer.start()
+        let ran = try run_task(task)
+        if ran is .Ok(false) { continue }
+        let duration = laravel.console.muted(laravel.console.elapsed(std.time.nanos(timer.elapsed_ns())))
+        match ran {
+            .Ok(_) => laravel.console.success("${task.description}  $duration")
+            .Err(e) => {
+                failed = true
+                let _ = laravel.errors.report(e)
+                laravel.console.error("${task.description} failed  $duration\n${laravel.console.clean(e.describe())}")
+            }
+        }
+    }
+    failed
+}
+
+/// Runs a task, unless its last run is still going. False when it is.
+priv fn run_task(task: Task) -> bool
+    needs { laravel.console.Commands, laravel.console.Console, Schedule, laravel.cache.Store, laravel.errors.Reporter, std.sys.Random, std.sys.Clock }
+    fails { laravel.Error }
+{
+    let .Some(lock) = overlap_lock(task)? else {
+        run_action(task)?
+        return true
+    }
+    if !lock.acquire()? { return false }
+    let ran = try run_action(task)
+    let released = try lock.release()
+    ran?
+    let _ = released?
+    true
+}
+
+priv fn run_action(task: Task)
+    needs { laravel.console.Commands, laravel.console.Console, Schedule, laravel.cache.Store, laravel.errors.Reporter, std.sys.Random }
+    fails { laravel.Error }
+{
+    match task.action {
+        .Call(name) => Schedule.run(name)?
+        .Command(line) => {
+            let code = laravel.console.run(laravel.console.split_words(line)?)
+            if code != 0 { fail laravel.Error.msg("the command exited with status $code") }
+        }
+    }
+}
+
+priv fn overlap_lock(task: Task) -> Option<laravel.cache.Lock> needs { std.sys.Random, std.sys.Clock } fails { laravel.Error } {
+    let .Some(ttl) = task.overlap else { return .None }
+    .Some(laravel.cache.lock("${mutex_name(task)}:overlap", ttl.exact().to_std())?)
+}
+
+/// Identifies the task to every scheduler, by when it runs and what it does.
+priv fn mutex_name(task: Task) -> str {
+    let kind = match task.action { .Call(name) => "callback $name", .Command(line) => "command $line" }
+    let text = std.json.encode<Vec<str>>([task.expression(), task.zone.name.clone(), task.named.clone(), kind])
+    "framework/schedule-${std.enc.hex_str(std.crypto.sha256(std.bytes.of_str(text)))}"
+}
+
+/// How far back `schedule:work` looks for tasks that came due while others were running.
+priv const CATCH_UP_MINUTES: i64 = 60
+
+priv fn work(environment: laravel.config.Environment) -> u8
+    needs { laravel.console.Commands, laravel.console.Console, Schedule, laravel.cache.Store, laravel.errors.Reporter, std.sys.Signals, std.sys.Random, std.sys.Clock }
+    fails { laravel.Error }
+{
+    let _ = checked_tasks()?
+    laravel.console.info("Running scheduled tasks every minute. Press Ctrl+C to stop.")
+    laravel.console.trap_shutdown { mut stop =>
+        let done = std.i64.div_floor(laravel.now().seconds(), 60)
+        while !stop.is_requested() {
+            let now = laravel.now().seconds()
+            let minute = std.i64.div_floor(now, 60)
+            if minute <= done {
+                let _ = stop.wait(std.time.seconds((done + 1) * 60 - now))
+                continue
+            }
+            let due = due_since(std.num.max(done, minute - CATCH_UP_MINUTES), minute, environment)?
+            done = minute
+            let _ = run_tasks(due, mut stop)
+        }
+    }?
+    0
+}
+
+/// The tasks that came due after the minute `after`, up to `until`. Each runs once.
+priv fn due_since(after: i64, until: i64, environment: laravel.config.Environment) -> Vec<Task> needs { Schedule, laravel.console.Commands, std.sys.Clock } fails { laravel.Error } {
+    let due: Vec<Task> = []
+    for task in checked_tasks()? {
+        for minute in after + 1..until + 1 {
+            if is_due(task, laravel.time.Timestamp.from_seconds(minute * 60), environment)? {
+                due.push(task.clone())
+                break
+            }
+        }
+    }
+    due
+}
+
+priv fn list() -> u8 needs { laravel.console.Commands, laravel.console.Console, Schedule, laravel.cache.Store, std.sys.Random, std.sys.Clock } fails { laravel.Error } {
+    let tasks = checked_tasks()?
+    if tasks.is_empty() {
+        laravel.console.info("No scheduled tasks found.")
+        return 0
+    }
+    let now = laravel.now()
+    let rows: Vec<Vec<laravel.console.Cell>> = []
+    for task in tasks {
+        let locked = match overlap_lock(task)? { .Some(lock) => lock.is_locked()?, .None => false }
+        let next = match task.next_run(now)? { .Some(time) => std.time.format_civil(time.utc(), "%Y-%m-%d %H:%M:%S"), .None => "Never" }
+        rows.push([
+            laravel.console.Cell.plain(if locked { "${task.description} [locked]" } else { task.description.clone() }),
+            laravel.console.Cell.plain(task.expression()),
+            laravel.console.Cell.plain(task.zone.name),
+            laravel.console.Cell.plain(next),
+        ])
+    }
+    laravel.console.listing(["Task", "Schedule", "Timezone", "Next run (UTC)"], rows)
+    0
+}
+
+priv fn clear_cache() -> u8 needs { laravel.console.Commands, laravel.console.Console, Schedule, laravel.cache.Store, std.sys.Random, std.sys.Clock } fails { laravel.Error } {
+    let cleared = false
+    for task in checked_tasks()? {
+        let .Some(lock) = overlap_lock(task)? else { continue }
+        if !lock.is_locked()? { continue }
+        lock.force_release()?
+        laravel.console.success("Overlap lock cleared for `${task.description}`.")
+        cleared = true
+    }
+    if !cleared { laravel.console.info("No overlap locks found.") }
+    0
+}

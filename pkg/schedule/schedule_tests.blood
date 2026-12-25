@@ -1,0 +1,83 @@
+namespace laravel.schedule
+
+priv fn at(text: str) -> laravel.time.Timestamp fails { laravel.Error } { laravel.time.Timestamp.parse(text)? }
+
+/// The next run of `task` after `time`, in UTC.
+priv fn next(task: Task, time: str) -> str fails { laravel.Error } {
+    match task.next_run(at(time)?)? { .Some(found) => std.time.format_civil(found.utc(), "%Y-%m-%d %H:%M:%S"), .None => "never" }
+}
+
+priv fn due(task: Task, time: str) -> bool fails { laravel.Error } { is_due(task, at(time)?, .Production)? }
+
+priv fn invalid(task: Task) -> str { match (try readings(task)) { .Ok(_) => "", .Err(e) => e.message.clone() } }
+
+test "frequencies compose into cron expressions" {
+    let task = call("a")
+    assert task.expression() == "* * * * *"
+    assert call("a").every_five_minutes().weekdays().expression() == "*/5 * * * 1-5"
+    assert call("a").hourly_at(17).expression() == "17 * * * *" && call("a").every_six_hours().expression() == "0 */6 * * *"
+    assert call("a").weekly().mondays().at("13:17").expression() == "17 13 * * 1"
+    assert call("a").twice_daily(1, 13).expression() == "0 1,13 * * *"
+    assert call("a").hourly().days_of_month([1, 15]).expression() == "0 0 1,15 * *"
+    assert call("a").weekly_on(.Mon, "8:00").expression() == "0 8 * * 1" && call("a").daily().days([.Sun, .Wed]).expression() == "0 0 * * 0,3"
+    assert call("a").quarterly().expression() == "0 0 1 1,4,7,10 *" && call("a").yearly().expression() == "0 0 1 1 *"
+    assert call("a").cron(" */5  8-17 * * MON-FRI ").expression() == "*/5 8-17 * * MON-FRI"
+}
+
+test "the next run follows months, leap days and month ends" {
+    let start = "2027-02-01T00:00:00Z"
+    assert next(call("a").weekly_on(.Mon, "13:17"), start)? == "2027-02-01 13:17:00"
+    assert next(call("a").last_day_of_month("15:00"), start)? == "2027-02-28 15:00:00"
+    assert next(call("a").last_day_of_month("15:00"), "2028-02-28T16:00:00Z")? == "2028-02-29 15:00:00"
+    assert next(call("a").yearly_on(2, 29, "09:00"), start)? == "2028-02-29 09:00:00"
+    assert next(call("a").daily().days([.Sun, .Wed]), start)? == "2027-02-03 00:00:00"
+    let month_end = call("a").last_day_of_month("15:00")
+    assert due(month_end, "2027-02-28T15:00:59Z")? && !due(month_end, "2028-02-28T15:00:00Z")? && due(month_end, "2028-02-29T15:00:00Z")?
+}
+
+test "two restricted days are joined by or, even with a step" {
+    let task = call("a").cron("0 12 */2 * MON")
+    assert due(task, "2026-10-05T12:00:39Z")? && due(task, "2026-10-07T12:00:00Z")? && due(task, "2026-10-12T12:00:00Z")?
+    assert !due(task, "2026-10-06T12:00:00Z")? && !due(task, "2026-10-07T12:01:00Z")?
+    assert next(task, "2026-10-06T12:00:00Z")? == "2026-10-07 12:00:00"
+}
+
+test "windows and environments keep a due task from running" {
+    let night = call("a").between("23:00", "04:00")
+    let day = call("a").unless_between("23:00", "04:00")
+    for (time, is_night) in [
+        ("2026-10-05T22:59:59Z", false), ("2026-10-05T23:00:00Z", true), ("2026-10-06T04:00:00Z", true),
+        ("2026-10-06T04:00:59Z", true), ("2026-10-06T04:01:00Z", false),
+    ] {
+        assert due(night, time)? == is_night && due(day, time)? != is_night
+    }
+    assert due(call("a").environments(["staging", "production"]), "2026-10-05T12:00:00Z")?
+    assert !due(call("a").environments(["staging"]), "2026-10-05T12:00:00Z")?
+}
+
+test "times follow the task's timezone, across daylight saving changes" {
+    provide { std.sys.Host } {
+        let utc = call("a").daily_at("01:30")
+        assert due(utc, "2026-11-01T01:30:00Z")? && !due(utc, "2026-11-01T05:30:00Z")?
+        let zone = laravel.time.Zone.named("America/New_York")?
+        let fall = call("a").daily_at("01:30").timezone(zone)
+        // The clocks show 1:30 twice on this day.
+        assert due(fall, "2026-11-01T05:30:00Z")? && due(fall, "2026-11-01T06:30:00Z")? && !due(fall, "2026-11-01T01:30:00Z")?
+        assert next(fall, "2026-10-31T12:00:00Z")? == "2026-11-01 05:30:00" && next(fall, "2026-11-01T06:30:00Z")? == "2026-11-02 06:30:00"
+        // They never show 2:30 on this one.
+        let spring = call("a").daily_at("02:30").timezone(zone)
+        assert !due(spring, "2026-03-08T06:30:00Z")? && !due(spring, "2026-03-08T07:30:00Z")?
+        assert next(spring, "2026-03-08T06:59:00Z")? == "2026-03-09 06:30:00"
+        assert due(call("a").between("9:00", "17:00").timezone(zone), "2026-07-01T13:00:00Z")?
+        assert !due(call("a").between("9:00", "17:00").timezone(zone), "2026-07-01T12:59:00Z")?
+    }
+}
+
+test "invalid times and expressions are errors" {
+    assert invalid(call("a").daily_at("25:00")) == "invalid hour in `25:00`"
+    assert invalid(call("a").between("00:00", "12:60")) == "invalid minute in `12:60`"
+    assert invalid(call("a").at("noon")) == "invalid time `noon`; expected `HH:MM`"
+    assert invalid(call("a").cron("* * *")) == "cron expressions must contain exactly five fields"
+    assert invalid(call("a").hourly_at(60)) == "the cron expression `60 * * * *` is invalid: a value is out of range"
+    assert invalid(call("a").yearly_on(2, 30, "00:00")) == "the cron expression `0 0 30 2 *` is invalid: no date ever matches it"
+}

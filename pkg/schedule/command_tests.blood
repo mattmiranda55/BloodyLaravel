@@ -1,0 +1,143 @@
+namespace laravel.schedule
+
+/// What the tasks of a test did.
+pub service Runs {
+    fn add(name: str)
+    fn take() -> Vec<str>
+}
+
+pub layer Runs.Kept: Runs {
+    let names: Shared<Mutex<Vec<str>>> = Shared.new_mutex<Vec<str>>([])
+    fn add(name: str) { Shared.with_mutex(names) { mut all => all.push(name.clone()) } }
+    fn take() -> Vec<str> { Shared.with_mutex(names) { mut all => std.mem.take(mut all) } }
+}
+
+pub layer Schedule.Test(tasks: Vec<Task>): Schedule needs { Runs, std.sys.Clock, std.sys.Signals.TestControl } {
+    fn tasks() -> Vec<Task> { tasks.clone() }
+    fn run(task: str) fails { laravel.Error } {
+        Runs.add(task)
+        match task {
+            "bad" => fail laravel.Error.msg("the disk is full")
+            "slow" => std.time.sleep(std.time.seconds(150))
+            "stop" => std.sys.Signals.Test.inject(std.sys.Signal.Term)
+            _ => {}
+        }
+    }
+}
+
+pub layer Commands.Test: laravel.console.Commands needs { Runs } {
+    fn all() -> Vec<laravel.console.Definition> { [laravel.console.plain_command("greet", "Greet."), laravel.console.plain_command("broken", "Break.")] }
+    fn run(input: laravel.console.Input) -> u8 fails { laravel.Error } {
+        Runs.add("command ${input.command}")
+        if input.command == "broken" { 3 } else { 0 }
+    }
+}
+
+/// Runs a command with these tasks, checks how it exits, and returns what it printed.
+priv fn run_with(tasks: Vec<Task>, line: str, code: u8) -> str
+    needs {
+        Runs, laravel.console.Console, laravel.console.Transcript, laravel.cache.Store, laravel.errors.Reporter, std.sys.Signals,
+        std.sys.Signals.TestControl, std.sys.Random, std.sys.Clock, std.test.Asserts
+    }
+{
+    provide { Schedule.Test(tasks), Commands.Test } { provide { Commands.Schedule(.Production) } {
+        let result = laravel.console.call(line)
+        result.assert_exit_code(code)
+        "${result.stdout}${result.stderr}"
+    } }
+}
+
+test "schedule:run runs the due tasks in order, and one failure doesn't stop the others" {
+    provide {
+        std.sys.Clock.Test, std.sys.Random.Live, std.sys.Signals.Test, laravel.errors.Reporter.Fake, laravel.console.Console.Fake([]),
+        laravel.cache.Store.Memory, Runs.Kept
+    } {
+        let tasks: Vec<Task> = [call("first"), call("bad"), command("greet"), command("broken").name("Broken"), call("yearly").yearly(), call("last").name("Last one")]
+        std.time.sleep(std.time.seconds(90))
+        let printed = run_with(tasks, "schedule:run", 1)
+        assert Runs.take() == ["first", "bad", "command greet", "command broken", "last"]
+        assert printed.contains("bad failed") && printed.contains("the disk is full") && printed.contains("Last one")
+        assert printed.contains("Broken failed") && printed.contains("the command exited with status 3")
+        laravel.errors.assert_reported("the disk is full")
+        assert run_with([call("yearly").yearly()], "schedule:run", 0).contains("No scheduled tasks are due.")
+        assert run_with([], "schedule:list", 0).contains("No scheduled tasks found.")
+    }
+}
+
+test "without_overlapping skips a task whose last run holds its lock" {
+    provide {
+        std.sys.Clock.Test, std.sys.Random.Live, std.sys.Signals.Test, laravel.errors.Reporter.Fake, laravel.console.Console.Fake([]),
+        laravel.cache.Store.Memory, Runs.Kept
+    } {
+        let task = call("sync").without_overlapping_for(laravel.time.minutes(10))
+        let _ = run_with([task.clone()], "schedule:run", 0)
+        let _ = run_with([task.clone()], "schedule:run", 0)
+        assert Runs.take() == ["sync", "sync"]
+        // As a scheduler that stopped in the middle of the task leaves it.
+        let held = overlap_lock(task)?
+        assert held is .Some(lock) && lock.acquire()?
+        let _ = run_with([task.clone(), call("other").without_overlapping()], "schedule:run", 0)
+        assert Runs.take() == ["other"]
+        assert run_with([task.clone()], "schedule:list", 0).contains("sync [locked]")
+        assert run_with([task.clone()], "schedule:clear-cache", 0).contains("Overlap lock cleared for `sync`.")
+        assert run_with([task.clone()], "schedule:clear-cache", 0).contains("No overlap locks found.")
+        assert held is .Some(lock) && lock.acquire()?
+        std.time.sleep(std.time.seconds(600))
+        let _ = run_with([task.clone()], "schedule:run", 0)
+        assert Runs.take() == ["sync"]
+        // A failure releases the lock.
+        let bad = call("bad").without_overlapping()
+        let _ = run_with([bad.clone()], "schedule:run", 1)
+        let _ = run_with([bad.clone()], "schedule:run", 1)
+        assert Runs.take() == ["bad", "bad"]
+    }
+}
+
+test "schedule:list shows when tasks run next, and invalid tasks stop every command" {
+    provide {
+        std.sys.Clock.Test, std.sys.Random.Live, std.sys.Signals.Test, laravel.errors.Reporter.Fake, laravel.console.Console.Fake([]),
+        laravel.cache.Store.Memory, Runs.Kept
+    } {
+        let printed = run_with([command("greet").daily_at("13:05"), call("zoned").daily_at("13:05").timezone(laravel.time.Zone.fixed(-18000))], "schedule:list", 0)
+        assert printed.contains("greet") && printed.contains("5 13 * * *") && printed.contains(" 13:05:00") && printed.contains(" 18:05:00") && printed.contains("-05:00")
+        for (task, message) in [
+            (call("a").daily_at("25:00"), "scheduled task `a`: invalid hour in `25:00`"),
+            (command("missing --days=90"), "scheduled task `missing --days=90`: application command `missing` isn't registered"),
+            (command("   "), "scheduled task ``: the command line is empty"),
+            (command("schedule:run"), "scheduler commands can't schedule themselves"),
+            (call("a").without_overlapping_for(laravel.time.seconds(0)), "the overlap lock duration must be longer than zero"),
+        ] {
+            assert run_with([call("first"), task.clone()], "schedule:run", 1).contains(message)
+        }
+        assert Runs.take().is_empty()
+    }
+}
+
+/// The test's signals, whose waits move the test's clock.
+pub layer SlowSignals: std.sys.Signals needs { std.sys.Signals, std.sys.Clock } {
+    fn open(signals: Vec<std.sys.Signal>) -> std.sys.SignalWatcher fails { std.sys.IoError } { std.sys.Signals.open(signals)? }
+    fn try_recv(w: std.sys.SignalWatcher) -> Option<std.sys.Signal> fails { std.sys.IoError } { std.sys.Signals.try_recv(w)? }
+    fn wait(w: std.sys.SignalWatcher, timeout_ns: Option<u64>) -> Option<std.sys.Signal> fails { std.sys.IoError } {
+        std.time.sleep(std.time.nanos(timeout_ns ?? 0))
+        std.sys.Signals.try_recv(w)?
+    }
+    fn poll_fd(w: view std.sys.SignalWatcher) -> std.Option<std.os.BorrowedFd> { std.sys.Signals.poll_fd(w) }
+    fn close(move w: std.sys.SignalWatcher) fails { std.sys.IoError } { std.sys.Signals.close(move w)? }
+}
+
+test "schedule:work runs tasks every minute, and once when they came due while others ran" {
+    provide {
+        std.sys.Clock.Test, std.sys.Random.Live, std.sys.Signals.Test, laravel.errors.Reporter.Fake, laravel.console.Console.Fake([]),
+        laravel.cache.Store.Memory, Runs.Kept
+    } {
+        std.time.sleep(std.time.seconds(3600 - laravel.now().seconds() % 3600 - 90))
+        // `slow` takes from 0:00 to 2:30, and the others come due before it ends.
+        let tasks: Vec<Task> = [call("early").hourly_at(59), call("slow").hourly(), call("missed").cron("1,2 * * * *"), call("stop").hourly_at(5), call("late").hourly_at(6)]
+        provide { SlowSignals } {
+            let printed = run_with(tasks, "schedule:work", 0)
+            assert printed.contains("Running scheduled tasks every minute. Press Ctrl+C to stop.")
+        }
+        assert Runs.take() == ["early", "slow", "missed", "stop"]
+        assert laravel.now().seconds() % 3600 == 300
+    }
+}

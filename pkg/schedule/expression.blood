@@ -1,0 +1,89 @@
+/// When a task is due.
+namespace laravel.schedule
+
+/// One reading of a task's cron expression.
+@derive(Copy)
+priv struct Reading {
+    cron: schedule.CronSchedule
+    /// Only the last day of the month matches.
+    last_day: bool
+}
+
+/// The task's cron expression.
+pub fn Task.expression(t: Task) -> str { std.text.join(t.fields, " ") }
+
+/// The readings of a task's expression. The task runs when any of them matches.
+priv fn readings(t: Task) -> Vec<Reading> fails { laravel.Error } {
+    if t.invalid is .Some(message) { fail laravel.Error.msg(message) }
+    let month_day = t.fields[DAY_OF_MONTH].clone()
+    let week_day = t.fields[DAY_OF_WEEK].clone()
+    // Blood's parser joins `*/2` with the other day by "and", and Laravel joins them by "or"...
+    if month_day != "*" && week_day != "*" { return [reading(t.fields, month_day, "*")?, reading(t.fields, "*", week_day)?] }
+    [reading(t.fields, month_day, week_day)?]
+}
+
+priv fn reading(fields: Vec<str>, month_day: str, week_day: str) -> Reading fails { laravel.Error } {
+    let last_day = month_day == "L"
+    let days = if last_day { "28-31" } else { month_day.clone() }
+    let text = "${fields[MINUTE]} ${fields[HOUR]} $days ${fields[MONTH]} $week_day"
+    let cron = schedule.CronSchedule.parse(text) catch { e => fail laravel.Error.msg("the cron expression `${std.text.join(fields, " ")}` is invalid: ${reason(e.kind)}") }
+    Reading { cron, last_day }
+}
+
+priv fn reason(kind: schedule.CronErrorKind) -> str {
+    match kind {
+        .Empty | .WrongFieldCount => "it must contain exactly five fields"
+        .TooLong => "it's too long"
+        .UnknownPreset => "aliases such as `@daily` aren't supported"
+        .EmptyItem => "a list has an empty item"
+        .InvalidSyntax => "a field can't be read"
+        .OutOfRange => "a value is out of range"
+        .ReversedRange => "a range ends before it starts"
+        .InvalidStep => "a step must be a number above 0"
+        .ImpossibleDate => "no date ever matches it"
+    }
+}
+
+/// The clock in the task's timezone.
+priv fn local(t: Task, time: laravel.time.Timestamp) -> laravel.time.DateTime {
+    time.shift(time.in_zone(t.zone.clone()).offset().to_i64() * 1_000_000).datetime()
+}
+
+priv fn is_last_day(time: laravel.time.DateTime) -> bool { time.date() == time.date().last_of_month() }
+
+/// Whether the task runs in the minute of `time`, by its expression, its windows and its environments.
+priv fn is_due(t: Task, time: laravel.time.Timestamp, environment: laravel.config.Environment) -> bool fails { laravel.Error } {
+    if !t.environments.is_empty() && !t.environments.contains("$environment") { return false }
+    let now = local(t, time)
+    let minute = now.time().hour() * 60 + now.time().minute()
+    for window in t.windows {
+        let within = if window.start <= window.end { window.start <= minute && minute <= window.end } else { minute >= window.start || minute <= window.end }
+        if within != window.inside { return false }
+    }
+    for one in readings(t)? {
+        if one.cron.matches(now.in_utc().utc()) && (!one.last_day || is_last_day(now)) { return true }
+    }
+    false
+}
+
+/// The next time after `after` that the task's expression matches, whatever its windows say.
+pub fn Task.next_run(t: Task, after: laravel.time.Timestamp) -> Option<laravel.time.Timestamp> fails { laravel.Error } {
+    let next: Option<laravel.time.Timestamp> = .None
+    for one in readings(t)? {
+        let from = after
+        loop {
+            let found = one.cron.next_after_with_offset(from.seconds() * 1_000_000_000, |ns: i64| -> i32 { offset_at(t, ns) }, .Skip, .Both)
+            let .Some(ns) = found else { break }
+            from = laravel.time.Timestamp.from_seconds(ns / 1_000_000_000)
+            if one.last_day && !is_last_day(local(t, from)) { continue }
+            if next is .Some(earlier) && earlier <= from { break }
+            next = .Some(from)
+            break
+        }
+    }
+    next
+}
+
+priv fn offset_at(t: Task, ns: i64) -> i32 {
+    laravel.time.Timestamp.from_seconds(std.i64.div_floor(ns, 1_000_000_000)).in_zone(t.zone.clone()).offset()
+}

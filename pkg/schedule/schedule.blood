@@ -1,2 +1,150 @@
-/// Scheduled tasks.
+/// Tasks that run at set times.
+///
+/// ```blood
+/// layer Schedule.App: laravel.schedule.Schedule needs { laravel.queue.Queue, .. } {
+///     fn tasks() -> Vec<laravel.schedule.Task> {
+///         [
+///             laravel.schedule.call("prune-tokens").daily_at("02:30").without_overlapping(),
+///             laravel.schedule.command("emails:send --force").weekdays().hourly(),
+///         ]
+///     }
+///
+///     fn run(task: str) fails { laravel.Error } {
+///         match task {
+///             "prune-tokens" => prune_tokens()?
+///             _ => fail laravel.schedule.unknown_task(task)
+///         }
+///     }
+/// }
+/// ```
+///
+/// Provide [[Commands.Schedule]] and run `schedule:work`, or run `schedule:run` every minute from cron.
 namespace laravel.schedule
+
+/// The application's scheduled tasks.
+pub service Schedule {
+    /// Every task, in the order they run in.
+    fn tasks() -> Vec<Task>
+    /// Runs a task from [[call]], by its name.
+    fn run(task: str) fails { laravel.Error }
+}
+
+/// For [[Schedule.run]], which was asked to run a task it doesn't have.
+pub fn unknown_task(name: str) -> laravel.Error { laravel.Error.msg("no scheduled task named `$name` can run") }
+
+/// What a task does.
+@derive(Eq, Show)
+priv enum Action {
+    /// The name that [[Schedule.run]] gets.
+    Call(str)
+    /// A command line of the application.
+    Command(str)
+}
+
+/// A daily window of time, in the task's timezone. It includes both of its ends.
+@derive(Copy)
+priv struct Window { start: i64, end: i64, inside: bool }
+
+/// A task and when it runs, from [[call]] or [[command]].
+pub struct Task {
+    /// Its name, or its command line.
+    pub description: str
+    priv action: Action
+    priv named: str = ""
+    /// Minute, hour, day of the month, month and day of the week.
+    priv fields: Vec<str>
+    priv invalid: Option<str> = .None
+    priv zone: laravel.time.Zone
+    priv overlap: Option<laravel.time.Span> = .None
+    priv environments: Vec<str> = []
+    priv windows: Vec<Window> = []
+}
+
+priv fn new_task(description: str, action: Action) -> Task {
+    Task { description: description.clone(), action: action.clone(), fields: ["*", "*", "*", "*", "*"], zone: laravel.time.Zone.utc() }
+}
+
+/// Schedules the task that [[Schedule.run]] runs under this name. It runs every minute until you say
+/// otherwise.
+pub fn call(name: str) -> Task {
+    let task = new_task(name, .Call(name.clone()))
+    task.named = name.clone()
+    task
+}
+
+/// Schedules a command of the application, with its arguments: `command("emails:send 1 --force")`.
+/// It runs every minute until you say otherwise.
+pub fn command(line: str) -> Task { new_task(line.trim().clone(), .Command(line.trim().clone())) }
+
+/// What `schedule:run` and `schedule:list` call the task. [[Schedule.run]] still gets the name from
+/// [[call]].
+pub fn Task.name(move t: Task, name: str) -> Task {
+    t.description = name.clone()
+    t.named = name.clone()
+    t
+}
+
+/// Reads the task's times in a timezone instead of UTC, such as
+/// `laravel.time.Zone.named("America/New_York")?`.
+///
+/// When clocks go forward, a time they skip doesn't run. When they go back, a time they repeat runs
+/// twice. Use UTC, or another time of day, for a task that can't bear that.
+pub fn Task.timezone(move t: Task, zone: laravel.time.Zone) -> Task {
+    t.zone = zone.clone()
+    t
+}
+
+/// Skips a run while the one before it is still going, for up to 24 hours.
+pub fn Task.without_overlapping(move t: Task) -> Task { t.without_overlapping_for(laravel.time.hours(24)) }
+
+/// Skips a run while the one before it is still going. After `duration` the task runs again anyway,
+/// in case the program stopped without releasing its lock.
+///
+/// The lock is in the application's cache, so use a store that every scheduler shares.
+pub fn Task.without_overlapping_for(move t: Task, duration: laravel.time.Span) -> Task {
+    t.overlap = .Some(duration)
+    t
+}
+
+/// Only runs the task in these environments, such as `production`.
+pub fn Task.environments(move t: Task, environments: Vec<str>) -> Task {
+    t.environments = environments.clone()
+    t
+}
+
+/// Only runs the task between two times of day, both included. A window may pass midnight:
+/// `between("22:00", "6:00")`.
+pub fn Task.between(move t: Task, start: str, end: str) -> Task { add_window(move t, start, end, true) }
+
+/// Doesn't run the task between two times of day, both included.
+pub fn Task.unless_between(move t: Task, start: str, end: str) -> Task { add_window(move t, start, end, false) }
+
+priv fn add_window(move t: Task, start: str, end: str, inside: bool) -> Task {
+    let window = try { Window { start: minute_of_day(start)?, end: minute_of_day(end)?, inside } }
+    match window {
+        .Ok(window) => t.windows.push(window)
+        .Err(e) => t.invalid = .Some(e.message.clone())
+    }
+    t
+}
+
+/// Reads `HH:MM` as minutes since midnight.
+priv fn minute_of_day(time: str) -> i64 fails { laravel.Error } {
+    let parts: Vec<str> = []
+    for part in time.split(":") { parts.push(part.clone()) }
+    if parts.len() != 2 { fail laravel.Error.msg("invalid time `$time`; expected `HH:MM`") }
+    let hour = below(parts[0], 24) ?? fail laravel.Error.msg("invalid hour in `$time`")
+    let minute = below(parts[1], 60) ?? fail laravel.Error.msg("invalid minute in `$time`")
+    hour * 60 + minute
+}
+
+/// A number of one or two digits below `limit`.
+priv fn below(text: str, limit: i64) -> Option<i64> {
+    if text.is_empty() || text.len() > 2 { return .None }
+    let number: i64 = 0
+    for byte in std.bytes.of_str(text) {
+        if byte < '0' || byte > '9' { return .None }
+        number = number * 10 + (byte - '0').to_i64()
+    }
+    if number < limit { .Some(number) } else { .None }
+}

@@ -1,0 +1,161 @@
+/// How often a task runs. Times are in UTC, or in the task's [[Task.timezone]].
+namespace laravel.schedule
+
+priv const MINUTE: u64 = 0
+priv const HOUR: u64 = 1
+priv const DAY_OF_MONTH: u64 = 2
+priv const MONTH: u64 = 3
+priv const DAY_OF_WEEK: u64 = 4
+
+priv fn Task.field(move t: Task, field: u64, value: str) -> Task {
+    t.fields[field] = value.clone()
+    t
+}
+
+/// Replaces the task's schedule with a five-field cron expression, such as `*/5 8-17 * * MON-FRI`.
+///
+/// When both the day of the month and the day of the week are restricted, a day that matches either
+/// one runs the task. The day of the month may be `L`, the month's last day.
+pub fn Task.cron(move t: Task, expression: str) -> Task {
+    let fields: Vec<str> = []
+    for field in expression.split_whitespace() { fields.push(field.clone()) }
+    if fields.len() == 5 { t.fields = fields } else { t.invalid = .Some("cron expressions must contain exactly five fields") }
+    t
+}
+
+/// Runs every minute.
+pub fn Task.every_minute(move t: Task) -> Task { t.field(MINUTE, "*") }
+
+/// Runs every two minutes, starting at minute 0.
+pub fn Task.every_two_minutes(move t: Task) -> Task { t.field(MINUTE, "*/2") }
+
+/// Runs every three minutes, starting at minute 0.
+pub fn Task.every_three_minutes(move t: Task) -> Task { t.field(MINUTE, "*/3") }
+
+/// Runs every four minutes, starting at minute 0.
+pub fn Task.every_four_minutes(move t: Task) -> Task { t.field(MINUTE, "*/4") }
+
+/// Runs every five minutes, starting at minute 0.
+pub fn Task.every_five_minutes(move t: Task) -> Task { t.field(MINUTE, "*/5") }
+
+/// Runs every ten minutes, starting at minute 0.
+pub fn Task.every_ten_minutes(move t: Task) -> Task { t.field(MINUTE, "*/10") }
+
+/// Runs every fifteen minutes, starting at minute 0.
+pub fn Task.every_fifteen_minutes(move t: Task) -> Task { t.field(MINUTE, "*/15") }
+
+/// Runs every thirty minutes, starting at minute 0.
+pub fn Task.every_thirty_minutes(move t: Task) -> Task { t.field(MINUTE, "*/30") }
+
+/// Runs at the start of every hour.
+pub fn Task.hourly(move t: Task) -> Task { t.hourly_at(0) }
+
+/// Runs every hour at this minute, from 0 to 59.
+pub fn Task.hourly_at(move t: Task, minute: u8) -> Task { t.field(MINUTE, "$minute").field(HOUR, "*") }
+
+/// Runs every two hours, at minute 0.
+pub fn Task.every_two_hours(move t: Task) -> Task { t.field(MINUTE, "0").field(HOUR, "*/2") }
+
+/// Runs every three hours, at minute 0.
+pub fn Task.every_three_hours(move t: Task) -> Task { t.field(MINUTE, "0").field(HOUR, "*/3") }
+
+/// Runs every four hours, at minute 0.
+pub fn Task.every_four_hours(move t: Task) -> Task { t.field(MINUTE, "0").field(HOUR, "*/4") }
+
+/// Runs every six hours, at minute 0.
+pub fn Task.every_six_hours(move t: Task) -> Task { t.field(MINUTE, "0").field(HOUR, "*/6") }
+
+/// Runs every day at midnight.
+pub fn Task.daily(move t: Task) -> Task { t.at("00:00") }
+
+/// Runs every day at an `HH:MM` time.
+pub fn Task.daily_at(move t: Task, time: str) -> Task { t.at(time) }
+
+/// Runs at an `HH:MM` time, on the days and months the task already has.
+pub fn Task.at(move t: Task, time: str) -> Task {
+    match (try minute_of_day(time)) {
+        .Ok(minute) => return t.field(MINUTE, "${minute % 60}").field(HOUR, "${minute / 60}")
+        .Err(e) => t.invalid = .Some(e.message.clone())
+    }
+    t
+}
+
+/// Runs at two hours of each day, from 0 to 23.
+pub fn Task.twice_daily(move t: Task, first: u8, second: u8) -> Task { t.twice_daily_at(first, second, 0) }
+
+/// Runs at two hours of each day, from 0 to 23, at this minute.
+pub fn Task.twice_daily_at(move t: Task, first: u8, second: u8, minute: u8) -> Task {
+    t.field(MINUTE, "$minute").field(HOUR, "$first,$second")
+}
+
+/// Runs only from Monday to Friday.
+pub fn Task.weekdays(move t: Task) -> Task { t.field(DAY_OF_WEEK, "1-5") }
+
+/// Runs only on Saturday and Sunday.
+pub fn Task.weekends(move t: Task) -> Task { t.field(DAY_OF_WEEK, "0,6") }
+
+/// Runs only on Sunday.
+pub fn Task.sundays(move t: Task) -> Task { t.field(DAY_OF_WEEK, "0") }
+
+/// Runs only on Monday.
+pub fn Task.mondays(move t: Task) -> Task { t.field(DAY_OF_WEEK, "1") }
+
+/// Runs only on Tuesday.
+pub fn Task.tuesdays(move t: Task) -> Task { t.field(DAY_OF_WEEK, "2") }
+
+/// Runs only on Wednesday.
+pub fn Task.wednesdays(move t: Task) -> Task { t.field(DAY_OF_WEEK, "3") }
+
+/// Runs only on Thursday.
+pub fn Task.thursdays(move t: Task) -> Task { t.field(DAY_OF_WEEK, "4") }
+
+/// Runs only on Friday.
+pub fn Task.fridays(move t: Task) -> Task { t.field(DAY_OF_WEEK, "5") }
+
+/// Runs only on Saturday.
+pub fn Task.saturdays(move t: Task) -> Task { t.field(DAY_OF_WEEK, "6") }
+
+/// Runs only on these days of the week.
+pub fn Task.days(move t: Task, days: Vec<std.time.Weekday>) -> Task {
+    let numbers: Vec<str> = []
+    for day in days { numbers.push(day_number(day)) }
+    t.field(DAY_OF_WEEK, std.text.join(numbers, ","))
+}
+
+priv fn day_number(day: std.time.Weekday) -> str {
+    match day { .Sun => "0", .Mon => "1", .Tue => "2", .Wed => "3", .Thu => "4", .Fri => "5", .Sat => "6" }
+}
+
+/// Runs every Sunday at midnight.
+pub fn Task.weekly(move t: Task) -> Task { t.daily().sundays() }
+
+/// Runs every week on `day`, at an `HH:MM` time.
+pub fn Task.weekly_on(move t: Task, day: std.time.Weekday, time: str) -> Task { t.days([day]).at(time) }
+
+/// Runs on the first day of each month at midnight.
+pub fn Task.monthly(move t: Task) -> Task { t.monthly_on(1, "00:00") }
+
+/// Runs each month on a day from 1 to 31, at an `HH:MM` time.
+pub fn Task.monthly_on(move t: Task, day: u8, time: str) -> Task { t.field(DAY_OF_MONTH, "$day").at(time) }
+
+/// Runs at midnight on these days of each month, from 1 to 31.
+pub fn Task.days_of_month(move t: Task, days: Vec<u8>) -> Task {
+    let numbers: Vec<str> = []
+    for day in days { numbers.push("$day") }
+    t.daily().field(DAY_OF_MONTH, std.text.join(numbers, ","))
+}
+
+/// Runs on two days of each month, at an `HH:MM` time.
+pub fn Task.twice_monthly(move t: Task, first: u8, second: u8, time: str) -> Task { t.days_of_month([first, second]).at(time) }
+
+/// Runs on the last day of each month, at an `HH:MM` time.
+pub fn Task.last_day_of_month(move t: Task, time: str) -> Task { t.field(DAY_OF_MONTH, "L").at(time) }
+
+/// Runs on the first day of January, April, July and October, at midnight.
+pub fn Task.quarterly(move t: Task) -> Task { t.monthly().field(MONTH, "1,4,7,10") }
+
+/// Runs on January 1st at midnight.
+pub fn Task.yearly(move t: Task) -> Task { t.yearly_on(1, 1, "00:00") }
+
+/// Runs each year on a day of a month, both counted from 1, at an `HH:MM` time.
+pub fn Task.yearly_on(move t: Task, month: u8, day: u8, time: str) -> Task { t.monthly_on(day, time).field(MONTH, "$month") }
