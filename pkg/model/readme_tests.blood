@@ -1,0 +1,45 @@
+namespace laravel.model.readme_tests
+
+@derive(Eq, Show, laravel.model.Model)
+pub struct User {
+    pub id: i64
+    pub name: str
+    @laravel.model.Model(hidden: true) pub password: laravel.hash.PasswordHash
+    @laravel.model.Model(default: true) pub votes: i64
+    pub created_at: laravel.time.Timestamp
+    pub updated_at: laravel.time.Timestamp
+    pub posts: laravel.model.HasMany<Post>
+}
+
+@derive(Eq, Show, laravel.model.Model)
+pub struct Post {
+    pub id: i64
+    pub user_id: i64
+    pub title: str
+    pub user: laravel.model.BelongsTo<User>
+}
+
+pub fn popular() -> Vec<User> needs { sql.Db } fails { laravel.Error } {
+    User.query()
+        .filter(User.c().votes.gt(100))
+        .with(User.c().posts.order_by(Post.c().id.desc()).limit(3))
+        .order_by(User.c().name)
+        .get()?
+}
+
+pub fn publish(title: str) -> Post needs { laravel.model.Writes } fails { laravel.Error } {
+    let user = User.find_or_fail(1)?
+    let post = Post.create(Post.New { user_id: user.id, title: title.clone() })?
+    let _ = post.update { p => p.title = "Second draft" }?
+    post
+}
+
+test "the README's example works" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, laravel.model.Events.None, sql.sqlite.Memory } {
+        laravel.db.unprepared("create table users (id integer primary key, name text not null, password text not null, votes integer not null default 0, created_at text not null, updated_at text not null); create table posts (id integer primary key, user_id integer not null, title text not null)")?
+        let _ = User.create(User.New { name: "Taylor", password: laravel.hash.PasswordHash.new("x"), votes: .Some(101) })?
+        assert publish("Draft")?.title == "Second draft"
+        let users = popular()?
+        assert users.len() == 1 && users[0].posts.get()?[0].title == "Second draft"
+    }
+}
