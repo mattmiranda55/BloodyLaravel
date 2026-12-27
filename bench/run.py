@@ -28,13 +28,11 @@ def applications(scenario):
     two = scenario == 'two-cores'
     fpm = next(name for name in ('php-fpm8.4', 'php-fpm8.3', 'php-fpm') if subprocess.run(['which', name], capture_output=True).returncode == 0)
     nginx = (WORK, ['nginx', '-c', f'{WORK}/run/nginx.conf'])
-    blood = lambda port: (WORK / 'blood/skeleton', ['../app', 'serve', '--port', str(port)])
     return {
         'php': (19001, [(WORK, [fpm, *(['-R'] if os.geteuid() == 0 else []), '-y', f'{WORK}/run/fpm.conf']), nginx]),
         'octane': (19004, [(WORK / 'octane', ['php', 'artisan', 'octane:frankenphp', '--port=19004', '--admin-port=19005', f'--workers={8 if two else 4}'])]),
         'rust': (19003, [(WORK / 'rust', ['./target/release/laravel-rust-skeleton', 'serve', '--port', '19003'])]),
-        # A Blood process handles one request at a time, so on two cores there are four behind nginx.
-        'blood': (19002, [*map(blood, (19101, 19102, 19103, 19104)), nginx]) if two else (19101, [blood(19101)]),
+        'blood': (19002, [(WORK / 'blood/skeleton', ['../app', 'serve', '--port', '19002'])]),
     }
 
 
