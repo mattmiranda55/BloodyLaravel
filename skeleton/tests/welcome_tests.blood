@@ -17,37 +17,50 @@ test "the welcome page renders" {
     }
 }
 
-test "pages do without their JavaScript until it's built" {
+test "the welcome page looks the same before its assets are built" {
     let config = testing_config()?
     config.app.base_path = "/tmp/laravel-unbuilt-${std.perf.now_ns()}"
     provide { laravel.config.Settings.Of(config), laravel.crypt.Crypt.Live(testing_encrypter()?), Testing } {
-        // An application with the same views and no build, whether or not this checkout has one.
-        let (own, views) = (if std.sys.Fs.exists("skeleton/resources/views")? { "skeleton/resources/views" } else { "resources/views" }, "${config.app.base_path}/resources/views")
-        std.sys.Fs.make_dir_all(views)?
         defer { let _ = try { std.sys.Fs.remove_tree(config.app.base_path)? } }
-        for name in ["app.html", "unbuilt.html"] { std.sys.Fs.write("$views/$name", std.sys.Fs.read("$own/$name")?)? }
+        copy_views(config.app.base_path)?
 
         let page = laravel.testing.get("/").send()?
         page.assert_ok()
-        page.assert_see_html("Vite manifest not found")
-        page.assert_see_html("Let's get started")
-        page.assert_see_html("npm run build")
+        page.assert_see_html("Let&#x27;s get started")
         page.assert_see_html("Laravel for Blood v${laravel.console.VERSION}")
+        page.assert_dont_see("app.tsx\"")
 
+        // The framework's own page, as the application's needs its JavaScript.
         let missing = laravel.testing.get("/nowhere").send()?
         missing.assert_not_found()
-        missing.assert_see_html("<h1>404</h1>")
-        missing.assert_dont_see("Let's get started")
+        missing.assert_see_html("<strong>404</strong>")
     }
 }
 
 test "a missing page shows the application's error page" {
     let config = testing_config()?
     config.app.debug = false
+    config.app.base_path = "/tmp/laravel-built-${std.perf.now_ns()}"
     provide { laravel.config.Settings.Of(config), laravel.crypt.Crypt.Live(testing_encrypter()?), Testing } {
+        defer { let _ = try { std.sys.Fs.remove_tree(config.app.base_path)? } }
+        copy_views(config.app.base_path)?
+        std.sys.Fs.make_dir_all("${config.app.base_path}/public/build")?
+        std.sys.write_text("${config.app.base_path}/public/build/manifest.json", "{\"resources/js/app.tsx\": {\"file\": \"assets/app-1.js\"}}")?
+
         let missing = laravel.testing.get("/nowhere").send()?
         missing.assert_not_found()
         missing.assert_inertia().assert_component("Error")
         missing.assert_inertia().assert_equals("error.status", 404i64)
+
+        let page = laravel.testing.get("/").send()?
+        page.assert_see_html("/build/assets/app-1.js")
+        page.assert_dont_see("Let&#x27;s get started")
     }
+}
+
+/// Gives an application of its own the views, so that a test decides whether there's a build.
+priv fn copy_views(base_path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let own = if std.sys.Fs.exists("skeleton/resources/views")? { "skeleton/resources/views" } else { "resources/views" }
+    std.sys.Fs.make_dir_all("$base_path/resources/views")?
+    for name in ["app.html", "welcome.html"] { std.sys.Fs.write("$base_path/resources/views/$name", std.sys.Fs.read("$own/$name")?)? }
 }

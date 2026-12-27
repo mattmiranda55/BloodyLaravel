@@ -16,7 +16,7 @@ blood run . -- serve            # http://127.0.0.1:8000
 
 SQLite works too: set `DB_CONNECTION=sqlite` and `DATABASE_URL="sqlite://database/database.sqlite?mode=rwc"`.
 
-The page is a React component, which npm builds. Until then a plain HTML version of it shows, from `resources/views/unbuilt.html`, and the log says that Vite's manifest is missing.
+The welcome page works right away: like PHP's Laravel, it has its styles in the page until npm has built the assets (`resources/views/welcome.html`). Other pages need the build, and fail with `Vite manifest not found` without it.
 
 ```sh
 npm install

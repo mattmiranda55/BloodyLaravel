@@ -1,10 +1,11 @@
 namespace app
 
 /// What every page gets, and how errors are shown.
-pub layer HandleInertiaRequests: laravel.inertia.Middleware needs { laravel.config.Settings } {
+pub layer HandleInertiaRequests: laravel.inertia.Middleware needs { laravel.config.Settings, laravel.view.vite.Assets } {
     fn share(request: laravel.http.Request, move page: laravel.inertia.Page) -> laravel.inertia.Page fails { laravel.Error } {
         page.with("name", laravel.config.current().app.name).with("status", request.session.get<str>("status"))
     }
 
-    fn error_page() -> Option<str> { .Some("Error") }
+    // Until the assets are built, errors have the framework's own pages.
+    fn error_page() -> Option<str> { if laravel.view.vite.is_ready() { .Some("Error") } else { .None } }
 }

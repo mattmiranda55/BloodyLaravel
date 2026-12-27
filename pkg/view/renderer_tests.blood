@@ -380,6 +380,8 @@ test "vite's tags carry the request's nonce" {
         let page = ("page.html", "{{ vite('resources/js/app.ts') }}|{{ vite(['resources/js/app.ts']) }}|<script nonce=\"{{ csp_nonce() }}\">|{{ vite_react_refresh() }}")
         let tags = "<link rel=\"stylesheet\" href=\"/build/assets/app-2.css\" nonce=\"n\">\n<script type=\"module\" src=\"/build/assets/app-1.js\" nonce=\"n\"></script>"
         assert rendered_view(Setup { files: [manifest, page.clone()], nonce: "n" }, View.page("page")) == "$tags|$tags|<script nonce=\"n\">|"
+        let unbuilt = shown_view("{{ vite('resources/js/app.ts') }}")
+        assert unbuilt.contains("Vite manifest not found at: /app/public/build/.vite/manifest.json")
         let hot = ("/app/public/hot", "http://localhost:5173")
         let shown = rendered_view(Setup { files: [hot.clone(), page.clone()], debug: true, boot: "b0" }, View.page("page"))
         assert shown.contains("src=\"http://localhost:5173/resources/js/app.ts\"") && shown.contains("let boot = \"b0\";")

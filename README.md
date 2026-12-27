@@ -29,7 +29,7 @@ cp .env.example .env        # then set DB_CONNECTION=sqlite and DATABASE_URL as 
 blood run . -- key:generate
 blood run . -- migrate
 blood run . -- serve        # http://127.0.0.1:8000
-npm install && npm run build   # for the React page; a plain one shows without it
+npm install && npm run build   # for pages of your own
 ```
 
 Some tests also run on real servers when `LARAVEL_TEST_POSTGRES_URL` or `LARAVEL_TEST_REDIS_URL` names a disposable one. They delete what's in it.

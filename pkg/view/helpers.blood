@@ -37,7 +37,11 @@ priv fn call_helper(place: Place, name: str, args: Args) -> Option<Value>
     fails { TemplateError }
 {
     match name {
-        "vite" => .Some(.Safe(vite_tags(given_strings(args)?, place.nonce).markup))
+        "vite" => {
+            let entries = given_strings(args)?
+            let tags = try { vite_tags(entries, place.nonce)? } catch { laravel.Error { message, .. } => fail failed_with(message) }
+            .Some(.Safe(tags.markup))
+        }
         "vite_react_refresh" => {
             args.accept(0, [])?
             .Some(.Safe(laravel.view.vite.react_refresh(place.nonce)))

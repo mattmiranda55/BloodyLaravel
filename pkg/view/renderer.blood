@@ -11,7 +11,7 @@ pub shareable service Renderer {
     fn use_nonce(nonce: str)
     /// The nonce, or `""`.
     fn nonce() -> str
-    fn vite(entries: Vec<str>) -> Html
+    fn vite(entries: Vec<str>) -> Html fails { laravel.Error }
     fn vite_react_refresh() -> Html
 }
 
@@ -37,7 +37,7 @@ pub layer Renderer.Scoped: Renderer
     fn share(name: str, value: Value) { state.with_mutex { mut s => s.shared.set(name, value.clone()) } }
     fn use_nonce(nonce: str) { state.with_mutex { mut s => s.nonce = nonce.clone() } }
     fn nonce() -> str { state.with_mutex { mut s => s.nonce.clone() } }
-    fn vite(entries: Vec<str>) -> Html { vite_tags(entries, state.with_mutex({ mut s => s.nonce.clone() })) }
+    fn vite(entries: Vec<str>) -> Html fails { laravel.Error } { vite_tags(entries, state.with_mutex({ mut s => s.nonce.clone() }))? }
     fn vite_react_refresh() -> Html {
         Html.raw(laravel.view.vite.react_refresh(state.with_mutex({ mut s => s.nonce.clone() })))
     }
@@ -62,8 +62,8 @@ pub fn csp_nonce() -> Option<str> needs { Renderer } {
 }
 
 /// The tags that load Vite's entry points, such as `vite(["resources/js/app.ts"])`. While Vite runs
-/// in debug mode, the page also reloads once the application restarts with new code.
-pub fn vite(entries: Vec<str>) -> Html needs { Renderer } { Renderer.vite(entries) }
+/// in debug mode, the page also reloads once the application restarts with new code. Fails when there's no build either.
+pub fn vite(entries: Vec<str>) -> Html needs { Renderer } fails { laravel.Error } { Renderer.vite(entries)? }
 
 /// What a React application needs before its tags while Vite runs, or nothing.
 pub fn vite_react_refresh() -> Html needs { Renderer } { Renderer.vite_react_refresh() }
@@ -72,8 +72,8 @@ pub fn vite_react_refresh() -> Html needs { Renderer } { Renderer.vite_react_ref
 /// templates, the filter is `js`.
 pub fn js<T: std.Json>(value: T) -> Html fails { laravel.Error } { Html.raw(js_text(shareable_value("value", value)?)) }
 
-priv fn vite_tags(entries: Vec<str>, nonce: str) -> Html needs { Views, laravel.view.vite.Assets, std.Log } {
-    let tags: str = laravel.view.vite.tags(entries, nonce)
+priv fn vite_tags(entries: Vec<str>, nonce: str) -> Html needs { Views, laravel.view.vite.Assets, std.Log } fails { laravel.Error } {
+    let tags: str = laravel.view.vite.tags(entries, nonce)?
     let boot: str = Views.boot()
     if boot.len() > 0 && Views.debug() && laravel.view.vite.hot_url() is .Some(_) {
         tags.push(laravel.view.vite.reload_script(boot, nonce))

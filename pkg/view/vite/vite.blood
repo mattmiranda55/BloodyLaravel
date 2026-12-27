@@ -104,6 +104,7 @@ priv fn trimmed(path: str) -> str {
 
 priv fn read_manifest(options: Options) -> Result<Manifest, str> needs { std.sys.Fs } {
     let path: str = options.manifest_path()
+    if !is_there(path) { return .Err("Vite manifest not found at: $path") }
     let bytes: Vec<u8> = try { std.sys.Fs.read(path)? } catch { e => return .Err("$path: $e") }
     let text: str = (try std.text.from_utf8(bytes)).ok() ?? return .Err("$path: it isn't a valid manifest: it isn't UTF-8")
     let chunks: Map<str, Chunk> = try { std.json.decode<Map<str, Chunk>>(text)? } catch {
@@ -128,8 +129,9 @@ pub fn is_ready() -> bool needs { Assets } { Assets.hot() is .Some(_) || Assets.
 pub fn manifest_hash() -> Option<str> needs { Assets } { if Assets.manifest() is .Ok(m) { .Some(m.hash) } else { .None } }
 
 /// The tags for some entry points, such as `resources/js/app.tsx`. Each carries `nonce` unless it's
-/// empty.
-pub fn tags(entries: Vec<str>, nonce: str = "") -> str needs { Assets, std.Log } {
+/// empty. Fails when there's neither a build nor a dev server, as in PHP's Laravel. Laravel for Rust logs that instead,
+/// and leaves the page without its tags.
+pub fn tags(entries: Vec<str>, nonce: str = "") -> str needs { Assets, std.Log } fails { laravel.Error } {
     if Assets.hot() is .Some(url) { return hot_tags(url, entries, nonce) }
     match Assets.manifest() {
         .Ok(manifest) => {
@@ -140,13 +142,7 @@ pub fn tags(entries: Vec<str>, nonce: str = "") -> str needs { Assets, std.Log }
             }
             built_tags(manifest, entries, nonce)
         }
-        .Err(error) => {
-            std.Log.log(
-                .Error, "vite", "unable to read the Vite manifest; run `npm run build` or `npm run dev`",
-                [.Str("error", error)]
-            )
-            "<!-- Vite manifest not found -->"
-        }
+        .Err(error) => fail laravel.Error.msg(error)
     }
 }
 
