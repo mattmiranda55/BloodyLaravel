@@ -32,7 +32,9 @@ test "a watched manifest is read again when it changes" {
 test "unwatched files are read once" {
     provide { std.Log.Null, std.sys.MemFs, Assets.Files(options("build", false)) } {
         assert entry_tags() == "<!-- Vite manifest not found -->"
+        assert !is_ready()
         write_build("app-1.js")?
+        assert is_ready()
         let version = manifest_hash()
         assert version is .Some(_)
         assert entry_tags().contains("assets/app-1.js")
@@ -40,6 +42,14 @@ test "unwatched files are read once" {
         write_file("/public/hot", "http://localhost:5173")?
         assert entry_tags().contains("assets/app-1.js")
         assert manifest_hash() == version
+    }
+}
+
+test "the dev server does without a build" {
+    provide { std.Log.Null, std.sys.MemFs, Assets.Files(options()) } {
+        assert !is_ready()
+        write_file("/public/hot", "http://localhost:5173")?
+        assert is_ready()
     }
 }
 

@@ -1,0 +1,143 @@
+/// One connection for all the threads that use a SQLite file.
+namespace laravel.db
+
+/// A connection that one thread holds and others send their queries to.
+///
+/// Blood's SQLite checks the whole file again after another connection wrote to it, so a connection for each thread
+/// gets slower as the file grows. PostgreSQL has a pool that threads share, and doesn't need this.
+///
+/// One thread calls [[SharedConnection.serve]] with the connection, and the others provide [[OverShared]].
+pub struct SharedConnection {
+    priv calls: std.sync.Channel<Call>
+    priv answers: std.sync.Channel<Result<Answer, sql.Error>>
+    priv turn: std.sync.Semaphore
+    priv patience: std.time.Duration
+}
+
+priv enum Call {
+    Run { tx: sql.TxScope, op: sql.BatchOp }
+    Batch { tx: sql.TxScope, ops: Vec<sql.BatchOp> }
+    Script { text: str }
+    Begin { mode: sql.TxMode }
+    Commit { id: u64 }
+    Rollback { id: u64 }
+}
+
+priv enum Answer {
+    One { out: sql.BatchOut }
+    Many { outs: Vec<sql.BatchOut> }
+    Begun { id: u64 }
+    Done
+}
+
+/// `patience` is how long a query waits for another thread's query or transaction before it fails with `sql.Error.Busy`.
+pub fn SharedConnection.new(patience: std.time.Duration) -> SharedConnection {
+    SharedConnection {
+        calls: std.sync.Channel.new<Call>(1), answers: std.sync.Channel.new<Result<Answer, sql.Error>>(1),
+        turn: std.sync.Semaphore.new(1), patience,
+    }
+}
+
+/// Runs the other threads' queries on this thread's connection, until [[SharedConnection.close]].
+pub fn SharedConnection.serve(shared: SharedConnection) needs { sql.Db } {
+    loop {
+        let call: Call = shared.calls.recv() catch { _ => return }
+        let _ = shared.answers.send(try run_call(call))
+    }
+}
+
+/// Ends [[SharedConnection.serve]]. Queries fail with `sql.Error.Connection` from then on.
+pub fn SharedConnection.close(shared: SharedConnection) {
+    shared.calls.close()
+    shared.answers.close()
+}
+
+pub fn SharedConnection.release(move shared: SharedConnection) {
+    let SharedConnection { calls, answers, turn: _, patience: _ } = move shared
+    calls.release()
+    answers.release()
+}
+
+priv fn run_call(call: Call) -> Answer needs { sql.Db } fails { sql.Error } {
+    match call {
+        .Run { tx, op } => .One { out: sql.Db.run(tx, op.kind, op.sql, op.params, op.stmt_id)? }
+        .Batch { tx, ops } => .Many { outs: sql.Db.run_batch(tx, ops)? }
+        .Script { text } => { sql.Db.exec_script(text)?; .Done }
+        .Begin { mode } => .Begun { id: sql.Db.begin(mode)? }
+        .Commit { id } => { sql.Db.commit(id)?; .Done }
+        .Rollback { id } => { sql.Db.rollback(id)?; .Done }
+    }
+}
+
+/// Sends a call and waits for its answer. Only the thread whose turn it is may, so the answer is always its own.
+priv fn SharedConnection.ask(shared: SharedConnection, move call: Call) -> Answer fails { sql.Error } {
+    let answer: Result<Answer, sql.Error> = .Err(.Connection)
+    {
+        // A cancelled task still waits here. Otherwise the next one would get this answer.
+        defer {
+            if shared.calls.send(move call) is .Ok(_) { answer = shared.answers.recv() catch { _ => .Err(.Connection) } }
+        }
+    }
+    answer?
+}
+
+priv fn SharedConnection.wait(shared: SharedConnection) fails { sql.Error } {
+    if !shared.turn.acquire_timeout(1, shared.patience) { fail .Busy }
+}
+
+/// Queries over a [[SharedConnection]]. Each waits for its turn, and a transaction keeps the turn until it ends.
+pub layer OverShared(shared: SharedConnection): sql.Db {
+    // The transaction of this thread that has the turn, or 0.
+    let open: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0)
+
+    fn dialect() -> sql.Dialect { .Sqlite }
+
+    fn run(tx: sql.TxScope, kind: sql.BatchKind, s: str, params: [sql.Val], stmt_id: u64) -> sql.BatchOut fails { sql.Error } {
+        let call: Call = .Run { tx, op: sql.BatchOp { kind, sql: s.clone(), params: std.slice.to_vec(params), stmt_id } }
+        match in_turn(shared, open, tx, move call)? { .One { out } => out, _ => fail .Connection }
+    }
+
+    fn run_batch(tx: sql.TxScope, ops: [sql.BatchOp]) -> Vec<sql.BatchOut> fails { sql.Error } {
+        match in_turn(shared, open, tx, .Batch { tx, ops: std.slice.to_vec(ops) })? { .Many { outs } => outs, _ => fail .Connection }
+    }
+
+    fn exec_script(s: str) fails { sql.Error } { let _ = in_turn(shared, open, .Auto, .Script { text: s.clone() })? }
+
+    fn begin(mode: sql.TxMode) -> u64 fails { sql.Error } {
+        shared.wait()?
+        let begun = try shared.ask(.Begin { mode })
+        if begun is .Ok(.Begun { id }) {
+            open.store(id, .Release)
+            return id
+        }
+        shared.turn.release(1)
+        if begun is .Err(e) { fail e }
+        fail .Connection
+    }
+
+    // A commit that fails leaves the transaction open, for a rollback.
+    fn commit(tx_id: u64) fails { sql.Error } {
+        let _ = in_turn(shared, open, .In(tx_id), .Commit { id: tx_id })?
+        open.store(0, .Release)
+        shared.turn.release(1)
+    }
+
+    fn rollback(tx_id: u64) fails { sql.Error } {
+        if open.load(.Acquire) != tx_id { fail .Transaction }
+        let done = try shared.ask(.Rollback { id: tx_id })
+        open.store(0, .Release)
+        shared.turn.release(1)
+        if done is .Err(e) { fail e }
+    }
+}
+
+/// Asks when it's this thread's turn, which it already is in a transaction.
+priv fn in_turn(shared: SharedConnection, open: std.sync.Atomic<u64>, tx: sql.TxScope, move call: Call) -> Answer fails { sql.Error } {
+    if tx is .In(id) {
+        if open.load(.Acquire) != id || id == 0 { fail .Transaction }
+        return shared.ask(move call)?
+    }
+    shared.wait()?
+    defer shared.turn.release(1)
+    shared.ask(move call)?
+}

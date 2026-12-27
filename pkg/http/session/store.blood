@@ -42,39 +42,65 @@ priv struct Stored {
     user_id: Option<std.json.Value>
 }
 
+/// What the `memory` driver keeps. Hold one to give several threads the same sessions, each with a [[Store.InMemory]].
+pub struct Memory { priv sessions: Shared<Mutex<Vec<Stored>>> }
+
+pub fn Memory.new() -> Memory { Memory { sessions: Shared.new_mutex<Vec<Stored>>([]) } }
+
+pub fn Memory.release(move memory: Memory) {
+    let Memory { sessions } = move memory
+    Shared.release_mutex(move sessions)
+}
+
 /// Keeps sessions in the process, for tests and development.
 pub layer Store.Memory: Store needs { std.sys.Clock } {
-    let sessions: Shared<Mutex<Vec<Stored>>> = Shared.new_mutex<Vec<Stored>>([])
+    let memory: Memory = Memory.new()
+    defer Memory.release(move memory)
 
-    fn read(id: str, lifetime: std.time.Duration) -> Option<str> {
-        let since = idle_since(lifetime)
-        Shared.with_mutex(sessions) { mut kept =>
-            for stored in kept { if stored.id == id && stored.written >= since { return .Some(stored.payload.clone()) } }
-            .None
+    fn read(id: str, lifetime: std.time.Duration) -> Option<str> { memory.read(id, lifetime) }
+    fn write(id: str, payload: str, lifetime: std.time.Duration, identity: Identity, fresh: bool) { memory.write(id, payload, lifetime, identity, fresh) }
+    fn destroy(id: str) { memory.destroy(id) }
+    fn destroy_others(user_id: std.json.Value, except: str) { memory.destroy_others(user_id, except) }
+    fn collect_garbage(lifetime: std.time.Duration) { memory.collect_garbage(lifetime) }
+}
+
+/// The same, over sessions that outlive the layer and that other threads use too.
+pub layer Store.InMemory(memory: Memory): Store needs { std.sys.Clock } {
+    fn read(id: str, lifetime: std.time.Duration) -> Option<str> { memory.read(id, lifetime) }
+    fn write(id: str, payload: str, lifetime: std.time.Duration, identity: Identity, fresh: bool) { memory.write(id, payload, lifetime, identity, fresh) }
+    fn destroy(id: str) { memory.destroy(id) }
+    fn destroy_others(user_id: std.json.Value, except: str) { memory.destroy_others(user_id, except) }
+    fn collect_garbage(lifetime: std.time.Duration) { memory.collect_garbage(lifetime) }
+}
+
+priv fn Memory.read(memory: Memory, id: str, lifetime: std.time.Duration) -> Option<str> needs { std.sys.Clock } {
+    let since = idle_since(lifetime)
+    Shared.with_mutex(memory.sessions) { mut kept =>
+        for stored in kept { if stored.id == id && stored.written >= since { return .Some(stored.payload.clone()) } }
+        .None
+    }
+}
+
+priv fn Memory.write(memory: Memory, id: str, payload: str, lifetime: std.time.Duration, identity: Identity, fresh: bool) needs { std.sys.Clock } {
+    let written = std.time.wall_ns()
+    Shared.with_mutex(memory.sessions) { mut kept =>
+        let count = kept.len()
+        kept.retain { stored => stored.id != id }
+        if fresh || kept.len() < count {
+            kept.push(Stored { id: id.clone(), payload: payload.clone(), written, user_id: identity.user_id.clone() })
         }
     }
+}
 
-    fn write(id: str, payload: str, lifetime: std.time.Duration, identity: Identity, fresh: bool) {
-        let written = std.time.wall_ns()
-        Shared.with_mutex(sessions) { mut kept =>
-            let count = kept.len()
-            kept.retain { stored => stored.id != id }
-            if fresh || kept.len() < count {
-                kept.push(Stored { id: id.clone(), payload: payload.clone(), written, user_id: identity.user_id.clone() })
-            }
-        }
-    }
+priv fn Memory.destroy(memory: Memory, id: str) { Shared.with_mutex(memory.sessions) { mut kept => kept.retain { stored => stored.id != id } } }
 
-    fn destroy(id: str) { Shared.with_mutex(sessions) { mut kept => kept.retain { stored => stored.id != id } } }
+priv fn Memory.destroy_others(memory: Memory, user_id: std.json.Value, except: str) {
+    Shared.with_mutex(memory.sessions) { mut kept => kept.retain { stored => stored.id == except || !belongs_to(stored, user_id) } }
+}
 
-    fn destroy_others(user_id: std.json.Value, except: str) {
-        Shared.with_mutex(sessions) { mut kept => kept.retain { stored => stored.id == except || !belongs_to(stored, user_id) } }
-    }
-
-    fn collect_garbage(lifetime: std.time.Duration) {
-        let since = idle_since(lifetime)
-        Shared.with_mutex(sessions) { mut kept => kept.retain { stored => stored.written >= since } }
-    }
+priv fn Memory.collect_garbage(memory: Memory, lifetime: std.time.Duration) needs { std.sys.Clock } {
+    let since = idle_since(lifetime)
+    Shared.with_mutex(memory.sessions) { mut kept => kept.retain { stored => stored.written >= since } }
 }
 
 priv fn belongs_to(stored: Stored, user_id: std.json.Value) -> bool {

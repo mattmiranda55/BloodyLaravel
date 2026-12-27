@@ -69,7 +69,7 @@ pub fn Config.from_env(mut env: Env) -> Config {
 /// ```
 /// provide { laravel.config.Settings.Of(config) } { serve()? }
 /// ```
-pub service Settings {
+pub shareable service Settings {
     /// The application's configuration.
     fn current() -> Config
 }

@@ -39,7 +39,7 @@ Slowest 1% of requests (99th percentile), in milliseconds. Lower is better.
 - **PHP-FPM:** Laravel 13.49, PHP 8.3 with OPcache and without its JIT, 8 workers behind nginx, everything cached by `artisan optimize`.
 - **Octane:** 2.28 on FrankenPHP 1.14, which has PHP 8.6, with 8 workers.
 - **Rust:** Laravel for Rust 0.5, one process with 2 threads.
-- **Blood:** 0.0.22, 4 processes behind nginx, because a process handles one request at a time.
+- **Blood:** 0.0.22, commit `3abd24b`, 4 processes behind nginx, because a process handled one request at a time. Since then `serve` uses several threads, which these numbers don't show.
 
 The four run equivalent queries, and `/page` reads and writes the visitor's session in the database. Rust and Blood answer the API requests with the same bytes. PHP's differ in the format of dates.
 

@@ -1,0 +1,169 @@
+/// The threads that answer requests while the server's own thread waits for them.
+namespace laravel.foundation
+
+/// Answers requests, on several threads at once.
+///
+/// Blood gives each thread its own services, apart from the `shareable` ones. The application writes the layer, which
+/// provides them and then answers until the server stops:
+///
+/// ```blood
+/// layer AppWorkers(path: str): laravel.foundation.Workers needs { .. } {
+///     fn work(requests: laravel.foundation.Requests) fails { laravel.Error } {
+///         provide { sql.sqlite.Open(path, .{}) } { provide { Http } { requests.answer() } }
+///     }
+/// }
+/// ```
+pub shareable service Workers {
+    /// Runs once on each thread. A failure stops the server.
+    fn work(requests: Requests) fails { laravel.Error }
+    /// Runs on a thread of its own until [[Workers.finish]], for what the others share but one thread has to hold, such
+    /// as the connection to a SQLite file. A failure stops the server.
+    fn support() fails { laravel.Error } {}
+    /// Ends [[Workers.support]]. The other threads are done by then.
+    fn finish() {}
+}
+
+priv linear struct Waiting {
+    job: http.OffloadJob<http.Outcome>
+    request: http.Request
+}
+
+/// The requests that wait for a worker.
+pub struct Requests { priv waiting: std.sync.Channel<Waiting> }
+
+/// Room for `capacity` requests. The server never holds more, as each of its connections has at most one in progress.
+fn Requests.new(capacity: u64) -> Requests { Requests { waiting: std.sync.Channel.new<Waiting>(capacity) } }
+
+/// Answers requests with the application, one after the other, until the server stops.
+pub fn Requests.answer(requests: Requests) needs { http.App } {
+    loop {
+        let work: Waiting = requests.waiting.recv() catch { _ => return }
+        let Waiting { job, request } = move work
+        let response = http.App.handle(mut request)
+        // The server may have stopped waiting for it.
+        let _ = job.complete(http.Outcome.Reply(move response))
+    }
+}
+
+/// Lets the workers finish what already waits, and then return.
+fn Requests.close(requests: Requests) { requests.waiting.close() }
+
+/// Drops what no worker took.
+fn Requests.discard(move requests: Requests) {
+    let Requests { waiting } = move requests
+    waiting.close_drain(|move work: Waiting| {
+        let Waiting { job, request: _ } = move work
+        job.cancel()
+    })
+}
+
+/// How many threads answer requests: what the configuration says, or two for each processor and at least 8, since
+/// a request mostly waits for the database. Blood limits it to about 190.
+fn worker_count(server: laravel.config.Server) -> u64 needs { std.tasks.Tasks } {
+    let wanted = if server.workers == 0 { std.num.max(std.tasks.Tasks.width().saturating_mul(2), 8) } else { server.workers }
+    std.num.min(wanted, http.WorkerPool.max_workers())
+}
+
+/// Sends every request to a worker.
+layer HandedOut: http.Exchange {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        let policy = http.RoutePolicy { encoding: .Encoded, body_plan: .Worker {} }
+        // Nothing reads the IDs, but each has to differ.
+        let id: u32 = 0
+        for method in METHODS {
+            b.add(method, "/", id, policy)?
+            // The kernel matches the routes. Only a parameter lets encoded slashes through, and a path has 16 at most.
+            let pattern = ""
+            for depth in 1..=16u64 {
+                pattern.push("/{p$depth}")
+                b.add(method, pattern, id + depth.to_u32(), policy)?
+            }
+            b.add(method, "/*path", id + 17, policy)?
+            id += 18
+        }
+    }
+
+    // What no pattern matches, such as a longer path with encoded slashes.
+    fn handle(_meta: http.RequestMeta, mut _req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        http.Outcome.Reply(http.Response.text(404, "Not Found"))
+    }
+}
+
+priv const METHODS: [http.Method; 9] = [.Get, .Post, .Put, .Patch, .Delete, .Options, .Connect, .Trace, .Query]
+
+priv struct Attached {
+    reactor: u64
+    answers: http.OffloadQueue<http.Outcome>
+}
+
+priv fn no_reactor() -> Shared<Mutex<Option<Attached>>> { Shared.new_mutex<Option<Attached>>(.None) }
+
+/// Carries requests to the workers and their answers back. Only the server's thread calls it.
+layer Lane(requests: Requests, capacity: u64): http.WorkerLane {
+    let attached: Shared<Mutex<Option<Attached>>> = no_reactor()
+    defer close_lane(move attached)
+
+    fn is_active() -> bool { true }
+    fn is_closed() -> bool { requests.waiting.is_closed() }
+    // The application's responses have no limit without workers either.
+    fn max_response_bytes() -> u64 { std.u32.MAX.to_u64() }
+
+    fn claim_reactor(reactor_id: u64, move wake: http.OffloadWake) -> bool {
+        let answers = http.OffloadQueue.with_wake<http.Outcome>(http.OffloadOptions { max_in_flight: capacity }, move wake)
+        let before = Shared.with_mutex(attached) { mut now => std.mem.replace(mut now, .Some(Attached { reactor: reactor_id, answers: move answers })) }
+        detach(move before)
+        true
+    }
+
+    fn release_reactor(reactor_id: u64) {
+        let before: Option<Attached> = Shared.with_mutex(attached) { mut now =>
+            if now is .Some(current) && current.reactor == reactor_id { std.mem.replace(mut now, .None) } else { .None }
+        }
+        detach(move before)
+    }
+
+    fn try_submit(
+        reactor_id: u64, conn: http.ConnId, _meta: http.RequestMeta, move req: http.Request, move _body: http.CompletedBody
+    ) -> Result<(), (http.Overloaded, http.Request)> {
+        let job: Result<http.OffloadJob<http.Outcome>, http.Overloaded> = Shared.with_mutex(attached) { mut now =>
+            match now {
+                .Some(current) => try { current.answers.try_submit(conn)? }
+                .None => .Err(http.Overloaded { in_flight: 0, max_in_flight: 0, retry_after_secs: .None })
+            }
+        }
+        match move job {
+            .Err(overloaded) => .Err((overloaded, move req))
+            .Ok(job) => match requests.waiting.try_send(Waiting { job: move job, request: move req }) {
+                .Ok(_) => .Ok(())
+                .Err(refused) => {
+                    let back: Waiting = match move refused { .Full { item } => move item, .Closed { item } => move item }
+                    let Waiting { job, request } = move back
+                    job.cancel()
+                    .Err((http.Overloaded { in_flight: capacity, max_in_flight: capacity, retry_after_secs: .Some(1) }, move request))
+                }
+            }
+        }
+    }
+
+    fn drain_into(_reactor_id: u64, mut out: Vec<http.OffloadResult<http.Outcome>>) -> u64 {
+        Shared.with_mutex(attached) { mut now => match now { .Some(current) => current.answers.drain_into(mut out), .None => 0 } }
+    }
+
+    fn in_flight() -> u64 {
+        Shared.with_mutex(attached) { mut now => match now { .Some(current) => current.answers.in_flight(), .None => 0 } }
+    }
+}
+
+priv fn close_lane(move attached: Shared<Mutex<Option<Attached>>>) {
+    Shared.release_with(move attached, |move now: Mutex<Option<Attached>>| detach(std.sync.Mutex.into_inner(move now)))
+}
+
+priv fn detach(move before: Option<Attached>) {
+    match move before {
+        .Some(old) => {
+            let Attached { reactor: _, answers } = move old
+            answers.release()
+        }
+        .None => {}
+    }
+}

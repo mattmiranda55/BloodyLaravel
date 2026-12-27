@@ -41,6 +41,20 @@ pub fn database(config: laravel.config.Config) -> Database needs { std.sys.Fs } 
     opened
 }
 
+/// The connection that threads share. It's for `Sqlite` only. They wait for it as long as SQLite waits for its lock.
+pub fn shared_connection_of(database: Database) -> laravel.db.SharedConnection {
+    laravel.db.SharedConnection.new(std.time.millis(match database { .Sqlite { options, .. } => options.busy_ms.to_i64(), _ => 0 }))
+}
+
+/// The connections that threads share. They're for `Postgres` only, and none is open before a query runs.
+pub fn pool_of(database: Database) -> sql.pg.Pool fails { laravel.Error } {
+    let config = match database {
+        .Postgres { pool } => pool
+        _ => sql.pg.PoolConfig { pg: pg.Config { host: "127.0.0.1", user: "unused", database: "unused" } }
+    }
+    sql.pg.Pool.open(config) catch { e => fail laravel.Error.from_show(e).context("the database's connections can't be configured") }
+}
+
 /// Refuses every query, and logs why.
 pub layer NoDatabase(move reason: str): sql.Db needs { std.Log } {
     fn dialect() -> sql.Dialect { .Sqlite }

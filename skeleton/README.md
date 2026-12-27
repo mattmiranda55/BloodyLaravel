@@ -16,7 +16,7 @@ blood run . -- serve            # http://127.0.0.1:8000
 
 SQLite works too: set `DB_CONNECTION=sqlite` and `DATABASE_URL="sqlite://database/database.sqlite?mode=rwc"`.
 
-The page needs its JavaScript, which npm builds. Until then `GET /` answers with an empty document, and the log says that Vite's manifest is missing.
+The page is a React component, which npm builds. Until then a plain HTML version of it shows, from `resources/views/unbuilt.html`, and the log says that Vite's manifest is missing.
 
 ```sh
 npm install
@@ -70,7 +70,8 @@ Add the services that a handler needs to the `needs` of `Handlers`.
 
 - Blood is pre-alpha, and its cryptography and TLS are unaudited. Don't run this in production.
 - **The client's address is unknown without a proxy.** Blood's server doesn't tell it to the application, so throttling by client counts all clients together. Put a proxy in front, and set `PROXIES` in `src/app.blood` to `["*"]`, with its type `[str; 1]`. Listing the proxy's own address has no effect, because the server can't tell that the request came from it. Only use `*` when clients can't reach this server directly: otherwise they can claim any address.
-- The server handles one request at a time in each process. Run several processes behind the proxy for more.
+- The server works on as many requests at once as it has worker threads: two per processor and at least 8, or what `SERVER_WORKERS` says. Further requests wait.
+- On SQLite, the threads share one connection. A query waits for other requests' queries and transactions, and fails after SQLite's busy timeout. Use PostgreSQL for more than a little traffic.
 - It listens on IPv4 only.
 - Email queued inside a database transaction may go out before the commit, unless the `database` queue uses the same connection as the transaction.
 - With `QUEUE_CONNECTION=sync`, a job or a listener can't dispatch another of the application's jobs. Use the `database` queue for that.

@@ -13,8 +13,8 @@ priv struct Place {
     head_taken: bool
 }
 
-const HELPERS: [str; 14] = [
-    "vite", "vite_react_refresh", "csp_nonce", "__", "trans_choice", "mail_locale", "url", "route", "vendor_asset",
+const HELPERS: [str; 15] = [
+    "vite", "vite_react_refresh", "vite_ready", "csp_nonce", "__", "trans_choice", "mail_locale", "url", "route", "vendor_asset",
     "csrf_token", "csrf_field", "session", "old", "head",
 ]
 
@@ -41,6 +41,10 @@ priv fn call_helper(place: Place, name: str, args: Args) -> Option<Value>
         "vite_react_refresh" => {
             args.accept(0, [])?
             .Some(.Safe(laravel.view.vite.react_refresh(place.nonce)))
+        }
+        "vite_ready" => {
+            args.accept(0, [])?
+            .Some(.Bool(laravel.view.vite.is_ready()))
         }
         "csp_nonce" => {
             args.accept(0, [])?

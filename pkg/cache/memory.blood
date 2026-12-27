@@ -47,125 +47,175 @@ priv fn insert_value(mut entries: Entries, key: str, value: str, ttl: std.time.D
     if entries.writes_since_sweep >= std.num.max<u64>(kept, 64) { sweep(mut entries, now) }
 }
 
+/// What the `memory` driver keeps. Hold one to give several threads the same values, each with a [[Store.InMemory]].
+pub struct Memory { priv entries: Shared<Mutex<Entries>> }
+
+pub fn Memory.new() -> Memory { Memory { entries: Shared.new_mutex(Entries {}) } }
+
+pub fn Memory.release(move memory: Memory) {
+    let Memory { entries } = move memory
+    Shared.release_mutex(move entries)
+}
+
 /// Keeps values in this process's memory for as long as the layer lives.
 ///
 /// Every `provide` starts empty, so tests never see each other's values, and other processes never
 /// see this one's. The store removes an expired value when it reads it, and removes every expired
 /// value after a batch of writes. Locks are kept apart from values, so flushing keeps them.
 pub layer Store.Memory: Store needs { std.sys.Clock } {
-    let state: Shared<Mutex<Entries>> = Shared.new_mutex(Entries {})
+    let memory: Memory = Memory.new()
+    defer Memory.release(move memory)
 
     fn name() -> str { "memory" }
+    fn get(key: str) -> Option<str> { memory.get(key) }
+    fn put(key: str, value: str, ttl: std.time.Duration) { memory.put(key, value, ttl) }
+    fn add(key: str, value: str, ttl: std.time.Duration) -> bool { memory.add(key, value, ttl) }
+    fn increment(key: str, by: i64) -> Option<i64> fails { StoreError } { memory.increment(key, by)? }
+    fn forget(key: str) -> bool { memory.forget(key) }
+    fn flush() { memory.flush() }
+    fn increment_or_add(key: str, by: i64, ttl: std.time.Duration) -> i64 fails { StoreError } { memory.increment_or_add(key, by, ttl)? }
+    fn compare_and_swap(key: str, current: Option<str>, new: str, ttl: std.time.Duration) -> bool { memory.compare_and_swap(key, current, new, ttl) }
+    fn touch(key: str, ttl: std.time.Duration) -> bool { memory.touch(key, ttl) }
+    fn many(keys: [str]) -> Vec<Option<str>> { memory.many(keys) }
+    fn put_many(values: [(str, str)], ttl: std.time.Duration) { memory.put_many(values, ttl) }
+    fn prune() -> bool { memory.prune() }
+    fn acquire_lock(name: str, owner: str, ttl: std.time.Duration) -> bool { memory.acquire_lock(name, owner, ttl) }
+    fn release_lock(name: str, owner: str) -> bool { memory.release_lock(name, owner) }
+    fn force_release_lock(name: str) { memory.force_release_lock(name) }
+    fn refresh_lock(name: str, owner: str, ttl: std.time.Duration) -> bool { memory.refresh_lock(name, owner, ttl) }
+    fn lock_owner(name: str) -> Option<str> { memory.lock_owner(name) }
+}
 
-    fn get(key: str) -> Option<str> {
-        let now = std.time.wall_ns()
-        Shared.with_mutex(state) { mut entries => live_entry(mut entries.values, key, now).map { move entry => entry.value } }
+/// The same, over values that outlive the layer and that other threads use too.
+pub layer Store.InMemory(memory: Memory): Store needs { std.sys.Clock } {
+    fn name() -> str { "memory" }
+    fn get(key: str) -> Option<str> { memory.get(key) }
+    fn put(key: str, value: str, ttl: std.time.Duration) { memory.put(key, value, ttl) }
+    fn add(key: str, value: str, ttl: std.time.Duration) -> bool { memory.add(key, value, ttl) }
+    fn increment(key: str, by: i64) -> Option<i64> fails { StoreError } { memory.increment(key, by)? }
+    fn forget(key: str) -> bool { memory.forget(key) }
+    fn flush() { memory.flush() }
+    fn increment_or_add(key: str, by: i64, ttl: std.time.Duration) -> i64 fails { StoreError } { memory.increment_or_add(key, by, ttl)? }
+    fn compare_and_swap(key: str, current: Option<str>, new: str, ttl: std.time.Duration) -> bool { memory.compare_and_swap(key, current, new, ttl) }
+    fn touch(key: str, ttl: std.time.Duration) -> bool { memory.touch(key, ttl) }
+    fn many(keys: [str]) -> Vec<Option<str>> { memory.many(keys) }
+    fn put_many(values: [(str, str)], ttl: std.time.Duration) { memory.put_many(values, ttl) }
+    fn prune() -> bool { memory.prune() }
+    fn acquire_lock(name: str, owner: str, ttl: std.time.Duration) -> bool { memory.acquire_lock(name, owner, ttl) }
+    fn release_lock(name: str, owner: str) -> bool { memory.release_lock(name, owner) }
+    fn force_release_lock(name: str) { memory.force_release_lock(name) }
+    fn refresh_lock(name: str, owner: str, ttl: std.time.Duration) -> bool { memory.refresh_lock(name, owner, ttl) }
+    fn lock_owner(name: str) -> Option<str> { memory.lock_owner(name) }
+}
+
+priv fn Memory.get(memory: Memory, key: str) -> Option<str> needs { std.sys.Clock } {
+    let now = std.time.wall_ns()
+    Shared.with_mutex(memory.entries) { mut entries => live_entry(mut entries.values, key, now).map { move entry => entry.value } }
+}
+
+priv fn Memory.put(memory: Memory, key: str, value: str, ttl: std.time.Duration) needs { std.sys.Clock } {
+    let now = std.time.wall_ns()
+    Shared.with_mutex(memory.entries) { mut entries => insert_value(mut entries, key, value, ttl, now) }
+}
+
+priv fn Memory.add(memory: Memory, key: str, value: str, ttl: std.time.Duration) -> bool needs { std.sys.Clock } {
+    let now = std.time.wall_ns()
+    Shared.with_mutex(memory.entries) { mut entries => swap_value(mut entries, key, .None, value, ttl, now) }
+}
+
+priv fn Memory.increment(memory: Memory, key: str, by: i64) -> Option<i64> needs { std.sys.Clock } fails { StoreError } {
+    let now = std.time.wall_ns()
+    Shared.with_mutex(memory.entries) { mut entries => increment_value(mut entries, key, by, now)? }
+}
+
+priv fn Memory.forget(memory: Memory, key: str) -> bool needs { std.sys.Clock } {
+    let now = std.time.wall_ns()
+    Shared.with_mutex(memory.entries) { mut entries =>
+        let .Some(entry) = entries.values.remove(key) else { return false }
+        is_live(entry, now)
     }
+}
 
-    fn put(key: str, value: str, ttl: std.time.Duration) {
-        let now = std.time.wall_ns()
-        Shared.with_mutex(state) { mut entries => insert_value(mut entries, key, value, ttl, now) }
+priv fn Memory.flush(memory: Memory) { Shared.with_mutex(memory.entries) { mut entries => entries.values.clear() } }
+
+priv fn Memory.increment_or_add(memory: Memory, key: str, by: i64, ttl: std.time.Duration) -> i64 needs { std.sys.Clock } fails { StoreError } {
+    let now = std.time.wall_ns()
+    Shared.with_mutex(memory.entries) { mut entries =>
+        if increment_value(mut entries, key, by, now)? is .Some(value) { return value }
+        insert_value(mut entries, key, "$by", ttl, now)
+        by
     }
+}
 
-    fn add(key: str, value: str, ttl: std.time.Duration) -> bool {
-        let now = std.time.wall_ns()
-        Shared.with_mutex(state) { mut entries => swap_value(mut entries, key, .None, value, ttl, now) }
-    }
+priv fn Memory.compare_and_swap(memory: Memory, key: str, current: Option<str>, new: str, ttl: std.time.Duration) -> bool needs { std.sys.Clock } {
+    let now = std.time.wall_ns()
+    Shared.with_mutex(memory.entries) { mut entries => swap_value(mut entries, key, current, new, ttl, now) }
+}
 
-    fn increment(key: str, by: i64) -> Option<i64> fails { StoreError } {
-        let now = std.time.wall_ns()
-        Shared.with_mutex(state) { mut entries => increment_value(mut entries, key, by, now)? }
-    }
-
-    fn forget(key: str) -> bool {
-        let now = std.time.wall_ns()
-        Shared.with_mutex(state) { mut entries =>
-            let .Some(entry) = entries.values.remove(key) else { return false }
-            is_live(entry, now)
-        }
-    }
-
-    fn flush() { Shared.with_mutex(state) { mut entries => entries.values.clear() } }
-
-    fn increment_or_add(key: str, by: i64, ttl: std.time.Duration) -> i64 fails { StoreError } {
-        let now = std.time.wall_ns()
-        Shared.with_mutex(state) { mut entries =>
-            if increment_value(mut entries, key, by, now)? is .Some(value) { return value }
-            insert_value(mut entries, key, "$by", ttl, now)
-            by
-        }
-    }
-
-    fn compare_and_swap(key: str, current: Option<str>, new: str, ttl: std.time.Duration) -> bool {
-        let now = std.time.wall_ns()
-        Shared.with_mutex(state) { mut entries => swap_value(mut entries, key, current, new, ttl, now) }
-    }
-
-    fn touch(key: str, ttl: std.time.Duration) -> bool {
-        let now = std.time.wall_ns()
-        Shared.with_mutex(state) { mut entries =>
-            let .Some(entry) = live_entry(mut entries.values, key, now) else { return false }
-            entries.values.insert(key.clone(), Entry { value: entry.value.clone(), expires_at: expires_at(now, ttl) })
-            true
-        }
-    }
-
-    fn many(keys: [str]) -> Vec<Option<str>> {
-        let now = std.time.wall_ns()
-        Shared.with_mutex(state) { mut entries =>
-            let values: Vec<Option<str>> = []
-            for key in keys { values.push(live_entry(mut entries.values, key, now).map { move entry => entry.value }) }
-            values
-        }
-    }
-
-    fn put_many(values: [(str, str)], ttl: std.time.Duration) {
-        let now = std.time.wall_ns()
-        Shared.with_mutex(state) { mut entries =>
-            for pair in values { insert_value(mut entries, pair.0, pair.1, ttl, now) }
-        }
-    }
-
-    fn prune() -> bool {
-        let now = std.time.wall_ns()
-        Shared.with_mutex(state) { mut entries => sweep(mut entries, now) }
+priv fn Memory.touch(memory: Memory, key: str, ttl: std.time.Duration) -> bool needs { std.sys.Clock } {
+    let now = std.time.wall_ns()
+    Shared.with_mutex(memory.entries) { mut entries =>
+        let .Some(entry) = live_entry(mut entries.values, key, now) else { return false }
+        entries.values.insert(key.clone(), Entry { value: entry.value.clone(), expires_at: expires_at(now, ttl) })
         true
     }
+}
 
-    fn acquire_lock(name: str, owner: str, ttl: std.time.Duration) -> bool {
-        let now = std.time.wall_ns()
-        Shared.with_mutex(state) { mut entries =>
-            if live_entry(mut entries.locks, name, now).is_some() { return false }
-            entries.locks.insert(name.clone(), Entry { value: owner.clone(), expires_at: expires_at(now, ttl) })
-            true
-        }
+priv fn Memory.many(memory: Memory, keys: [str]) -> Vec<Option<str>> needs { std.sys.Clock } {
+    let now = std.time.wall_ns()
+    Shared.with_mutex(memory.entries) { mut entries =>
+        let values: Vec<Option<str>> = []
+        for key in keys { values.push(live_entry(mut entries.values, key, now).map { move entry => entry.value }) }
+        values
     }
+}
 
-    fn release_lock(name: str, owner: str) -> bool {
-        let now = std.time.wall_ns()
-        Shared.with_mutex(state) { mut entries =>
-            if !holds_lock(mut entries, name, owner, now) { return false }
-            entries.locks.remove(name).is_some()
-        }
+priv fn Memory.put_many(memory: Memory, values: [(str, str)], ttl: std.time.Duration) needs { std.sys.Clock } {
+    let now = std.time.wall_ns()
+    Shared.with_mutex(memory.entries) { mut entries =>
+        for pair in values { insert_value(mut entries, pair.0, pair.1, ttl, now) }
     }
+}
 
-    fn force_release_lock(name: str) {
-        Shared.with_mutex(state) { mut entries => { let _ = entries.locks.remove(name) } }
-    }
+priv fn Memory.prune(memory: Memory) -> bool needs { std.sys.Clock } {
+    let now = std.time.wall_ns()
+    Shared.with_mutex(memory.entries) { mut entries => sweep(mut entries, now) }
+    true
+}
 
-    fn refresh_lock(name: str, owner: str, ttl: std.time.Duration) -> bool {
-        let now = std.time.wall_ns()
-        Shared.with_mutex(state) { mut entries =>
-            if !holds_lock(mut entries, name, owner, now) { return false }
-            entries.locks.insert(name.clone(), Entry { value: owner.clone(), expires_at: expires_at(now, ttl) })
-            true
-        }
+priv fn Memory.acquire_lock(memory: Memory, name: str, owner: str, ttl: std.time.Duration) -> bool needs { std.sys.Clock } {
+    let now = std.time.wall_ns()
+    Shared.with_mutex(memory.entries) { mut entries =>
+        if live_entry(mut entries.locks, name, now).is_some() { return false }
+        entries.locks.insert(name.clone(), Entry { value: owner.clone(), expires_at: expires_at(now, ttl) })
+        true
     }
+}
 
-    fn lock_owner(name: str) -> Option<str> {
-        let now = std.time.wall_ns()
-        Shared.with_mutex(state) { mut entries => live_entry(mut entries.locks, name, now).map { move lock => lock.value } }
+priv fn Memory.release_lock(memory: Memory, name: str, owner: str) -> bool needs { std.sys.Clock } {
+    let now = std.time.wall_ns()
+    Shared.with_mutex(memory.entries) { mut entries =>
+        if !holds_lock(mut entries, name, owner, now) { return false }
+        entries.locks.remove(name).is_some()
     }
+}
+
+priv fn Memory.force_release_lock(memory: Memory, name: str) {
+    Shared.with_mutex(memory.entries) { mut entries => { let _ = entries.locks.remove(name) } }
+}
+
+priv fn Memory.refresh_lock(memory: Memory, name: str, owner: str, ttl: std.time.Duration) -> bool needs { std.sys.Clock } {
+    let now = std.time.wall_ns()
+    Shared.with_mutex(memory.entries) { mut entries =>
+        if !holds_lock(mut entries, name, owner, now) { return false }
+        entries.locks.insert(name.clone(), Entry { value: owner.clone(), expires_at: expires_at(now, ttl) })
+        true
+    }
+}
+
+priv fn Memory.lock_owner(memory: Memory, name: str) -> Option<str> needs { std.sys.Clock } {
+    let now = std.time.wall_ns()
+    Shared.with_mutex(memory.entries) { mut entries => live_entry(mut entries.locks, name, now).map { move lock => lock.value } }
 }
 
 priv fn holds_lock(mut entries: Entries, name: str, owner: str, now: i64) -> bool {

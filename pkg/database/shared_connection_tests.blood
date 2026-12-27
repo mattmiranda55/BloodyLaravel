@@ -1,0 +1,88 @@
+namespace laravel.db
+
+priv fn write_note(tx: sql.TxScope, text: str) needs { sql.Db } fails { sql.Error } {
+    let _ = sql.Db.run(tx, .Exec, "insert into notes (body) values (?)", [.Text(text.clone())], 0)?
+}
+
+priv fn count_notes(tx: sql.TxScope) -> u64 needs { sql.Db } fails { sql.Error } {
+    match sql.Db.run(tx, .Query, "select id from notes", [], 0)? { .Rows { rows } => rows.len(), _ => 0 }
+}
+
+/// Holds the connection of a test's threads.
+priv fn hold(shared: SharedConnection) needs { std.sys.Clock } fails { sql.Error } {
+    defer shared.close()
+    provide { sql.sqlite.Memory } {
+        sql.Db.exec_script("create table notes (id integer primary key, body text)")?
+        shared.serve()
+    }
+}
+
+// Each worker writes 50 times and rolls 5 of them back.
+priv fn write_many(shared: SharedConnection, worker: u64) fails { sql.Error } {
+    provide { OverShared(shared) } {
+        for number in 0..50 {
+            if number % 2 == 0 {
+                write_note(.Auto, "$worker $number")?
+                continue
+            }
+            let id = sql.Db.begin(.Immediate)?
+            let before = count_notes(.In(id))?
+            write_note(.In(id), "$worker $number")?
+            // Nobody else wrote during the transaction.
+            if count_notes(.In(id))? != before + 1 { fail .Usage }
+            if number % 10 == 1 { sql.Db.rollback(id)? } else { sql.Db.commit(id)? }
+        }
+    }
+}
+
+test "threads share a connection, and a transaction has it to itself" {
+    provide { std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let shared = SharedConnection.new(std.time.seconds(10))
+        let (written, count) = scope {
+            let holder = fork { let _ = try hold(shared) }
+            let written = std.tasks.par_map([1u64, 2, 3, 4], |worker| (try write_many(shared, worker)).is_ok())
+            let count = try total(shared)
+            shared.close()
+            std.tasks.Task.join_ok(move holder)
+            (written, count)
+        }
+        shared.release()
+        assert written == [true, true, true, true]
+        assert count == .Ok(180)
+    }
+}
+
+priv fn total(shared: SharedConnection) -> u64 fails { sql.Error } { provide { OverShared(shared) } { count_notes(.Auto)? } }
+
+// What happens while a transaction is open: another thread waits in vain, and a closed connection answers nobody.
+priv fn out_of_turn(shared: SharedConnection) -> Vec<str> fails { sql.Error } {
+    provide { OverShared(shared) } {
+        let id = sql.Db.begin(.Immediate)?
+        write_note(.In(id), "first")?
+        let seen: Vec<str> = ["${try total(shared)}", "${try count_notes(.In(id + 1))}"]
+        sql.Db.commit(id)?
+        seen.push("${try sql.Db.rollback(id)}")
+        seen.push("${try total(shared)}")
+        shared.close()
+        seen.push("${try total(shared)}")
+        seen
+    }
+}
+
+test "a query fails when its turn doesn't come, and once the connection is closed" {
+    provide { std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let shared = SharedConnection.new(std.time.millis(20))
+        let seen = scope {
+            let holder = fork { let _ = try hold(shared) }
+            let seen = try out_of_turn(shared)
+            shared.close()
+            std.tasks.Task.join_ok(move holder)
+            seen
+        }
+        shared.release()
+        assert seen == .Ok([
+            "Result.Err { error: Error.Busy }", "Result.Err { error: Error.Transaction }", "Result.Err { error: Error.Transaction }",
+            "Result.Ok { value: 1 }", "Result.Err { error: Error.Connection }",
+        ])
+    }
+}

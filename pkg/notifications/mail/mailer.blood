@@ -44,7 +44,7 @@ pub struct Recorded {
 ///     ..
 /// }
 /// ```
-pub service Mailer {
+pub shareable service Mailer {
     /// The `mail` configuration, with the sender and the queue.
     fn config() -> laravel.config.Mail
 

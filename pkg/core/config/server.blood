@@ -11,6 +11,10 @@ pub struct Server {
     /// The port to listen on. On Laravel Cloud, the default is the port in `PORT`.
     @Section(env: "SERVER_PORT")
     pub port: u16 = 8000
+    /// How many requests to work on at once, each on a thread of its own, or `0` for two per processor and at least 8.
+    /// Laravel for Rust has no such setting, as its requests don't need threads.
+    @Section(env: "SERVER_WORKERS")
+    pub workers: u64 = 0
     /// How long requests in progress may take to finish once the server is told to stop.
     @Section(env: "SERVER_SHUTDOWN_TIMEOUT", seconds: true)
     pub shutdown_timeout: laravel.time.ExactDuration = laravel.time.ExactDuration.from_seconds(20)

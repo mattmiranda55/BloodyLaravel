@@ -6,7 +6,7 @@
 namespace laravel.errors
 
 /// Hooks around error handling. Each has a default, so a layer defines only what it changes.
-pub service Errors {
+pub shareable service Errors {
     /// Whether server errors show their details.
     fn debug() -> bool { false }
     /// Renders an error in place of the default page.

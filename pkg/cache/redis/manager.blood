@@ -10,7 +10,7 @@
 namespace laravel.redis
 
 /// The application's Redis connections, by name. An empty name means the default connection.
-pub service Manager {
+pub shareable service Manager {
     /// Sends commands together and returns one reply for each, where a command the server refused
     /// has an error as its reply. With `atomic`, they run in one `MULTI` / `EXEC` transaction.
     fn send(connection: str, commands: [Vec<redis.Arg>], atomic: bool) -> Vec<redis.Value> fails { laravel.Error }

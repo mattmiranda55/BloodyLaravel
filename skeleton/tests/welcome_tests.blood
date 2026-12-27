@@ -17,6 +17,30 @@ test "the welcome page renders" {
     }
 }
 
+test "pages do without their JavaScript until it's built" {
+    let config = testing_config()?
+    config.app.base_path = "/tmp/laravel-unbuilt-${std.perf.now_ns()}"
+    provide { laravel.config.Settings.Of(config), laravel.crypt.Crypt.Live(testing_encrypter()?), Testing } {
+        // An application with the same views and no build, whether or not this checkout has one.
+        let (own, views) = (if std.sys.Fs.exists("skeleton/resources/views")? { "skeleton/resources/views" } else { "resources/views" }, "${config.app.base_path}/resources/views")
+        std.sys.Fs.make_dir_all(views)?
+        defer { let _ = try { std.sys.Fs.remove_tree(config.app.base_path)? } }
+        for name in ["app.html", "unbuilt.html"] { std.sys.Fs.write("$views/$name", std.sys.Fs.read("$own/$name")?)? }
+
+        let page = laravel.testing.get("/").send()?
+        page.assert_ok()
+        page.assert_see_html("Vite manifest not found")
+        page.assert_see_html("Let's get started")
+        page.assert_see_html("npm run build")
+        page.assert_see_html("Laravel for Blood v${laravel.console.VERSION}")
+
+        let missing = laravel.testing.get("/nowhere").send()?
+        missing.assert_not_found()
+        missing.assert_see_html("<h1>404</h1>")
+        missing.assert_dont_see("Let's get started")
+    }
+}
+
 test "a missing page shows the application's error page" {
     let config = testing_config()?
     config.app.debug = false

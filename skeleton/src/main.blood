@@ -20,17 +20,17 @@ pub fn main() -> u8 needs { std.sys.Host } {
             laravel.view.Views.Files(views), laravel.view.Engine.Plain, laravel.view.vite.Assets.Files(laravel.view.vite.Options.for_app(config.app)),
             laravel.client.Http.Live(laravel.client.Options {}), laravel.redis.Manager.Connect(config.redis.clone()), laravel.mail.Mailer.Configured(config.mail.clone()),
             laravel.broadcast.Broadcaster.Configured(config.broadcasting.clone()), laravel.storage.Disks.Local(config.filesystems.clone()),
-            laravel.process.Runner.System(config.app.base_path.clone()), laravel.console.Console.Terminal, Routes, laravel.routing.RouteTable.Live,
+            laravel.process.Runner.System(config.app.base_path.clone(), std.sys.Env.snapshot()), laravel.console.Console.Terminal, Routes, laravel.routing.RouteTable.Live,
         } {
-            match laravel.foundation.database(config)? {
+            provide { Workers(config.clone(), laravel.foundation.database(config)?) } { match laravel.foundation.database(config)? {
                 .Sqlite { path, options } => try {
-                    provide { sql.sqlite.Open(path, options) } { try { provide { laravel.foundation.Configured, Http } { run(args)? } } catch { e => stop(e.describe()) } }
+                    provide { sql.sqlite.Open(path, options) } { try { provide { laravel.foundation.Configured } { run(args)? } } catch { e => stop(e.describe()) } }
                 } catch { e => stop("the database `$path` can't be opened: $e") }
                 .Postgres { pool } => try {
-                    provide { sql.pg.Open(pool) } { try { provide { laravel.foundation.Configured, Http } { run(args)? } } catch { e => stop(e.describe()) } }
+                    provide { sql.pg.Open(pool) } { try { provide { laravel.foundation.Configured } { run(args)? } } catch { e => stop(e.describe()) } }
                 } catch { e => stop("the database can't be opened: $e") }
-                .Unavailable { reason } => provide { laravel.foundation.NoDatabase(reason) } { try { provide { laravel.foundation.Configured, Http } { run(args)? } } catch { e => stop(e.describe()) } }
-            }
+                .Unavailable { reason } => provide { laravel.foundation.NoDatabase(reason) } { try { provide { laravel.foundation.Configured } { run(args)? } } catch { e => stop(e.describe()) } }
+            } }
         }
     } catch { e => stop(e.describe()) }
 }

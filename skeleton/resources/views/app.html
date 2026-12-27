@@ -12,5 +12,6 @@
     </head>
     <body class="antialiased">
         {{ inertia }}
+        {% if not vite_ready() %}{% include "unbuilt.html" %}{% endif %}
     </body>
 </html>

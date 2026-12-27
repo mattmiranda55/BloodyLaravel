@@ -1,0 +1,156 @@
+namespace laravel.foundation
+
+/// What the workers of a test do together.
+priv shareable service Meeting {
+    /// Waits until `count` requests are here at once, and says whether they came.
+    fn meet(count: u64) -> bool
+    /// Has the program told to stop.
+    fn stop()
+    /// Whether it was told to, which is only true once, as a signal comes once.
+    fn take_stop() -> bool
+}
+
+priv layer Meeting.Live: Meeting needs { std.sys.Clock } {
+    let here: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0)
+
+    fn meet(count: u64) -> bool {
+        let _ = here.fetch_add(1, .AcqRel)
+        for _ in 0..500 {
+            if here.load(.Acquire) >= count { return true }
+            std.time.sleep(std.time.millis(10))
+        }
+        false
+    }
+
+    let stopped: std.sync.Atomic<bool> = std.sync.Atomic.new<bool>(false)
+    fn stop() { stopped.store(true, .Release) }
+    fn take_stop() -> bool { stopped.swap(false, .AcqRel) }
+}
+
+/// Brings `SIGTERM` once a request asked for it.
+priv layer StopSignal: std.sys.Signals needs { std.sys.Signals, Meeting } {
+    fn open(signals: Vec<std.sys.Signal>) -> std.sys.SignalWatcher fails { std.sys.IoError } { std.sys.Signals.open(signals)? }
+    // Without a descriptor to wait on, the server asks every 50 milliseconds.
+    fn poll_fd(_w: view std.sys.SignalWatcher) -> Option<std.os.BorrowedFd> { .None }
+    fn try_recv(w: std.sys.SignalWatcher) -> Option<std.sys.Signal> { if Meeting.take_stop() { .Some(.Term) } else { .None } }
+    fn wait(w: std.sys.SignalWatcher, timeout_ns: Option<u64>) -> Option<std.sys.Signal> fails { std.sys.IoError } { std.sys.Signals.wait(w, timeout_ns)? }
+    fn close(move w: std.sys.SignalWatcher) fails { std.sys.IoError } { std.sys.Signals.close(move w)? }
+}
+
+/// Says what was asked, and has the program told to stop after `/stop`.
+priv layer Echo: http.App needs { Meeting, std.sys.Clock } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } { laravel.http.accept_paths(mut b)? }
+    fn handle(mut req: http.Request) -> http.Response {
+        let path = std.text.from_utf8_lossy(req.path())
+        match path {
+            "/meet" => http.Response.text(200, if Meeting.meet(3) { "met" } else { "alone" })
+            "/large" => http.Response.text(200, "x".repeat(20 * 1024 * 1024))
+            "/stop" => {
+                Meeting.stop()
+                // The answer is still on its way when the server is told to stop.
+                std.time.sleep(std.time.millis(200))
+                http.Response.text(200, "bye")
+            }
+            _ => http.Response.text(200, "${req.method().name()} $path ${std.text.from_utf8_lossy(req.body_bytes())}")
+        }
+    }
+}
+
+priv layer EchoWorkers: Workers needs { Meeting, std.sys.Clock } {
+    fn work(requests: Requests) { provide { Echo } { requests.answer() } }
+}
+
+priv layer BrokenWorkers: Workers {
+    fn work(_requests: Requests) fails { laravel.Error } { fail laravel.Error.msg("the database is gone") }
+}
+
+priv bundle Serving = {
+    std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Signals.Test, laravel.redis.Manager.Fake, sql.sqlite.Memory,
+    laravel.cache.Store.Memory, Web, laravel.routing.RouteTable.Live, TestListeners, laravel.errors.Reporter.Fake, laravel.db.AfterCommit.None, Meeting.Live, StopSignal,
+}
+
+priv fn free_port() -> u16 needs { std.sys.Net } fails { std.sys.IoError } {
+    let (server, handle) = http.BoundServer.bind(http.ServerConfig {})?
+    defer handle.release()
+    let port = server.port()
+    server.close()
+    port
+}
+
+/// Sends a request and reads the whole answer, once the server listens.
+priv fn ask(port: u16, line: str, body: str = "") -> str needs { std.sys.Net, std.sys.Clock } {
+    for _ in 0..100 {
+        let answer: Option<str> = try {
+            let socket = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
+            defer std.sys.Net.close_quiet(move socket)
+            std.sys.Net.send(socket, "$line HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nContent-Length: ${body.len()}\r\n\r\n$body")?
+            let received = std.bytes.Bytes.new()
+            while std.sys.Net.recv_upto(socket, mut received, 65_536)? > 0 {}
+            std.text.from_utf8_lossy(received)
+        }
+        if answer is .Some(text) { return text.clone() }
+        std.time.sleep(std.time.millis(20))
+    }
+    ""
+}
+
+priv fn body_of(answer: str) -> str { answer[(answer.find("\r\n\r\n") ?? return "no answer") + 4..].clone() }
+
+test "serve answers several requests at once, until a signal stops it" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, laravel.config.Settings.Of(settings([("SERVER_WORKERS", "3")])?), laravel.console.Console.Fake([]), Serving, EchoWorkers } {
+        provide { laravel.db.Connection, laravel.db.Seeding.InMemory } { provide { TestMigrations, TestSeeders, laravel.console.Commands.None, Commands.BuiltIn } {
+            let port = free_port()?
+            let deep = "/a%2Fb/c".repeat(12)
+            let (result, answers) = scope {
+                let client = fork {
+                    // Whatever goes wrong here, the server has to stop.
+                    defer Meeting.stop()
+                    // Each of the three only gets its answer once the others are there too.
+                    let met = std.tasks.par_map([1u64, 2, 3], |_| ask(port, "GET /meet"))
+                    let answers: Vec<str> = []
+                    for answer in met { answers.push(body_of(answer)) }
+                    for line in ["GET /", "POST /users", "PROPFIND /users", "GET /files/a%2Fb", "GET ${"/x".repeat(20)}", "QUERY /users/"] {
+                        answers.push(body_of(ask(port, line, if line.starts_with("GET") { "" } else { "name=Taylor" })))
+                    }
+                    answers.push("${body_of(ask(port, "GET /large")).len()}")
+                    answers.push(ask(port, "GET $deep").split("\r\n")[0].clone())
+                    answers.push(ask(port, "GET /stop"))
+                    answers
+                }
+                let result = laravel.console.call("serve --port $port")
+                let answers: Vec<str> = match std.tasks.Task.join(move client) { .Ok(all) => move all, .Err { .. } => [] }
+                (result, answers)
+            }
+            assert answers[0..3] == ["met", "met", "met"]
+            assert answers[3] == "GET / "
+            assert answers[4] == "POST /users name=Taylor"
+            // The server doesn't know the method, so the application isn't asked.
+            assert answers[5].starts_with("Not Implemented")
+            assert answers[6] == "GET /files/a%2Fb "
+            assert answers[7] == "GET ${"/x".repeat(20)} "
+            assert answers[8] == "QUERY /users/ name=Taylor"
+            assert answers[9] == "20971520"
+            // Encoded slashes are for paths of up to 16 segments.
+            assert answers[10] == "HTTP/1.1 400 Bad Request"
+            assert answers[11].starts_with("HTTP/1.1 200 OK")
+            assert body_of(answers[11]) == "bye"
+            result.assert_successful()
+            result.assert_error_output_contains("Server running at `http://127.0.0.1:$port`. Press Ctrl+C to stop.")
+            result.assert_error_output_contains("Stopping. Waiting up to 20s for the work in progress.")
+
+            let refused = laravel.console.call("serve --host example.com")
+            refused.assert_failed()
+            refused.assert_error_output_contains("failed to serve on `example.com:8000`")
+        } }
+    }
+}
+
+test "serve stops when a worker can't start" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, laravel.config.Settings.Of(settings([])?), laravel.console.Console.Fake([]), Serving, BrokenWorkers } {
+        provide { laravel.db.Connection, laravel.db.Seeding.InMemory } { provide { TestMigrations, TestSeeders, laravel.console.Commands.None, Commands.BuiltIn } {
+            let result = laravel.console.call("serve --port ${free_port()?}")
+            result.assert_failed()
+            result.assert_error_output_contains("the database is gone")
+        } }
+    }
+}

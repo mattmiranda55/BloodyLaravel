@@ -121,6 +121,9 @@ priv fn fnv1a(bytes: Vec<u8>) -> str {
 /// The dev server's URL, or `.None` when it isn't running.
 pub fn hot_url() -> Option<str> needs { Assets } { Assets.hot() }
 
+/// Whether there's a build or a dev server, so that pages can do without when there's neither.
+pub fn is_ready() -> bool needs { Assets } { Assets.hot() is .Some(_) || Assets.manifest() is .Ok(_) }
+
 /// A hash that changes with each build, or `.None` when there's no build.
 pub fn manifest_hash() -> Option<str> needs { Assets } { if Assets.manifest() is .Ok(m) { .Some(m.hash) } else { .None } }
 

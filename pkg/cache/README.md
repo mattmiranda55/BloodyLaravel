@@ -28,7 +28,7 @@ set. `redis/live_tests.blood` and `redis_store_tests.blood` also run against the
 
 ## Ported
 
-- `Store`, a service, with the layers `Store.Memory`, `Store.File`, `Store.Database`, `Store.Redis`, `Store.Failover`
+- `Store`, a service, with the layers `Store.Memory`, `Store.InMemory(memory)` for values that threads share, `Store.File`, `Store.Database`, `Store.Redis`, `Store.Failover`
   and `Store.Discard`, and the wrappers `Store.Prefixed`, `Store.Named`, `Store.Observed` and `Store.Memo`.
 - `get`, `has`, `many`, `pull`, `put`, `put_many`, `add`, `forever`, `increment`, `decrement`, `increment_or_add`,
   `forget`, `touch`, `flush`, `prune`, `remember`, `remember_forever` and `flexible`, for any type with `std.Json`.

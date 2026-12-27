@@ -25,11 +25,11 @@ priv layer AnnouncedStop(grace: str): std.sys.Signals needs { std.sys.Signals, l
     fn close(move w: std.sys.SignalWatcher) fails { std.sys.IoError } { std.sys.Signals.close(move w)? }
 }
 
-/// Serves the application's `http.App` until Ctrl+C or `SIGTERM`, then finishes the requests in progress.
+/// Serves the application until Ctrl+C or `SIGTERM`, then finishes the requests in progress.
 priv fn serve(args: ServeArgs) -> u8
     needs {
-        laravel.console.Console, laravel.config.Settings, laravel.routing.RouteTable, http.App, std.sys.Net, std.sys.Poll, std.sys.Signals,
-        std.sys.Clock
+        laravel.console.Console, laravel.config.Settings, laravel.routing.RouteTable, Workers, std.tasks.Tasks, std.sys.Net, std.sys.Poll,
+        std.sys.Signals, std.sys.Clock
     }
     fails { laravel.Error }
 {
@@ -39,24 +39,64 @@ priv fn serve(args: ServeArgs) -> u8
     let grace: u64 = server.shutdown_timeout.as_millis()
     let addr = address_of(host) catch { e => fail e.context("failed to serve on `$host:$port`") }
     let limits = connection_settings(server)
+    let connections = if server.max_connections == 0 { std.u16.MAX.to_u64() } else { server.max_connections }
     try {
         let signals = std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term])?
         // The command ends here, so a watcher that doesn't close does no harm.
         defer { let _ = try { std.sys.Signals.close(move signals)? } }
-        let (bound, handle) = http.BoundServer.bind(http.ServerConfig {
-            addr, port, drain_ms: grace, config: limits
-            max_conns: if server.max_connections == 0 { std.u64.MAX } else { server.max_connections }
-        })?
+        let (bound, handle) = http.BoundServer.bind(http.ServerConfig { addr, port, drain_ms: grace, config: limits, max_conns: connections })?
         defer handle.release()
         laravel.console.info("Server running at `http://$host:${bound.port()}`. Press Ctrl+C to stop.")
-        provide {
-            http.Exchange.FromApp, http.Ticker.None, http.SseHub.None, http.WorkerLane.None, http.PipeLane.None, AnnouncedStop("${grace / 1000}s")
-        } { bound.run_on_signals(signals)? }
+        provide { http.Ticker.None, http.SseHub.None, http.PipeLane.None, AnnouncedStop("${grace / 1000}s") } {
+            run_with_workers(move bound, handle, signals, worker_count(server), connections)?
+        }
     } catch {
         std.sys.IoError { kind, .. } => fail laravel.Error.msg("$kind").context("failed to serve on `$host:$port`")
-        _ => fail laravel.Error.msg("the server's routes conflict").context("failed to serve on `$host:$port`")
+        e => fail e.context("failed to serve on `$host:$port`")
     }
     0
+}
+
+/// Runs the server on this thread and the application on `count` others, until a signal or a failing worker stops it.
+priv fn run_with_workers(move bound: http.BoundServer, handle: http.ServerHandle, signals: std.sys.SignalWatcher, count: u64, connections: u64)
+    needs {
+        Workers, http.Ticker, http.SseHub, http.PipeLane, std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Clock
+    }
+    fails { laravel.Error }
+{
+    let requests = Requests.new(connections)
+    let problem = scope {
+        let support = fork {
+            let problem: Option<laravel.Error> = try { Workers.support()?; .None } catch { e => .Some(e) }
+            if problem.is_some() { handle.shutdown() }
+            problem
+        }
+        let workers: Vec<std.tasks.Task<Option<laravel.Error>, std.tasks.NoError>> = Vec.new_linear()
+        for _ in 0..count {
+            workers.push_linear(fork {
+                let problem: Option<laravel.Error> = try { Workers.work(requests)?; .None } catch { e => .Some(e) }
+                if problem.is_some() { handle.shutdown() }
+                problem
+            })
+        }
+        let ended: Option<laravel.Error> = provide { HandedOut, Lane(requests, connections) } {
+            try { bound.run_on_signals(signals)?; .None } catch {
+                std.sys.IoError { kind, .. } => .Some(laravel.Error.msg("$kind"))
+                e => .Some(laravel.Error.msg("$e"))
+            }
+        }
+        requests.close()
+        for worker in move workers {
+            let failure = std.tasks.Task.join_ok(move worker)
+            if ended is .None { ended = failure }
+        }
+        Workers.finish()
+        // Its failure is why the workers failed, if they did.
+        let cause = std.tasks.Task.join_ok(move support)
+        if cause is .Some(_) { cause } else { ended }
+    }
+    requests.discard()
+    if problem is .Some(error) { fail error }
 }
 
 // Blood's server listens on IPv4 only, so `::`, every address of Laravel Cloud, is every IPv4 one.

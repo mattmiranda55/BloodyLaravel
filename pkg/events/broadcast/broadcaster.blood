@@ -2,7 +2,7 @@
 namespace laravel.broadcast
 
 /// Publishes broadcasts. Provide [[Broadcaster.Configured]], or one connection's own layer.
-pub service Broadcaster {
+pub shareable service Broadcaster {
     /// Refuses a connection that isn't set up. `.None` is the default one. Returns its name.
     fn connection(name: Option<str>) -> str fails { laravel.Error }
 

@@ -38,7 +38,7 @@ impl Event for OrderUpdated {
 }
 
 /// What the listeners of a test did.
-priv service Notes {
+priv shareable service Notes {
     fn add(line: str)
     fn take() -> Vec<str>
 }

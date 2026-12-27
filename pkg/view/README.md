@@ -42,7 +42,7 @@ Markdown, into HTML. `Engine.Test` in `renderer_tests.blood` is an example of ea
   the server.
 - MiniJinja's built-in filters, tests and functions, and Laravel's `attributes()`, `error()`, `date`,
   `for_humans`, `js`, `__()`, `url()`, `route()`, `csrf_field()`, `session()`, `old()`, `head()`,
-  `vite()`, `vite_react_refresh()` and `csp_nonce()`.
+  `vite()`, `vite_react_refresh()`, `csp_nonce()`, and `vite_ready()`, which says whether there's a build or a dev server.
 - Views by dotted names, packages' views (`shop::cart`), shared data, form errors, fragments, plain
   text for emails, and a cache of templates outside debug mode.
 - `laravel.head`: titles and their template, descriptions, canonical links, robots, Open Graph,

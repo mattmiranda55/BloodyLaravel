@@ -30,21 +30,15 @@ layer TestListeners: laravel.event.Listeners {
     fn handle(mut call: laravel.event.Call) fails { laravel.Error } { fail call.unknown() }
 }
 
-/// Answers `GET /hello`, and then has the program told to stop.
-layer Goodbye: http.App needs { std.sys.Signals.TestControl } {
-    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } { laravel.http.accept_paths(mut b)? }
-    fn handle(mut req: http.Request) -> http.Response {
-        std.sys.Signals.Test.inject(std.sys.Signal.Term)
-        http.Response.text(200, "hello")
-    }
-}
+/// For tests that don't serve.
+layer NoWorkers: Workers { fn work(_requests: Requests) {} }
 
 const QUESTION: str = "Are you sure you want to run this command?"
 
 bundle Commanding = {
     std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Signals.Test, laravel.redis.Manager.Fake, sql.sqlite.Memory,
     laravel.cache.Store.Memory, CacheStore, Web, laravel.routing.RouteTable.Live, TestListeners, laravel.errors.Reporter.Fake, laravel.db.AfterCommit.None,
-    Goodbye,
+    NoWorkers, std.tasks.PoolTasks,
 }
 
 fn printed(line: str, text: str) needs { laravel.console.Commands, laravel.console.Console, laravel.console.Transcript, laravel.errors.Reporter, laravel.cache.Store, std.sys.Random, std.test.Asserts } {
@@ -118,52 +112,5 @@ test "the other commands show and change the application" {
         laravel.console.call("cache:clear nowhere").assert_error_output_contains("cache store `nowhere` isn't configured")
         printed("lang:publish es", "messages added to `lang/es.json`.")
         printed("lang:publish es", "No messages to add to `lang/es.json`.")
-    } } }
-}
-
-fn free_port() -> u16 needs { std.sys.Net } fails { std.sys.IoError } {
-    let (server, handle) = http.BoundServer.bind(http.ServerConfig {})?
-    defer handle.release()
-    let port = server.port()
-    server.close()
-    port
-}
-
-fn say_hello(port: u16) -> str needs { std.sys.Net, std.sys.Clock } {
-    for _ in 0..100 {
-        let answer: Option<str> = try {
-            let socket = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
-            defer std.sys.Net.close_quiet(move socket)
-            std.sys.Net.send(socket, "GET /hello HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")?
-            let received = std.bytes.Bytes.new()
-            while std.sys.Net.recv_upto(socket, mut received, 4_096)? > 0 {}
-            std.text.from_utf8_lossy(received)
-        }
-        if answer is .Some(text) { return text.clone() }
-        // It isn't listening yet.
-        std.time.sleep(std.time.millis(20))
-    }
-    ""
-}
-
-test "serve answers requests until a signal stops it" {
-    provide { std.tasks.Tasks = std.tasks.PoolTasks, laravel.config.Settings.Of(settings([])?), laravel.console.Console.Fake([]), Commanding } { provide { laravel.db.Connection, laravel.db.Seeding.InMemory } { provide {
-        TestMigrations, TestSeeders, laravel.console.Commands.None, Commands.BuiltIn
-    } {
-        let port = free_port()?
-        let (result, answer) = scope {
-            let client = fork { say_hello(port) }
-            let result = laravel.console.call("serve --port $port")
-            let answer: str = match std.tasks.Task.join(move client) { .Ok(text) => move text, .Err { .. } => "" }
-            (result, answer)
-        }
-        assert answer.starts_with("HTTP/1.1 200 OK") && answer.ends_with("hello")
-        result.assert_successful()
-        result.assert_error_output_contains("Server running at `http://127.0.0.1:$port`. Press Ctrl+C to stop.")
-        result.assert_error_output_contains("Stopping. Waiting up to 20s for the work in progress.")
-
-        let refused = laravel.console.call("serve --host example.com")
-        refused.assert_failed()
-        refused.assert_error_output_contains("failed to serve on `example.com:8000`")
     } } }
 }

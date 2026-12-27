@@ -26,17 +26,17 @@ To run the starter application on SQLite, as its [README](skeleton/README.md) de
 ```sh
 cd skeleton
 cp .env.example .env        # then set DB_CONNECTION=sqlite and DATABASE_URL as in the README
-npm install && npm run build
 blood run . -- key:generate
 blood run . -- migrate
 blood run . -- serve        # http://127.0.0.1:8000
+npm install && npm run build   # for the React page; a plain one shows without it
 ```
 
 Some tests also run on real servers when `LARAVEL_TEST_POSTGRES_URL` or `LARAVEL_TEST_REDIS_URL` names a disposable one. They delete what's in it.
 
 ## Limits
 
-- The server handles one request at a time in each process, and a queue worker one job at a time.
+- The server works on as many requests at once as it has worker threads: 8 or more, set with `SERVER_WORKERS`. On SQLite they share one connection, so queries take turns. A queue worker does one job at a time.
 - The application doesn't know a client's address without a proxy, so guests share one rate limit.
 - Streamed responses are sent whole.
 - There's no MySQL, because Blood has no driver for it.

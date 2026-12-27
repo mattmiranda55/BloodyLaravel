@@ -2,7 +2,7 @@
 namespace laravel.process
 
 /// Runs processes. Provide [[Runner.System]] in the application and [[Runner.Fake]] in a test.
-pub service Runner {
+pub shareable service Runner {
     fn run(process: Process) -> ProcessResult from {} fails { laravel.Error }
 }
 
@@ -178,14 +178,14 @@ priv fn quote(word: str) -> str {
 }
 
 /// Runs processes on this machine, in this base path unless they name another directory.
-pub layer Runner.System(move base_path: str): Runner needs { std.sys.Process, std.sys.Env, std.sys.Clock } {
+pub layer Runner.System(move base_path: str, move env: std.sys.EnvMap): Runner needs { std.sys.Process, std.sys.Clock } {
     fn run(process: Process) -> ProcessResult fails { laravel.Error } {
         let p = resolved(process, base_path)
         if p.program.is_empty() { fail laravel.Error.msg("a process needs a program to run") }
         let command = std.sys.command(p.program)
         command.args = p.arguments.clone()
         command.cwd = p.path.clone()
-        command.env = child_env(p)
+        command.env = provide { std.sys.Env.Fixed(env.clone()) } { child_env(p) }
         run_child(p, mut command)?
     }
 }

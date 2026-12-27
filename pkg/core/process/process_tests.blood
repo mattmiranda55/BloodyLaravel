@@ -9,7 +9,7 @@ priv fn message(answer: Result<ProcessResult, laravel.Error>) -> str {
 }
 
 test "running returns output and exit codes without failing" {
-    provide { std.sys.SystemProcess, std.sys.SystemEnv, std.sys.Clock.Live, Runner.System("/tmp") } {
+    provide { std.sys.SystemEnv } { provide { std.sys.SystemProcess, std.sys.Clock.Live, Runner.System("/tmp", std.sys.Env.snapshot()) } {
         let done = run(["sh", "-c", "echo out; echo err >&2; exit 3"])?
         assert done.command == "sh -c 'echo out; echo err >&2; exit 3'"
         assert done.output == "out\n"
@@ -22,11 +22,11 @@ test "running returns output and exit codes without failing" {
         assert piped.command == "echo laravel | tr a-z A-Z"
         assert piped.ensure_successful()?.output == "LARAVEL\n"
         assert run(["sh", "-c", "kill -9 $$$$"])?.exit_code == .None
-    }
+    } }
 }
 
 test "processes run in the base path and inherit the environment unless told not to" {
-    provide { std.sys.SystemProcess, std.sys.SystemEnv, std.sys.Clock.Live, Runner.System("/usr") } {
+    provide { std.sys.SystemEnv } { provide { std.sys.SystemProcess, std.sys.Clock.Live, Runner.System("/usr", std.sys.Env.snapshot()) } {
         assert run(["pwd"])?.output == "/usr\n"
         assert process(["pwd"]).path("share").run()?.output == "/usr/share\n"
         assert process(["pwd"]).path("/").run()?.output == "/\n"
@@ -36,11 +36,11 @@ test "processes run in the base path and inherit the environment unless told not
         let removed = process(["/usr/bin/env"]).remove_env("PATH").run()?.output
         assert !"\n$removed".contains("\nPATH=")
         assert process(["/usr/bin/env"]).env("GREETING", "hello").without_inheriting_env().run()?.output == "GREETING=hello\n"
-    }
+    } }
 }
 
 test "timeouts kill the process and keep its output" {
-    provide { std.sys.SystemProcess, std.sys.SystemEnv, std.sys.Clock.Live, Runner.System("/tmp") } {
+    provide { std.sys.SystemEnv } { provide { std.sys.SystemProcess, std.sys.Clock.Live, Runner.System("/tmp", std.sys.Env.snapshot()) } {
         match try process(["sh", "-c", "echo started; sleep 20"]).timeout(std.time.millis(300)).run() {
             .Ok(_) => assert false
             .Err(e) => {
@@ -53,21 +53,21 @@ test "timeouts kill the process and keep its output" {
         assert message(try process(["sleep", "20"]).input(input).timeout(std.time.millis(200)).run()).contains("exceeded its timeout of 200ms")
         assert process(["sleep", "0.1"]).timeout(std.time.millis(10)).forever().run()?.successful()
         assert process(["sleep", "0.1"]).timeout(std.time.seconds(0)).run()?.successful()
-    }
+    } }
 }
 
 test "input larger than a pipe is written while output is read" {
     let input = ""
     for _ in 0..20000 { input.push("a line of input\n") }
-    provide { std.sys.SystemProcess, std.sys.SystemEnv, std.sys.Clock.Live, Runner.System("/tmp") } {
+    provide { std.sys.SystemEnv } { provide { std.sys.SystemProcess, std.sys.Clock.Live, Runner.System("/tmp", std.sys.Env.snapshot()) } {
         assert process(["cat"]).input(input).run()?.output == input
         assert process(["true"]).input(input).run()?.successful()
         assert run(["cat"])?.output == ""
-    }
+    } }
 }
 
 test "missing programs fail to start" {
-    provide { std.sys.SystemProcess, std.sys.SystemEnv, std.sys.Clock.Live, Runner.System("/tmp") } {
+    provide { std.sys.SystemEnv } { provide { std.sys.SystemProcess, std.sys.Clock.Live, Runner.System("/tmp", std.sys.Env.snapshot()) } {
         match try run(["laravel-no-such-program"]) {
             .Ok(_) => assert false
             .Err(e) => {
@@ -77,7 +77,7 @@ test "missing programs fail to start" {
         }
         assert message(try run(["laravel-no-such-program --force"])).contains("pass its arguments as separate items")
         assert message(try run([])) == "a process needs a program to run"
-    }
+    } }
 }
 
 test "fakes give results and sequences and record what ran" {

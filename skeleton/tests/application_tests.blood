@@ -65,6 +65,7 @@ priv layer TestHttp: http.App
 // Tests start in the application's directory, or in the one above it.
 priv fn located_config() -> laravel.config.Config needs { std.sys.Fs, laravel.config.Settings } {
     let config = laravel.config.current()
+    if config.app.base_path != "." { return config }
     if std.sys.Fs.exists("skeleton/resources/views") ?? false { config.app.base_path = "skeleton" }
     config
 }

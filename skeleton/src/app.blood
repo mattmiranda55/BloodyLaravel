@@ -4,6 +4,15 @@
 /// the `provide` itself, since a `bundle` doesn't keep their order.
 namespace app
 
+/// The part of [[Shared]] that several threads can use at once.
+pub bundle Threads = {
+    std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live, laravel.config.Settings.Of, laravel.logging.Logger.Channels,
+    laravel.routing.RouteTable.Live, laravel.crypt.Crypt.Live, laravel.hash.Hasher.Bcrypt, laravel.url.Urls.Live, laravel.errors.Errors.Live,
+    laravel.redis.Manager.Connect, laravel.client.Http.Live, laravel.mail.Mailer.Configured, laravel.broadcast.Broadcaster.Configured,
+    laravel.view.Views.Files, laravel.view.Engine.Plain, laravel.view.vite.Assets.Files, laravel.lang.Translator.Files, laravel.storage.Disks.Local,
+    laravel.process.Runner.System,
+}
+
 /// What the whole process shares, which `main` provides.
 pub bundle Shared = { laravel.foundation.Services, laravel.storage.Disks.Local, laravel.process.Runner.System }
 
@@ -39,10 +48,56 @@ pub layer Http: http.App needs { Shared } {
     }
 }
 
+/// Answers requests on several threads. `Threads` is what they share, and so are the connections to the database and the
+/// `memory` drivers' data.
+pub layer Workers(config: laravel.config.Config, database: laravel.foundation.Database): laravel.foundation.Workers
+    needs { Threads, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.TlsRoots }
+    fails { laravel.Error }
+{
+    let cache: laravel.cache.Memory = laravel.cache.Memory.new()
+    defer laravel.cache.Memory.release(move cache)
+    let sessions: laravel.session.Memory = laravel.session.Memory.new()
+    defer laravel.session.Memory.release(move sessions)
+    // SQLite's connection, which one thread holds for the others.
+    let connection: laravel.db.SharedConnection = laravel.foundation.shared_connection_of(database)
+    defer laravel.db.SharedConnection.release(move connection)
+    // It connects when a query first runs, so other databases leave it unused.
+    let pool: sql.pg.Pool = laravel.foundation.pool_of(database)?
+    defer sql.pg.Pool.close(move pool)
+
+    fn work(requests: laravel.foundation.Requests) fails { laravel.Error } {
+        match database.clone() {
+            .Sqlite { .. } => provide { laravel.db.OverShared(connection) } { answer(requests, cache, sessions)? }
+            .Postgres { .. } => provide { sql.pg.Pooled(pool) } { answer(requests, cache, sessions)? }
+            .Unavailable { reason } => provide { laravel.foundation.NoDatabase(reason) } { answer(requests, cache, sessions)? }
+        }
+    }
+
+    fn support() fails { laravel.Error } {
+        let .Sqlite { path, options } = database.clone() else { return }
+        // Without a connection, queries fail rather than wait.
+        defer connection.close()
+        try { provide { sql.sqlite.Open(path, options) } { connection.serve() } } catch {
+            e => fail laravel.Error.from_show(e).context("the database `$path` can't be opened")
+        }
+    }
+    fn finish() { connection.close() }
+}
+
+priv fn answer(requests: laravel.foundation.Requests, cache: laravel.cache.Memory, sessions: laravel.session.Memory)
+    needs { Threads, sql.Db }
+    fails { laravel.Error }
+{
+    provide {
+        laravel.cache.Store.InMemory(cache), laravel.foundation.CacheStore, laravel.session.Store.InMemory(sessions), laravel.foundation.SessionStore,
+        laravel.lottery.Draws.Random, Http,
+    } { requests.answer() }
+}
+
 /// Runs the command that the arguments name, or `serve`. A queue worker's jobs run in the command's scope.
 fn run(args: [str]) -> u8
     needs {
-        Shared, http.App, laravel.console.Console, std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Signals
+        Shared, laravel.foundation.Workers, laravel.console.Console, std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Signals
     }
     fails { laravel.Error }
 {

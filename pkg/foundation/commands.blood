@@ -19,7 +19,7 @@ priv struct LangPublishArgs {
 /// ```
 pub layer Commands.BuiltIn: laravel.console.Commands
     needs {
-        laravel.console.Commands, laravel.console.Console, laravel.config.Settings, laravel.routing.RouteTable, laravel.event.Listeners, http.App, sql.Db,
+        laravel.console.Commands, laravel.console.Console, laravel.config.Settings, laravel.routing.RouteTable, laravel.event.Listeners, Workers, std.tasks.Tasks, sql.Db,
         laravel.db.Transactions, laravel.db.Migrations, laravel.db.Seeders, laravel.db.Seeding, laravel.cache.Store, laravel.redis.Manager, std.sys.Fs,
         std.sys.Random, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Signals
     }

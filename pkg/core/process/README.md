@@ -20,7 +20,7 @@ test "it reads the branch" {
 }
 ```
 
-An application provides `Runner.System(base_path)`, which runs processes in its base path.
+An application provides `Runner.System(base_path, std.sys.Env.snapshot())`, which runs processes in its base path and gives them that environment.
 
 ## Ported
 

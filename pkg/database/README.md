@@ -42,6 +42,7 @@ test "flights" {
 - **Running them.** `get`, `first`, `find`, `sole`, `value`, `pluck`, `exists`, chunks by page or id, `insert`, `insert_get_id`, `insert_returning`, `upsert`, `update`, `update_or_insert`, `increment`, `delete` and `truncate`.
 - **Rows.** `@derive(laravel.db.FromRow)` with `rename` and `json`, tuples, single values and `Row`.
 - **Transactions.** Savepoints, attempts after a deadlock, and `after_commit` work, which an `AfterCommit` layer does by name.
+- **Threads.** `SharedConnection` and `OverShared` let threads use one SQLite connection, because Blood's SQLite checks the whole file again after another connection writes to it. PostgreSQL's pool needs no such help.
 - **Schema.** `laravel.db.schema`: `create`, `alter`, `drop`, `rename`, every column type and modifier, indexes, foreign keys and checks, `without_foreign_key_constraints`, and `tables`, `columns`, `indexes`, `foreign_keys` and `views`. SQLite recreates a table for the changes it can't make in place.
 - **Migrations.** The `migrations` table with batches, `migrate`, `migration_status` and `migrate_fresh`.
 - **Seeders.** `seed`, with each seeder once in a run, and the whole run in one transaction.
